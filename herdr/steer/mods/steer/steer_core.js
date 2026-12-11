@@ -1528,24 +1528,41 @@ export function summarizeQuietPulseStrip({ pulse = [], alerts = [], parkedCount 
 export function quietAlertRows(cardAlerts = [], incidentAlerts = []) {
   const out = [];
   const seen = new Set();
-  const push = (code, label, urgent) => {
+  const push = (code, owner, label, urgent) => {
     const c = BADGE_CODE_RE.test(String(code || "")) ? String(code) : "";
-    if (c && seen.has(c)) return;
-    if (c) seen.add(c);
-    out.push({ code: c, label: String(label || c || "Alert").slice(0, 140), urgent: Boolean(urgent) });
+    const key = `${owner}\n${c}`; // one row per card: the same code in two workspaces is two cards
+    if (c && seen.has(key)) return;
+    if (c) seen.add(key);
+    out.push({ code: c, owner, label: String(label || c || "Alert").slice(0, 140), urgent: Boolean(urgent) });
   };
   for (const a of Array.isArray(cardAlerts) ? cardAlerts : []) {
     if (!a || typeof a !== "object") continue;
-    push(ownValue(a, "code"), ownValue(a, "subject"), quietAlertSeverity(a) === "urgent");
+    push(ownValue(a, "code"), alertWorkspace(a), ownValue(a, "subject"), quietAlertSeverity(a) === "urgent");
   }
   for (const a of Array.isArray(incidentAlerts) ? incidentAlerts : []) {
     if (!a || typeof a !== "object") continue;
     const code = String(ownValue(a, "steer_card_code") ?? "").trim().toUpperCase();
     const label = [ownValue(a, "business_label") ?? ownValue(a, "business"), ownValue(a, "short_id") ?? ownValue(a, "title")]
       .filter((x) => x !== undefined && x !== null && String(x).trim()).map(String).join(" · ");
-    push(code, label, quietAlertSeverity(a) === "urgent");
+    push(code, alertWorkspace(a), label, quietAlertSeverity(a) === "urgent");
   }
   return out.slice(0, 50);
+}
+
+/**
+ * The workspace an alert's card belongs to, exactly as given, or "" when the alert cannot name one: an alert
+ * card's own `owner`, else an Incident Watch issue's `business` (its card is filed in that workspace, and the
+ * Pulse reads the issue by that same key). Every "open card" from an alert needs this next to the code: a
+ * code alone can be another workspace's card, so with "" a client opens the alert or team view and asks for
+ * no card.
+ */
+export function alertWorkspace(alert) {
+  if (!alert || typeof alert !== "object") return "";
+  for (const key of ["owner", "business"]) {
+    const given = ownValue(alert, key);
+    if (typeof given === "string" && given) return given;
+  }
+  return "";
 }
 
 /** Sum of today's cleared cards from /api/state recent_stats (own-property read). */

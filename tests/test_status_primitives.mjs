@@ -137,6 +137,76 @@ test("D440 a waiting pill opens its own workspace's card in Detail, also for a c
   assert.deepEqual([older.log.opened, older.log.toasts], [[], ["Card A1 is no longer available"]]);
 });
 
+test("An alert opens its own workspace's card: System 'Open card', the quiet strip row and the team's alert badge, also for a code two workspaces share", async () => {
+  // Before Security's review of 45a2930: all three asked for the card by code alone (openArchivedCard(code)).
+  const CARDS = { ops: { code: "A1", owner: "ops", subject: "Ops twin" }, product: { code: "A1", owner: "product", subject: "Product twin" } };
+  const issue = (business, extra = {}) => ({ business, business_label: business, issue_id: `${business}-1`, short_id: `${business.toUpperCase()}-1`, severity_label: "urgent", steer_card_code: "A1", title: "Request failed", ...extra });
+  const boot = (alerts, answer) => {
+    const ctx = loadPwa();
+    const log = { asked: [], opened: [], toasts: [], pages: [] };
+    Object.assign(ctx, {
+      viewEpoch: 0, userChangedView: false, _hideSystemPage() {}, _hideDetailPage() {}, _syncBodyOverflow() {},
+      toast: (m) => log.toasts.push(m),
+      relAge: () => "", safeHttpUrl: () => false,
+      openDetail: (code, item) => log.opened.push([code, item.owner, item.subject]),
+      openSystemPage: (...a) => { log.pages.push(a); return Promise.resolve(); },
+      fetch: async (url) => {
+        log.asked.push(url);
+        const r = answer(new URL(url, "http://steer.local"));
+        return { ok: r.status === 200, status: r.status, json: async () => r.body };
+      },
+    });
+    vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js/api.js"), "utf8").match(/async function openArchivedCard[\s\S]*?\n}\n/)[0], ctx);
+    ctx.sys = { alerts: [], incident_watch: { status: "watch", active_alerts: alerts } };
+    vm.runInContext(`lastSystemData = sys; systemSegment = "live"; setQuietAlerts(sys.incident_watch.active_alerts);
+      for (const r of window.SteerCore.needsYouModel(sys).rows) openSystemTiles.add(r.key);`, ctx);
+    return { ctx, log };
+  };
+  const exactServer = (u) => {
+    const card = CARDS[u.searchParams.get("owner")];
+    return u.searchParams.has("owner") ? (card ? { status: 200, body: card } : { status: 404, body: {} }) : { status: 409, body: { error: "ambiguous code" } };
+  };
+  const taps = (html) => [...html.matchAll(/data-code="(\w+)" data-owner="(\w+)" onclick="openTeamTileCard\(event, this\.dataset\.code, this\.dataset\.owner\)">(?:Open card|<span class="quiet-row-dot)/g)].map((m) => [m[1], m[2]]);
+  const { ctx, log } = boot([issue("ops"), issue("product")], exactServer);
+
+  // System, Needs you: each incident's "Open card" carries its own workspace.
+  const needs = vm.runInContext(`needsYouHtml(sys)`, ctx);
+  assert.deepEqual(taps(needs), [["A1", "ops"], ["A1", "product"]]);
+  assert.doesNotMatch(needs, /openArchivedCard\(/, "no card is opened by code alone");
+  // The quiet strip: one row per card (the twins are two cards, not one deduped row), each with its workspace.
+  assert.deepEqual(core.quietAlertRows([], [issue("ops"), issue("product"), issue("ops")]).map((r) => [r.owner, r.code]), [["ops", "A1"], ["product", "A1"]]);
+  const strip = vm.runInContext(`renderQuietPulseStrip()`, ctx);
+  assert.deepEqual(taps(strip), [["A1", "ops"], ["A1", "product"]]);
+  assert.doesNotMatch(strip, /openArchivedCard\(/);
+  for (const [code, owner] of [...taps(needs), ...taps(strip)]) {
+    await vm.runInContext(`openTeamTileCard(null, ${JSON.stringify(code)}, ${JSON.stringify(owner)})`, ctx);
+  }
+  // A team's alert badge with one alert opens that alert's card: the team's own.
+  vm.runInContext(`businessPulse = [{ owner: "ops", state: "idle", incident: { p0: 1, p1: 0, first_steer_code: "A1" } }];`, ctx);
+  await vm.runInContext(`openPulseTeam("ops")`, ctx);
+  assert.deepEqual(log.asked, ["ops", "product", "ops", "product", "ops"].map((o) => `/api/item/A1?owner=${o}`));
+  assert.deepEqual(log.opened, ["Ops", "Product", "Ops", "Product", "Ops"].map((n) => ["A1", n.toLowerCase(), `${n} twin`]), "Detail opens on each alert's own card");
+  // A server that ignores ?owner= answers Product for both: the Ops alert opens nothing, never Product's card.
+  const older = boot([issue("ops")], () => ({ status: 200, body: CARDS.product }));
+  await vm.runInContext(`openTeamTileCard(null, "A1", "ops")`, older.ctx);
+  assert.deepEqual([older.log.opened, older.log.toasts], [[], ["Card A1 is no longer available"]]);
+
+  // An alert that names no workspace, or one that is not a team here: no card is asked for. System shows the
+  // alert with no "Open card"; the quiet row opens the alert in System instead.
+  for (const lost of [issue("ops", { business: undefined, business_label: "Somewhere" }), issue("nowhere")]) {
+    const none = boot([lost], exactServer);
+    const html = vm.runInContext(`needsYouHtml(sys)`, none.ctx);
+    assert.match(html, /Request failed/);
+    assert.doesNotMatch(html, /Open card|openTeamTileCard|openArchivedCard/);
+    const row = vm.runInContext(`renderQuietPulseStrip()`, none.ctx);
+    assert.match(row, /data-needs-match="[^"]+" onclick="focusSystemActiveAlerts\(this\.dataset\.needsMatch\)"/);
+    assert.doesNotMatch(row, /openTeamTileCard|openArchivedCard/);
+    assert.deepEqual(none.log.asked, []);
+  }
+  assert.equal(core.alertWorkspace({ owner: "ops", business: "product" }), "ops", "an alert card's own owner comes first");
+  for (const bad of [null, {}, { owner: 7 }, { business: "" }, Object.create({ owner: "ops" })]) assert.equal(core.alertWorkspace(bad), "");
+});
+
 test("D440 one waitingPill result decides what a pill shows AND where its tap goes, for both spellings of the state", async () => {
   // Security round on 33a4a6f: Home drew the pill for the older state `waiting`, but the tap went to the team
   // page and the line under it had no code or +N, because those two places tested `waiting_on_you` by hand.

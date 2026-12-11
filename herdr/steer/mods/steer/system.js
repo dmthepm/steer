@@ -28,6 +28,7 @@ import {
   providerMark,
   BADGE_CODE_RE,
   DEFAULT_STALL_REASON,
+  alertWorkspace,
   catchupButtonState,
   cleanContextRef,
   collectActiveAlerts,
@@ -431,7 +432,8 @@ export function renderNeedsYou(v, t, sc, data) {
         const url = safeHttpUrl(a.permalink);
         body.child(div().text_size(ts.sub).text_color(t.muted).child([a.title, a.user_count ? `${a.user_count} users` : "", a.count ? `${a.count} events` : "", a.last_seen ? relativeTime(a.last_seen) : ""].filter(Boolean).join(" · ")));
         const acts = h_flex().gap(6).flex_wrap();
-        if (code) acts.child(actionButton(t, { id: `sys-alert-open-${model.rows.indexOf(r)}`, label: "Open card", onClick: (_e, cx) => v.openCardFromSystem(code, cx) }));
+        const owner = alertWorkspace(a); // the card is this workspace's: no workspace, no "Open card"
+        if (code && owner) acts.child(actionButton(t, { id: `sys-alert-open-${model.rows.indexOf(r)}`, label: "Open card", onClick: (_e, cx) => v.openCardFromSystem(code, cx, owner) }));
         if (url) acts.child(actionButton(t, { id: `sys-alert-sentry-${model.rows.indexOf(r)}`, label: "Sentry ↗", variant: "subtle", onClick: () => openExternalUrl(url) }));
         if (code) acts.child(actionButton(t, { id: `sys-alert-close-${model.rows.indexOf(r)}`, label: v.busyCode === code ? "Requesting…" : "Ask agent to close", disabled: v.busyCode === code, onClick: (_e, cx) => v.handleAlertCloseout({ code }, cx) }));
         body.child(acts);

@@ -204,8 +204,8 @@ function renderQuietPulseStrip() {
       <div class="quiet-sec-h">Active Alerts</div>
       ${_quietAlertRows().map(a => {
         const tone = a.urgent ? "is-urgent" : "is-watch";
-        return a.code
-          ? `<button class="quiet-row" type="button" data-code="${esc(a.code)}" onclick="openArchivedCard(this.dataset.code)"><span class="quiet-row-dot ${tone}"></span><span class="quiet-row-text">${esc(a.label)}</span><span class="quiet-row-meta">${esc(a.code)}</span></button>`
+        return a.code && isKnownTeam(a.owner) // else the alert itself: no card is asked for without its workspace
+          ? `<button class="quiet-row" type="button" data-code="${esc(a.code)}" data-owner="${esc(a.owner)}" onclick="openTeamTileCard(event, this.dataset.code, this.dataset.owner)"><span class="quiet-row-dot ${tone}"></span><span class="quiet-row-text">${esc(a.label)}</span><span class="quiet-row-meta">${esc(a.code)}</span></button>`
           : `<button class="quiet-row" type="button" data-needs-match="${esc(a.label)}" onclick="focusSystemActiveAlerts(this.dataset.needsMatch)"><span class="quiet-row-dot ${tone}"></span><span class="quiet-row-text">${esc(a.label)}</span></button>`;
       }).join("")}
     </div>` : "";
@@ -250,7 +250,7 @@ async function openPulseTeam(owner) {
     const totalAlerts = (Number(row.incident.p0) || 0) + (Number(row.incident.p1) || 0);
     const firstCode = String(row.incident.first_steer_code || "").toUpperCase();
     if (totalAlerts === 1 && CARD_CODE_RE.test(firstCode)) {
-      await openArchivedCard(firstCode);
+      await openTeamTileCard(null, firstCode, owner); // the badge is this team's: its card, never a twin's
     } else {
       await openSystemPage(false, "__alerts__");
     }
@@ -343,9 +343,11 @@ function needsYouHtml(data) {
       const a = r.incident;
       const code = String(a.steer_card_code || "").trim().toUpperCase();
       const valid = CARD_CODE_RE.test(code);
+      // The card is the alert's workspace's. An alert that names no workspace we know gets no "Open card".
+      const owner = window.SteerCore.alertWorkspace(a);
       const url = safeHttpUrl(a.permalink) ? String(a.permalink) : "";
       body = `<p class="needs-why">${esc([a.title, a.user_count ? `${a.user_count} users` : "", a.count ? `${a.count} events` : "", a.last_seen ? relAge(a.last_seen) : ""].filter(Boolean).join(" · "))}</p><div class="needs-actions">
-        ${valid ? `<button class="stuck-btn" type="button" data-needs-card="${code}" onclick="openArchivedCard(this.dataset.needsCard)">Open card</button>` : ""}
+        ${valid && isKnownTeam(owner) ? `<button class="stuck-btn" type="button" data-code="${code}" data-owner="${esc(owner)}" onclick="openTeamTileCard(event, this.dataset.code, this.dataset.owner)">Open card</button>` : ""}
         ${url ? `<a class="stuck-btn needs-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer">Sentry ↗</a>` : ""}
         ${valid ? `<button class="stuck-btn" type="button" data-needs-card="${code}" onclick="requestSentryCloseout(this.dataset.needsCard, this)">Ask agent to close</button>` : ""}</div>`;
     } else if (r.kind === "delivery") {

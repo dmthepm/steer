@@ -112,7 +112,7 @@ test('shared core mirror is byte identical', () => {
 
 function phone() {
   const focused = [], scrolled = [];
-  const ctx = { console, Set, Map, window: { SteerCore: core, addEventListener() {}, matchMedia: () => ({ matches: false }) }, localStorage: { getItem() {} }, document: { addEventListener() {}, querySelector: () => null, getElementById: id => ({ focus: () => focused.push(id), scrollIntoView: () => scrolled.push(id) }) }, esc: x => String(x).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;'), CARD_CODE_RE: /^[A-Z][1-9][0-9]*$/, safeHttpUrl: () => '', triggerHaptic() {}, fixTarget: () => ({ label: 'System' }), setTimeout() {}, fixButtonHtml: (kind, id, { label }) => `<button data-fix-id="${id}">${label}</button>` };
+  const ctx = { console, Set, Map, WORKSPACE_LIST: [{ id: 'product', label: 'Product' }], pulseTeams: {}, window: { SteerCore: core, addEventListener() {}, matchMedia: () => ({ matches: false }) }, localStorage: { getItem() {} }, document: { addEventListener() {}, querySelector: () => null, getElementById: id => ({ focus: () => focused.push(id), scrollIntoView: () => scrolled.push(id) }) }, esc: x => String(x).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;'), CARD_CODE_RE: /^[A-Z][1-9][0-9]*$/, safeHttpUrl: () => '', triggerHaptic() {}, fixTarget: () => ({ label: 'System' }), setTimeout() {}, fixButtonHtml: (kind, id, { label }) => `<button data-fix-id="${id}">${label}</button>` };
   vm.createContext(ctx);
   vm.runInContext(fs.readFileSync(new URL('../static/js/system.js', import.meta.url), 'utf8'), ctx);
   ctx.data = data;

@@ -915,6 +915,82 @@ test("S2-14y. A quiet row that is not waiting still jumps by (its owner, its cod
   await mod.close(cx);
 });
 
+test("S2-14z. An alert opens its own workspace's card: System 'Open card' and the quiet strip row, also for a code two workspaces share", async () => {
+  // Before Security's review of 45a2930: both asked for the card by code alone, so an Ops alert whose code
+  // Product also uses got the 409 and then Product's cached card.
+  const twin = (owner, subject) => ({ code: "TW1", owner, kind: "question", subject, status: "open", body: "", options: [] });
+  const CARDS = { ops: twin("ops", "Ops twin"), product: twin("product", "Product twin") };
+  const routes = (m, p) => {
+    if (!p.startsWith("/api/item/TW1")) return null;
+    const owner = new URLSearchParams(p.split("?")[1] || "").get("owner");
+    if (!owner) return { status: 409, body: { error: "ambiguous code" } };
+    return CARDS[owner] ? { body: CARDS[owner] } : { status: 404, body: { error: "not found" } };
+  };
+  const issue = (business, extra = {}) => ({ business, business_label: business, issue_id: `${business}-1`, short_id: `${business.toUpperCase()}-1`, steer_card_code: "TW1", severity_label: "urgent", title: "Request failed", ...extra });
+  const nowhere = issue("ops", { business: undefined, business_label: "Somewhere", issue_id: "lost-1", short_id: "LOST-1" });
+  const alerts = { present: true, status: "watch", active_alerts: [issue("ops"), issue("product"), nowhere] };
+  const itemCalls = (calls) => calls.filter((c) => c.path.startsWith("/api/item/")).map((c) => c.path);
+
+  // System, Needs you (mission).
+  h.reset();
+  setStage("triage");
+  const { mod, cx, calls } = await bootSteer("mission", missionState(), { routes });
+  mod.items = [...mod.items, CARDS.product]; // Product's card is the one in the cache
+  const onLive = async (which) => { // Live, with that one alert's row open (the list is an accordion)
+    mod.closeDetail(cx);
+    mod.setMissionView("live", cx);
+    await cx.flush();
+    mod.system.data = { ...mod.system.data, alerts: [], incident_watch: alerts };
+    const rows = core.needsYouModel(mod.system.data).rows;
+    const idx = rows.findIndex((r) => r.incident && which(r.incident));
+    if (!mod.system.openTiles.has(rows[idx].key)) click(mod.render(cx), `sys-needs-face-${rows[idx].id}`, cx);
+    return { idx, row: rows[idx] };
+  };
+  for (const owner of ["ops", "product"]) {
+    const { idx } = await onLive((a) => a.business === owner);
+    click(mod.render(cx), `sys-alert-open-${idx}`, cx);
+    await cx.flush();
+    assert.equal(itemCalls(calls).at(-1), `/api/item/TW1?owner=${owner}`);
+    assert.deepEqual([mod.missionView, mod.detailCode, mod.detailOwner, mod.detailItem?.owner, mod.detailItem?.subject], ["deck", "TW1", owner, owner, CARDS[owner].subject]);
+    const tree = mod.render(cx);
+    assert.match(texts(byId(tree, "mission-detail")), new RegExp(CARDS[owner].subject));
+    assert.doesNotMatch(texts(byId(tree, "mission-detail")), new RegExp(CARDS[owner === "ops" ? "product" : "ops"].subject), "never its twin");
+  }
+  // An alert that names no workspace: the row is there, with no "Open card", and nothing is asked for.
+  const lost = await onLive((a) => a.short_id === "LOST-1");
+  const live = mod.render(cx);
+  assert.ok(byId(live, `sys-needs-body-${lost.row.id}`), "the alert's row is open");
+  assert.equal(byId(live, `sys-alert-open-${lost.idx}`), null);
+  const before = itemCalls(calls).length;
+  mod.openCardFromSystem("TW1", cx);
+  mod.openCardFromSystem("TW1", cx, "");
+  await cx.flush();
+  assert.deepEqual([mod.missionView, mod.detailCode, itemCalls(calls).length], ["live", null, before], "no workspace: stays on System, asks for no card");
+  await mod.close(cx);
+
+  // The quiet strip (drawer): one row per card, each opening its own; the row with no workspace opens Live.
+  h.reset();
+  showPanel("steer-drawer");
+  const st = missionState();
+  st.items = [];
+  const drawer = await bootSteer("drawer", st, { routes });
+  drawer.mod.system.data = { ...(drawer.mod.system.data || {}), incident_watch: alerts };
+  click(drawer.mod.render(drawer.cx), "steer-pulse-toggle", drawer.cx);
+  for (const owner of ["ops", "product"]) {
+    drawer.mod.closeDetail(drawer.cx);
+    click(drawer.mod.render(drawer.cx), `quiet-alert-${owner}-TW1`, drawer.cx);
+    await drawer.cx.flush();
+    assert.equal(itemCalls(drawer.calls).at(-1), `/api/item/TW1?owner=${owner}`);
+    assert.deepEqual([drawer.mod.detailCode, drawer.mod.detailOwner, drawer.mod.detailItem?.owner, drawer.mod.detailItem?.subject], ["TW1", owner, owner, CARDS[owner].subject]);
+  }
+  drawer.mod.closeDetail(drawer.cx);
+  const asked = itemCalls(drawer.calls).length;
+  click(drawer.mod.render(drawer.cx), "quiet-alert-2", drawer.cx);
+  await drawer.cx.flush();
+  assert.deepEqual([drawer.mod.detailCode, itemCalls(drawer.calls).length], [null, asked]);
+  await drawer.mod.close(drawer.cx);
+});
+
 test("S2-14. System view parity: Live (Needs you, one Teams list + Catch me up; 2 columns) | Playbooks; drawer 1 column + segment bar", async () => {
   h.reset();
   setStage("triage");

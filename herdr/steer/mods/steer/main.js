@@ -721,7 +721,9 @@ export default class SteerMod extends View {
    * is on screen (Live shows none). `owner` names the workspace when the caller knows it: a code can exist in
    * two workspaces, and Detail then opens that one's card or nothing.
    */
-  openCardFromSystem(code, cx, owner = "") {
+  openCardFromSystem(code, cx, owner) {
+    // A card is opened only as (workspace, code). With no workspace this stays on System and asks for nothing.
+    if (typeof owner !== "string" || !owner) return;
     if (this.role === "mission") this.missionView = "deck";
     else this.drawerTab = "deck";
     this.openDetail(code, cx, { owner });
