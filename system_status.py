@@ -3200,13 +3200,108 @@ def derive_owed_focus(db_path: Optional[Path], *, now: float) -> Optional[Dict[s
     return out
 
 
+PROJECTS_STALE_AFTER_SECONDS = 2 * 3600
+_LANE_NAME_RE = re.compile(r"(?:^|-)lane(?:-|$)")
+
+
+def _now_group(agent: Dict[str, Any]) -> tuple[str, Optional[str]]:
+    """(kind, ticket) for one working terminal: ("ticket", id), ("standing", None) or ("untracked", None).
+
+    The workspace's own ticket label (or a pane name carrying its issue prefix) is the only join key. A role
+    labelled standing, the orchestrator, a Project PM, or a named standing role is standing work, not a gap;
+    any other terminal with no ticket is untracked."""
+    meta = agent.get("ticket_meta") or {}
+    ticket = meta.get("ticket") if isinstance(meta.get("ticket"), str) else None
+    if ticket:
+        return "ticket", ticket.upper()
+    owner = str(agent.get("owner") or "")
+    name = str(agent.get("name") or "").lower()
+    trimmed = name[len(owner) + 1:] if owner and name.startswith(owner + "-") else name
+    if meta.get("standing") is True or agent.get("role_kind") in ("orchestrator", "project_pm"):
+        return "standing", None
+    if agent.get("role_kind") == "standing" and not _LANE_NAME_RE.search(trimmed):
+        return "standing", None
+    return "untracked", None
+
+
+def project_feed_view(feed: Dict[str, Any], working: List[Dict[str, Any]], *,
+                      priority_set: bool, now: float) -> Dict[str, Any]:
+    """The rail's project sections for one workspace, each carrying its own as-of.
+
+    TODAY, NEXT and BLOCKED come from the workspace's feed and are dropped whole when it is stale or unreadable
+    (the renderer then reads "stale", never zero). NOW is live and always present; ON YOU is the existing
+    for-you count the page already holds."""
+    stamp = _pulse_timestamp(feed.get("as_of")) if isinstance(feed, dict) else None
+    if stamp is not None:
+        # The feed is only as fresh as its oldest project row.
+        stamps = [_pulse_timestamp(row.get("as_of")) for row in feed.get("projects") or [] if row.get("as_of")]
+        if any(t is None for t in stamps):
+            stamp = None
+        elif stamps:
+            stamp = min([stamp, *stamps])
+    state = "unreadable" if stamp is None or feed.get("unreadable") else (
+        "stale" if now - stamp >= PROJECTS_STALE_AFTER_SECONDS else "fresh")
+    view: Dict[str, Any] = {"state": state, "priority_set": priority_set,
+                            "unknown": list(feed.get("unknown") or []) if state != "unreadable" else []}
+    if stamp is not None:
+        view["as_of"] = dt.datetime.fromtimestamp(stamp, dt.timezone.utc).isoformat().replace("+00:00", "Z")
+        view["age_seconds"] = max(0, int(now - stamp))
+        view["source"] = feed.get("source") or ""
+    today = dt.datetime.fromtimestamp(now, _PULSE_TZ).date().isoformat()
+    rows: List[Dict[str, Any]] = []
+    by_ticket: Dict[str, int] = {}
+    for index, project in enumerate((feed.get("projects") or []) if state != "unreadable" else []):
+        row: Dict[str, Any] = {"id": project["id"], "name": project["name"]}
+        if project.get("link"):
+            row["link"] = project["link"]
+        if state == "fresh":
+            if project.get("unknown"):
+                row["unknown"] = list(project["unknown"])
+            for key in ("today", "blockers", "blockers_total"):
+                if key in project:
+                    row[key] = project[key]
+            if "next" in project:
+                row["next"] = dict(project["next"])
+                if project["next"].get("date") and project["next"]["date"] < today:
+                    row["next"]["overdue"] = True
+        for ticket in project.get("tickets") or []:
+            by_ticket.setdefault(ticket, index)
+        rows.append(row)
+    view["rows"] = rows
+    groups: Dict[tuple, Dict[str, Any]] = {}
+    for agent in working:
+        kind, ticket = _now_group(agent)
+        if kind == "ticket" and ticket in by_ticket:
+            key: tuple = ("project", by_ticket[ticket])
+            label = rows[by_ticket[ticket]]["name"]
+        elif kind == "ticket":
+            key, label = ("other", None), "no project"
+        else:
+            key, label = (kind, None), kind
+        group = groups.setdefault(key, {"group": key[0], "name": label, "count": 0, "tickets": []})
+        if key[0] == "project":
+            group["id"] = rows[key[1]]["id"]
+        group["count"] += 1
+        if ticket and ticket not in group["tickets"]:
+            group["tickets"].append(ticket)
+    order = {"project": 0, "other": 1, "standing": 2, "untracked": 3}
+    view["now"] = sorted(groups.values(), key=lambda g: (order[g["group"]], next(
+        (i for i, r in enumerate(rows) if r["id"] == g.get("id")), 0)))
+    return view
+
+
 def project_live_focus(fleet: List[Dict[str, Any]], manual: Dict[str, Dict[str, Any]],
                        workspace_ids: Container[str], *, now: float,
-                       owed: Optional[Dict[str, Dict[str, List[Dict[str, str]]]]] = None) -> Dict[str, Dict[str, Any]]:
+                       owed: Optional[Dict[str, Dict[str, List[Dict[str, str]]]]] = None,
+                       projects: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Dict[str, Any]]:
     """Replace saved running rows with verified work in the current fleet snapshot.
 
     With ``owed`` (derive_owed_focus), Queued is the workspace's open owed items followed by its hand-set
-    entries, and Shipped is exactly what it closed today with proof, so neither list can go stale."""
+    entries, and Shipped is exactly what it closed today with proof, so neither list can go stale.
+
+    With ``projects`` (focus_state.load_projects_state), a workspace that publishes project rows gets
+    ``entry["projects"]`` (project_feed_view): its DONE and NEXT come from its own feed, so Steer proof-closes
+    and its oldest owed card are no longer read as its shipments and its next step: those lists stay as hand-set."""
     focus = {owner: {**age_hand_set_focus(entry, now=now), "running": []} for owner, entry in manual.items()}
     for agent in working_fleet(fleet):
         owner = agent.get("owner")
@@ -3234,7 +3329,16 @@ def project_live_focus(fleet: List[Dict[str, Any]], manual: Dict[str, Dict[str, 
     # today" clears a hand-set Shipped list exactly as three closes would replace it. Only an unreadable desk
     # (owed is None) leaves the hand-set lists alone.
     nothing: Dict[str, List[Dict[str, str]]] = {"queued": [], "shipped": []}
+    feeds = projects or {}
+    for owner, feed in feeds.items():
+        if owner not in workspace_ids:
+            continue
+        entry = focus.setdefault(owner, {"headline": "Projects", "queued": [], "shipped": [], "running": []})
+        entry["projects"] = project_feed_view(feed, [a for a in working_fleet(fleet) if a.get("owner") == owner],
+                                              priority_set=owner in manual, now=now)
     for owner in ([] if owed is None else list(dict.fromkeys([*focus, *owed]))):
+        if owner in feeds:
+            continue
         rows = owed.get(owner) or nothing
         if owner not in workspace_ids or (owner not in focus and not rows["queued"] and not rows["shipped"]):
             continue
@@ -3339,8 +3443,13 @@ def collect_snapshot(
         allowed_owners=list(_WORKSPACES_BY_ID.keys()),
     )
     focus_now = time.time()
+    project_feeds = focus_state.load_projects_state(Path(db_path).parent if db_path else None,
+                                                    allowed_owners=list(_WORKSPACES_BY_ID.keys()))
+    if project_feeds is None:
+        # The file exists but cannot be trusted: every workspace with a focus reads its project rows as stale.
+        project_feeds = {owner: {"unreadable": True} for owner in manual_focus}
     focus_map = project_live_focus(snap["fleet"], manual_focus, _WORKSPACES_BY_ID, now=focus_now,
-                                   owed=derive_owed_focus(db_path, now=focus_now))
+                                   owed=derive_owed_focus(db_path, now=focus_now), projects=project_feeds)
     snap["focus"] = focus_map
     if focus_map and isinstance(snap.get("pulse"), list):
         enriched_pulse = []

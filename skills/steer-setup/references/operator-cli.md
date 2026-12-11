@@ -178,13 +178,14 @@ Use `steer host-updates --json` to inspect cached local OS patch evidence, or
 
 ## Team focus
 
-Orchestrators use `steer focus set` to replace their workspace's Live > Teams goal and queue when they change, and `steer focus clear --send` when it ends. Workspace UIDs send authenticated gate drops; the operator writes private focus.json directly. Only the operator may select a write owner; every owner must be configured. All text refuses credentials and local paths.
+Orchestrators use `steer focus set` to replace their workspace's Live > Teams goal and queue when they change, and `steer focus clear --send` when it ends. Workspace UIDs send authenticated gate drops; the operator writes private focus.json (and project rows to focus_projects.json) directly. Only the operator may select a write owner; every owner must be configured. All text refuses credentials and local paths.
 
 ```bash
 steer focus set --owner product --headline "Release checkout" --summary "Verification underway" --queued "Review rollout" --shipped "Prepare release" --jobs-cap 2 --dry-run --json
 steer focus set --owner product --headline "Release checkout" --stalled "Waiting for capacity" --queued "Verify checkout" --send --json
 steer focus show --owner product --json
 steer focus clear --owner product --send --json
+steer focus projects --owner product --file rows.json --send --json
 ```
 
 Each set replaces that owner's entry. Headline is required, at most 120 characters; summary allows 160, stall reason 100. Running Now comes from verified Herdr panes. Existing callers can still save up to 10 legacy `--running` entries as a title or `title|elapsed|model`. Live renders the Herdr data. Repeat queued up to 20 times and shipped up to 10 times, each with a title. Jobs capacity is 1..64. Show without an owner lists all configured focus entries for the operator; workspace accounts see only their own snapshot. Bare writes validate only; add `--send` to persist or dispatch. `--dry-run` and `--send` are mutually exclusive. Refresh the shared CLI and skills release after installing this change so workspace UIDs receive focus_state.py and the matching guidance.

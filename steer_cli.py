@@ -2448,6 +2448,31 @@ def handle_fold(
     return out
 
 
+def _read_projects_file(path: str) -> Any:
+    """One bounded JSON document from a regular file or '-' (stdin); duplicate keys and NaN are refused."""
+    import boxes_state
+    import focus_state
+
+    limit = focus_state.FOCUS_MAX_BYTES
+    if path == "-":
+        raw = sys.stdin.buffer.read(limit + 1)
+    else:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as source:
+                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                    raise ValueError("projects file must be a regular file")
+                raw = source.read(limit + 1)
+        except OSError:
+            raise ValueError("projects file unreadable") from None
+    if len(raw) > limit:
+        raise ValueError("projects file too large")
+    try:
+        return json.loads(raw, object_pairs_hook=boxes_state._strict_object, parse_constant=boxes_state._reject_constant)
+    except (UnicodeError, RecursionError):
+        raise ValueError("projects file is not valid JSON") from None
+
+
 def handle_focus(
     args: argparse.Namespace, *, caller_biz: Optional[str], gate_cmd: Optional[str] = None,
     runner: Callable[..., Any] = subprocess.run,
@@ -2465,16 +2490,29 @@ def handle_focus(
         if caller_biz is not None:
             snap = read_business_snapshot(caller_biz, snapshot_base_dir=snapshot_base_dir)
             owners = focus_state.parse_focus_payload({"owners": snap.get("focus", {})}, allowed_owners=[caller_biz])
+            raw_projects = snap.get("focus_projects")
+            projects = {k: v for k, v in raw_projects.items() if k == caller_biz} if isinstance(raw_projects, dict) else {}
         else:
             owners = focus_state.load_focus_state(directory, allowed_owners=ALL_OWNERS)
+            projects = focus_state.load_projects_state(directory, allowed_owners=ALL_OWNERS)
+            projects = {"unreadable": True} if projects is None else projects
         if args.owner or caller_biz:
             owners = {key: value for key, value in owners.items() if key == owner}
-        return {"ok": True, "owners": owners}
+            if "unreadable" not in projects:
+                projects = {key: value for key, value in projects.items() if key == owner}
+        return {"ok": True, "owners": owners, "projects": projects}
     if args.send and args.dry_run:
         raise SteerError("cannot combine --send and --dry-run")
     payload = {"kind": "focus_" + args.focus_cmd}
     try:
-        if args.focus_cmd == "set":
+        if args.focus_cmd == "projects":
+            if bool(args.file) == bool(args.clear):
+                raise ValueError("focus projects needs exactly one of --file PATH or --clear")
+            if args.file:
+                payload["feed"] = focus_state.validate_projects_feed(_read_projects_file(args.file))
+            else:
+                payload["feed"] = None
+        elif args.focus_cmd == "set":
             entry = {"headline": args.headline}
             for field, value in (("summary", args.summary), ("stall_reason", args.stalled), ("jobs_cap", args.jobs_cap)):
                 if value is not None:
@@ -2493,6 +2531,10 @@ def handle_focus(
             if caller_biz is not None:
                 result["delivery"] = send_via_business_gate(payload, drop_label="desk-card " + payload["kind"],
                                                             gate_cmd=gate_cmd, runner=runner)
+            elif args.focus_cmd == "projects" and payload["feed"] is not None:
+                focus_state.save_projects_feed(directory, owner, payload["feed"], allowed_owners=ALL_OWNERS)
+            elif args.focus_cmd == "projects":
+                focus_state.clear_projects_feed(directory, owner, allowed_owners=ALL_OWNERS)
             elif args.focus_cmd == "set":
                 focus_state.save_focus_entry(directory, owner, payload["entry"], allowed_owners=ALL_OWNERS)
             else:
@@ -3665,7 +3707,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_focus = sub.add_parser("focus", help="Maintain workspace focus in Live > Teams")
     focus_sub = p_focus.add_subparsers(dest="focus_cmd", required=True)
-    for verb in ("set", "clear", "show"):
+    for verb in ("set", "clear", "show", "projects"):
         sp = focus_sub.add_parser(verb)
         sp.add_argument("--owner", action=OwnerSelector, default=None, help="Owner filter; writes are operator-only")
         sp.add_argument("--json", action="store_true")
@@ -3680,6 +3722,9 @@ def build_parser() -> argparse.ArgumentParser:
             sp.add_argument("--shipped", action="append", default=[], help="Completed title (up to 10)")
             sp.add_argument("--stalled", default=None, help="Stall reason (<=100c)")
             sp.add_argument("--jobs-cap", type=int, default=None, help="Concurrent jobs capacity (1..64)")
+        if verb == "projects":
+            sp.add_argument("--file", default=None, help="steer-focus-projects.v1 JSON rows from your collector ('-' = stdin)")
+            sp.add_argument("--clear", action="store_true", help="Remove this workspace's project rows")
 
     p_ack = sub.add_parser("ack", help="Silently update a Waiting item's status in plain English, or clear it with --done")
     p_ack.add_argument("code", help="Existing same-owner card code (e.g. CS212)")
@@ -3858,6 +3903,11 @@ def _print_human(cmd: str, res: Dict[str, Any]) -> None:
                 print(json.dumps(entry, ensure_ascii=False, indent=2))
             if not res["owners"]:
                 print("No current focus.")
+            for owner, feed in (res.get("projects") or {}).items():
+                if isinstance(feed, dict) and feed.get("projects") is not None:
+                    print(f"{owner}: {len(feed['projects'])} project rows from {feed['source']} as of {feed['as_of']}")
+                else:
+                    print(f"{owner}: project rows unreadable")
         else:
             state = "NOT SENT; validated only" if res["dry_run"] else "sent"
             print(f"{res['owner']}: {res['focus']['kind']} {state}")

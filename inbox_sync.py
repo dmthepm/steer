@@ -434,6 +434,21 @@ def ingest_business_card_drops(
             _bounce("preflight:invalid-json", "JSON nesting is too deep. Supply bounded card or focus fields.")
             continue
 
+        if card.get("kind") == "focus_projects":
+            try:
+                # Owner comes from the authenticated envelope only; the headline in focus.json is never touched.
+                if card.keys() != {"kind", "feed"}:
+                    raise ValueError("invalid focus projects drop fields")
+                if card["feed"] is None:
+                    focus_state.clear_projects_feed(daemon.db_path.parent, owner, allowed_owners=desk_d.OWNERS)
+                else:
+                    focus_state.save_projects_feed(daemon.db_path.parent, owner, card["feed"], allowed_owners=desk_d.OWNERS)
+                _finish_drop(card["kind"])
+            except (ValueError, TypeError, OSError, UnicodeError, RecursionError):
+                _bounce("rejected:invalid-focus-projects",
+                        "Project rows refused. Supply a bounded steer-focus-projects.v1 feed without credentials or paths using steer focus projects.")
+            continue
+
         if card.get("kind") in ("focus_set", "focus_clear"):
             try:
                 expected = {"kind", "entry"} if card["kind"] == "focus_set" else {"kind"}
@@ -877,6 +892,12 @@ def _encode_snapshot_json(doc: Dict[str, Any], *, compact: bool) -> bytes:
     return json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
 
 
+def _snapshot_projects(state_dir: Path, biz: str) -> Dict[str, Any]:
+    """This workspace's own project rows for `steer focus show`; an untrusted file reads unreadable, never empty."""
+    feeds = focus_state.load_projects_state(state_dir, allowed_owners=[biz])
+    return {biz: {"unreadable": True}} if feeds is None else feeds
+
+
 def _serialize_business_snapshot(
     doc: Dict[str, Any],
     *,
@@ -1048,6 +1069,7 @@ def export_business_card_snapshots(
                         "open_count": open_count,
                         "operator_theme": operator_theme,
                         "focus": focus_state.load_focus_state(daemon.db_path.parent, allowed_owners=[biz]),
+                        "focus_projects": _snapshot_projects(daemon.db_path.parent, biz),
                         "owed": _snapshot_owed(daemon.conn, biz, now),
                         "cards": cards,
                         "deliveries": deliveries,

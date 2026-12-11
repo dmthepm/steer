@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import desk_d
 import steer_config
+import focus_state
 import system_status
 
 DEMO_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
@@ -556,6 +557,26 @@ def _demo_routine(rid: str, owner: str, mode: str, schedule: str, tz: str, skill
     }
 
 
+def demo_projects_feed(now_dt: dt.datetime) -> Dict[str, Any]:
+    """Invented project rows, as a workspace's own collector would publish them with `steer focus projects`."""
+    as_of = desk_d.iso_utc(desk_d.utc_now(now_dt) - dt.timedelta(minutes=12))
+    today = desk_d.utc_now(now_dt).date()
+    day = lambda n: (today + dt.timedelta(days=n)).isoformat()
+    return focus_state.validate_projects_feed({
+        "schema": focus_state.PROJECTS_SCHEMA, "source": "tracker collector", "as_of": as_of, "projects": [
+            {"id": "checkout-v2", "name": "Checkout V2", "link": "https://tracker.example.com/project/checkout-v2",
+             "today": {"merged": 3, "proven": 1}, "next": {"name": "Public beta", "date": day(7), "percent": 64},
+             "blockers": [{"id": "PRD-131", "title": "Tax service sandbox keys", "owner": "Finance", "state": "Todo",
+                           "link": "https://tracker.example.com/issue/PRD-131"}],
+             "tickets": ["PRD-118", "PRD-124"]},
+            {"id": "billing", "name": "Billing", "link": "https://tracker.example.com/project/billing",
+             "today": {"merged": 0, "proven": 2}, "next": {"name": "Invoice export", "date": day(-1), "percent": 88},
+             "tickets": ["PRD-140"]},
+            {"id": "onboarding", "name": "Onboarding", "unknown": ["today"],
+             "next": {"name": "Copy refresh", "date": day(14), "percent": 20}},
+        ]}, now=desk_d.utc_now(now_dt))
+
+
 def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any],
                              db_path: Optional[Path] = None) -> Dict[str, Any]:
     """Return realistic simulated System telemetry for --demo mode.
@@ -618,7 +639,8 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any],
         "fleet": [
             {"owner": "product", "team_label": "Product", "name": "product-orchestrator", "display_label": "Orchestrator", "role_kind": "orchestrator", "state": "waiting"},
             {"owner": "product", "team_label": "Product", "name": "product-lane-webhook", "display_label": "Webhook retry guard",
-             "role_kind": "task", "state": "working", "app": "antigravity", "model": "gemini-4-neon-high", "working_started_at": now_ts - 14 * 60},
+             "role_kind": "task", "state": "working", "app": "antigravity", "model": "gemini-4-neon-high", "working_started_at": now_ts - 14 * 60,
+             "ticket_meta": {"ticket": "PRD-118"}},
             {"owner": "product", "team_label": "Product", "name": "product-lane-empty-state", "display_label": "Checkout empty state",
              "role_kind": "task", "state": "working", "app": "antigravity", "model": "claude-opus-5-5", "state_since_ts": now_ts - 6 * 60},
             # HS202 (D184): idle roles carry state_since_ts so --demo shows every recency tier.
@@ -720,7 +742,8 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any],
         ],
     }
     snap["focus"] = system_status.project_live_focus(snap["fleet"], snap["focus"], snap["focus"].keys(), now=now_ts,
-                                                     owed=system_status.derive_owed_focus(db_path, now=now_ts))
+                                                     owed=system_status.derive_owed_focus(db_path, now=now_ts),
+                                                     projects={"product": demo_projects_feed(now_dt)})
     return snap
 
 
