@@ -53,7 +53,7 @@ jobs:
       # Steer itself needs only the standard library. These two optional packages (phone push, photo uploads)
       # are installed because part of the suite exercises those features and fails without them.
       - name: Install the optional packages the tests exercise
-        run: python3 -m pip install cryptography==46.0.5 Pillow==12.1.1
+        run: python3 -m pip install cryptography==46.0.5 Pillow==13.0.0
 
       # Tests that require Linux process inspection or descriptor execution name the reason when skipped.
       - name: Python tests
