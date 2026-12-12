@@ -139,6 +139,8 @@ node --test herdr/steer/tests/*.mjs
 node --test edge/watchdog/test_watchdog.mjs
 ```
 
+The full check list, the rules reviews enforce, and notes on the test environment are in [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
 ## License
 
 MIT, built by Devon.
