@@ -350,7 +350,7 @@ async function _ctxSend(text, { fromStarter, raw }) {
   const queue = async () => {
     if (attachments.length) { toast("Files need signal to upload", null, 3800); return; }
     if (typeof queueOfflineAction !== "function") return;
-    const queued = await queueOfflineAction({ endpoint: "/api/dump", payload, label: `Note for ${owner}`, expectedAuthGen: authGen, idempotency_key: idem });
+    const queued = await queueOfflineAction({ endpoint: "/api/dump", payload, label: `Note for ${owner}`, expectedAuthGen: authGen, idempotency_key: idem, first_dispatch_at: first });
     if (!queued) return;
     if (typeof renderOfflineStrip === "function") { offlineModeActive = true; renderOfflineStrip(); }
     clearIfSame();
@@ -358,18 +358,16 @@ async function _ctxSend(text, { fromStarter, raw }) {
   };
   if (sendBtn) sendBtn.disabled = true;
   if (typeof triggerHaptic === "function") triggerHaptic();
-  let data = null, failure = null;
+  let data = null, failure = null, first = null;
   try {
     if (typeof isDeviceOffline === "function" && isDeviceOffline()) failure = new TypeError("offline");
-    else data = await postDump(payload, attachments, idem);
+    else { first = Date.now(); data = await postDump(payload, attachments, idem); }
   } catch (e) {
     failure = e || new Error("send failed");
   } finally {
-    // Release the guard as the POST settles, before any refresh.
     ctxBusy.delete(busyKey);
     if (sendBtn) sendBtn.disabled = false;
   }
-  // Signed in anew since sending: show, clear and store nothing.
   if (_ctxGen() !== authGen) return;
   if (failure) return failure.message === "offline" || (typeof isFetchNetworkError === "function" && isFetchNetworkError(failure))
     ? queue() : toast("Error: " + (failure.message || "send failed"), null, 4500);

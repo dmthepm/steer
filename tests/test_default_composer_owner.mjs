@@ -15,14 +15,14 @@ function node(id) {
   return { id, value: "", dataset: {}, style: {}, innerHTML: "", focus() {}, blur() {},
     classList: { toggle(c, on) { on ? classes.add(c) : classes.delete(c); }, contains: c => classes.has(c), remove: c => classes.delete(c) } };
 }
-function boot({ offline = false, deferredCore = false } = {}) {
+function boot({ offline = false, deferredCore = false, realPost = false } = {}) {
   const els = Object.fromEntries(["dumpInput", "dumpBtn", "composer", "dumpQuickTags"].map(id => [id, node(id)]));
   const pills = ws.map(w => Object.assign(node(w.id), { dataset: { owner: w.id } }));
   const log = { posts: [], undo: null };
   const ctx = { console, Set, Map, URL, Date, Promise, UNDO_WINDOW_SECONDS: 6, UNDO_WINDOW_MS: 6000, __STEER_BOOT_CONFIG__: { workspaces: ws },
     document: { getElementById: id => els[id] || null, querySelectorAll: s => s === ".qtag" ? pills : [] },
     localStorage: { getItem() { return null; }, setItem() {} },
-    triggerHaptic() {}, toast() {}, setTimeout() {},
+    triggerHaptic() {}, toast() {}, makeIdempotencyKey: () => "example-key-001", setTimeout() {},
     isDeviceOffline: () => offline, renderOfflineStrip() {},
     queueOfflineAction: async p => { log.posts.push(p.payload); return { id: "entry" }; },
     cancelOfflineOutboxEntry: async () => true,
@@ -34,13 +34,13 @@ function boot({ offline = false, deferredCore = false } = {}) {
   ctx.window = ctx;
   if (!deferredCore) ctx.SteerCore = core;
   vm.createContext(ctx);
-  for (const f of ["owner_chip", "state", "ui_helpers", "api"]) vm.runInContext(read(f), ctx);
+  for (const f of ["owner_chip", "state", "ui_helpers", "dump_delivery", "api"]) vm.runInContext(read(f), ctx);
   vm.runInContext("steerOpenConfirmed = true;", ctx); // past its sign-in check (D441): the composer is live
   // Exercise the actual pill handlers without the rest of app.js's page event wiring.
   const app = read("app");
   vm.runInContext(`const dumpInput = document.getElementById("dumpInput");\n${app.slice(app.indexOf("function bindQuickTagButtons()"), app.indexOf('if ("serviceWorker" in navigator)'))}`, ctx);
   ctx.syncComposer();
-  ctx.postDump = async p => { log.posts.push(p); return { status: "routed", undo_codes: ["O1"], undo_token: "token", routes: [] }; };
+  if (!realPost) ctx.postDump = async p => { log.posts.push(p); return { ...receipt, routes: [{ ...receipt.routes[0], owner: p.owner || "product" }], undo_codes: ["O1"], undo_token: "token" }; };
   ctx.loadState = async () => ctx.applyClientConfig({ workspaces: ws });
   ctx.renderDumpAttachments = () => {};
   ctx.formatDumpUndoSummary = () => "Thought sent";
@@ -169,4 +169,124 @@ test("PWA typed workspace prefix overrides untouched implicit System default onl
   assert.equal(log.posts.length, 5);
   assert.equal(log.posts[4].owner, "product", "explicit user-picked owner must be sent for server mismatch rejection");
   assert.equal(log.posts[4].text, "ops: check backups");
+});
+
+test("Home keeps the selected team and draft until a real dump response confirms it", async () => {
+  const { ctx, els, pills, owner } = boot({ realPost: true });
+  const warnings = [];
+  ctx.toast = msg => warnings.push(msg);
+  pills[0].onclick();
+  els.dumpInput.value = "Check the release";
+  for (const [status, body] of [[200, "<html>"], [200, 'null'], [200, '{"status":"unknown"}'], [503, "{}"]]) {
+    ctx.fetch = async () => ({ ok: status === 200, status, text: async () => body });
+    await ctx.submitDump();
+    assert.equal(els.dumpInput.value, "Check the release");
+    assert.equal(owner(), "product");
+    assert.match(warnings.pop(), /not confirmed|HTTP 503/i);
+    assert.equal(els.dumpBtn.disabled, false);
+  }
+});
+
+for (const offline of [false, true]) test(`A slow ${offline ? "outbox write" : "POST"} cannot clear a newer draft`, async () => {
+  const { ctx, els, pills, owner } = boot({ offline });
+  pills[0].onclick();
+  els.dumpInput.value = "Check the release";
+  let finish;
+  ctx[offline ? "queueOfflineAction" : "postDump"] = () => new Promise(resolve => { finish = resolve; });
+  const send = ctx.submitDump();
+  els.dumpInput.value = "Check the other build";
+  finish(offline ? { id: 1 } : { ...receipt, undo_codes: ["A1"], undo_token: "test" });
+  await send;
+  assert.equal(els.dumpInput.value, "Check the other build");
+  assert.equal(owner(), "product");
+});
+
+const receipt = { status: "routed", rowid: -7, routes: [{ action: "route", owner: "product", code: "D9" }] };
+test("Home retries the same ambiguous POST with one key and requires a negative inbound id and real route", async () => {
+  const { ctx, els, pills } = boot({ realPost: true });
+  let key = 0;
+  const keys = [];
+  ctx.makeIdempotencyKey = () => `draft-attempt-${++key}`;
+  pills[0].onclick();
+  els.dumpInput.value = "Schedule the review";
+  for (const body of [{ status: "routed" }, { ...receipt, rowid: 7 }, { ...receipt, rowid: -1.2 },
+                      { ...receipt, routes: [] }, { ...receipt, routes: [{}] }, { ...receipt, status: "unknown" }]) {
+    ctx.fetch = async (_, opts) => {
+      keys.push(opts.headers["X-Idempotency-Key"]);
+      return { ok: true, text: async () => JSON.stringify(body) };
+    };
+    await ctx.submitDump();
+    assert.equal(els.dumpInput.value, "Schedule the review");
+  }
+  assert.deepEqual([...new Set(keys)], ["draft-attempt-1"]);
+  els.dumpInput.value += " on Friday";
+  await ctx.submitDump();
+  assert.equal(keys.at(-1), "draft-attempt-2");
+  ctx.fetch = async (_, opts) => {
+    assert.equal(opts.headers["X-Idempotency-Key"], "draft-attempt-2");
+    return { ok: true, text: async () => JSON.stringify(receipt) };
+  };
+  await ctx.submitDump();
+  assert.equal(els.dumpInput.value, "");
+});
+
+for (const offline of [false, true]) test(`A file reading during ${offline ? "enqueue" : "POST"} and a later edit survive completion and Undo`, async () => {
+  const { ctx, els, pills, log, owner } = boot({ offline });
+  pills[0].onclick();
+  els.dumpInput.value = "Review this";
+  let finish, readFile;
+  ctx[offline ? "queueOfflineAction" : "postDump"] = () => new Promise(resolve => { finish = resolve; });
+  ctx.FileReader = class { readAsDataURL() { readFile = () => { this.result = "data:text/plain;base64,eA=="; this.onload(); }; } };
+  const send = ctx.submitDump();
+  const file = ctx.addDumpFiles([{ name: "check.txt", size: 1, type: "text/plain" }]);
+  await Promise.resolve();
+  finish(offline ? { id: 1 } : { ...receipt, undo_codes: ["O1"], undo_token: "test" });
+  await send;
+  readFile();
+  await file;
+  assert.equal(vm.runInContext("dumpAttachments[0]?.name", ctx), "check.txt");
+  assert.equal(owner(), "product");
+  els.dumpInput.value = "Newer words";
+  await log.undo();
+  assert.equal(els.dumpInput.value, "Newer words");
+  assert.equal(vm.runInContext("dumpAttachments[0]?.name", ctx), "check.txt");
+});
+
+test("Home Undo does not replace a draft started after success", async () => {
+  const { ctx, els, log } = boot();
+  els.dumpInput.value = "First";
+  await ctx.submitDump();
+  els.dumpInput.value = "Second";
+  await log.undo();
+  assert.equal(els.dumpInput.value, "Second");
+});
+
+test("Home keeps the original dispatch time and key when an ambiguous send later queues offline", async () => {
+  const { ctx, els } = boot();
+  let dispatched, queued;
+  ctx.postDump = async (_, files, key) => { dispatched = key; return { status: "routed" }; };
+  els.dumpInput.value = "Review this";
+  const now = Date.now();
+  ctx.Date = { now: () => now };
+  await ctx.submitDump();
+  ctx.isDeviceOffline = () => true;
+  ctx.Date.now = () => now + 60000;
+  ctx.queueOfflineAction = async row => { queued = row; return { id: 1 }; };
+  await ctx.submitDump();
+  assert.equal(queued.first_dispatch_at, now);
+  assert.equal(queued.idempotency_key, dispatched);
+  assert.equal(els.dumpInput.value, "");
+});
+
+test("Auto requires a saved clarification before clearing the draft", async () => {
+  const { ctx, els, pills } = boot();
+  pills[1].onclick();
+  els.dumpInput.value = "Who handles this?";
+  const answer = { status: "needs_clarify", rowid: -2, route_method: "clarify", routes: [] };
+  ctx.postDump = async () => answer;
+  await ctx.submitDump();
+  assert.equal(els.dumpInput.value, "Who handles this?");
+  answer.clarify_code = "OS2";
+  await ctx.submitDump();
+  assert.equal(els.dumpInput.value, "");
 });

@@ -164,36 +164,39 @@ async function idbListOutbox() {
   }
 }
 
+// A successful request can still abort on commit. Never clear a draft or
+// dispatch a retry until its outbox record has actually committed.
+async function writeOutbox(db, method, entry) {
+  const tx = db.transaction(OFFLINE_STORE_OUTBOX, "readwrite");
+  const req = tx.objectStore(OFFLINE_STORE_OUTBOX)[method](entry);
+  await new Promise((resolve, reject) => {
+    tx.oncomplete = resolve;
+    tx.onabort = reject;
+  });
+  return req.result;
+}
+
 async function idbAddOutbox(entry) {
   const db = await openOfflineDb();
-  if (!db) {
-    const rec = { ...entry, id: _offlineMemSeq++ };
-    _offlineMemOutbox.push(rec);
-    return rec;
+  if (db) {
+    try { return { ...entry, id: await writeOutbox(db, "add", entry) }; } catch (_) {}
   }
-  try {
-    const tx = db.transaction(OFFLINE_STORE_OUTBOX, "readwrite");
-    const id = await _idbReq(tx.objectStore(OFFLINE_STORE_OUTBOX).add(entry));
-    return { ...entry, id };
-  } catch (_) {
-    const rec = { ...entry, id: _offlineMemSeq++ };
-    _offlineMemOutbox.push(rec);
-    return rec;
-  }
+  if (entry.endpoint === "/api/dump") return null;
+  const rec = { ...entry, id: _offlineMemSeq++ };
+  _offlineMemOutbox.push(rec);
+  return rec;
 }
 
 async function idbPutOutbox(entry) {
   const db = await openOfflineDb();
-  if (!db) {
+  if (db) {
+    try { await writeOutbox(db, "put", entry); } catch (_) { return false; }
+  } else {
     const idx = _offlineMemOutbox.findIndex(r => r.id === entry.id);
     if (idx >= 0) _offlineMemOutbox[idx] = { ...entry };
     else _offlineMemOutbox.push({ ...entry });
-    return;
   }
-  try {
-    const tx = db.transaction(OFFLINE_STORE_OUTBOX, "readwrite");
-    await _idbReq(tx.objectStore(OFFLINE_STORE_OUTBOX).put(entry));
-  } catch (_) {}
+  return true;
 }
 
 async function idbDeleteOutbox(id) {
@@ -350,7 +353,7 @@ async function _safeOutboxPut(entry, reqGen) {
   if (reqGen !== offlineAuthGeneration) return false;
   await _activeIdbPurgePromise;
   if (reqGen !== offlineAuthGeneration) return false;
-  await idbPutOutbox(entry);
+  if (!await idbPutOutbox(entry)) return false;
   if (reqGen !== offlineAuthGeneration) {
     await idbClearAll();
     return false;
@@ -366,6 +369,7 @@ async function queueOfflineAction({
   restore_draft = null,
   expectedAuthGen = null,
   idempotency_key = null,
+  first_dispatch_at = null,
 }) {
   const reqGen = expectedAuthGen === null ? offlineAuthGeneration : expectedAuthGen;
   if (reqGen !== offlineAuthGeneration || !steerOpenConfirmed) return null;
@@ -381,8 +385,12 @@ async function queueOfflineAction({
     status: "queued",
     conflict_message: "",
   };
+  if (endpoint === "/api/dump") entry.first_dispatch_at = first_dispatch_at;
   const saved = await _safeOutboxAdd(entry, reqGen);
-  if (!saved) return null;
+  if (!saved) {
+    if (reqGen === offlineAuthGeneration && typeof toast === "function") toast("Could not queue offline. Draft kept.", null, 4500);
+    return null;
+  }
   await refreshOfflineOutboxCache();
   return saved;
 }
@@ -542,22 +550,26 @@ async function discardOfflineConflict(id) {
   await refreshOfflineOutboxCache();
 }
 
+function canDrainAction(row) {
+  return row?.status === "queued" || (row?.status === "sending" && row.endpoint === "/api/dump");
+}
+
 async function drainOfflineOutbox() {
   if (!steerOpenConfirmed || offlineDraining || isDeviceOffline()) {
     renderOfflineStrip();
     return { sent: 0, conflicts: 0, skipped: true };
   }
   const drainGen = offlineAuthGeneration;
+  const epoch = globalThis.steerAuthEpoch?.();
+  const live = () => steerOpenConfirmed && drainGen === offlineAuthGeneration && epoch === globalThis.steerAuthEpoch?.()
+    && !(typeof steerSignedOut !== "undefined" && steerSignedOut);
   const ticket = globalThis.decidedTicket?.();
   await _activeIdbPurgePromise;
-  if (drainGen !== offlineAuthGeneration) {
-    return { sent: 0, conflicts: 0, authRevoked: true };
-  }
+  if (!live()) return { sent: 0, conflicts: 0, authRevoked: true };
   const rows = await idbListOutbox();
-  if (drainGen !== offlineAuthGeneration) {
-    return { sent: 0, conflicts: 0, authRevoked: true };
-  }
-  const queued = rows.filter(r => r && r.status === "queued");
+  if (offlineDraining) return;
+  if (!live()) return { sent: 0, conflicts: 0, authRevoked: true };
+  const queued = rows.filter(canDrainAction);
   if (!queued.length) {
     offlineOutboxCache = rows;
     renderOfflineStrip();
@@ -571,31 +583,29 @@ async function drainOfflineOutbox() {
   let sent = 0;
   let conflicts = 0;
   let authRevoked = false;
+  const update = async (row, status, fields) => {
+    const saved = await _safeOutboxPut({ ...row, status, ...fields }, drainGen);
+    authRevoked = !live();
+    return saved && !authRevoked;
+  };
 
   try {
     for (const row of queued) {
       if (isDeviceOffline()) break;
-      if (drainGen !== offlineAuthGeneration) {
-        authRevoked = true;
-        break;
-      }
-      const sendingRow = { ...row, status: "sending" };
-      const wroteSending = await _safeOutboxPut(sendingRow, drainGen);
-      if (!wroteSending || drainGen !== offlineAuthGeneration) {
-        authRevoked = true;
-        break;
-      }
+      const dump = row.endpoint === "/api/dump";
+      if (dump) prepareDumpReplay(row);
+      if (!await update(row, "sending")) break;
       offlineOutboxCache = await idbListOutbox();
       renderOfflineStrip();
 
-      if (drainGen !== offlineAuthGeneration) {
-        authRevoked = true;
-        break;
+      if (!live()) { authRevoked = true; break; }
+      if (dump && !dumpRetrySafe(row.idempotency_key, row.first_dispatch_at)) {
+        if (!await update(row, "conflict", { conflict_message: "Check History before resending." })) break;
+        conflicts++;
+        continue;
       }
       const bodyObj = { ...(row.payload || {}) };
-      if (row.endpoint === "/api/decide" || row.endpoint === "/api/dump") {
-        bodyObj.delay_seconds = 0;
-      }
+      if (dump || row.endpoint === "/api/decide") bodyObj.delay_seconds = 0;
 
       let res;
       try {
@@ -607,70 +617,36 @@ async function drainOfflineOutbox() {
           },
           body: JSON.stringify(bodyObj),
         });
-      } catch (netErr) {
-        if (drainGen !== offlineAuthGeneration) {
-          authRevoked = true;
-          break;
-        }
-        const wroteQueued = await _safeOutboxPut({ ...row, status: "queued" }, drainGen);
-        if (!wroteQueued || drainGen !== offlineAuthGeneration) {
-          authRevoked = true;
-          break;
-        }
-        offlineModeActive = true;
+      } catch (_) {
+        if (await update(row, "queued")) offlineModeActive = true;
         break;
       }
 
       if (res.status === 401) {
         authRevoked = true;
         await purgeOfflineDataOnAuthFailure();
-        try {
-          if (typeof location !== "undefined" && typeof location.reload === "function") {
-            location.reload();
-          }
-        } catch (_) {}
+        try { globalThis.location?.reload(); } catch (_) {}
         break;
       }
 
-      if (drainGen !== offlineAuthGeneration) {
-        authRevoked = true;
-        break;
-      }
+      if (!live()) { authRevoked = true; break; }
 
-      let data = {};
-      try {
-        const raw = typeof res.text === "function" ? await res.text() : "";
-        if (raw) data = JSON.parse(raw);
-      } catch (_) {}
+      let data;
+      try { data = JSON.parse(await res.text()); } catch (_) {}
 
-      if (drainGen !== offlineAuthGeneration) {
-        authRevoked = true;
-        break;
-      }
+      if (!live()) { authRevoked = true; break; }
 
-      if (res.ok) {
+      if (res.ok && (!dump || dumpReceipt(data, row.payload))) {
         if (ticket && row.endpoint === "/api/decide") ackDecided(ticket, row.card_code, res, data);
         await idbDeleteOutbox(row.id);
         sent += 1;
         continue;
       }
 
-      if (res.status === 409) {
-        const wroteConflict = await _safeOutboxPut({
-          ...row,
-          status: "conflict",
-          conflict_message: String(data.error || "Card updated while offline"),
-        }, drainGen);
-        if (!wroteConflict || drainGen !== offlineAuthGeneration) {
-          authRevoked = true;
-          break;
-        }
-        conflicts += 1;
-        continue;
-      }
-
-      if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
-        let conflictMsg = String(data.error || `Rejected (HTTP ${res.status})`);
+      const held = dump && res.ok && data?.status === "held";
+      if (held || (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429)) {
+        let conflictMsg = held ? "Held for possible sensitive content. Message not sent."
+          : String(data?.error || (res.status === 409 ? "Card updated while offline" : `Rejected (HTTP ${res.status})`));
         if (res.status === 404 && row.endpoint === "/api/decide" && row.card_code) {
           const rec = await _reconcileClosedDecideConflict(row, drainGen);
           if (rec.authRevoked || drainGen !== offlineAuthGeneration) {
@@ -685,24 +661,13 @@ async function drainOfflineOutbox() {
           }
           if (rec.message) conflictMsg = rec.message;
         }
-        const wroteErr = await _safeOutboxPut({
-          ...row,
-          status: "conflict",
-          conflict_message: conflictMsg,
-        }, drainGen);
-        if (!wroteErr || drainGen !== offlineAuthGeneration) {
-          authRevoked = true;
-          break;
-        }
+        if (!await update(row, "conflict", { conflict_message: conflictMsg })) break;
         conflicts += 1;
         continue;
       }
 
-      // 5xx/408/429: stays queued till reconnect (unless revoked)
-      const wroteRetry = await _safeOutboxPut({ ...row, status: "queued" }, drainGen);
-      if (!wroteRetry || drainGen !== offlineAuthGeneration) {
-        authRevoked = true;
-      }
+      if (res.ok && typeof toast === "function") toast("Send not confirmed. Still queued.", null, 4500);
+      await update(row, "queued");
       break;
     }
   } finally {
@@ -718,7 +683,7 @@ async function drainOfflineOutbox() {
   }
 
   if (!authRevoked && drainGen === offlineAuthGeneration && sent > 0) {
-    const remainingQueued = offlineOutboxCache.filter(r => r && (r.status === "queued" || r.status === "sending")).length;
+    const remainingQueued = offlineOutboxCache.filter(isPendingAction).length;
     if (remainingQueued === 0 && typeof toast === "function") {
       toast(sent === 1 ? "1 offline action sent ✓" : `All ${sent} offline actions sent ✓`);
     }
@@ -730,16 +695,18 @@ async function drainOfflineOutbox() {
   return { sent, conflicts, authRevoked };
 }
 
+function isPendingAction(row) {
+  return row?.status === "queued" || row?.status === "sending";
+}
+
 function renderOfflineStrip() {
   const el = document.getElementById("offlineStrip");
   if (!el) return;
 
   const isOff = offlineModeActive || isDeviceOffline();
   const rows = Array.isArray(offlineOutboxCache) ? offlineOutboxCache : [];
-  const queued = rows.filter(r => r && r.status === "queued");
-  const sending = rows.filter(r => r && r.status === "sending");
   const conflicts = rows.filter(r => r && (r.status === "conflict" || r.status === "failed"));
-  const pendingCount = queued.length + sending.length;
+  const pendingCount = rows.filter(isPendingAction).length;
 
   if (!isOff && pendingCount === 0 && conflicts.length === 0) {
     el.hidden = true;
@@ -810,7 +777,9 @@ function renderOfflineStrip() {
     const actions = document.createElement("span");
     actions.className = "offline-conflict-actions";
 
-    if (row.card_code && (typeof openDetail === "function" || typeof focusCard === "function")) {
+    if (row.endpoint === "/api/dump") {
+      actions.appendChild(dumpRestoreButton(row));
+    } else if (row.card_code && (typeof openDetail === "function" || typeof focusCard === "function")) {
       const inspectBtn = document.createElement("button");
       inspectBtn.className = "offline-conflict-btn is-inspect";
       inspectBtn.type = "button";

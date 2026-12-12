@@ -207,6 +207,7 @@ function openTab(origin, { onLine = true, stored = null, now = 40, outbox = [], 
   vm.runInContext(read("static/js/theme_boot.js"), ctx, { filename: "theme_boot.js" });
   vm.runInContext(GATE_SRC, ctx, { filename: "state_gate.js" });
   vm.runInContext(read("static/js/decided.js"), ctx, { filename: "decided.js" });
+  vm.runInContext(read("static/js/dump_delivery.js"), ctx);
   vm.runInContext(read("static/js/offline.js"), ctx, { filename: "offline.js" });
   vm.runInContext(read("static/js/api.js"), ctx, { filename: "api.js" });
   vm.runInContext(OPEN_SRC, ctx, { filename: "open_like_app.js" });
@@ -1347,3 +1348,44 @@ for (const [shape, data] of [["an ack (delivered)", realAck("A1")], ["a steer (a
     await sent;
   });
 }
+
+const queuedDump = { id: 23, endpoint: "/api/dump", idempotency_key: "retry-dump-test",
+  payload: { text: "Check the build", owner: "product" }, created_at: Date.now(), status: "sending" };
+async function openWithDump(row) {
+  const tab = openTab(makeOrigin(), { outbox: [row] });
+  const opened = tab.open();
+  await settle();
+  assert.equal(tab.sent().length, 0, "no replay before the open is confirmed");
+  tab.asks()[0].answer({ session: S_A, items: [] });
+  await opened;
+  await settle();
+  return tab;
+}
+
+test("loadState resumes a lone interrupted dump with its key and a genuine receipt removes it", async () => {
+  const tab = await openWithDump(queuedDump);
+  assert.equal(tab.sent().length, 1);
+  const [post] = tab.sent();
+  assert.equal(post.opts.headers["X-Idempotency-Key"], queuedDump.idempotency_key);
+  post.answer({ data: { status: "routed", rowid: -3, routes: [{ action: "route", owner: "product", code: "D13" }] } });
+  await settle();
+  assert.equal(tab.idb().outbox.length, 0);
+});
+
+for (const lost of [false, true]) test(`loadState never sends an expired dump after a ${lost ? "lost" : "status-only"} reply`, async () => {
+  const old = Date.now() - 8 * 86400000;
+  const tab = await openWithDump({ ...queuedDump, created_at: old, status: "queued", first_dispatch_at: null });
+  const [post] = tab.sent();
+  assert.ok(post, "old but never dispatched");
+  const first = tab.idb().outbox[0].first_dispatch_at;
+  assert.ok(first > old, "timestamp committed before transport");
+  if (lost) post.fail();
+  else post.answer({ data: { status: "routed" } });
+  await settle();
+  const [pending] = tab.idb().outbox;
+  assert.equal(pending.first_dispatch_at, first);
+  const later = await openWithDump({ ...pending, first_dispatch_at: old });
+  assert.equal(later.sent().length, 0);
+  assert.equal(later.idb().outbox[0].status, "conflict");
+  assert.match(later.stripText(), /Restore/);
+});

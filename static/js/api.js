@@ -220,21 +220,10 @@ async function undoServerDump(codes, undoToken, restoreDraft = null) {
       || new Set(got).size !== got.length || !got.every(c => typeof c === "string" && want.has(c))) {
       throw new Error("not confirmed");
     }
+    let restored = true;
     if (typeof restoreDraft === "function") restoreDraft();
-    else if (restoreDraft) {
-      const inp = document.getElementById("dumpInput");
-      if (inp && restoreDraft.rawText) inp.value = restoreDraft.rawText;
-      if (restoreDraft.owner !== undefined) {
-        selectedDumpOwner = restoreDraft.owner;
-        dumpOwnerUserSet = restoreDraft.ownerUserSet !== undefined ? Boolean(restoreDraft.ownerUserSet) : true;
-      }
-      if (Array.isArray(restoreDraft.attachments)) dumpAttachments = restoreDraft.attachments.slice();
-      if (Array.isArray(restoreDraft.links)) dumpLinks = restoreDraft.links.slice();
-      if (typeof renderDumpAttachments === "function") renderDumpAttachments();
-      if (typeof syncComposer === "function") syncComposer();
-      if (inp && typeof inp.focus === "function") inp.focus();
-    }
-    toast("Thought cancelled");
+    else if (restoreDraft) restored = restoreHomeDraft(restoreDraft);
+    toast(restored ? "Thought cancelled" : "Thought cancelled. Newer draft kept.");
     await loadState(true);
   } catch (e) {
     if (gen !== authGen()) return;
@@ -522,7 +511,7 @@ async function postDump(payload, attachments, idempotencyKey = "") {
   try { data = JSON.parse(raw); } catch (_) {}
   if (!res.ok) {
     if (res.status === 413) throw new Error("Upload too large (max 30 MiB request)");
-    throw new Error(data.error || `HTTP ${res.status}`);
+    throw new Error(data?.error || `HTTP ${res.status}`);
   }
   return data;
 }
@@ -686,7 +675,9 @@ function bindFixResend(item) {
 async function submitDump() {
   if (steerReadOnly()) return;
   const inp = document.getElementById("dumpInput");
-  const rawText = inp.value.trim();
+  if (homeFilePending()) return toast("Wait for the file to finish loading.");
+  const initial = inp.value;
+  const rawText = initial.trim();
   const hasAttached = dumpAttachments.length > 0 || dumpLinks.length > 0;
   if (!rawText && !hasAttached) return;
   if (hasAttached && !hasExplicitDumpOwner(rawText)) {
@@ -723,7 +714,12 @@ async function submitDump() {
   if (submitOwner) payload.owner = submitOwner;
   if (dumpLinks.length) payload.links = dumpLinks.slice();
   const btn = document.getElementById("dumpBtn");
+  if (btn.disabled) return;
   const clearComposer = () => {
+    const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+    if (homeFilePending() || inp.value !== initial || selectedDumpOwner !== draftSnapshot.owner ||
+        Boolean(dumpOwnerUserSet) !== draftSnapshot.ownerUserSet ||
+        !same(dumpAttachments, draftSnapshot.attachments) || !same(dumpLinks, draftSnapshot.links)) return;
     inp.value = "";
     dumpAttachments = [];
     dumpLinks = [];
@@ -734,23 +730,15 @@ async function submitDump() {
     inp.blur();
     syncComposer();
   };
-  const restoreComposerDraft = () => {
-    inp.value = draftSnapshot.rawText;
-    selectedDumpOwner = draftSnapshot.owner;
-    dumpOwnerUserSet = Boolean(draftSnapshot.ownerUserSet);
-    dumpLinks = draftSnapshot.links.slice();
-    dumpAttachments = draftSnapshot.attachments.slice();
-    renderDumpAttachments();
-    syncComposer();
-    if (typeof inp.focus === "function") inp.focus();
-  };
   const reqAuthGen = typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0;
-  const idempotencyKey = typeof makeIdempotencyKey === "function" ? makeIdempotencyKey() : "";
+  const attempt = homeDumpAttempt(payload, draftSnapshot.attachments, reqAuthGen);
+  if (attempt.first !== null && !dumpRetrySafe(attempt.key, attempt.first)) {
+    return toast("Retry expired. Check History before editing and sending again.", null, 4500);
+  }
+  const live = () => !steerSignedOut && (typeof getOfflineAuthGeneration !== "function" || reqAuthGen === getOfflineAuthGeneration());
   const queueOfflineDump = async () => {
-    if (typeof getOfflineAuthGeneration === "function" && reqAuthGen !== getOfflineAuthGeneration()) {
-      return;
-    }
-    if (dumpAttachments.length > 0) {
+    if (!live()) return;
+    if (draftSnapshot.attachments.length) {
       toast("Photos need signal to upload — text thoughts queue offline", null, 3800);
       return;
     }
@@ -761,37 +749,42 @@ async function submitDump() {
       label: labelOwner ? `Thought for ${ownerName(labelOwner)}` : "Thought queued offline",
       restore_draft: draftSnapshot,
       expectedAuthGen: reqAuthGen,
-      idempotency_key: idempotencyKey,
+      idempotency_key: attempt.key,
+      first_dispatch_at: attempt.first,
     });
-    if (!queued) return;
+    if (!queued || !live()) return;
+    homeAttempt = null;
     offlineModeActive = true;
     renderOfflineStrip();
     clearComposer();
     showUndoToast("Thought queued offline", async () => {
+      if (!live()) return;
       const removed = await cancelOfflineOutboxEntry(queued.id);
+      if (!live()) return;
       if (removed) {
-        restoreComposerDraft();
-        toast("Removed from offline queue");
+        toast(restoreHomeDraft(draftSnapshot) ? "Removed from offline queue" : "Removed from queue. Newer draft kept.");
       } else {
         toast("Already syncing");
       }
     }, UNDO_WINDOW_MS);
   };
 
-  if (typeof isDeviceOffline === "function" && isDeviceOffline()) {
-    triggerHaptic();
-    await queueOfflineDump();
-    return;
-  }
-
   btn.disabled = true;
   triggerHaptic();
   try {
-    const data = await postDump(payload, dumpAttachments, idempotencyKey);
-    if (data && data.status === "held") {
+    if (typeof isDeviceOffline === "function" && isDeviceOffline()) return await queueOfflineDump();
+    attempt.first ??= Date.now();
+    const data = await postDump(payload, draftSnapshot.attachments, attempt.key);
+    if (!live()) return;
+    if (data?.status === "held") {
       toast(formatDumpToast(data), null, 6000);
       return;
     }
+    if (!dumpReceipt(data, payload)) {
+      toast("Send not confirmed. Draft kept.", null, 4500);
+      return;
+    }
+    homeAttempt = null;
     clearComposer();
     const dumpCodes = Array.isArray(data.undo_codes) && data.undo_codes.length
       ? data.undo_codes.filter(Boolean)
@@ -803,14 +796,15 @@ async function submitDump() {
       const dumpSummary = data.status === "routed" ? formatDumpUndoSummary(data, false) : formatDumpToast(data);
       showUndoToast(
         dumpSummary,
-        () => undoServerDump(dumpCodes, dumpToken, draftSnapshot),
+        () => live() && undoServerDump(dumpCodes, dumpToken, draftSnapshot),
         UNDO_WINDOW_MS,
       );
     } else {
       toast(formatDumpToast(data));
     }
-    await loadState(true);
+    await loadState(true).catch(() => {});
   } catch (e) {
+    if (!live()) return;
     if (typeof isFetchNetworkError === "function" && isFetchNetworkError(e)) {
       await queueOfflineDump();
     } else {
@@ -974,6 +968,7 @@ function readStoredDeck() {
 function onAuthRevoked() {
   if (steerSignedOut) return;
   steerSignedOut = true;
+  if (typeof homeAttempt !== "undefined") homeAttempt = null;
   steerSession = "";
   if (typeof steerBootState !== "undefined") steerBootState = null;
   if (typeof clearDecided === "function") clearDecided();
@@ -1111,7 +1106,7 @@ async function loadState(silent = false) {
   if (
     typeof drainOfflineOutbox === "function" &&
     Array.isArray(offlineOutboxCache) &&
-    offlineOutboxCache.some(r => r && r.status === "queued") &&
+    current() && confirmedSession() === session && offlineOutboxCache.some(canDrainAction) &&
     !offlineDraining
   ) {
     drainOfflineOutbox().catch(() => {});

@@ -308,10 +308,11 @@ async function submitRoutineSteer(ev) {
   const idempotencyKey = typeof makeIdempotencyKey === "function" ? makeIdempotencyKey() : "";
   const btn = document.getElementById("routineSteerSend");
   const stillHere = () => routineInspector === st && inp.isConnected !== false;
+  let firstDispatch = null;
   const queueOffline = async () => {
     if (typeof queueOfflineAction !== "function") throw new Error("offline");
     const queued = await queueOfflineAction({
-      endpoint: "/api/dump", payload, label: `Steer for ${owner}`, expectedAuthGen: reqAuthGen, idempotency_key: idempotencyKey,
+      endpoint: "/api/dump", payload, label: `Steer for ${owner}`, expectedAuthGen: reqAuthGen, idempotency_key: idempotencyKey, first_dispatch_at: firstDispatch,
     });
     if (!queued) return;
     if (typeof renderOfflineStrip === "function") { offlineModeActive = true; renderOfflineStrip(); }
@@ -326,6 +327,7 @@ async function submitRoutineSteer(ev) {
       await queueOffline();
       return;
     }
+    firstDispatch = Date.now();
     const data = await postDump(payload, [], idempotencyKey);
     if (data && data.status === "held") {
       toast(typeof formatDumpToast === "function" ? formatDumpToast(data) : "Held", null, 6000);

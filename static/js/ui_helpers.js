@@ -739,12 +739,18 @@ async function _readDumpFiles(fileList, attachments) {
   return added;
 }
 
+let dumpFileReads = 0;
 async function addDumpFiles(fileList) {
-  if (await readDumpFiles(fileList, dumpAttachments)) {
-    triggerHaptic();
-    renderDumpAttachments();
-    syncComposer();
-    document.getElementById("dumpInput").focus();
+  dumpFileReads++;
+  try {
+    if (await readDumpFiles(fileList, dumpAttachments)) {
+      triggerHaptic();
+      renderDumpAttachments();
+      syncComposer();
+      document.getElementById("dumpInput").focus();
+    }
+  } finally {
+    dumpFileReads--;
   }
 }
 

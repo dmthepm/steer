@@ -75,6 +75,7 @@ function createSandbox(overrides = {}) {
     ...overrides,
   };
   sandbox.window = sandbox;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, "static/js/dump_delivery.js"), "utf8"), sandbox);
   vm.runInNewContext(OFFLINE_JS, sandbox, { filename: "offline.js" });
   return { sandbox, stripEl, toasts, openedDetails };
 }
@@ -218,4 +219,121 @@ test("Inspect falls back cleanly to local cached snapshot or shows clear toast w
   });
   assert.equal(okMissing, false);
   assert.ok(toasts.some(t => /Z99.*Discard/i.test(t.msg)), "missing card must toast clear guidance");
+});
+
+test("A dump requires durable storage, even if the add request succeeds before the transaction aborts", async () => {
+  for (const abort of [false, true]) {
+    const { sandbox, toasts } = createSandbox();
+    if (abort) sandbox.openOfflineDb = async () => ({ transaction() {
+      const req = { result: 7 };
+      const tx = { objectStore: () => ({ add: () => req }) };
+      queueMicrotask(() => { req.onsuccess?.(); tx.onabort?.(); });
+      return tx;
+    } });
+    const saved = await sandbox.queueOfflineAction({ endpoint: "/api/dump", payload: { text: "Review plan" } });
+    assert.equal(saved, null);
+    assert.match(toasts.at(-1).msg, /could not queue/i);
+    assert.equal((await sandbox.idbListOutbox()).length, 0);
+  }
+});
+
+test("Dump replay keeps its key across an interrupted send and an unconfirmed 200, and reports held drafts", async () => {
+  for (const status of ["routed", "held"]) {
+    const keys = [], replies = ["<html>", JSON.stringify({ status, rowid: -1, routes: [{ action: "route", code: "D1", owner: "ops" }] })];
+    const { sandbox } = createSandbox({ fetch: async (_, opts) => {
+      keys.push(opts.headers["X-Idempotency-Key"]);
+      return { ok: true, status: 200, text: async () => replies.shift() };
+    } });
+    const key = "retry-example-42";
+    const row = { id: 1, created_at: Date.now(), endpoint: "/api/dump", idempotency_key: key, payload: { text: "Review plan" }, status: "sending" };
+    await sandbox.idbPutOutbox(row);
+    assert.equal((await sandbox.drainOfflineOutbox()).sent, 0);
+    assert.equal((await sandbox.idbListOutbox())[0].status, "queued");
+    const result = await sandbox.drainOfflineOutbox();
+    assert.deepEqual(keys, [key, key]);
+    const remaining = await sandbox.idbListOutbox();
+    if (status === "held") {
+      assert.equal(result.conflicts, 1);
+      assert.equal(remaining[0].status, "conflict");
+      assert.match(remaining[0].conflict_message, /held/i);
+    } else {
+      assert.equal(result.sent, 1);
+      assert.equal(remaining.length, 0);
+    }
+  }
+});
+
+test("An interrupted dump past the server's seven-day key lifetime needs review instead of another send", async () => {
+  let calls = 0;
+  const { sandbox } = createSandbox({ fetch: async () => { calls++; throw new TypeError("Load failed"); } });
+  await sandbox.idbPutOutbox({ id: 2, created_at: Date.now() - 8 * 86400000, endpoint: "/api/dump",
+    idempotency_key: "expired-test-key", payload: { text: "Review plan" }, status: "sending" });
+  assert.equal((await sandbox.drainOfflineOutbox()).conflicts, 1);
+  assert.equal(calls, 0);
+});
+
+for (const reason of ["expired", "held"]) {
+  test(`An offline dump (${reason}) can be restored locally without sending or overwriting newer work`, async () => {
+    const input = { value: "Newer work", focus() {} };
+    let posts = 0;
+    const { sandbox, stripEl } = createSandbox({
+      steerSignedOut: false, dumpLinks: [], dumpAttachments: [], dumpOwnerUserSet: false,
+      selectedDumpOwner: "ops", renderDumpAttachments() {}, syncComposer() {},
+      fetch: async () => {
+        posts++;
+        return { ok: true, status: 200, text: async () => '{"status":"held"}' };
+      },
+    });
+    sandbox.document.getElementById = id => id === "dumpInput" ? input : id === "offlineStrip" ? stripEl : null;
+    const draft = { rawText: "Review plan", owner: "product", ownerUserSet: true, links: ["https://example.org"] };
+    await sandbox.idbPutOutbox({ id: 4, created_at: Date.now(), endpoint: "/api/dump",
+      first_dispatch_at: Date.now() - (reason === "expired" ? 8 : 1) * 86400000, status: "queued",
+      idempotency_key: "restore-test-key", payload: { text: "product: Review plan" }, restore_draft: draft });
+    assert.equal((await sandbox.drainOfflineOutbox()).conflicts, 1);
+    const chip = stripEl.children.find(c => c.className === "offline-conflict");
+    const actions = chip.children.find(c => c.className === "offline-conflict-actions");
+    const restore = actions.children.find(b => b.textContent === "Restore draft");
+    restore.onclick();
+    assert.equal(input.value, "Newer work");
+    assert.equal(sandbox.selectedDumpOwner, "ops");
+    input.value = "";
+    restore.onclick();
+    assert.equal(input.value, draft.rawText);
+    assert.equal(sandbox.selectedDumpOwner, "product");
+    assert.deepEqual(sandbox.dumpLinks, draft.links);
+    assert.equal((await sandbox.idbListOutbox())[0].status, "conflict");
+    assert.equal(posts, reason === "expired" ? 0 : 1);
+  });
+}
+
+test("A replay checks the current open after persisting the first dispatch", async () => {
+  let posts = 0;
+  const { sandbox } = createSandbox({ fetch: async () => { posts++; } });
+  await sandbox.idbPutOutbox({ id: 2, created_at: Date.now(), endpoint: "/api/dump", first_dispatch_at: null,
+    idempotency_key: "dispatch-test-key", payload: { text: "Review plan" }, status: "queued" });
+  const put = sandbox.idbPutOutbox;
+  sandbox.idbPutOutbox = async row => {
+    const result = await put(row);
+    if (row.status === "sending") sandbox.steerOpenConfirmed = false;
+    return result;
+  };
+  await sandbox.drainOfflineOutbox();
+  assert.ok((await sandbox.idbListOutbox())[0].first_dispatch_at > 0);
+  assert.equal(posts, 0);
+});
+
+test("A suspended tab rechecks expiry after the outbox write, just before dispatch", async () => {
+  let now = Date.now(), posts = 0;
+  const { sandbox } = createSandbox({ Date: { now: () => now }, fetch: async () => { posts++; throw new Error("expired"); } });
+  await sandbox.idbPutOutbox({ id: 3, created_at: now, endpoint: "/api/dump", first_dispatch_at: now,
+    idempotency_key: "suspend-test-key", payload: { text: "Review plan" }, status: "sending" });
+  const put = sandbox.idbPutOutbox;
+  sandbox.idbPutOutbox = async row => {
+    const result = await put(row);
+    if (row.status === "sending") now += 8 * 86400000;
+    return result;
+  };
+  await sandbox.drainOfflineOutbox();
+  assert.equal(posts, 0);
+  assert.equal((await sandbox.idbListOutbox())[0].status, "conflict");
 });

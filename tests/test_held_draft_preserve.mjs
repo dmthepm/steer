@@ -19,7 +19,7 @@ test("HS267: Brain Dump preserves draft and warns for 6s when server returns sta
   const sandbox = {
     // state.js (D441): these pages are past their sign-in check, so nothing is read-only.
     steerOpenConfirmed: true, steerReadOnly: () => false, steerReadOnlyLabel: () => "", syncReadOnly() {},
-    console,
+    console, makeIdempotencyKey: () => "example-held-key",
     setTimeout,
     clearTimeout,
     LOCAL_OWNER: "ops",
@@ -56,6 +56,7 @@ test("HS267: Brain Dump preserves draft and warns for 6s when server returns sta
     }),
   };
   sandbox.window = sandbox;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, "static/js/dump_delivery.js"), "utf8"), sandbox);
   vm.runInNewContext(API_JS, sandbox, { filename: "api.js" });
 
   await sandbox.submitDump();
