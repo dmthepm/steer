@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -422,6 +423,93 @@ class BusinessPulseTests(unittest.TestCase):
         self.assertIn("incident", rows[0])
         quiet = [r["owner"] for r in rows[1:]]
         self.assertEqual(quiet, ["ops", "product", "studio", "shop"], "priority first, then config order")
+
+
+# HS658 Security HOLD r4: the collector's real Pulse rows, rendered by the real Live card and Focus Sheet. A quiet row
+# is no observation (never ALL CLEAR), a ready queue is shown, and only caught_up or measured idle reads clear.
+_RENDER_PROBE = r"""
+import fs from "node:fs"; import path from "node:path"; import vm from "node:vm";
+const ROOT = process.cwd();
+const core = await import(path.join(ROOT, "shared/steer_core.js"));
+const { fleet, pulse, workspaces } = JSON.parse(fs.readFileSync(0, "utf8"));
+const ctx = { console, CSS: { escape: (s) => String(s) }, window: { SteerCore: core, addEventListener() {} },
+  localStorage: { getItem: () => null, setItem() {} },
+  document: { getElementById: () => null, querySelector: () => null, querySelectorAll: () => [] },
+  WORKSPACE_LIST: workspaces, pulseTeams: {}, CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/,
+  parkedActionItems: [], waitingItems: [], catchupButtonHtml: () => "", triggerHaptic() {} };
+vm.createContext(ctx);
+for (const f of ["ui_helpers.js", "deck.js", "system.js", "focus_projects.js", "focus_sheet.js"]) {
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js", f), "utf8"), ctx, { filename: f });
+}
+const data = { fleet, pulse, incident_watch: null };
+vm.runInContext(`lastSystemData = ${JSON.stringify(data)}`, ctx);
+const html = ctx.renderLiveSegment(data, { fleet: [], machine: [], level: "ok", levelLive: "ok" });
+const out = {};
+for (const w of workspaces) {
+  const at = html.indexOf(`id="sys-team-${w.id}"`);
+  const card = at < 0 ? "" : html.slice(at).split('<div class="team-row ')[0];
+  const legend = Object.fromEntries([...card.matchAll(/<b>([^<]*)<\/b> (DONE|NOW|NEXT)/g)].map((m) => [m[2], m[1]]));
+  const line = (card.match(/focus-line-k">([A-Z ]+)<\/span><span class="focus-line-t">([^<]*)</) || []).slice(1);
+  const sheet = ctx.renderFocusSheetHtml(w.id, data);
+  out[w.id] = { legend, line, card, sheet, meta: (sheet.match(/<div class="fsh-meta">([^<]*)</) || [])[1],
+    heading: (sheet.match(/RUNNING NOW \(([^)]*)\)/) || [])[1] };
+}
+console.log(JSON.stringify(out));
+"""
+
+
+class PulseToTeamCardTests(unittest.TestCase):
+    def _render(self, fleet, db):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            _patch_teams(stack)
+            path = _cards_db(Path(tmp), []) if db else None
+            fleet = system_status.normalize_fleet(fleet)
+            pulse = system_status.collect_business_pulse(fleet, [], path, repo_path=Path(tmp), now_ts=NOW)
+        workspaces = [{"id": t, "label": LABELS[t]} for t in TEAMS]
+        res = subprocess.run(["node", "--input-type=module", "-e", _RENDER_PROBE], cwd=ROOT, check=True,
+                             input=json.dumps({"fleet": fleet, "pulse": pulse, "workspaces": workspaces}),
+                             capture_output=True, text=True)
+        return {r["owner"]: r for r in pulse}, json.loads(res.stdout)
+
+    @staticmethod
+    def _orch(owner, labels=None):
+        return {"owner": owner, "name": f"{owner}-orchestrator", "display_label": "Orchestrator",
+                "role_kind": "orchestrator", "state": "idle", "state_since_ts": NOW - 7200, "labels": labels or {}}
+
+    def test_quiet_rows_never_read_all_clear_and_a_ready_queue_shows(self):
+        fleet = [self._orch("product", {"biz.queue_ready": 3}), self._orch("shop")]
+        pulse, out = self._render(fleet, db=False)
+        # (a) studio: no fleet and no desk data.
+        self.assertEqual((pulse["studio"]["state"], pulse["studio"]["queue_ready"]), ("quiet", None))
+        studio = out["studio"]
+        self.assertEqual(studio["legend"]["NOW"], "?")
+        self.assertEqual(studio["line"], ["QUIET", "nothing observed; not confirmed clear"])
+        self.assertEqual(studio["heading"], "?")
+        self.assertTrue(studio["meta"].startswith("Running: unknown · Quiet: nothing observed"), studio["meta"])
+        # (b) product: one idle orchestrator reporting biz.queue_ready=3.
+        self.assertEqual((pulse["product"]["state"], pulse["product"]["queue_ready"]), ("quiet", 3))
+        product = out["product"]
+        self.assertEqual((product["legend"]["NOW"], product["legend"]["NEXT"]), ("0", "3"))
+        self.assertEqual(product["line"], ["READY", "3 queued, none running"])
+        self.assertTrue(product["meta"].startswith("Nothing running · Ready: 3 queued, none running"), product["meta"])
+        # Control: shop's one orchestrator is measured idle with nothing queued.
+        self.assertEqual(pulse["shop"]["state"], "quiet")
+        self.assertEqual(out["shop"]["line"], ["ALL CLEAR", "nothing running or waiting"])
+        self.assertTrue(out["shop"]["meta"].startswith("All clear · "), out["shop"]["meta"])
+        for owner in ("studio", "product"):
+            text = out[owner]["card"] + out[owner]["sheet"]
+            self.assertNotRegex(text, r"ALL CLEAR|All clear|data-focus-state=\"clear\"", owner)
+
+    def test_caught_up_is_the_affirmative_clear(self):
+        fleet = [self._orch("personal", {"biz.queue_ready": 0})]
+        pulse, out = self._render(fleet, db=True)
+        self.assertEqual(pulse["personal"]["state"], "caught_up")
+        self.assertEqual(out["personal"]["line"], ["ALL CLEAR", "nothing running or waiting"])
+        self.assertEqual(out["personal"]["heading"], "0")
+        self.assertTrue(out["personal"]["meta"].startswith("All clear · "), out["personal"]["meta"])
+        # A readable desk alone does not clear a team that reported nothing.
+        self.assertEqual(pulse["studio"]["state"], "quiet")
+        self.assertEqual(out["studio"]["line"][0], "QUIET")
 
 
 class FleetHealthPriorityTests(unittest.TestCase):

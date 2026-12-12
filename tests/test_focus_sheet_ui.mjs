@@ -202,7 +202,7 @@ test("Every card draws the same DONE · NOW · NEXT rail: Healthy, Stalled (hatc
   assert.match(clearHtml, /<div class="focus-line is-clear"><span class="focus-line-k">ALL CLEAR<\/span><span class="focus-line-t">nothing running or waiting<\/span><\/div>/);
 
   // No focus, roles all idle: the same card, "No priority set", a measured ALL CLEAR, no age.
-  const noneHtml = ctx.focusTeamRowHtml({ owner: "finance", teamName: "Finance", isSystem: false, active: true, size: 2, counts: {}, live: [] }, data);
+  const noneHtml = ctx.focusTeamRowHtml({ owner: "finance", teamName: "Finance", isSystem: false, active: true, size: 2, counts: {}, live: [], quiet: [{ state: "idle" }, { state: "idle" }] }, data);
   assert.match(noneHtml, /<div class="team-row is-focus is-clear" id="sys-team-finance" data-team="finance" data-focus-state="clear">/);
   assert.match(noneHtml, /<div class="focus-headline is-unset">No priority set<\/div>/);
   assert.deepEqual(labels(noneHtml), ["0 DONE:empty", "0 NOW:empty", "0 NEXT:empty"]);
@@ -401,7 +401,7 @@ test("roles on the card: a blocked or down role is line 4 (worst first), a stand
   assert.deepEqual(line(ops), ["DOWN", "1 of 3 roles down · 2 blocked"]);
   assert.match(ops, /<b>1<\/b> NOW/);
 
-  const calm = card("personal", { active: false, size: 1 });
+  const calm = card("personal", { active: false, size: 1, quiet: [{ name: "personal-notes", state: "idle" }] });
   assert.match(calm, /class="team-row is-focus is-clear is-standby"/);
   assert.deepEqual(line(calm), ["ALL CLEAR", "nothing running or waiting"]);
   assert.doesNotMatch(calm, /is-alert/);
@@ -410,7 +410,7 @@ test("roles on the card: a blocked or down role is line 4 (worst first), a stand
 test("the sheet opens for a team with no focus: roles, Steer and Catch me up, no priority in the title", () => {
   const { ctx, focusSheetContent } = loadFocusContext({ steer_counts: { ops: 1 }, focus: {} });
   ctx.teamRolesHtml = owner => `<div class="fsh-sec fsh-roles">ROLES for ${owner}</div>`;
-  const idle = { owner: "ops", teamName: "Ops", size: 2, counts: {}, live: [], pulse: null, active: false };
+  const idle = { owner: "ops", teamName: "Ops", size: 2, counts: {}, live: [], quiet: [{ state: "idle" }, { state: "done" }], pulse: null, active: false };
   ctx.teamForOwner = () => idle;
   assert.equal(ctx.openFocusSheet("ops"), true);
   let html = focusSheetContent.innerHTML;

@@ -59,6 +59,21 @@ function _focusUnverified(team) {
   return [...((team && team.live) || []), ...((team && team.quiet) || [])].filter(a => /^unknown$/i.test(String(a.state || "unknown"))).length;
 }
 
+// Pulse's ready queue (biz.queue_ready): work waiting to start, shown as NEXT on a card with no focus.
+function _focusQueued(team) {
+  const n = Number(team && team.pulse ? team.pulse.queue_ready : 0);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+// ALL CLEAR needs evidence, not silence: Pulse caught_up (a readable desk and an empty queue), or roles that
+// reported and are every one measured idle or done. A quiet Pulse row with no roles is no observation at all.
+function _focusAffirmedClear(team) {
+  if (!team) return false;
+  if (team.pulse && /^caught_up$/i.test(String(team.pulse.state || ""))) return true;
+  const roles = [...(team.live || []), ...(team.quiet || [])];
+  return roles.length > 0 && roles.every(a => /^(idle|done)$/i.test(String(a.state || "")));
+}
+
 function _focusNowUnknown(f, team, now) {
   if (f || now || !team) return false;
   const p = team.pulse || null;
@@ -78,7 +93,7 @@ function focusRailCounts(f, proj = null, team = null) {
   if (!proj) {
     const nowQ = _focusNowUnknown(f, team, now);
     const mode = f ? window.SteerCore.focusPipelineState(f) : (now ? "running" : nowQ ? "rail" : "clear");
-    return { done: { n: f ? f.shipped.length : 0 }, now, nowQ, next: { n: f ? f.queued.length : 0 }, blocked: 0, mode, incomplete: nowQ };
+    return { done: { n: f ? f.shipped.length : 0 }, now, nowQ, next: { n: f ? f.queued.length : _focusQueued(team) }, blocked: 0, mode, incomplete: nowQ };
   }
   const blk = projectSections(proj, 0)[3];
   const fresh = proj.state === "fresh";
@@ -182,6 +197,11 @@ function _focusLine4(f, proj, team, c, run) {
   if (pill) return { key: "WAITING", text: pill.text, meta: pill.meta, tone: "alert" };
   const tickets = team && team.counts ? Number(team.counts.tickets) || 0 : 0;
   if (tickets) return { key: "TASKS", text: `${tickets} held, none running`, meta: "", tone: "" };
+  const ready = !proj ? _focusQueued(team) : 0;
+  if (ready) return { key: "READY", text: `${ready} queued, none running`, meta: "", tone: "ready" };
+  if (c.mode === "clear" && !f && !proj && !_focusAffirmedClear(team)) {
+    return { key: "QUIET", text: "nothing observed; not confirmed clear", meta: "", tone: "stale" };
+  }
   if (c.mode === "clear") return { key: "ALL CLEAR", text: "nothing running or waiting", meta: "", tone: "clear" };
   return c.incomplete ? { key: "NO DATA", text: "some projects sent no counts", meta: "", tone: "stale" } : null;
 }
@@ -196,6 +216,8 @@ function focusTeamState(team, data) {
   const line = _focusLine4(f, proj, team, c, run);
   // ALL CLEAR is the only line a clear card may carry: anything the tile, roles or feed still say keeps it a rail.
   if (c.mode === "clear" && (!line || line.key !== "ALL CLEAR")) c.mode = "rail";
+  // Quiet with no role seen: NOW is unknown, not a measured zero.
+  if (line && line.key === "QUIET" && !team.size) c.nowQ = c.incomplete = true;
   return { f, proj, run, c, line, priSet: focusPrioritySet(f, proj), steerN: steerCountForTeam(team.owner, team, data) };
 }
 
@@ -247,7 +269,7 @@ function renderFocusSheetHtml(owner, data = typeof lastSystemData !== "undefined
   const unknownNow = mode === "nodata" || c.nowQ;
   const runPart = mode === "nodata" ? "No data reported yet" : c.nowQ ? "Running: unknown" : runN > 0 ? `${runN} running${capPart}`
     : (mode === "stalled" ? `Stalled${capPart}` : mode === "clear" ? `All clear${capPart}` : `Nothing running${capPart}`);
-  const keyed = line && ["alert", "late", "blocked", "stale"].includes(line.tone) && mode !== "nodata"
+  const keyed = line && ["alert", "late", "blocked", "stale", "ready"].includes(line.tone) && mode !== "nodata"
     ? ` · ${line.key[0]}${line.key.slice(1).toLowerCase()}: ${line.text}` : "";
   const setAge = priSet ? window.SteerCore.focusSetAgeText(f) : "";
   const metaLine = `${runPart}${keyed} · ${steerN} waiting on you${setAge ? ` · focus ${setAge}` : ""}`;
