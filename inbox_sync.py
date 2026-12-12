@@ -323,20 +323,25 @@ def ingest_business_card_drops(
         return []
     inbox_root = inbox_dir.resolve()
     created: List[Dict[str, Any]] = []
+    # Per drop: its bounce, and whether anything has been written yet. The field-error net below rejects a drop only
+    # while ingest is still reading the sender's input; from the first write on, a fault is ours, not the sender's.
+    drop_state: Dict[str, Any] = {}
+
     def _close_envelope(mfile: Path) -> None:
+        drop_state["writing"] = True
         done_key = f"inbox_done:{mfile.name}"
         if not _already_ingested(daemon.conn, done_key) and _mark_gate_envelope_done(mfile, inbox_root):
             _mark_ingested(daemon.conn, done_key, "1")
     def _record_reject(mkey: str, fname: str, reason: str) -> bool:
+        drop_state["writing"] = True
         claimed = _claim_ingested(daemon.conn, mkey, reason)
         if claimed and rejected_out is not None:
             rejected_out.append({"file": fname, "reason": reason})
         _close_envelope(inbox_root / fname)
         return claimed
-    drop_bounce: Dict[str, Any] = {}
-
     def _ingest_one(meta_file: Path) -> None:
-        """One envelope. Each field check below rejects its own drop; the loop after this is the net for the rest."""
+        """One envelope. Each field check below rejects its own drop; the loop after this is the net for the rest of
+        the sender's input, up to the first write (drop_state["writing"])."""
         meta_key = f"inbox_card:{meta_file.name}"
         if _already_ingested(daemon.conn, meta_key):
             # Reconcile any previously ingested desk-card envelope whose done mark failed or predates auto-done.
@@ -349,6 +354,7 @@ def ingest_business_card_drops(
             json.dumps(env, ensure_ascii=False).encode("utf-8")
         except (UnicodeEncodeError, RecursionError):
             # A lone surrogate in envelope paths would fail inside pathlib; mark both keys so ticks move on safely.
+            drop_state["writing"] = True
             _mark_ingested(daemon.conn, meta_key, "invalid-unicode-envelope")
             _mark_ingested(daemon.conn, f"inbox_done:{meta_file.name}", "invalid-unicode-envelope")
             return
@@ -357,6 +363,7 @@ def ingest_business_card_drops(
         if not file_info or not text.startswith("desk-card"):
             return
         def _finish_drop(val: str, _mf: Path = meta_file, _mk: str = meta_key) -> None:
+            drop_state["writing"] = True
             _mark_ingested(daemon.conn, _mk, val)
             _close_envelope(_mf)
         payload_path = Path(str(file_info.get("path") or ""))
@@ -429,7 +436,7 @@ def ingest_business_card_drops(
                 daemon.transport.deliver(owner, bounce_target, bounce_msg)
             except Exception:
                 pass
-        drop_bounce["bounce"] = _bounce
+        drop_state["bounce"] = _bounce
 
         # JSON may carry escaped lone surrogates ("\ud800") that cannot become UTF-8. Reject the whole card here,
         # before any field is encoded, written or stored, so one bad drop never aborts the rest of the run.
@@ -455,6 +462,7 @@ def ingest_business_card_drops(
                 # No payload owner is authoritative, including an apparently matching one.
                 if card.keys() != expected:
                     raise ValueError("invalid focus drop fields")
+                drop_state["writing"] = True
                 if card["kind"] == "focus_set":
                     focus_state.save_focus_entry(daemon.db_path.parent, owner, card["entry"], allowed_owners=desk_d.OWNERS)
                 else:
@@ -467,6 +475,7 @@ def ingest_business_card_drops(
         # Standalone silent fold action — folds open unanswered same-owner cards into into_code
         # with ZERO new cards on the deck.
         if str(card.get("action") or "").strip().lower() == "fold":
+            drop_state["writing"] = True
             try:
                 fold_res = daemon.fold_items(
                     owner=owner,
@@ -534,6 +543,10 @@ def ingest_business_card_drops(
                     'Fix & re-drop with steer ack <CODE> "<next step> by <time>" --until <time> --send.',
                 )
                 return
+            ack_provider = desk_d.normalize_provider(card.get("provider"))
+            ack_model = desk_d.normalize_model(card.get("model"))
+            ack_effort = desk_d.normalize_effort(card.get("effort"))
+            drop_state["writing"] = True
             try:
                 ack_res = daemon.ack_item(
                     owner=owner,
@@ -542,9 +555,9 @@ def ingest_business_card_drops(
                     done=raw_done,
                     sender=verified_sender,
                     title=str(raw_title or ""),
-                    provider=desk_d.normalize_provider(card.get("provider")),
-                    model=desk_d.normalize_model(card.get("model")),
-                    effort=desk_d.normalize_effort(card.get("effort")),
+                    provider=ack_provider,
+                    model=ack_model,
+                    effort=ack_effort,
                     proof=str(raw_proof or ""),
                     until=str(raw_until or ""),
                 )
@@ -628,6 +641,9 @@ def ingest_business_card_drops(
                 if f_name and isinstance(f_size, int) and not isinstance(f_size, bool) and f_size > 0 and len(f_sha) == 64:
                     manifest_entries[f_name] = (f_size, f_sha)
         safe_media: List[str] = []
+        if card.get("media") is not None and not isinstance(card.get("media"), list):
+            _bounce("rejected:invalid-media", "media must be a list of file names sent with the card. Fix & re-drop with steer ask/notice --media.")
+            return
         for raw_m in (card.get("media") or []):
             m_name = Path(str(raw_m)).name
             if not m_name or m_name in (".", "..") or m_name not in manifest_entries:
@@ -726,6 +742,7 @@ def ingest_business_card_drops(
                     if missing_linear_project_link(subj, body_txt, ctx_txt, alert_links):
                         _bounce(*missing_project_bounce)
                         return
+                    drop_state["writing"] = True
                     try:
                         # Pass ONLY the gate-authenticated envelope sender (never payload target_agent);
                         # merge_alert_breakdown preserves the Alert card's verified target_agent untouched.
@@ -776,6 +793,10 @@ def ingest_business_card_drops(
                     f"{exc}. Fix & re-drop: routine_id must match ^[a-z0-9][a-z0-9._-]{{0,63}}$ (lowercase, max 64 chars).",
                 )
                 return
+        provider = desk_d.normalize_provider(card.get("provider"))
+        model = desk_d.normalize_model(card.get("model"))
+        effort = desk_d.normalize_effort(card.get("effort"))
+        drop_state["writing"] = True
         written_diag_paths: List[Path] = []
         stem = re.sub(r"[^A-Za-z0-9_-]", "-", meta_file.stem)[:48] or "media"
         if inline_raster is not None:
@@ -787,8 +808,6 @@ def ingest_business_card_drops(
             dest = _write_media_bytes_atomic(DEFAULT_MEDIA_DIR, f"{stem}-diagram{ext}", raw_diag.encode("utf-8"))
             written_diag_paths.append(dest)
             safe_media.append(str(dest))
-        provider = desk_d.normalize_provider(card.get("provider"))
-        model = desk_d.normalize_model(card.get("model"))
         # NULL records rejected attribution. The migration default is empty for legacy cards.
         rejected_model = not (provider or model) and any(card.get(key) for key in ("provider", "model"))
         try:
@@ -813,7 +832,7 @@ def ingest_business_card_drops(
                 sender=verified_sender,
                 provider=provider,
                 model=None if rejected_model else model,
-                effort=desk_d.normalize_effort(card.get("effort")),
+                effort=effort,
                 routine_id=clean_routine_id,
                 reply_to=reply_to_norm,
                 enforce_project_link=True,
@@ -847,20 +866,24 @@ def ingest_business_card_drops(
             )
 
     for meta_file in sorted(inbox_dir.glob("*.json")):
-        drop_bounce.clear()
+        drop_state.clear()
         try:
             _ingest_one(meta_file)
         except DROP_FIELD_ERRORS as exc:
-            # A field no check above caught (a wrong type, or a value a conversion cannot carry) rejects this drop
-            # once, with a receipt, and the tick moves on to the next envelope: one bad field never wedges the
-            # inbox. Database and OS errors are not caught here, so a transient lock never rejects a valid drop.
+            # While ingest is still reading the sender's input, a field no check above caught (a wrong type, or a
+            # value a conversion cannot carry) rejects this drop once, with a receipt, and the tick moves on: one bad
+            # field never wedges the inbox. From the first write on (a receipt, a desk change, a media file) the
+            # fault is internal: it is raised as before, nothing tells the sender to re-drop, and the next tick
+            # retries the drop. Database and OS errors are never caught here.
+            if drop_state.get("writing"):
+                raise
             if daemon.conn.in_transaction:
                 daemon.conn.execute("ROLLBACK")
             reason = f"rejected:invalid-field ({type(exc).__name__})"
             fix = ("a field has the wrong type or an out-of-range value. Use skill steer-card, fix & re-drop with "
                    "the steer CLI, which builds valid fields.")
-            if "bounce" in drop_bounce:
-                drop_bounce["bounce"](reason, fix)
+            if "bounce" in drop_state:
+                drop_state["bounce"](reason, fix)
             else:
                 _record_reject(f"inbox_card:{meta_file.name}", meta_file.name, reason)
     return created

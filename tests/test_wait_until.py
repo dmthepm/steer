@@ -240,21 +240,52 @@ class UnrepresentableUntilTests(OwedFixture):
             with self.assertRaisesRegex(ValueError, "until must be a real ISO time within range"):
                 desk_d.DeskDaemon._wait_until(text, self.now, status="Back soon", done=False)
 
-    def test_a_bad_until_drop_is_rejected_once_and_the_next_drop_goes_through(self) -> None:
+    def test_a_bad_until_drop_is_rejected_once_and_the_good_one_in_the_same_tick_goes_through(self) -> None:
         dump = self.owed_dump()
         for n, text in enumerate(self.OUT_OF_RANGE, 1):
             self.drop(f"ops-000{n}", {"action": "ack", "code": dump, "status": "Back soon", "until": text})
-        self.ingest()
+        due = desk_d.iso_utc(self.now + dt.timedelta(hours=4))
+        self.drop("ops-0003", {"action": "ack", "code": dump, "status": "Back at four", "until": due})
+        self.ingest()  # the bad drops and the good one in one tick
         for n in (1, 2):
             self.assertTrue(str(self.meta(f"inbox_card:ops-000{n}.json")).startswith("rejected:invalid-ack-until"))
         self.assertEqual(len(self.transport.sent), 2, "one bounce per bad drop, to its sender")
-        due = desk_d.iso_utc(self.now + dt.timedelta(hours=4))
-        self.drop("ops-0003", {"action": "ack", "code": dump, "status": "Back at four", "until": due})
-        self.ingest()
         self.assertEqual(self.meta("inbox_card:ops-0003.json"), f"acked:{dump}")
         self.assertEqual(json.loads(self.meta(f"waiting_ack:{dump}"))["until"], due)
         self.ingest()  # a retry is quiet: nothing bounces again
         self.assertEqual(len(self.transport.sent), 2)
+
+    def test_a_fault_after_the_desk_wrote_never_rejects_the_sender_and_the_retry_succeeds(self) -> None:
+        wait, close = self.owed_dump(), self.owed_dump()
+        due = desk_d.iso_utc(self.now + dt.timedelta(hours=4))
+        real = inbox_sync._mark_ingested
+
+        def receipt(conn, key, value):
+            if str(value).startswith("acked:"):
+                raise TypeError("sample receipt fault")
+            return real(conn, key, value)
+
+        cases = (
+            ("ops-0001", {"action": "ack", "code": wait, "status": "Back at four", "until": due}, f"acked:{wait}",
+             lambda ack: ack["until"] == due),
+            ("ops-0002", {"action": "ack", "code": close, "status": "", "done": True,
+                          "proof": "Renewed; the sample site shows next year"}, f"acked:{close}:done",
+             lambda ack: bool(ack.get("closed_at"))),
+        )
+        for stem, card, ok, saved in cases:
+            self.drop(stem, card)
+            with mock.patch.object(inbox_sync, "_mark_ingested", side_effect=receipt):
+                with self.assertRaisesRegex(TypeError, "sample receipt fault"):
+                    self.ingest()  # the existing internal-error path: raised, the drop left for the next tick
+            self.assertTrue(saved(json.loads(self.meta(f"waiting_ack:{card['code']}"))), "the desk committed it")
+            self.assertIsNone(self.meta(f"inbox_card:{stem}.json"), "no field rejection for a committed drop")
+            self.assertEqual(self.transport.sent, [], "nobody is told to fix and re-drop")
+            self.assertFalse(self.d.conn.in_transaction)
+            self.ingest()  # a healthy tick retries it
+            self.assertEqual(self.meta(f"inbox_card:{stem}.json"), ok)
+            self.assertTrue(saved(json.loads(self.meta(f"waiting_ack:{card['code']}"))))
+        self.ingest()
+        self.assertEqual(self.transport.sent, [], "and the inbox stays quiet")
 
     def test_any_field_a_check_misses_rejects_its_drop_and_never_wedges_the_inbox(self) -> None:
         dump = self.owed_dump()
@@ -269,10 +300,10 @@ class UnrepresentableUntilTests(OwedFixture):
 
         with mock.patch.object(desk_d, "normalize_provider", side_effect=provider):
             self.ingest()
-        self.assertEqual(self.meta("inbox_card:ops-0001.json"), "rejected:invalid-field (TypeError)")
+        self.assertEqual(self.meta("inbox_card:ops-0001.json"), "rejected:invalid-media", "media is type-checked first")
         self.assertEqual(self.meta("inbox_card:ops-0002.json"), "rejected:invalid-field (OverflowError)")
         self.assertEqual([t for _o, t, _p in self.transport.sent], ["ops-orchestrator", "ops-orchestrator"])
-        self.assertIn("wrong type or an out-of-range value", self.transport.sent[0][2])
+        self.assertIn("wrong type or an out-of-range value", self.transport.sent[1][2])
         self.assertFalse(self.d.conn.in_transaction)
         self.drop("ops-0003", {"action": "ack", "code": dump, "status": "Back at four"})
         self.ingest()
