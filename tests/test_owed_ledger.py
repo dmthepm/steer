@@ -912,6 +912,14 @@ class ClarifyCardTests(OwedFixture):
         self.assertEqual(cards[0]["body"], cards[1]["body"], "the previews are equal; the messages are not")
         self.assertEqual([self.rows_of(c["code"]) for c in cards], [[first["rowid"]], [second["rowid"]]])
 
+    def test_second_auto_receipt_names_the_shared_card(self) -> None:
+        first = self.d.submit_pwa_dump(text=self.TEXT)
+        second = self.d.submit_pwa_dump(text=self.TEXT)
+        self.assertLess(second["rowid"], first["rowid"])
+        self.assertEqual(second["clarify_code"], first["clarify_code"])
+        self.assertEqual(self.rows_of(self.card()["code"]), [first["rowid"], second["rowid"]])
+        self.assertEqual(self.d.backfill_clarify_cards(), [])
+
     def test_a_double_send_joins_the_card_and_its_rows_are_stored(self) -> None:
         with self.d.conn:
             for rowid, at in ((-5, "2027-01-04T10:00:00Z"), (-6, "2027-01-04T10:00:10Z")):

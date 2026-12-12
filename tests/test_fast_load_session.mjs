@@ -381,6 +381,7 @@ async function tryEverything(tab) {
 }
 const shown = tab => [tab.strip(), tab.draft(), tab.sent().map(r => r.url)];
 const S_A = "5e55aaaaaaaaaaaa";
+const S_B = "5e55bbbbbbbbbbbb";
 
 test("deployed-format storage, held open: read-only (Waiting for Steer…), no draft, no strip, no replay, nothing written over", async () => {
   const tab = openOn(mainDevice());
@@ -1349,14 +1350,16 @@ for (const [shape, data] of [["an ack (delivered)", realAck("A1")], ["a steer (a
   });
 }
 
-const queuedDump = { id: 23, endpoint: "/api/dump", idempotency_key: "retry-dump-test",
+const queuedDump = { id: 23, endpoint: "/api/dump", idempotency_key: "retry-dump-test", dispatch_session: S_A,
   payload: { text: "Check the build", owner: "product" }, created_at: Date.now(), status: "sending" };
-async function openWithDump(row) {
-  const tab = openTab(makeOrigin(), { outbox: [row] });
+async function openWithDump(row, session = S_A) {
+  const origin = makeOrigin();
+  origin.store.set("steer_session_v1", S_A);
+  const tab = openTab(origin, { outbox: [row] });
   const opened = tab.open();
   await settle();
   assert.equal(tab.sent().length, 0, "no replay before the open is confirmed");
-  tab.asks()[0].answer({ session: S_A, items: [] });
+  tab.asks()[0].answer({ session, items: [] });
   await opened;
   await settle();
   return tab;
@@ -1374,9 +1377,10 @@ test("loadState resumes a lone interrupted dump with its key and a genuine recei
 
 for (const lost of [false, true]) test(`loadState never sends an expired dump after a ${lost ? "lost" : "status-only"} reply`, async () => {
   const old = Date.now() - 8 * 86400000;
-  const tab = await openWithDump({ ...queuedDump, created_at: old, status: "queued", first_dispatch_at: null });
+  const tab = await openWithDump({ ...queuedDump, created_at: old, status: "queued", dispatch_session: undefined, first_dispatch_at: null });
   const [post] = tab.sent();
   assert.ok(post, "old but never dispatched");
+  assert.equal(tab.idb().outbox[0].dispatch_session, S_A);
   const first = tab.idb().outbox[0].first_dispatch_at;
   assert.ok(first > old, "timestamp committed before transport");
   if (lost) post.fail();
@@ -1388,4 +1392,22 @@ for (const lost of [false, true]) test(`loadState never sends an expired dump af
   assert.equal(later.sent().length, 0);
   assert.equal(later.idb().outbox[0].status, "conflict");
   assert.match(later.stripText(), /Restore/);
+});
+
+test("An interrupted send stays with its dispatch session across a direct account switch", async () => {
+  const other = await openWithDump(queuedDump, S_B);
+  assert.equal(other.sent().length, 0);
+  assert.doesNotMatch(other.stripText(), /Restore|Check the build/);
+  const [kept] = other.idb().outbox;
+  assert.equal(kept.dispatch_session, S_A);
+  const original = await openWithDump(kept);
+  assert.equal(original.sent().length, 1);
+  assert.equal(original.sent()[0].opts.headers["X-Idempotency-Key"], queuedDump.idempotency_key);
+});
+
+test("A legacy interrupted send without a dispatch session requires deliberate local recovery", async () => {
+  const tab = await openWithDump({ ...queuedDump, dispatch_session: undefined });
+  assert.equal(tab.sent().length, 0);
+  assert.match(tab.stripText(), /Restore/);
+  assert.equal(tab.idb().outbox[0].payload.text, queuedDump.payload.text);
 });

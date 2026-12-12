@@ -732,10 +732,8 @@ async function submitDump() {
   };
   const reqAuthGen = typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0;
   const attempt = homeDumpAttempt(payload, draftSnapshot.attachments, reqAuthGen);
-  if (attempt.first !== null && !dumpRetrySafe(attempt.key, attempt.first)) {
-    return toast("Retry expired. Check History before editing and sending again.", null, 4500);
-  }
-  const live = () => !steerSignedOut && (typeof getOfflineAuthGeneration !== "function" || reqAuthGen === getOfflineAuthGeneration());
+  const live = () => !steerSignedOut && attempt.session === confirmedSession() &&
+    (typeof getOfflineAuthGeneration !== "function" || reqAuthGen === getOfflineAuthGeneration());
   const queueOfflineDump = async () => {
     if (!live()) return;
     if (draftSnapshot.attachments.length) {
@@ -753,7 +751,7 @@ async function submitDump() {
       first_dispatch_at: attempt.first,
     });
     if (!queued || !live()) return;
-    homeAttempt = null;
+    forgetHomeAttempt(attempt);
     offlineModeActive = true;
     renderOfflineStrip();
     clearComposer();
@@ -772,7 +770,14 @@ async function submitDump() {
   btn.disabled = true;
   triggerHaptic();
   try {
-    if (typeof isDeviceOffline === "function" && isDeviceOffline()) return await queueOfflineDump();
+    if (globalThis.crypto?.subtle) attempt.digest ??= await homeFingerprint(attempt);
+    if (!live()) return;
+    const offline = typeof isDeviceOffline === "function" && isDeviceOffline();
+    bindHomeAttempt(attempt, draftSnapshot, payload, offline);
+    if (attempt.first !== null && !dumpRetrySafe(attempt.key, attempt.first)) {
+      return toast("Retry expired. Check History before editing and sending again.", null, 4500);
+    }
+    if (offline) return await queueOfflineDump();
     attempt.first ??= Date.now();
     const data = await postDump(payload, draftSnapshot.attachments, attempt.key);
     if (!live()) return;
@@ -784,7 +789,7 @@ async function submitDump() {
       toast("Send not confirmed. Draft kept.", null, 4500);
       return;
     }
-    homeAttempt = null;
+    forgetHomeAttempt(attempt);
     clearComposer();
     const dumpCodes = Array.isArray(data.undo_codes) && data.undo_codes.length
       ? data.undo_codes.filter(Boolean)
@@ -944,6 +949,7 @@ function confirmedSession() {
 
 function rememberSession(session) {
   if (!session || session === steerSession) return;
+  if (!steerSession && typeof restoreHomeOwner === "function") restoreHomeOwner(session);
   steerSession = session;
   try { localStorage.setItem(STEER_SESSION_KEY, session); } catch (_) {}
 }
@@ -968,7 +974,7 @@ function readStoredDeck() {
 function onAuthRevoked() {
   if (steerSignedOut) return;
   steerSignedOut = true;
-  if (typeof homeAttempt !== "undefined") homeAttempt = null;
+  if (typeof forgetHomeAttempt === "function") forgetHomeAttempt();
   steerSession = "";
   if (typeof steerBootState !== "undefined") steerBootState = null;
   if (typeof clearDecided === "function") clearDecided();

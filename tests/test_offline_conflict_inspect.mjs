@@ -38,6 +38,7 @@ function createSandbox(overrides = {}) {
     clearTimeout,
     navigator: { onLine: true },
     // state.js (D441): these pages are past their sign-in check, so nothing is read-only.
+    confirmedSession: () => "5e55aaaaaaaaaaaa",
     steerOpenConfirmed: true, steerReadOnly: () => false, steerReadOnlyLabel: () => "", syncReadOnly() {},
     UNDO_WINDOW_SECONDS: 6,
     UNDO_WINDOW_MS: 6000,
@@ -245,7 +246,7 @@ test("Dump replay keeps its key across an interrupted send and an unconfirmed 20
       return { ok: true, status: 200, text: async () => replies.shift() };
     } });
     const key = "retry-example-42";
-    const row = { id: 1, created_at: Date.now(), endpoint: "/api/dump", idempotency_key: key, payload: { text: "Review plan" }, status: "sending" };
+    const row = { id: 1, created_at: Date.now(), endpoint: "/api/dump", idempotency_key: key, payload: { text: "Review plan" }, status: "sending", dispatch_session: "5e55aaaaaaaaaaaa" };
     await sandbox.idbPutOutbox(row);
     assert.equal((await sandbox.drainOfflineOutbox()).sent, 0);
     assert.equal((await sandbox.idbListOutbox())[0].status, "queued");
@@ -267,7 +268,7 @@ test("An interrupted dump past the server's seven-day key lifetime needs review 
   let calls = 0;
   const { sandbox } = createSandbox({ fetch: async () => { calls++; throw new TypeError("Load failed"); } });
   await sandbox.idbPutOutbox({ id: 2, created_at: Date.now() - 8 * 86400000, endpoint: "/api/dump",
-    idempotency_key: "expired-test-key", payload: { text: "Review plan" }, status: "sending" });
+    idempotency_key: "expired-test-key", payload: { text: "Review plan" }, status: "sending", dispatch_session: "5e55aaaaaaaaaaaa" });
   assert.equal((await sandbox.drainOfflineOutbox()).conflicts, 1);
   assert.equal(calls, 0);
 });
@@ -326,7 +327,7 @@ test("A suspended tab rechecks expiry after the outbox write, just before dispat
   let now = Date.now(), posts = 0;
   const { sandbox } = createSandbox({ Date: { now: () => now }, fetch: async () => { posts++; throw new Error("expired"); } });
   await sandbox.idbPutOutbox({ id: 3, created_at: now, endpoint: "/api/dump", first_dispatch_at: now,
-    idempotency_key: "suspend-test-key", payload: { text: "Review plan" }, status: "sending" });
+    idempotency_key: "suspend-test-key", payload: { text: "Review plan" }, status: "sending", dispatch_session: "5e55aaaaaaaaaaaa" });
   const put = sandbox.idbPutOutbox;
   sandbox.idbPutOutbox = async row => {
     const result = await put(row);

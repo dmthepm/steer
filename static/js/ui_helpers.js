@@ -927,6 +927,7 @@ function syncComposer({ saveDraft = true } = {}) {
   if (!saveDraft) return;
   // D441: until this open is confirmed the stored draft is not put back, so it is not this page's to write
   // over: an empty composer before that must never erase it (restoreDumpDraft).
+  try { if (steerOpenConfirmed && typeof checkHomeDraft === "function") checkHomeDraft(inp.value); } catch (_) {}
   try { if (typeof steerOpenConfirmed === "undefined" || steerOpenConfirmed) localStorage.setItem(DRAFT_KEY, inp.value); } catch (_) {}
 }
 

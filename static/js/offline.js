@@ -1,4 +1,4 @@
-/* ---- HS130 (Phase 4): Marco Polo Offline Mode — IndexedDB Mirror + Durable FIFO Outbox ---- */
+// IndexedDB mirror and offline outbox.
 const OFFLINE_DB_NAME = "steer_offline_v1";
 const OFFLINE_DB_VERSION = 1;
 const OFFLINE_STORE_SNAPSHOTS = "snapshots";
@@ -295,7 +295,6 @@ async function saveOfflineSnapshot(stateData, expectedAuthGen = null, session = 
   const items = Array.isArray(stateData.items) ? stateData.items : [];
   // D509: asked_at (read sent) hides cards replied after it, even saved late.
   await idbPutSnapshot({ key: "latest", data: stateData, synced_at: nowMs, session, asked_at: askedAt });
-  // A 401/purge during the put: clear again.
   if (reqGen !== offlineAuthGeneration) {
     await idbClearAll();
     return false;
@@ -478,7 +477,6 @@ async function inspectOfflineConflict(row, btn = null) {
     }
     try {
       const snap = await idbGetSnapshot();
-      // A stored deck is shown only to the session that fetched it.
       const mine = snap && snap.session && typeof confirmedSession === "function" && snap.session === confirmedSession();
       const d = mine && snap.data && typeof snap.data === "object" ? snap.data : null;
       if (d) {
@@ -569,7 +567,7 @@ async function drainOfflineOutbox() {
   const rows = await idbListOutbox();
   if (offlineDraining) return;
   if (!live()) return { sent: 0, conflicts: 0, authRevoked: true };
-  const queued = rows.filter(canDrainAction);
+  const queued = rows.filter(canDrainAction).filter(dumpInSession);
   if (!queued.length) {
     offlineOutboxCache = rows;
     renderOfflineStrip();
@@ -593,12 +591,17 @@ async function drainOfflineOutbox() {
     for (const row of queued) {
       if (isDeviceOffline()) break;
       const dump = row.endpoint === "/api/dump";
-      if (dump) prepareDumpReplay(row);
+      if (dump && !prepareDumpReplay(row)) {
+        if (!await update(row, "conflict", { conflict_message: "Check History before resending." })) break;
+        conflicts++;
+        continue;
+      }
       if (!await update(row, "sending")) break;
       offlineOutboxCache = await idbListOutbox();
       renderOfflineStrip();
 
       if (!live()) { authRevoked = true; break; }
+      if (!dumpInSession(row)) break;
       if (dump && !dumpRetrySafe(row.idempotency_key, row.first_dispatch_at)) {
         if (!await update(row, "conflict", { conflict_message: "Check History before resending." })) break;
         conflicts++;
@@ -704,7 +707,7 @@ function renderOfflineStrip() {
   if (!el) return;
 
   const isOff = offlineModeActive || isDeviceOffline();
-  const rows = Array.isArray(offlineOutboxCache) ? offlineOutboxCache : [];
+  const rows = offlineOutboxCache.filter(dumpInSession);
   const conflicts = rows.filter(r => r && (r.status === "conflict" || r.status === "failed"));
   const pendingCount = rows.filter(isPendingAction).length;
 
@@ -724,7 +727,6 @@ function renderOfflineStrip() {
   if (typeof el.replaceChildren === "function") el.replaceChildren();
   else el.innerHTML = "";
 
-  // 1. Calm status bar (offline or pending actions)
   if (isOff || pendingCount > 0) {
     const bar = document.createElement("div");
     bar.className = "offline-bar" + (offlineDraining ? " is-syncing" : (isOff ? " is-offline" : " is-ready"));
@@ -760,7 +762,6 @@ function renderOfflineStrip() {
     el.appendChild(bar);
   }
 
-  // 2. Dismissible conflict chips (XSS-safe DOM)
   for (const row of conflicts) {
     const chip = document.createElement("div");
     chip.className = "offline-conflict";

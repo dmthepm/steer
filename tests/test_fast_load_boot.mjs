@@ -80,7 +80,7 @@ cfg["owner_name"], cfg["host_label"] = owner, host
 for ws, label in zip(cfg["workspaces"], teams):
     ws["label"] = label
 app = deck_pwa.DeckApp(db_path=work / "deck.db", token=token, dry_run_deliveries=True, banner=banner,
-                       static_dir=site / "static", config=cfg)
+                       static_dir=site / "static", config=cfg, brain_dump_router=lambda _: [{"action": "clarify"}])
 Handler = deck_pwa.make_handler(app)
 plain_get, plain_post, plain_auth = Handler.do_GET, Handler.do_POST, Handler._check_auth
 def held_path(path):
@@ -646,4 +646,105 @@ test("an offline reopen is read-only: real taps on Reply, a decision, Snooze, De
   await b.until(`Boolean(document.querySelector(".detail-page.open #detailOfflineConflict"))`, "the conflict in Detail, with its Discard");
   assert.deepEqual((await stored()).rows, [conflict]);
   assert.deepEqual(b.documents, [{ status: 200, fromWorker: true }], "the same page throughout");
+});
+
+test("Home restores an ambiguous send after reopen and the desk commits only one dump", { skip, timeout: 120000 }, async t => {
+  const b = await launch(t);
+  await b.openSignedIn();
+  const owner = await b.evaluate("WORKSPACE_LIST.find(w => w.id !== selectedDumpOwner).id");
+  const original = await b.evaluate(`(async () => {
+    selectedDumpOwner = ${JSON.stringify(owner)};
+    dumpOwnerUserSet = true;
+    dumpInput.value = "Please review the launch plan";
+    syncComposer();
+    const send = fetch;
+    let receipt;
+    window.fetch = async (...args) => {
+      const res = await send(...args);
+      if (args[0] !== "/api/dump") return res;
+      receipt = await res.json();
+      return new Response('{"status":"routed"}');
+    };
+    await submitDump();
+    return [receipt, dumpInput.value];
+  })()`);
+  assert.equal(original[0].status, "routed");
+  assert.equal(original[1], "Please review the launch plan");
+  const doc = await b.docNumber();
+  await b.cdp("Page.reload");
+  await b.until(`Number(sessionStorage.getItem("d441_doc")) > ${doc} && steerOpenConfirmed && !document.documentElement.classList.contains("is-booting")`, "confirmed reopen");
+  const dumps = () => b.posts().filter(([p]) => p === "/api/dump");
+  assert.equal(dumps().length, 1, "only an explicit retry can send the draft");
+  assert.deepEqual(await b.evaluate("[selectedDumpOwner, dumpInput.value]"), [owner, original[1]]);
+  const retry = await b.evaluate(`(async () => {
+    const send = fetch;
+    let receipt;
+    window.fetch = async (...args) => {
+      const res = await send(...args);
+      if (args[0] === "/api/dump") receipt = await res.clone().json();
+      return res;
+    };
+    await submitDump();
+    return [receipt, dumpInput.value];
+  })()`);
+  assert.equal(dumps().length, 2);
+  assert.ok(dumps()[0][1]);
+  assert.equal(dumps()[1][1], dumps()[0][1]);
+  assert.deepEqual([retry[0].rowid, retry[0].routes, retry[1]], [original[0].rowid, original[0].routes, ""]);
+});
+
+test("Identical Auto messages share a real clarification card through Home and replay", { skip, timeout: 120000 }, async t => {
+  const b = await launch(t);
+  await b.openSignedIn();
+  const result = await b.evaluate(`(async () => {
+    const send = fetch, receipts = [], drafts = [];
+    window.fetch = async (...args) => {
+      const res = await send(...args);
+      if (args[0] === "/api/dump") receipts.push(await res.clone().json());
+      return res;
+    };
+    const text = "Who handles the launch checklist?";
+    for (let n = 0; n < 2; n++) {
+      selectedDumpOwner = null;
+      dumpOwnerUserSet = true;
+      dumpInput.value = text;
+      syncComposer();
+      await submitDump();
+      drafts.push(dumpInput.value);
+    }
+    for (const payload of [{text}, {text:"Check the next step",owner:WORKSPACE_LIST[0].id}])
+      await queueOfflineAction({ endpoint: "/api/dump", payload });
+    const result = await drainOfflineOutbox();
+    return {receipts, drafts, result, left:(await idbListOutbox()).length};
+  })()`);
+  assert.deepEqual(result.drafts, ["", ""]);
+  assert.equal(result.result.sent, 2);
+  assert.equal(result.left, 0);
+  const replies = result.receipts.slice(0, 3);
+  assert.equal(new Set(replies.map(r=>r.rowid)).size, 3);
+  assert.ok(replies.every(r => r.status === "needs_clarify" && r.clarify_code && r.clarify_code === replies[0].clarify_code));
+  assert.equal(result.receipts[3].status, "routed");
+});
+
+test("Restore opens the original context for review and only explicit Send posts the reference", { skip, timeout: 120000 }, async t => {
+  const b = await launch(t);
+  await b.openSignedIn();
+  const ref = {kind:"tile", id:"swap"};
+  const owner = await b.evaluate(`(async () => {
+    const owner = WORKSPACE_LIST[0].id;
+    await idbAddOutbox({ status:"conflict", endpoint:"/api/dump", conflict_message:"Check History before resending.",
+      payload:{text:"Review the chart",owner,context_ref:${JSON.stringify(ref)},links:["https://example.org/plan"]} });
+    await refreshOfflineOutboxCache();
+    return owner;
+  })()`);
+  await b.tap(".offline-conflict-btn.is-inspect");
+  const dumps = () => b.posts().filter(([p]) => p === "/api/dump");
+  assert.equal(dumps().length, 0);
+  assert.deepEqual(await b.evaluate('[ctxComposer?.owner, ctxComposer?.ref, ctxComposer?.dock.querySelector("textarea").value, dumpInput.value]'),
+    [owner, ref, "Review the chart", ""]);
+  await b.shot("restore-context.png");
+  await b.tap(".ctx-dock .send-circle");
+  assert.equal(dumps().length, 1);
+  const body = JSON.parse(dumps()[0][2]);
+  assert.deepEqual([body.context_ref, body.owner, body.text, body.links], [ref, owner, "Review the chart", ["https://example.org/plan"]]);
 });

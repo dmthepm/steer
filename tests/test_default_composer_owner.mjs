@@ -290,3 +290,30 @@ test("Auto requires a saved clarification before clearing the draft", async () =
   await ctx.submitDump();
   assert.equal(els.dumpInput.value, "");
 });
+
+test("An unconfirmed Home attempt retains its original deadline across pages and releases it on edit", async () => {
+  const store = new Map();
+  const storage = { getItem: k => store.get(k) ?? null, setItem: (k,v) => store.set(k,v), removeItem: k => store.delete(k) };
+  const first = Date.now(), keys = [];
+  function page(now) {
+    const {ctx, els} = boot();
+    ctx.localStorage = storage;
+    ctx.Date = { now: () => now };
+    ctx.makeIdempotencyKey = () => "attempt-" + now;
+    ctx.postDump = async (_, files, key) => { keys.push(key); return {status:"routed"}; };
+    els.dumpInput.value = storage.getItem("desk_dump_draft_v1") || "Review the release";
+    ctx.syncComposer();
+    return {ctx, els};
+  }
+  await page(first).ctx.submitDump();
+  await page(first + 86400000).ctx.submitDump();
+  const later = page(first + 7 * 86400000);
+  await later.ctx.submitDump();
+  assert.deepEqual(keys, ["attempt-" + first, "attempt-" + first]);
+  assert.equal(later.els.dumpInput.value, "Review the release");
+  later.els.dumpInput.value += " tomorrow";
+  later.ctx.syncComposer();
+  await later.ctx.submitDump();
+  assert.equal(keys.length, 3);
+  assert.notEqual(keys[2], keys[0]);
+});

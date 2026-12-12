@@ -7174,7 +7174,7 @@ class DeskDaemon:
 
     # ---- "Which workspace?" cards: an unrouted operator message becomes one question he answers with a tap
 
-    def _create_clarify_card_in_tx(self, rowid: int, text: str, now_str: str) -> Optional[str]:
+    def _create_clarify_card_in_tx(self, rowid: int, text: str, now_str: str, *, created_only: bool = False) -> Optional[str]:
         """Card one needs_clarify inbound row on the local workspace: one option per workspace plus Dismiss.
 
         One card per message: a row that already has a card gets none, and a double send (a stored message
@@ -7212,7 +7212,9 @@ class DeskDaemon:
                     "UPDATE meta SET value = ? WHERE key = ?",
                     (json.dumps(info), f"{CLARIFY_CARD_META_PREFIX}{str(card['code']).upper()}"),
                 )
-                return None
+                # A live submission needs the shared card in its receipt. Backfill
+                # reports only cards it actually created.
+                return None if created_only else str(card["code"])
         letter, target, _, _ = OWNERS[LOCAL_OWNER]
         keys = [k for k in "ABCDEFGHIJKLMNOPQRSTUVWYZ" if k != CLARIFY_DISMISS_KEY]
         owners = dict(zip(keys, OWNERS))
@@ -7278,7 +7280,7 @@ class DeskDaemon:
                 "ORDER BY received_at DESC, rowid ASC"
             ).fetchall()
             for r in rows:
-                code = self._create_clarify_card_in_tx(int(r["rowid"]), r["text"], now_str)
+                code = self._create_clarify_card_in_tx(int(r["rowid"]), r["text"], now_str, created_only=True)
                 if code:
                     created.append(code)
             self.conn.execute("COMMIT")

@@ -18,19 +18,71 @@ function dumpRetrySafe(key, first) {
     && Number.isSafeInteger(first) && first > 0 && age >= 0 && age < DUMP_RETRY_MS;
 }
 
-// Keep one unconfirmed submission in this page only. The payload includes the chosen
-// recipient and links. Files are immutable once read. Never persist a second draft.
+// The existing draft still owns the only stored text. The retry record contains
+// its destination, key and clock. Never write file bytes or links to storage.
+const HOME_RETRY = "steer_home_retry_v1";
 let homeAttempt = null;
+function savedHomeAttempt() {
+  try { return JSON.parse(localStorage.getItem(HOME_RETRY)); } catch (_) { return null; }
+}
+
+function forgetHomeAttempt(attempt) {
+  if (!attempt || attempt === homeAttempt) homeAttempt = null;
+  try {
+    if (!attempt || savedHomeAttempt()?.key === attempt.key) localStorage.removeItem(HOME_RETRY);
+  } catch (_) {}
+}
+
+// Before replacing the stored text, detach any retry that belonged to it.
+function checkHomeDraft(text) {
+  if (localStorage.getItem(DRAFT_KEY)?.trim() !== text.trim()) localStorage.removeItem(HOME_RETRY);
+}
+
+function restoreHomeOwner(session) {
+  const saved = savedHomeAttempt();
+  if (!saved || saved.session !== session || !saved.ownerUserSet || !document.getElementById("dumpInput")?.value) return;
+  selectedDumpOwner = saved.owner;
+  dumpOwnerUserSet = true;
+  syncComposer();
+}
+
 function homeDumpAttempt(payload, files, generation) {
-  const body = JSON.stringify(payload);
+  const body = JSON.stringify(payload), session = confirmedSession();
   const previous = homeAttempt;
-  if (previous && previous.generation === generation && previous.body === body
+  if (previous && previous.generation === generation && previous.session === session && previous.body === body
       && previous.files.length === files.length && files.every((f, i) => {
         const old = previous.files[i];
         return f.name === old.name && f.mime === old.mime && f.data_b64 === old.data_b64;
       })) return previous;
-  homeAttempt = { body, files, generation, key: makeIdempotencyKey(), first: null };
+  homeAttempt = { body, files, generation, session, key: makeIdempotencyKey(), first: null };
   return homeAttempt;
+}
+
+async function homeFingerprint(attempt) {
+  const bytes = new TextEncoder().encode(JSON.stringify([attempt.body, attempt.files.map(f => [f.name, f.mime, f.data_b64])]));
+  const hash = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, "0")).join("");
+}
+
+function bindHomeAttempt(attempt, draft, payload, offline) {
+  try {
+    const saved = savedHomeAttempt();
+    const sameText = localStorage.getItem(DRAFT_KEY)?.trim() === draft.rawText;
+    // On plain HTTP Web Crypto may be unavailable. Only the exact stored
+    // text and destination can then be recovered, never a file or link.
+    const plain = !attempt.files.length && !payload.links;
+    const same = attempt.digest ? attempt.digest === saved?.digest :
+      sameText && plain && saved?.plain && saved.target === payload.owner;
+    if (same && saved.session === attempt.session && attempt.first === null) {
+      attempt.key = saved.key;
+      attempt.first = saved.first;
+    }
+    if (offline || (!plain && !attempt.digest) || !sameText) return;
+    attempt.first ??= Date.now();
+    const { key, first, session, digest } = attempt;
+    const { owner, ownerUserSet } = draft;
+    localStorage.setItem(HOME_RETRY, JSON.stringify({ key, first, session, digest, owner, ownerUserSet, plain, target: payload.owner }));
+  } catch (_) {} // Private browsing may allow this page only.
 }
 
 function homeFilePending() {
@@ -61,6 +113,8 @@ function dumpRestoreButton(row) {
   const generation = getOfflineAuthGeneration();
   button.onclick = () => {
     if (generation !== getOfflineAuthGeneration() || !steerOpenConfirmed || steerSignedOut) return;
+    if (!dumpInSession(row)) return;
+    if (row.payload.context_ref) return restoreContextDump(row.payload);
     const draft = row.restore_draft || {
       rawText: row.payload.text, owner: row.payload.owner, links: row.payload.links,
     };
@@ -71,9 +125,39 @@ function dumpRestoreButton(row) {
   return button;
 }
 
+// Only dispatch gives a dump its session. Leave other sessions' interrupted
+// rows untouched, and keep unattributed legacy interruptions for manual review.
+function dumpInSession(row) {
+  if (!row?.dispatch_session) return true;
+  const stored = globalThis.storedSession?.();
+  return row.dispatch_session === globalThis.confirmedSession?.() && (!stored || stored === row.dispatch_session);
+}
+
 // Legacy rows have no first_dispatch_at. Their creation date is the earliest
 // possible attempt. Only a new, explicitly unsent row may start its clock now.
 function prepareDumpReplay(row) {
+  if (row.status === "sending" && !row.dispatch_session) return false;
+  row.dispatch_session ||= globalThis.confirmedSession?.();
   if (row.status === "queued" && row.first_dispatch_at === null) row.first_dispatch_at = Date.now();
   else row.first_dispatch_at ??= row.created_at;
+  return true;
+}
+
+// Use the original team-bound dock so the context stays visible through review
+// and the ordinary contextual Send carries the same reference.
+function restoreContextDump({ owner, context_ref, text, links = [] }) {
+  const ref = _ctxClean(context_ref);
+  if (!ref || !_ctxOwners().includes(owner)) return toast("Original context or team unavailable.");
+  const st = { owner, ref, bound: true }, key = _ctxKey(st), files = ctxFiles.get(key);
+  if (ctxComposer || _ctxDraft(st) || ctxRecovered.has(key) || files?.reading ||
+      files?.links.length || files?.attachments.length) return toast("Clear the current context draft first.");
+  openSystemPage(false, "", "live");
+  if (!openContextComposer(ref, { owner, bound: true, starters: [] })) return;
+  const restored = ctxComposer;
+  restored.own = true;
+  restored.files.links.push(...links);
+  setComposerText(restored.dock.querySelector("textarea"), text);
+  _ctxSaveDraft(restored);
+  restored.renderFiles();
+  toast("Draft restored for review. Nothing sent.");
 }
