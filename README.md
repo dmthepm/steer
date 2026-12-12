@@ -4,22 +4,28 @@ Steer is a self-hosted mobile PWA, with an optional Herdr Desktop Mission Contro
 
 Zero build step · Python stdlib + SQLite WAL · Offline PWA · MIT
 
-| Decision Deck | Live Teams | Detail & Reply Dock | Clean Reader |
-| :---: | :---: | :---: | :---: |
-| ![Decision Deck: an A/B/C decision card with a recommended option](docs/screenshots/demo-deck-dither.png) | ![Live Teams: Fleet Quota bar and per-team Pipeline Rails](docs/screenshots/demo-live-teams.png) | ![Card Detail with draft-reply quotes and the reply dock open](docs/screenshots/demo-detail-dock.png) | ![Clean Reader open on a sample article](docs/screenshots/demo-reader.png) |
+## Try the Demo
 
-## Try It in 10 Seconds
+You need Python 3.11 or newer; the demo needs nothing else. Live delivery to real agents also needs [Herdr](https://github.com/herdrdev/herdr-core) (`hc`), covered in [How It Works](#how-it-works).
 
 ```bash
+git clone https://github.com/dmthepm/steer.git
+cd steer
 python3 deck_pwa.py --demo
-# Open http://127.0.0.1:8787
+# Open http://127.0.0.1:8787 and answer a sample card
 ```
 
 Demo mode binds to loopback (`127.0.0.1`) only and runs on a throwaway SQLite database. It opens with sample cards, Pipeline Rail teams, a Clean Reader article, and simulated agent acks, so you can tap through every flow without wiring up an agent.
 
+<img src="docs/screenshots/demo-deck-dither.png" alt="Decision Deck: an A/B/C decision card with a recommended option" width="320">
+
 ## What It Does
 
 When an agent reaches a judgment call, it sends one short card to your phone. You tap an option, dictate a note, attach a screenshot, ask for a second opinion, or snooze it.
+
+| Live Teams | Detail & Reply Dock | Clean Reader |
+| :---: | :---: | :---: |
+| ![Live Teams: Fleet Quota bar and per-team Pipeline Rails](docs/screenshots/demo-live-teams.png) | ![Card Detail with draft-reply quotes and the reply dock open](docs/screenshots/demo-detail-dock.png) | ![Clean Reader open on a sample article](docs/screenshots/demo-reader.png) |
 
 - **Short cards and one reply dock.** Four card types: Decision (`A/B/C`), Action (numbered steps with 1-tap Copy), FYI, and living Alerts that update in place. `Steer…`, `Reply`, and `Follow-up` share one bottom composer. A 6-second `Undo` and `Refine…` catch mistaken taps.
 - **Live Teams and the Pipeline Rail.** The `System` pill opens `Activity | Live | Playbooks`. Each team shows a quiet `DONE → NOW → NEXT` rail, and a stalled queue reads `0 now · 3 waiting` without adding another status card. Tap a team for its Live Focus Sheet. Coding-agent quota rolls up into one bar, and undelivered replies appear inline with 1-tap `Retry` / `Dismiss`.
@@ -120,6 +126,10 @@ I built it as a PWA so it installs from the iPhone Home Screen in two taps, with
 - **Secret screening.** Cards, notes, links, and Balance edits that contain API keys, bearer tokens, or capability URLs are rejected before storage.
 - **Delivery fencing.** Each reply delivery holds a claim token. A send that times out before confirmation is held until you check it, and Steer does not retry it on its own.
 
+## Operator Notes
+
+Local delivery and phone diagnostics, Auto routing, and native usage and Playbooks are in [`docs/OPERATIONS.md`](docs/OPERATIONS.md).
+
 ## Running Tests
 
 ```bash
@@ -132,39 +142,3 @@ node --test edge/watchdog/test_watchdog.mjs
 ## License
 
 MIT, built by Devon.
-
-### Local delivery and phone diagnostics
-
-Local agent app aliases share one allowlist. `runtime.local_apps` can restrict it to
-canonical names (`claude`, `codex`, `antigravity`); `runtime.local_app_roots` adds
-reviewed executable install directories. Shells remain refused. Doctor checks each
-local workspace with the same UID, process and executable verifier as delivery.
-Unverifiable targets consume delivery retries and become held; queued deliveries
-older than ten minutes warn in System health.
-
-Set a public push contact with `steer init --vapid-contact mailto:ops@example.com`.
-Existing installs keep their keys and automatically sync the VAPID subject to
-`mail_subject`. Apple APNs rejects the legacy localhost contact with HTTP 403
-BadJwtToken. `steer doctor --phase phone` shows the latest failed push timestamp
-and a bounded protocol reason. `steer doctor --phase phone --test-push` sends one
-harmless notification to each active subscription and reports HTTP status and a
-safe reason. Arbitrary provider response text is redacted.
-
-### Auto routing
-
-Without `DESK_ROUTER_CMD`, Auto routes text to the configured primary workspace.
-An explicit router command receives a JSON object on stdin with `text` and an
-`owners` map of workspace descriptions. Within 30 seconds it must write a JSON
-array, or an object containing a `routes` array. Each route uses
-`{"action":"route","owner":"ops","text":"..."}`; a `clarify` action requests
-clarification instead. Failed custom commands retain that clarification behavior
-and log their exit code; command output and message text stay out of logs.
-
-### Native usage and Playbooks
-
-Subscription usage bars use native, zero-token collection with `steer quota --write`;
-enabled Playbooks run through `steer presets tick`. Follow the
-[native collectors setup](skills/steer-setup/references/native-collectors.md) for
-Claude statusline capture and a Linux user timer or macOS LaunchAgent. Playbooks
-run read-only preflights before waking a verified local agent, and record their
-last run in the existing deck database.
