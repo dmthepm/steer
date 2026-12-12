@@ -284,7 +284,13 @@ def _update_focus(
     with contextlib.ExitStack() as stack:
         directory_fd = boxes_state.open_state_dir(state_dir)
         stack.callback(os.close, directory_fd)
-        lock = os.open(".focus.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory_fd)
+        # On macOS, concurrent openat(O_CREAT) can return ENOENT on first use.
+        # Create exclusively so other writers can open the winner's persistent lock.
+        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+        try:
+            lock = os.open(".focus.lock", flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory_fd)
+        except FileExistsError:
+            lock = os.open(".focus.lock", flags, dir_fd=directory_fd)
         stack.callback(os.close, lock)
         st = os.fstat(lock)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:

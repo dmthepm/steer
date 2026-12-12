@@ -90,6 +90,26 @@ class FocusTests(unittest.TestCase):
             list(pool.map(self.save, self.owners))
         self.assertEqual(set(self.load()), set(self.owners))
 
+    def test_first_save_uses_lock_created_by_competing_writer(self):
+        real_open = os.open
+        lock = self.state / ".focus.lock"
+        winner = None
+
+        def racing_open(path, flags, *args, **kwargs):
+            nonlocal winner
+            if path == lock.name and flags & os.O_CREAT and winner is None:
+                os.close(real_open(lock, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
+                winner = lock.stat()
+                # Darwin can report ENOENT to the losing nonexclusive openat.
+                if not flags & os.O_EXCL:
+                    raise FileNotFoundError(path)
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch("focus_state.os.open", side_effect=racing_open):
+            self.save()
+        self.assertTrue(os.path.samestat(winner, lock.stat()))
+        self.assertIn(self.owner, self.load())
+
     def test_atomic_failure_preserves_original_and_cleans_temp(self):
         self.save()
         before = self.file.read_bytes()
