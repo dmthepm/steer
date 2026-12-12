@@ -764,6 +764,70 @@ async function checkBottomControls(notification) {
   finish(sheet);
 }
 
+test("pageshow updates the viewport without erasing another tab's Home draft", async t => {
+  const why = skipReason();
+  if (why) return t.skip(why);
+  const { page } = await launch(t, ROOT);
+  const empty = await page();
+  const writer = await page();
+  const draft = "Sketch the garden layout";
+  await writer.evaluate(`(() => {
+    const input = document.getElementById("dumpInput");
+    input.focus();
+    input.value = ${JSON.stringify(draft)};
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  assert.equal(await empty.evaluate('document.getElementById("dumpInput").value'), "");
+  assert.equal(await empty.evaluate("localStorage.getItem(DRAFT_KEY)"), draft);
+  const restored = await empty.evaluate(`(() => {
+    Object.defineProperty(visualViewport, "height", { value: 785 });
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    return [getComputedStyle(document.documentElement).getPropertyValue("--vv-height"), localStorage.getItem(DRAFT_KEY)];
+  })()`);
+  assert.deepEqual(restored, ["785px", draft]);
+  await empty.cdp("Page.bringToFront");
+  await empty.evaluate("loadState(true)");
+  assert.equal(await writer.evaluate("localStorage.getItem(DRAFT_KEY)"), draft, "the resumed tab refreshed");
+  assert.deepEqual([...empty.errors(), ...writer.errors()], []);
+});
+
+test("System tabs remain tappable across the keyboard threshold and real page zoom", async t => {
+  const why = skipReason();
+  if (why) return t.skip(why);
+  const { page } = await launch(t, ROOT, { standalone: true });
+  const p = await page();
+  await p.evaluate('openActivityPage("working")');
+  await p.evaluate('document.getElementById("sysPage").getAnimations().forEach(a => a.finish())');
+  assert.ok(await p.evaluate(`!document.querySelector("#sysPage .composer-dock, :is(input, textarea):focus")`));
+  const checkTabs = async label => {
+    const result = await p.evaluate(`(() => {
+      const tabs = [...document.querySelectorAll("#sysSegBar [role=tab]")];
+      return { height: visualViewport.height, bottom: document.getElementById("sysSegBar").getBoundingClientRect().bottom,
+        hits: tabs.filter(tab => {
+          const r = tab.getBoundingClientRect();
+          const x = r.x + r.width / 2, y = r.y + r.height / 2;
+          return x < visualViewport.width && y < visualViewport.height && tab.contains(document.elementFromPoint(x, y));
+        }).map(tab => tab.id) };
+    })()`);
+    assert.ok(Math.abs(result.bottom - result.height) <= 0.5, `${label}: ${JSON.stringify(result)}`);
+    assert.deepEqual(result.hits, ["sysSeg-activity", "sysSeg-live", "sysSeg-playbooks"], label);
+  };
+  for (const scale of [1.07, 1.08]) {
+    await p.cdp("Emulation.setPageScaleFactor", { pageScaleFactor: scale });
+    await p.waitFor(`Math.abs(visualViewport.scale - ${scale}) < 0.001 &&
+      parseFloat(document.documentElement.style.getPropertyValue("--vv-height")) === Math.round(visualViewport.height)`);
+    await checkTabs("zoom " + scale);
+  }
+  await p.cdp("Emulation.setPageScaleFactor", { pageScaleFactor: 1 });
+  await p.waitFor("visualViewport.height === 844");
+  for (const height of [784, 783]) {
+    await p.evaluate(`Object.defineProperty(visualViewport, "height", { configurable: true, value: ${height} });
+      visualViewport.dispatchEvent(new Event("resize"))`);
+    await checkTabs("height " + height);
+  }
+  assert.deepEqual(p.errors(), []);
+});
+
 test("standalone Home composer and System tabs stay on screen through Send, bell and banner", async t => {
   const why = skipReason();
   if (why) return t.skip(why);

@@ -898,7 +898,7 @@ function toggleComposerExpand(forceVal = null) {
   setTimeout(updateDockKeyboardOffset, 220);
 }
 
-function syncComposer() {
+function syncComposer({ saveDraft = true } = {}) {
   const inp = document.getElementById("dumpInput");
   const box = document.getElementById("composer");
   const btn = document.getElementById("dumpBtn");
@@ -917,6 +917,8 @@ function syncComposer() {
   document.querySelectorAll(".qtag").forEach(b => {
     b.classList.toggle("selected", b.dataset.owner === selectedDumpOwner);
   });
+  // A state refresh can arrive while another tab owns the latest draft.
+  if (!saveDraft) return;
   // D441: until this open is confirmed the stored draft is not put back, so it is not this page's to write
   // over: an empty composer before that must never erase it (restoreDumpDraft).
   try { if (typeof steerOpenConfirmed === "undefined" || steerOpenConfirmed) localStorage.setItem(DRAFT_KEY, inp.value); } catch (_) {}
@@ -1041,7 +1043,8 @@ function updateDockKeyboardOffset(opts) {
     dock.style.setProperty("--kb-offset", dockKb + "px");
     dock.classList.toggle("kb-open", kbOpen);
     if (dock.classList.contains("is-expanded")) dock.style.setProperty("--vv-top", (sheet && sheetPinned ? 0 : vvTop) + "px");
-    if (dock.id === "composerDock") syncComposer();
+    // Restoring or resizing this page must never save its stale Home input.
+    if (dock.id === "composerDock") growComposerInput(document.getElementById("dumpInput"), composerExpanded);
     else syncComposerDock(dock);
   }
   if (!(opts && opts.skipActiveScroll) && kbOpen && _isInlineEditable(document.activeElement)) ensureInputAboveKeyboard(document.activeElement, { smooth: false });

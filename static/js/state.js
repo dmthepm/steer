@@ -95,7 +95,7 @@ function applyClientConfig(cfg, sync = true) {
     if (window.SteerCore) {
       if (!dumpOwnerUserSet) selectedDumpOwner = window.SteerCore.defaultComposerOwner(WORKSPACE_LIST) || null;
       renderDumpQuickTags();
-      if (sync && typeof syncComposer === "function") syncComposer();
+      if (sync && typeof syncComposer === "function") syncComposer({ saveDraft: false });
     }
   }
 }
@@ -378,7 +378,7 @@ function syncReadOnly() {
   if (box) box.inert = Boolean(label);
   const root = document.documentElement;
   if (root && root.toggleAttribute) root.toggleAttribute("data-read-only", label === "Offline: read only");
-  if (typeof syncComposer === "function") syncComposer();
+  if (typeof syncComposer === "function") syncComposer({ saveDraft: false });
 }
 // Every control that sends, queues, or opens a composer over a kept draft asks this first.
 function steerReadOnly(quiet = false) {
