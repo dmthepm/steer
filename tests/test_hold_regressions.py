@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import socket
 import stat
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -738,6 +739,37 @@ class HerdrSkillInstallTests(unittest.TestCase):
                          ["~/.agents/skills/herdr-core/SKILL.md (pinned)", "~/.claude/skills/herdr-core/SKILL.md (pinned)"])
         self.assertEqual((self.home / ".claude/skills/herdr-core/SKILL.md").read_bytes(), self.BODY)
         self.assertEqual(steer_setup.check_herdr_core_skill(self.env, cfg)["status"], "pass")
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores directory permissions")
+    def test_group_writable_refusal_prints_one_chmod_line_for_every_folder_found(self):
+        # HS665 item 6: Ubuntu's default 0775 folders are still refused, and the refusal names them all in one
+        # exact command; running that command lets the same install through.
+        cfg = {"runtime": {"skills_dirs": ["~/.agents/skills", "~/.claude/skills"]}}
+        home = Path(os.path.realpath(self.home))
+        loose = [home / ".agents", home / ".agents/skills", home / ".claude/skills"]
+        (home / ".claude").mkdir()
+        for path in loose:
+            path.mkdir(exist_ok=True)
+            path.chmod(0o775)
+            self.addCleanup(path.chmod, 0o755)
+        with self.assertRaises(steer_setup.SetupError) as caught:
+            self.install(cfg)
+        message = str(caught.exception)
+        self.assertIn("writable by other users; nothing installed", message)
+        line = message.split("Fix with: ", 1)[1]
+        self.assertEqual(line, "chmod g-w " + " ".join(shlex.quote(str(path)) for path in loose))
+        self.assertFalse(self.skill.parent.exists())
+        subprocess.run(shlex.split(line), check=True)
+        self.assertEqual([s["action"] for s in self.install(cfg)], ["created", "created"])
+        # A world-writable folder needs go-w, and a sticky ancestor is not listed (custody accepts it).
+        (home / "shared").mkdir()
+        (home / "shared").chmod(0o1777)
+        (home / "shared/skills").mkdir()
+        (home / "shared/skills").chmod(0o777)
+        self.addCleanup((home / "shared/skills").chmod, 0o755)
+        self.addCleanup((home / "shared").chmod, 0o755)
+        with self.assertRaisesRegex(steer_setup.SetupError, "Fix with: chmod go-w ([^ ]*/shared/skills)$"):
+            self.install({"runtime": {"skills_dir": "~/shared/skills"}})
 
     @unittest.skipIf(os.geteuid() == 0, "root ignores directory permissions")
     def test_ancestor_custody_and_permissions_are_checked(self):

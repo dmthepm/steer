@@ -2329,6 +2329,44 @@ def fetch_herdr_core_skill() -> bytes:
         raise SetupError(f"herdr-core skill: download failed ({type(exc).__name__}); nothing installed") from None
 
 
+class _WritableDir(SetupError):
+    """A directory on a skill path that other users can write: refused, with a chmod line where we can fix it."""
+
+
+def _writable_dirs(dirs: Sequence[Path], home: Path, uid: int) -> List[Path]:
+    """Every existing directory of ours that _custody refuses as group- or world-writable on the way to these
+    herdr-core dirs: HOME and below (or from / for a path outside HOME), the skill dir and herdr-core. A sticky
+    ancestor passes, as in _custody. Read only; feeds the chmod line, never the decision."""
+    found: List[Path] = []
+    for d in dirs:
+        try:
+            cur, rel = Path(os.path.realpath(home)), d.relative_to(home).parts
+            chain = [cur]
+        except ValueError:
+            cur, rel, chain = Path("/"), d.parts[1:], []
+        for part in (*rel, "herdr-core"):
+            cur = cur / part
+            chain.append(cur)
+        for index, path in enumerate(chain):
+            try:
+                st = os.lstat(path)
+            except OSError:
+                break
+            if not stat.S_ISDIR(st.st_mode):
+                break
+            ancestor = index < len(chain) - 2
+            if (st.st_uid == uid and st.st_mode & 0o022 and not (ancestor and st.st_mode & stat.S_ISVTX)
+                    and path not in found):
+                found.append(path)
+    return found
+
+
+def _chmod_line(paths: Sequence[Path]) -> str:
+    """The one command that clears the write bits _custody refuses: g-w, or go-w when any is world-writable."""
+    world = any(os.lstat(p).st_mode & 0o002 for p in paths)
+    return f"chmod {'go-w' if world else 'g-w'} " + " ".join(shlex.quote(str(p)) for p in paths)
+
+
 def _custody(fd: int, shown: str, uid: int, *, ours: bool) -> None:
     """Refuse a directory that is not ours (or root's, for an ancestor), or that is group- or world-writable.
     Only a sticky ancestor (like /tmp) may be shared, since others cannot replace what we create inside it."""
@@ -2338,7 +2376,7 @@ def _custody(fd: int, shown: str, uid: int, *, ours: bool) -> None:
     if st.st_uid != uid and (ours or st.st_uid != 0):
         raise SetupError(f"herdr-core skill: {shown} is owned by another user; nothing installed")
     if st.st_mode & 0o022 and (ours or not st.st_mode & stat.S_ISVTX):
-        raise SetupError(f"herdr-core skill: {shown} is writable by other users; nothing installed")
+        raise _WritableDir(f"herdr-core skill: {shown} is writable by other users; nothing installed")
 
 
 def _open_custody_chain(path: Path, home: Path, uid: int, *, create: bool) -> Optional[int]:
@@ -2477,27 +2515,32 @@ def install_herdr_core_skill(env: Env, cfg: Optional[Dict[str, Any]], *,
     dirs = herdr_skill_dirs(env, cfg)
     todo: List[Path] = []
     steps: List[Dict[str, str]] = []
-    for d in dirs:  # preflight: no writes
-        shown = env.paths.show(d / "herdr-core")
-        dfd = _open_custody_chain(d, env.paths.home, uid, create=False)
-        if dfd is None:
-            todo.append(d)
-            continue
-        try:
-            sfd = _open_skill_dir(dfd, shown, uid, create=False)
-        finally:
-            os.close(dfd)
-        if sfd is None:
-            todo.append(d)
-            continue
-        try:
-            state = _skill_state(sfd, shown, uid)
-        finally:
-            os.close(sfd)
-        if state == "current":
-            steps.append({"id": "herdr.skill", "action": "kept", "detail": f"{shown}/SKILL.md (pinned)"})
-        else:
-            todo.append(d)
+    try:
+        for d in dirs:  # preflight: no writes
+            shown = env.paths.show(d / "herdr-core")
+            dfd = _open_custody_chain(d, env.paths.home, uid, create=False)
+            if dfd is None:
+                todo.append(d)
+                continue
+            try:
+                sfd = _open_skill_dir(dfd, shown, uid, create=False)
+            finally:
+                os.close(dfd)
+            if sfd is None:
+                todo.append(d)
+                continue
+            try:
+                state = _skill_state(sfd, shown, uid)
+            finally:
+                os.close(sfd)
+            if state == "current":
+                steps.append({"id": "herdr.skill", "action": "kept", "detail": f"{shown}/SKILL.md (pinned)"})
+            else:
+                todo.append(d)
+    except _WritableDir as exc:
+        # Keep refusing, but name every folder of ours that needs it in one command (Ubuntu makes them 0775).
+        loose = _writable_dirs(dirs, env.paths.home, uid)
+        raise SetupError(f"{exc}. Fix with: {_chmod_line(loose)}" if loose else str(exc)) from None
     for d in todo:
         shown = env.paths.show(d / "herdr-core")
         dfd = _open_custody_chain(d, env.paths.home, uid, create=True)
