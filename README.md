@@ -6,16 +6,16 @@ Zero build step · Python stdlib + SQLite WAL · Offline PWA · MIT
 
 ## Try the Demo
 
-You need Python 3.11 or newer; the demo needs nothing else. Live delivery to real agents also needs [Herdr](https://github.com/herdrdev/herdr-core) (`hc`), covered in [How It Works](#how-it-works).
+You need Git and Python 3.11 or newer, on Linux or macOS; the demo needs nothing else. Live delivery to real agents also needs [Herdr](https://github.com/herdrdev/herdr-core) (`hc`), covered in [How It Works](#how-it-works).
 
 ```bash
 git clone https://github.com/dmthepm/steer.git
 cd steer
 python3 deck_pwa.py --demo
-# Open http://127.0.0.1:8787 and answer a sample card
+# Wait for "Steer demo ready", then open http://127.0.0.1:8787 and answer a sample card
 ```
 
-Demo mode binds to loopback (`127.0.0.1`) only and runs on a throwaway SQLite database. It opens with sample cards, Pipeline Rail teams, a Clean Reader article, and simulated agent acks, so you can tap through every flow without wiring up an agent.
+Demo mode binds to loopback (`127.0.0.1`) only and runs on a throwaway SQLite database. It opens with sample cards, Pipeline Rail teams, a Clean Reader article, and simulated agent acks, so you can tap through the sample flows without wiring up an agent.
 
 <img src="docs/screenshots/demo-deck-dither.png" alt="Decision Deck: an A/B/C decision card with a recommended option" width="320">
 
@@ -61,7 +61,7 @@ Manual install steps are in [`herdr/steer/RECIPE.md`](herdr/steer/RECIPE.md).
 
 ## Setup
 
-The easiest path is to hand your coding agent [`skills/steer-setup/SKILL.md`](skills/steer-setup/SKILL.md). It opens with four questions about your topology (one machine or an always-on server plus a laptop; Tailscale or Caddy/nginx; which workspaces send cards first; whether you want the off-host outage watchdog), then walks the matching `steer doctor` gates.
+The easiest path is to hand your coding agent [`skills/steer-setup/SKILL.md`](skills/steer-setup/SKILL.md). It opens with a short interview about your topology (one machine or an always-on server plus a laptop; Tailscale or Caddy/nginx; which workspaces send cards first; whether you want the off-host outage watchdog; what should happen when an agent gets stuck), then walks the matching `steer doctor` gates.
 
 To set up one workspace by hand:
 
@@ -90,11 +90,11 @@ New installs get release updates by default: the built-in **Release updates** Pl
 
 ## CLI and Skills
 
-The `steer` CLI has 18 verbs: `init`, `doctor`, `ask`, `action`, `notice`, `reply`, `alert`, `fold`, `ack`, `breakdown`, `actions`, `open`, `show`, `done`, `deliveries`, `version`, `update-check`, and `visual` (`theme`, `check`, `render`). Agents use it to send and update cards; operators use `init` and `doctor`. When an open card is blocked on an agent rather than on you, the agent says so on the card itself: `steer reply <CODE> 'text' --waiting-on <agent>` posts a threaded FYI titled "Waiting on <agent>, not you: ..." that leaves the parent open. It runs locally only, as the operator or through a workspace's gate; there is no remote write path.
+Agents use the `steer` CLI to send and update cards (`ask`, `action`, `notice`, `reply`, `alert`, `fold`, `ack`, `done`); operators use `init` and `doctor`. `steer --help` lists every command. When an open card is blocked on an agent rather than on you, the agent says so on the card itself: `steer reply <CODE> 'text' --waiting-on <agent>` posts a threaded FYI titled "Waiting on <agent>, not you: ..." that leaves the parent open. It runs locally only, as the operator or through a workspace's gate; there is no remote write path.
 
 The CLI carries its own manual, so skills never restate commands: `steer --skill` prints it, `steer schema --json` returns the command tree as data, and `steer changelog --since <version>` lists what changed. On the first run after an update the CLI says so in one line. `steer doctor --phase agents [--all] [--json]` is a read-only report of which agent CLI and Steer skill versions each account has against the reviewed pins; it exits 1 on drift and never installs anything.
 
-Install `steer-card` and `steer-visual` for agents sending cards, `steer-setup` for the installing agent, and `steer-workspaces` for the System agent. Claude Code discovers skills under `~/.claude/skills`; Codex and other compatible agents use `~/.agents/skills`. Copy or symlink each skill directory there. The repo ships eight skills under `skills/`. `tests/test_skill_contract.py` parses every `steer` command they document against the live `steer_cli.build_parser()`.
+Install `steer-card` and `steer-visual` for agents sending cards, `steer-setup` for the installing agent, and `steer-workspaces` for the System agent. Claude Code discovers skills under `~/.claude/skills`; Codex and other compatible agents use `~/.agents/skills`. Copy or symlink each skill directory there. The repo's skills live under `skills/`. `tests/test_skill_contract.py` parses every `steer` command they document against the live `steer_cli.build_parser()`.
 
 | Skill | Kind | What it does |
 | :--- | :--- | :--- |
@@ -106,6 +106,9 @@ Install `steer-card` and `steer-visual` for agents sending cards, `steer-setup` 
 | [`curate-reading-mix`](skills/curate-reading-mix/SKILL.md) | Routine | Builds the caught-up reading stash from your feeds and votes |
 | [`evenings-back`](skills/evenings-back/SKILL.md) | Routine | Weekly read-only audit of pushes that rang during quiet hours |
 | [`stale-queue-sweep`](skills/stale-queue-sweep/SKILL.md) | Routine | Bundles cards untouched for 7+ days into one cleanup approval |
+| [`catch-up`](skills/catch-up/SKILL.md) | Routine | Rolls up a workspace's open cards, quota, host vitals, alerts and Playbook outcomes on request |
+| [`patch-check`](skills/patch-check/SKILL.md) | Routine | Reviews local patch evidence and asks for one maintenance decision when needed |
+| [`promise-check`](skills/promise-check/SKILL.md) | Routine | Audits the last 24 hours of a workspace's dumps and replies against shipped evidence |
 
 Design tokens and the shared view model live in [`docs/DESIGN.md`](docs/DESIGN.md) and `shared/`.
 
