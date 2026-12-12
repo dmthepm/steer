@@ -301,10 +301,12 @@ class DownGuardTests(unittest.TestCase):
         self.assertEqual(self.card()[1], "resolved")
 
     def test_remote_running_shell_still_starts_a_down_card(self):
-        # hc-platform-gate's slim_terminal emits this shape for a live bash -il with no agent status.
+        # slim_terminal reports bash/running for both a live bash -il and a live bash -lc pytest.
         orch = {"name": "harbor-orchestrator", "pane_id": "t1", "agent": "bash", "agent_status": "running"}
         lane = {**orch, "name": "harbor-f120", "pane_id": "t2"}
-        agents = {row["name"]: row for row in (orch, lane)}
+        runner = {**orch, "name": "fix-2468-dashboard-tests", "pane_id": "t3"}
+        namesake = {**orch, "name": "standby", "pane_id": "t4"}
+        agents = {row["name"]: row for row in (orch, lane, runner, namesake)}
 
         def gate(argv, **_kw):
             result = ({"type": "agent_list", "agents": list(agents.values())} if argv[2] == "--list"
@@ -312,13 +314,17 @@ class DownGuardTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, json.dumps({"result": result}), "")
 
         with mock.patch.object(system_status, "_RT_CFG", MULTI), \
+             mock.patch.object(system_status, "LOCAL_OWNER", "ops"), \
              mock.patch.object(system_status, "_WORKSPACES_BY_ID", {"harbor": {"id": "harbor", "orchestrator": orch["name"]}}), \
              mock.patch.object(system_status, "GATE_WORKSPACES", ("harbor",)):
             with mock.patch.object(system_status.shutil, "which", return_value=None), \
                  mock.patch.object(system_status.Path, "is_file", lambda path: path.name == "gate-prompt"), \
                  mock.patch.object(system_status.subprocess, "run", side_effect=gate):
                 fleet = system_status.collect_fleet()
-            self.assertEqual([(row["name"], row["state"]) for row in fleet], [(orch["name"], "shell"), (lane["name"], "shell")])
+            self.assertEqual({row["name"]: row["state"] for row in fleet}, {
+                orch["name"]: "shell", lane["name"]: "unknown", runner["name"]: "unknown", namesake["name"]: "unknown",
+            })
+            self.assertEqual(system_status.fleet_health_alerts([row for row in fleet if row["name"] != orch["name"]]), [])
             alerts = system_status.fleet_health_alerts(fleet)
             self.assertEqual([level for level, _ in alerts], ["crit"])
             self.assertIn("Harbor orchestrator down (bare shell)", alerts[0][1])

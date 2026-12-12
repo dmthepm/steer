@@ -2633,6 +2633,11 @@ def _gate_probe_role(
             if tmeta and tmeta.get("ticket"):
                 rkind = "task" if rkind == "standing" and not name.startswith(f"{biz}-proj-") else rkind
             app = ag.get("agent") or ag.get("agent_app") or ag.get("backend") or ""
+            state = normalize_role_state(ag.get("agent_status") or "unknown", app)
+            orchestrator = _WORKSPACES_BY_ID.get(biz, {}).get("orchestrator")
+            if state.lower() == "shell" and name != orchestrator and pair not in _rescuer_ids():
+                # The gate omits foreground argv. Its shell report can also describe a running command.
+                state, app = "unknown", ""
             return {
                 **_fleet_pulse_fields(biz, ag),
                 "name": name,
@@ -2640,7 +2645,7 @@ def _gate_probe_role(
                 "role_kind": rkind,
                 "owner": biz,
                 "team_label": tlabel,
-                "state": normalize_role_state(ag.get("agent_status") or "unknown", app),
+                "state": state,
                 "app": app,
                 "model": steer_config.hc_model_identity(ag)[1],
                 "ticket_meta": tmeta,
