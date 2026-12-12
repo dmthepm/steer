@@ -2,6 +2,10 @@ name: tests
 
 # The same checks contributors run locally (CONTRIBUTING.md). No secrets are used: every test runs on
 # synthetic state inside the runner's throwaway home directory.
+#
+# What gates a pull request: the two ubuntu rows of the "test" job.
+# What reports without gating: the two macos rows (until they have passed on a hosted runner) and the
+# watchdog CPU-budget benchmark job.
 
 on:
   push:
@@ -21,6 +25,9 @@ jobs:
     name: ${{ matrix.os }}, Python ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    # The macOS rows have not run on a hosted runner yet. They report their result but do not fail the
+    # workflow. Delete this line once both have passed, so macOS gates like Linux.
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -48,6 +55,7 @@ jobs:
       - name: Install the optional packages the tests exercise
         run: python3 -m pip install cryptography==46.0.5 Pillow==12.1.1
 
+      # Tests that read real Linux /proc entries skip themselves, with the reason, on macOS.
       - name: Python tests
         run: python3 -W error::SyntaxWarning -m unittest discover -s tests -p "test_*.py"
 
@@ -57,9 +65,10 @@ jobs:
       - name: Herdr Desktop mod tests
         run: node --test herdr/steer/tests/*.mjs
 
-      # The CPU-budget test measures wall-clock milliseconds against a fixed limit, so it only means something
-      # on a quiet machine. It is skipped here by name; run the file without the flag locally.
-      - name: Outage watchdog tests
+      # One test in this file is a benchmark: it adds up the user and system CPU time the process spends on
+      # a push tick and compares it with fixed limits. That number depends on the runner's CPU, so it runs
+      # in the job below instead of here. Every other watchdog test runs here and gates.
+      - name: Outage watchdog tests (all but the CPU-budget benchmark)
         run: node --test --test-skip-pattern="CPU budget" edge/watchdog/test_watchdog.mjs
 
       - name: JavaScript syntax
@@ -70,3 +79,35 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: git diff --check "$BASE_SHA" HEAD
+
+  watchdog-cpu-budget:
+    name: Watchdog CPU budget (benchmark, does not gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # A miss here shows as a failed job but does not fail the workflow. The measured line is published in
+    # the job summary either way.
+    continue-on-error: true
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+
+      - name: Measure CPU time for a 4-recipient push tick
+        shell: bash
+        run: |
+          status=0
+          node --test --test-name-pattern="CPU budget" edge/watchdog/test_watchdog.mjs > "$RUNNER_TEMP/budget.log" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/budget.log"
+          {
+            echo "### Watchdog CPU budget"
+            grep -m1 '^# 4-recipient' "$RUNNER_TEMP/budget.log" | sed 's/^# //' || echo "No measurement line was printed."
+            echo
+            echo "Limits: median under 5 ms, warm p95 under 10 ms (user plus system CPU time). Exit status: $status."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
