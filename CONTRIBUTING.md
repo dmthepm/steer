@@ -4,16 +4,17 @@ Thanks for helping. Steer is a small, zero-build project: Python standard librar
 
 ## Run it
 
-You need Python 3.11 or newer. Node is needed only for the JavaScript tests; the browser tests among them need Node 22 or newer.
+You need Git and Python 3.11 or newer, on Linux or macOS. The JavaScript tests also need Node 22.13 or newer.
 
 ```bash
 git clone https://github.com/dmthepm/steer.git
 cd steer
-python3 deck_pwa.py --demo
-# Open http://127.0.0.1:8787
+python3 deck_pwa.py --demo --port 8788
+# Wait for: Steer demo ready -> http://127.0.0.1:8788 (loopback-only, ephemeral sandbox)
+# Then open http://127.0.0.1:8788
 ```
 
-Demo mode is loopback-only and uses a throwaway database, so it is safe to run next to a real install.
+Demo mode is loopback-only and uses a throwaway database, so it is safe to run next to a real install. The command above uses port 8788 on purpose: a real install normally listens on 8787, and if the demo cannot start there, that address still opens your live deck. Only answer sample cards after you have seen the `Steer demo ready` line for the port you opened.
 
 ## Before you run the CLI from a checkout
 
@@ -28,7 +29,15 @@ Without this, a checkout's `./steer` shares `~/.local/state/desk` with your inst
 
 ## Check your change
 
-Run these from the repo root. They are the same checks CI runs.
+Part of the suite exercises phone push and photo uploads, which need two optional packages. Install them in a virtual environment **outside** the checkout (the private-string test reads every text file under the checkout, including a virtual environment's packages):
+
+```bash
+python3 -m venv ../steer-venv
+. ../steer-venv/bin/activate
+python3 -m pip install cryptography Pillow
+```
+
+Then run these from the repo root:
 
 ```bash
 python3 -W error::SyntaxWarning -m unittest discover -s tests -p "test_*.py"
@@ -39,14 +48,20 @@ find static/js shared herdr/steer edge -name '*.js' -o -name '*.mjs' | xargs -n1
 git diff --check
 ```
 
-Four things about the test environment:
+Things to know about the test environment:
 
 - **Use an ordinary home directory.** Some tests create folders under `$HOME` and then check that every parent folder is safe: owned sensibly, not world-writable, and listable. A `HOME` under `/tmp`, or under a parent you can enter but not list (mode `711`), makes dozens of these custody tests fail for reasons unrelated to your change. The same checks protect real installs, so they are not loosened for tests.
-- **Browser tests skip themselves** when no Chrome or Chromium is found. Set `STEER_CHROME=/path/to/chrome` to point at one.
-- **Install the two optional packages.** Steer runs on the standard library alone, but part of the suite exercises phone push and photo uploads and fails without them: `python3 -m pip install cryptography Pillow`.
-- **Use an interpreter installed at a fixed path** (your system Python or a pyenv build). A few tests copy the Python binary, and a relocatable build such as a uv-managed Python cannot find its standard library after being copied.
+- **Use an interpreter installed at a fixed path** (your system Python or a pyenv build, directly or through a virtual environment). A few tests copy the Python binary, and a relocatable build such as a uv-managed Python cannot find its standard library after being copied.
+- **Some tests need Linux.** Tests that read real `/proc` entries skip themselves on macOS and say why.
+- **Browser tests skip themselves** when no Chrome or Chromium is found, and say so in the output. They look in the usual Linux locations; elsewhere set `STEER_CHROME` to the browser's actual executable, for example `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` on macOS. If they were skipped, say so in your pull request.
+- **One watchdog test is a CPU-time benchmark.** The "CPU budget" test in `edge/watchdog/test_watchdog.mjs` adds up the user and system CPU time the process spends on a push tick and compares it with fixed limits (median under 5 ms, p95 under 10 ms). The result depends on your CPU and on what else is running, so a miss on a busy machine is worth one re-run on a quiet one before you treat it as a regression.
 
-One test in `edge/watchdog/test_watchdog.mjs` checks a CPU budget in wall-clock milliseconds. It can fail on a busy machine; re-run it when the machine is quiet before treating it as a real failure. CI skips that one test by name.
+## What CI checks
+
+The workflow in `.github/workflows/test.yml` runs the commands above.
+
+- **Gates a pull request:** the two Ubuntu rows (Python 3.11 and 3.14). They run every check except the CPU-budget benchmark.
+- **Reports without gating:** the two macOS rows, until they have passed on a hosted runner, and the "Watchdog CPU budget" job, which runs the benchmark on its own and publishes the measured CPU time in its job summary.
 
 ## Rules that reviews enforce
 
