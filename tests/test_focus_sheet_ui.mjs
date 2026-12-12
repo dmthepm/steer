@@ -121,6 +121,7 @@ test("Pipeline Rail renders Healthy (DONE/NOW/NEXT), Stalled (0 NOW + WAITING + 
     focus: {
       product: {
         headline: "Checkout V2 launch",
+        set_age_seconds: 600,
         jobs_cap: 3,
         running: [
           { title: "Webhook retry guard", elapsed: "14m", model: "Codex" },
@@ -140,6 +141,7 @@ test("Pipeline Rail renders Healthy (DONE/NOW/NEXT), Stalled (0 NOW + WAITING + 
       },
       ops: {
         headline: "Release pipeline refresh",
+        set_age_seconds: 600,
         jobs_cap: 2,
         stall_reason: "quota or paused, nothing running",
         running: [],
@@ -148,6 +150,7 @@ test("Pipeline Rail renders Healthy (DONE/NOW/NEXT), Stalled (0 NOW + WAITING + 
       },
       personal: {
         headline: "Weekend trip prep",
+        set_age_seconds: 600,
         running: [],
         queued: [],
         shipped: [],
@@ -170,7 +173,8 @@ test("Pipeline Rail renders Healthy (DONE/NOW/NEXT), Stalled (0 NOW + WAITING + 
   assert.ok(prodHtml.includes("<b>3</b> DONE"));
   assert.ok(prodHtml.includes("<b>2</b> NOW"));
   assert.ok(prodHtml.includes("<b>4</b> NEXT"));
-  assert.ok(prodHtml.includes("last 18m ago"));
+  assert.ok(!prodHtml.includes("last 18m ago"), "the card is four lines; shipped ages live in the sheet");
+  assert.match(prodHtml, /<div class="focus-line"><span class="focus-line-k">NEXT<\/span><span class="focus-line-t">Billing preview<\/span><\/div>/);
 
   // State 2: Stalled (running == 0 && queued > 0)
   const opsHtml = ctx.focusTeamRowHtml({ owner: "ops", teamName: "Ops", isSystem: false }, data);
@@ -198,8 +202,15 @@ test("Pipeline Rail renders Healthy (DONE/NOW/NEXT), Stalled (0 NOW + WAITING + 
   assert.ok(clearHtml.includes("<strong>ALL CLEAR</strong> · 0 now · 0 next"));
   assert.ok(!clearHtml.includes("pipe-rail"), "no progress bar bloat on calm clear");
 
-  // Absent focus returns empty string so non-focus team rows stay untouched
-  assert.equal(ctx.focusTeamRowHtml({ owner: "finance", teamName: "Finance", isSystem: false }, data), "");
+  assert.doesNotMatch(clearHtml, /focus-line/, "ALL CLEAR already says 0 next; no empty line 4");
+
+  // No focus at all: the same card, "No priority set", ALL CLEAR, no age, and it still opens the sheet.
+  const noneHtml = ctx.focusTeamRowHtml({ owner: "finance", teamName: "Finance", isSystem: false, active: true, size: 0, counts: {} }, data);
+  assert.match(noneHtml, /<div class="team-row is-focus is-clear" id="sys-team-finance" data-team="finance" data-focus-state="clear">/);
+  assert.match(noneHtml, /<div class="focus-headline is-unset">No priority set<\/div>/);
+  assert.match(noneHtml, /<strong>ALL CLEAR<\/strong>/);
+  assert.match(noneHtml, /data-focus-owner="finance" aria-label="Finance: no priority set\. all clear, 0 now, 0 next"/);
+  assert.doesNotMatch(noneHtml, /focus-set-age|btn-catchup/);
 });
 
 test("Live Focus Sheet shows (cap N) ONLY when jobs_cap is set, escapes XSS including stall_reason, and routes Steer + Catch Me Up", () => {
@@ -361,4 +372,45 @@ test("hand-set focus shows its age and dims when stale; owed rows show ages; shi
   assert.ok(!ownRow.includes("focus-set-age"), "a focus derived only from owed work has no hand-set age");
   assert.equal(SteerCore.focusSetAgeText({ set_age_seconds: null, stale: true }), "set a while ago");
   assert.equal(SteerCore.focusSetAgeText({ set_age_seconds: 3 * 86400 }), "set 3d ago");
+});
+
+test("roles on the card: a blocked or down role is line 4 (worst first), a standby team is muted, derived text is no priority", () => {
+  const data = {
+    steer_counts: {},
+    focus: {
+      product: { headline: "Owed work", running: [], queued: [{ title: "Reply to the vendor", code: "P4" }], shipped: [] },
+      ops: { headline: "Live work", running: [{ title: "Lane" }], queued: [], shipped: [] },
+    },
+  };
+  const { ctx } = loadFocusContext(data);
+  const card = (owner, extra) => ctx.focusTeamRowHtml({ owner, teamName: owner[0].toUpperCase() + owner.slice(1), isSystem: false, active: true, size: 3, counts: {}, ...extra }, data);
+  const line = html => (html.match(/<div class="focus-line[^"]*"><span class="focus-line-k">([A-Z]+)<\/span><span class="focus-line-t">([^<]*)</) || []).slice(1);
+
+  const product = card("product", { counts: { blocked: 1 } });
+  assert.match(product, /<div class="focus-headline is-unset">No priority set<\/div>/, "a focus derived from the owed list is not a priority");
+  assert.deepEqual(line(product), ["BLOCKED", "1 of 3 roles blocked"], "a blocked role beats the next owed card");
+  assert.match(product, /class="team-row is-focus is-stalled is-alert"/);
+  assert.match(product, /<b>1<\/b> WAITING/);
+
+  const ops = card("ops", { counts: { offline: 1, blocked: 1, error: 1 } });
+  assert.match(ops, /<div class="focus-headline is-unset">No priority set<\/div>/, "'Live work' is a placeholder, not a priority");
+  assert.deepEqual(line(ops), ["DOWN", "1 of 3 roles down · 2 blocked"]);
+  assert.match(ops, /<b>1<\/b> NOW/);
+
+  const calm = card("personal", { active: false, size: 1 });
+  assert.match(calm, /class="team-row is-focus is-clear is-standby"/);
+  assert.doesNotMatch(calm, /focus-line|is-alert/);
+});
+
+test("the sheet opens for a team with no focus: roles, Steer and Catch me up, no priority in the title", () => {
+  const { ctx, focusSheetContent } = loadFocusContext({ steer_counts: { ops: 1 }, focus: {} });
+  ctx.teamRolesHtml = owner => `<div class="fsh-sec fsh-roles">ROLES for ${owner}</div>`;
+  assert.equal(ctx.openFocusSheet("ops"), true);
+  const html = focusSheetContent.innerHTML;
+  assert.match(html, /<h2 class="fsh-title" id="focusSheetTitle">Ops<\/h2>/);
+  assert.match(html, /All clear · 1 waiting on you/);
+  assert.match(html, /ROLES for ops/);
+  assert.match(html, /data-focus-steer="ops">Steer Ops</);
+  assert.match(html, /data-focus-catchup="ops"/);
+  assert.equal(ctx.renderFocusSheetHtml('x"><img'), "", "an owner that is not a workspace id opens nothing");
 });

@@ -519,7 +519,7 @@ function fleetStateClass(st) {
   return (st === "idle" || st === "done") ? "ok" : (st === "working" ? "working" : (st === "blocked" ? "blocked" : (st === "shell" ? "shell" : "")));
 }
 
-// Live / down roles inside an expanded team row (core sortFleet order; tasks under "Active Tasks").
+// Live / down roles in the Focus Sheet's ROLES (core sortFleet order; tasks under "Active Tasks").
 function fleetRowsHtml(list) {
   if (!list.length) return `<div class="meter-sub">None reported.</div>`;
   const hasStanding = list.some(x => (x.role_kind || "standing") !== "task" && !(x.ticket_meta && x.ticket_meta.ticket));
@@ -568,57 +568,16 @@ function idleDrawerHtml(owner, list) {
     </details>`;
 }
 
-// Expanded team row: the card / alerts shortcut (Catch me up already sits on the row itself).
-function teamExtraActionsHtml(team) {
-  const p = team.pulse || null;
-  const waiting = window.SteerCore.waitingPill(p);
-  const code = waiting ? waiting.code : "";
-  const inc = p && p.incident ? p.incident : null;
-  const alerts = inc ? (Number(inc.p0) || 0) + (Number(inc.p1) || 0) : 0;
-  const extra = code
-    ? `<button class="tile-steer-btn" type="button" data-code="${esc(code)}" data-owner="${esc(waiting.owner)}" onclick="openTeamTileCard(event, this.dataset.code, this.dataset.owner)">Open ${esc(code)}</button>`
-    : (alerts ? `<button class="tile-steer-btn" type="button" data-needs-match="${esc(team.owner)}" onclick="event.stopPropagation(); focusSystemActiveAlerts(this.dataset.needsMatch)">View alert${alerts === 1 ? "" : "s"}</button>` : "");
-  // Ask…: raises the contextual composer aimed at this team (the team is both the target and the context).
-  const ask = TEAM_OWNER_RE.test(team.owner) ? `<button class="fix-btn team-ask" type="button" data-ctx-kind="team" data-ctx-id="${esc(team.owner)}" data-ctx-owner="${esc(team.owner)}"
-      data-ctx-label="${esc(team.teamName)}" aria-label="${esc(`Ask ${team.teamName} something`)}"><span>Ask ${esc(team.teamName)}…</span></button>` : "";
-  return extra || ask ? `<div class="tile-act-row team-act-row">${extra}${ask}</div>` : "";
-}
-
-// One team = one hairline row in the Teams list: dot · name / "N agents" (+ state) · Catch me up.
-// Active teams lead; standby teams sit muted beneath. The face is a real <button aria-expanded>
-// that opens live roles + the idle drawer in place; Catch me up is its sibling, never nested.
-function teamRowHtml(team) {
-  if (typeof focusTeamRowHtml === "function") {
-    const focusHtml = focusTeamRowHtml(team, lastSystemData);
-    if (focusHtml) return focusHtml;
-  }
-  const key = `team:${team.owner}`;
-  const open = openSystemTiles.has(key);
-  const t = team.tile || { tone: "unknown", value: "", subvalue: "", detail: "" };
-  const level = team.active && ["ok", "warn", "crit"].includes(t.tone) ? t.tone : "unknown";
-  const bodyId = `sys-team-body-${team.owner}`;
-  const sub = [t.value, t.subvalue].filter(Boolean).join(" · ");
-  const fallback = team.size && team.quiet.length === team.size ? `All ${team.size} roles ready.` : (team.size ? "No roles active." : "No roles reported.");
-  const body = open
-    ? `<div class="team-row-body" id="${esc(bodyId)}">
-        ${team.live.length ? `<div class="fleet-grid">${fleetRowsHtml(team.live)}</div>` : `<div class="meter-sub">${esc(fallback)}</div>`}
-        ${idleDrawerHtml(team.owner, team.quiet)}
-        ${t.detail ? `<div class="meter-sub team-row-detail">${esc(t.detail)}</div>` : ""}
-        ${teamExtraActionsHtml(team)}
-      </div>`
-    : "";
-  return `<div class="team-row is-${level}${team.active ? "" : " is-standby"}${team.isSystem ? " is-system" : ""}${open ? " is-open" : ""}" id="sys-team-${esc(team.owner)}" data-team="${esc(team.owner)}">
-    <div class="team-row-head">
-      <button class="team-row-face" type="button" data-tile-key="${esc(key)}" aria-expanded="${open ? "true" : "false"}"${open ? ` aria-controls="${esc(bodyId)}"` : ""}
-          aria-label="${esc(`${team.teamName}: ${sub || (team.active ? "active" : "standby")}`)}" onclick="toggleSystemTile(this)">
-        <span class="tile-dot" aria-hidden="true"></span>
-        <span class="team-row-text">${team.isSystem ? ownerChipHtml(team.owner, "team-row-name", team.teamName) : `<span class="team-row-name">${esc(team.teamName)}</span>`}${sub ? `<span class="team-row-sub">${esc(sub)}</span>` : ""}</span>
-        ${team.active ? "" : `<span class="team-row-state">standby</span>`}
-      </button>
-      ${team.active ? `<span class="sys-team-catchup" data-catchup-owner="${esc(team.owner)}">${catchupButtonHtml(team.owner)}</span>` : ""}
-    </div>${teamWaitingHtml(team.pulse)}
-    ${body}
-  </div>`;
+// The Focus Sheet's ROLES: live / down roles, then the idle drawer (focus_sheet.js calls this; "" with none).
+function teamRolesHtml(owner, data = lastSystemData) {
+  const ws = teamWorkspaces();
+  const t = data ? (window.SteerCore.fleetByTeam(data.fleet, data.pulse, { teamOrder: ws.map(w => w.id), workspaces: ws, focus: data.focus })
+    .teams || []).find(x => x.owner === owner) : null;
+  if (!t || !t.size) return "";
+  return `<div class="fsh-sec fsh-roles"><div class="fsh-sec-h">ROLES (${t.size})</div>`
+    + (t.live.length ? `<div class="fleet-grid">${fleetRowsHtml(t.live)}</div>` : "")
+    + idleDrawerHtml(t.owner, t.quiet)
+    + (t.tile.detail ? `<div class="meter-sub">${esc(t.tile.detail)}</div>` : "") + `</div>`;
 }
 
 // Live, part 1: the 2-column vitals band. Left = combined Fleet Quota rollup (or single pool when
@@ -727,7 +686,7 @@ function renderLiveSegment(data, scopes) {
   const teamsHtml = all.some(team => team.size || team.pulse || team.focus)
     ? `<section class="tile-group" id="sysTeams" data-tile-group="teams">
         <div class="sys-sec-h"><span>Teams${activeN ? ` · ${activeN} active` : ""}</span></div>
-        <div class="team-list">${all.map(teamRowHtml).join("")}</div>
+        <div class="team-list">${all.map(team => focusTeamRowHtml(team, data)).join("")}</div>
       </section>`
     : `<div class="sys-empty">No agents reported yet.</div>${_setupRow("teams")}`;
   return `${band}${expanded}${needs}${teamsHtml}${infraFooterHtml(data, groups)}`;
@@ -967,8 +926,6 @@ async function openSystemPage(force = false, team = "", segment = "") {
     systemSegment = _landingSegment(lastSystemData);
     systemSegmentPinned = false;
   }
-  // a team deep link opens that team's row in place.
-  if (team && team !== "__alerts__" && TEAM_OWNER_RE.test(String(team))) openSystemTiles.add(`team:${team}`);
   setPersistedView(_systemView());
   page.style.transform = "";
   page.classList.remove("dragging");
@@ -1024,9 +981,4 @@ function closeSystemPage() {
     _pendingFocusBalanceQuote = false;
     if (allItems.length === 0 && typeof collapseHomeDrawersAndFocusQuote === "function") collapseHomeDrawersAndFocusQuote();
   }
-}
-
-function rerenderSystemTeamCatchup(owner) {
-  const slot = document.querySelector(`.sys-team-catchup[data-catchup-owner="${CSS.escape(String(owner || ""))}"]`);
-  if (slot) slot.innerHTML = catchupButtonHtml(owner);
 }

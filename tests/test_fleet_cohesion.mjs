@@ -163,49 +163,44 @@ function loadPwa({ workspaces = WORKSPACES, pulseTeams = { ops: "Ops", product: 
   vm.createContext(ctx);
   vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js/ui_helpers.js"), "utf8"), ctx, { filename: "ui_helpers.js" });
   vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js/deck.js"), "utf8"), ctx, { filename: "deck.js" });
-  vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js/system.js"), "utf8"), ctx, { filename: "system.js" });
+  for (const f of ["system.js", "focus_projects.js", "focus_sheet.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js", f), "utf8"), ctx, { filename: f });
+  }
   return ctx;
 }
 
 const scopes = { fleet: [], machine: [], levelFleet: "ok", levelMachine: "ok", level: "ok", levelLive: "ok", levelPlaybooks: "ok" };
 
-test("PWA Live: ONE Teams list (active first with Catch me up, standby muted beneath), no Live Roles card", () => {
+test("PWA Live: ONE Teams list, one card per team (active first, standby muted beneath), no Live Roles card", () => {
   const ctx = loadPwa();
   const html = ctx.renderLiveSegment({ fleet: FLEET, pulse: PULSE, incident_watch: null }, scopes);
   assert.match(html, /id="sysTeams"[\s\S]*<span>Teams · 3 active<\/span>/);
   assert.equal((html.match(/class="team-list"/g) || []).length, 1, "one list, not Active + Standby sections");
   const order = [...html.matchAll(/id="sys-team-([a-z]+)"/g)].map((m) => m[1]);
   assert.deepEqual(order, ["shop", "product", "studio", "ops", "personal"], "active (crit → warn → ok) first, standby after");
-  for (const own of ["product", "studio", "shop"]) assert.match(html, new RegExp(`data-catchup-owner="${own}"`));
-  for (const own of ["ops", "personal"]) {
-    const row = html.slice(html.indexOf(`id="sys-team-${own}"`));
-    assert.match(row.slice(0, row.indexOf("</div>\n  </div>")), /class="team-row-state">standby</);
-    assert.doesNotMatch(html, new RegExp(`data-catchup-owner="${own}"`), "standby rows stay calm");
-  }
-  assert.match(html, /class="team-row is-ok" id="sys-team-product"[\s\S]*?team-row-sub">2 agents · 2 roles</);
-  assert.match(html, /class="team-row is-unknown is-standby" id="sys-team-personal"/);
+  assert.equal((html.match(/class="team-row is-focus /g) || []).length, 5, "every team is the same card");
+  assert.equal((html.match(/No priority set/g) || []).length, 5);
+  assert.doesNotMatch(html, /btn-catchup|data-catchup-owner|team-row-face/, "Catch me up moved behind the tap");
+  for (const own of ["ops", "personal"]) assert.match(html, new RegExp(`class="team-row is-focus is-clear is-standby" id="sys-team-${own}"`));
+  // With no focus, NOW is the team's working terminals; a bare-shell role is down and is line 4.
+  assert.match(html, /id="sys-team-product"[\s\S]*?<b>2<\/b> NOW/);
+  assert.match(html, /class="team-row is-focus is-running is-alert" id="sys-team-shop"[\s\S]*?focus-line-k">DOWN<\/span><span class="focus-line-t">1 of 2 roles down</);
   assert.doesNotMatch(html, /\d+ working/, "status primitives: live panes read N agents");
   assert.doesNotMatch(html, /sysLiveRoles|sysActiveTeams|sysStandbyTeams|team-tile|sys-host-strip/);
   assert.doesNotMatch(html, /sysNeedsYou/, "Needs you renders only while something alerts");
   assert.doesNotMatch(html, /routine-|preset-/, "routines and Steer presets live on Playbooks, never on Live");
 });
 
-test("PWA Live: tap-to-expand team row reveals roles and idle drawer; Catch me up stays a sibling of the face", () => {
+test("PWA Live: a card opens the Focus Sheet, whose ROLES list live roles and the idle drawer", () => {
   const ctx = loadPwa();
   const data = { fleet: FLEET, pulse: PULSE, incident_watch: null };
-  let html = ctx.renderLiveSegment(data, scopes);
-  assert.match(html, /<button class="team-row-face" type="button" data-tile-key="team:studio" aria-expanded="false"/);
-  vm.runInContext('openSystemTiles.add("team:studio")', ctx);
-  html = ctx.renderLiveSegment(data, scopes);
-  assert.match(html, /class="team-row is-ok is-open" id="sys-team-studio"/);
-  assert.match(html, /data-tile-key="team:studio" aria-expanded="true" aria-controls="sys-team-body-studio"/);
-  const row = html.slice(html.indexOf('id="sys-team-studio"'), html.indexOf('id="sys-team-ops"'));
-  const face = row.slice(row.indexOf("<button class=\"team-row-face\""), row.indexOf("</button>") + 9);
-  assert.doesNotMatch(face, /btn-catchup/, "no button nested inside the face");
-  assert.match(row, /<\/button>\s*<span class="sys-team-catchup" data-catchup-owner="studio">/);
-  const body = row.slice(row.indexOf('id="sys-team-body-studio"'));
-  assert.match(body, /studio-editor/);
-  assert.match(body, /1 idle \/ ready/);
+  const html = ctx.renderLiveSegment(data, scopes);
+  assert.match(html, /<button class="team-focus-btn" type="button" data-focus-owner="studio" aria-label="Studio: no priority set\. 0 done, 1 now, 0 next\. 1 for you"/);
+  const roles = ctx.teamRolesHtml("studio", data);
+  assert.match(roles, /<div class="fsh-sec-h">ROLES \(2\)<\/div>/);
+  assert.match(roles, /studio-editor/);
+  assert.match(roles, /1 idle \/ ready/);
+  assert.equal(ctx.teamRolesHtml("nowhere", data), "");
 });
 
 test("PWA Live: Needs you appears only while alerting and carries fleet + machine alerts", () => {
@@ -306,8 +301,8 @@ test("PWA Live: labels, letters and role names are escaped (no XSS)", () => {
   const fleet = [role("studio", "studio-orchestrator", "working", { role_kind: "orchestrator", display_label: evil, team_label: evil,
     ticket_meta: { ticket: evil, ticket_url: "javascript:alert(1)", pr: evil, pr_url: "javascript:alert(1)" } })];
   const pulse = [{ owner: "studio", state: "waiting_on_you", team_label: evil, outcome_line: evil, blocking_code: "S1" }];
-  vm.runInContext('openSystemTiles.add("team:studio")', ctx);
-  const html = ctx.renderLiveSegment({ fleet, pulse, incident_watch: null, tiles: [{ id: "pool-x", group: "capacity", label: evil, pct: 5, detail: evil }] }, scopes);
+  const data = { fleet, pulse, incident_watch: null, tiles: [{ id: "pool-x", group: "capacity", label: evil, pct: 5, detail: evil }] };
+  const html = ctx.renderLiveSegment(data, scopes) + ctx.teamRolesHtml("studio", data);
   assert.doesNotMatch(html, /<img/);
   assert.doesNotMatch(html, /href="javascript:/);
   assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);

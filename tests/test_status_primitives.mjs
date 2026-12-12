@@ -116,7 +116,7 @@ test("D440 a waiting pill opens its own workspace's card in Detail, also for a c
     const card = CARDS[u.searchParams.get("owner")];
     return u.searchParams.has("owner") ? (card ? { status: 200, body: card } : { status: 404, body: {} }) : { status: 409, body: { error: "ambiguous code" } };
   });
-  // The home strip row, the System line and the expanded row's "Open A1" all carry (owner, code).
+  // The home strip row and the System line under the team's card both carry (owner, code).
   await vm.runInContext(`openPulseTeam("ops")`, exact.ctx);
   for (const row of exact.pulse) {
     const html = vm.runInContext(`teamWaitingHtml(${JSON.stringify(row)})`, exact.ctx);
@@ -126,8 +126,6 @@ test("D440 a waiting pill opens its own workspace's card in Detail, also for a c
   assert.deepEqual(exact.log.asked, ["/api/item/A1?owner=ops", "/api/item/A1?owner=ops", "/api/item/A1?owner=product"]);
   assert.deepEqual(exact.log.opened, [["A1", "ops", "Ops twin"], ["A1", "ops", "Ops twin"], ["A1", "product", "Product twin"]], "Detail opens, on each team's own card");
   assert.deepEqual(exact.log.focused, [], "never the deck card that merely has the same code");
-  const open = vm.runInContext(`teamExtraActionsHtml({ owner: "product", teamName: "Product", pulse: ${JSON.stringify(exact.pulse[1])} })`, exact.ctx);
-  assert.match(open, /data-code="A1" data-owner="product" onclick="openTeamTileCard\(event, this\.dataset\.code, this\.dataset\.owner\)">Open A1</);
   // No workspace, or one that is not a team here: nothing is asked for and nothing opens.
   for (const call of [`openTeamTileCard(null, "A1")`, `openTeamTileCard(null, "A1", "")`, `openTeamTileCard(null, "A1", "nowhere")`]) {
     assert.equal(await vm.runInContext(call, exact.ctx), false);
@@ -308,8 +306,6 @@ test("D440 one waitingPill result decides what a pill shows AND where its tap go
     assert.equal(core.pulseSummaryLine(row), "PS2 +2 · 2 agents", `${state}: the line under the pill carries the code and the count`);
     await vm.runInContext(`openPulseTeam("product")`, ctx);
     assert.deepEqual([log.cards, log.pages], [[["PS2", "product"]], []], `${state}: the row with a pill opens its card, not the team page`);
-    const open = vm.runInContext(`teamExtraActionsHtml({ owner: "product", teamName: "Product", pulse: ${JSON.stringify(row)} })`, ctx);
-    assert.match(open, /data-code="PS2" data-owner="product"[^>]*>Open PS2</, state);
   }
   // And the other way round: no pill, no card jump. A code the clients cannot open draws no pill either.
   for (const row of [{ owner: "product", state: "moving", blocking_code: "PS2" }, { owner: "product", state: "waiting_on_you", blocking_code: "ABCD01" }]) {

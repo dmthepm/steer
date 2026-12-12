@@ -1,8 +1,8 @@
 // Project rows on Live > Teams (steer focus projects): a workspace's own collector publishes them; the server
-// projects them into data.focus[owner].projects with per-section freshness. Loaded before focus_sheet.js, which
-// calls focusProjectsFor / projectRailHtml / projectSheetHtml. Stale, unknown and missing never read as zero.
+// projects them into data.focus[owner].projects with per-section freshness. Loaded before focus_sheet.js, whose
+// card counts them on its rail (projectSections) and whose sheet lists them (projectSheetHtml). Stale, unknown and
+// missing never read as zero.
 const PROJECT_LINK_RE = /^https:\/\/[A-Za-z0-9.-]+(?::\d+)?(?:[/?#][^\s"'<>]*)?$/;
-const PROJECT_ROW_ITEMS = 3;  // per section on the team row; the sheet lists every project
 const PROJECT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 function _projStr(v, max) { return typeof v === "string" ? v.trim().slice(0, max) : ""; }
@@ -95,50 +95,6 @@ function projectSections(p, steerN) {
       blockers: p.rows.reduce((n, r) => n + (_projUnknown(r, "blocked") ? 0 : r.blockersTotal), 0),
       noData: p.rows.filter(unmeasured).length, measured: p.rows.some(r => !unmeasured(r)), steerN },
   ];
-}
-
-function _projGapText(p, gap) { return gap === "unknown" ? _projNoData(p) : gap; }
-
-function _projSummary(p, s) {
-  if (s.key === "blocked") {
-    // A measured zero reads "0 blocked"; projects with no blocker data are counted apart, never as zero.
-    const head = s.gap ? _projGapText(p, s.gap)
-      : (s.measured || !p.rows.length ? `${s.blockers} blocked${s.noData ? `, ${s.noData} with no data` : ""}` : _projNoData(p));
-    return `${head} · ${s.steerN} on you`;
-  }
-  if (s.gap) return _projGapText(p, s.gap);
-  if (!s.items.length) return s.empty;
-  return s.items.map(it => `${it.name}${s.key === "next" ? ":" : ""} ${it.value}${it.meta ? `, ${it.meta}` : ""}${it.overdue ? ", overdue" : ""}`).join("; ");
-}
-
-function _projLine(key, label, age, valHtml, cls = "") {
-  return `<div class="prail-line is-${key}${cls}"><span class="prail-k">${label}<span class="prail-asof">${esc(age)}</span></span>`
-    + `<span class="prail-v">${valHtml}</span></div>`;
-}
-
-function _projItemHtml(s, it) {
-  const cls = `prail-item${it.kind === "untracked" ? " is-untracked" : ""}${it.unknown ? " is-unknown" : ""}`;
-  if (s.key === "now") return `<span class="${cls}">${esc(it.name)} <b>${esc(it.value)}</b></span>`;
-  if (s.key === "next" && !it.unknown) {
-    return `<span class="${cls}"><span class="prail-name">${esc(it.name)}: ${esc(it.value)}</span>`
-      + `<span class="prail-meta">${esc(it.meta)}${it.overdue ? ` <b class="prail-overdue">overdue</b>` : ""}</span></span>`;
-  }
-  return `<span class="${cls}"><span class="prail-name">${esc(it.name)}${s.key === "next" ? ":" : ""}</span><b class="prail-val">${esc(it.value)}</b></span>`;
-}
-
-function projectRailHtml(f, p, steerN) {
-  // PRIORITY is the human-ruled headline, labelled so it reads as the order, not as a title; its age is when it was set.
-  const priAge = p.prioritySet && f.set_age_seconds !== null ? _projAge(f.set_age_seconds) : "";
-  const lines = [_projLine("priority", "PRIORITY", priAge,
-    p.prioritySet ? esc(f.headline) : "not set", f.stale || !p.prioritySet ? " is-stale" : "")];
-  for (const s of projectSections(p, steerN)) {
-    const val = s.gap || !s.items.length || s.key === "blocked"
-      ? esc(_projSummary(p, s))
-      : s.items.slice(0, s.key === "now" ? 20 : PROJECT_ROW_ITEMS).map(it => _projItemHtml(s, it)).join("")
-        + (s.key !== "now" && s.items.length > PROJECT_ROW_ITEMS ? `<span class="prail-more">+${s.items.length - PROJECT_ROW_ITEMS} more</span>` : "");
-    lines.push(_projLine(s.key, s.label, s.age, val, s.gap ? ` is-${s.gap}` : ""));
-  }
-  return `<div class="prail" aria-hidden="true">${lines.join("")}</div>`;
 }
 
 function _projLink(text, link) {

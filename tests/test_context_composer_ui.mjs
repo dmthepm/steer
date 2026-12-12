@@ -169,7 +169,8 @@ test("Live triggers: vitals rows, alert pills, setup slots and Teams Ask… carr
   const setup = read("static/js/setup_rows.js");
   assert.match(sys, /<button class="vital is-\$\{[^}]+\}(?:\$\{[^}]+\})?" type="button" data-ctx-kind="tile"/);
   assert.match(sys, /data-ctx-kind="needs"/);
-  assert.match(sys, /data-ctx-kind="team"/);
+  // A team is asked from its Focus Sheet: "Steer <team>" raises the composer aimed at that team.
+  assert.match(read("static/js/focus_sheet.js"), /openContextComposer\(\{ kind: "team", id: own \}/);
   assert.match(setup, /data-ctx-kind="setup"/);
   for (const f of ["static/js/settings.js"]) {
     if (fs.existsSync(path.join(ROOT, f))) assert.doesNotMatch(read(f), /data-ctx-kind/, "Settings stays untouched");

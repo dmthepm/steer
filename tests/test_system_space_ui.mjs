@@ -126,7 +126,7 @@ test("Playbooks: presets › System group › hairline › businesses", () => {
 });
 
 test("Live: System row pinned regardless of state; host column head is the host name, never a team", () => {
-  const { ctx } = load(WS, { files: ["static/js/deck.js", "static/js/system.js"] });
+  const { ctx } = load(WS, { files: ["static/js/deck.js", "static/js/system.js", "static/js/focus_projects.js", "static/js/focus_sheet.js"] });
   const fleet = [
     { owner: "product", name: "product-orchestrator", role_kind: "orchestrator", state: "working" },
     { owner: "ops", name: "ops-orchestrator", role_kind: "orchestrator", state: "idle" },
@@ -136,7 +136,7 @@ test("Live: System row pinned regardless of state; host column head is the host 
     tiles: [{ id: "memory", group: "host", label: "Memory", value: "40%", pct: 40, level: "ok" }] }, scopes);
   const order = [...html.matchAll(/id="sys-team-([a-z]+)"/g)].map((m) => m[1]);
   assert.deepEqual(order, ["ops", "product"], "a standby System still leads");
-  assert.match(html, /class="team-row is-unknown is-standby is-system" id="sys-team-ops"[\s\S]*?<span class="team-row-name owner-chip is-system">/);
+  assert.match(html, /class="team-row is-focus is-clear is-system is-standby" id="sys-team-ops"[\s\S]*?<span class="focus-team-name owner-chip is-system">/);
   assert.match(html, /<span>Teams · 1 active<\/span>/);
   assert.match(html, /<span class="vitals-k vitals-host-name">My Workstation<\/span>/);
 });

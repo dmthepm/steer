@@ -1,6 +1,6 @@
-// Live > Teams Current Focus rows (Pipeline Rail: DONE -> NOW -> NEXT) and tap-to-open Live Focus Sheet.
-// Reads the live projection in data.focus[owner] and data.steer_counts[owner].
-// All user/file strings pass through esc(). Slot caps live strictly inside the tap sheet, never on team rows.
+// Live > Teams: one four-line card for every team (name · priority · Pipeline Rail · one keyed line) and the
+// tap-to-open Live Focus Sheet. Reads data.focus[owner] (and its project feed), data.steer_counts[owner] and the
+// team's roles. All user/file strings pass through esc(). Slot caps and per-project detail live in the sheet only.
 
 const FOCUS_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 let focusSheetSwipe = null;
@@ -25,85 +25,133 @@ function steerCountForTeam(owner, team = null, data = typeof lastSystemData !== 
   return 0;
 }
 
+// Project rows live in focus_projects.js; without it (or without a feed) the rail is the classic pipeline.
+function _focusProjects(owner, data) { return typeof focusProjectsFor === "function" ? focusProjectsFor(owner, data) : null; }
+
+// A priority is set only by hand (it carries an age, or reads stale); "Live work", "Owed work" and "Projects"
+// are derived placeholders and read "No priority set".
+function focusPrioritySet(f, proj) {
+  return Boolean(f) && (proj ? proj.prioritySet : (f.set_age_seconds !== null || f.stale));
+}
+
 function focusStallHtml(f) {
   const reason = f.stall_reason || window.SteerCore.DEFAULT_STALL_REASON;
   return `<div class="pipe-stall-banner"><span class="pipe-stall-tag">STALLED</span> · ${esc(reason)}</div>`;
 }
 
-function focusPipelineHtml(f) {
-  const doneN = f.shipped.length;
-  const nowN = f.running.length;
-  const nextN = f.queued.length;
-  const mode = window.SteerCore.focusPipelineState(f);
-
-  if (nowN > 0) {
-    const segs = [];
-    const lbls = [];
-    if (doneN > 0) {
-      segs.push(`<span class="pipe-seg is-done" style="flex:${doneN} 1 0"></span>`);
-      lbls.push(`<span class="pipe-lbl is-done" style="flex:${doneN} 0 auto"><b>${doneN}</b> DONE</span>`);
-    }
-    segs.push(`<span class="pipe-seg is-now" style="flex:${nowN} 1 0"></span>`);
-    lbls.push(`<span class="pipe-lbl is-now" style="flex:${nowN} 0 auto"><b>${nowN}</b> NOW</span>`);
-    if (nextN > 0) {
-      segs.push(`<span class="pipe-seg is-next" style="flex:${nextN} 1 0"></span>`);
-      lbls.push(`<span class="pipe-lbl is-next" style="flex:${nextN} 0 auto"><b>${nextN}</b> NEXT</span>`);
-    }
-    const lastAge = doneN > 0 && f.shipped[0].age ? String(f.shipped[0].age).trim() : "";
-    const lastHtml = lastAge ? `<div class="pipe-last">last ${esc(lastAge)}</div>` : "";
-    return `<div class="pipe-rail is-running" aria-hidden="true">${segs.join("")}</div>`
-      + `<div class="pipe-legend">${lbls.join("")}</div>${lastHtml}`
-      + (mode === "stalled" ? focusStallHtml(f) : "");
+// The rail's counts: { done, now, next, blocked, mode }, each count { n, q (unknown), plus (lower bound) }.
+// No feed: proof closes, live terminals, owed list. Feed: merged today, live terminals, open milestones, and its
+// measured blockers; a stale, unreadable or unknown section is "?" (drawn dashed), never zero.
+function focusRailCounts(f, proj = null, team = null) {
+  const now = f ? f.running.length : Math.max(0, Number(team && team.counts && team.counts.working) || 0);
+  if (!proj) {
+    const mode = f ? window.SteerCore.focusPipelineState(f) : (now ? "running" : "clear");
+    return { done: { n: f ? f.shipped.length : 0 }, now, next: { n: f ? f.queued.length : 0 }, blocked: 0, mode };
   }
+  const blk = projectSections(proj, 0)[3];
+  const fresh = proj.state === "fresh";
+  const tKnown = proj.rows.filter(r => r.today && !r.unknown.includes("today"));
+  const nKnown = proj.rows.filter(r => r.next && !r.unknown.includes("next"));
+  const tUnk = tKnown.length < proj.rows.length;
+  const nUnk = proj.rows.some(r => r.unknown.includes("next"));
+  // Only what was read is counted: "3+" when some projects could not say, "?" when none could.
+  const done = !fresh || proj.unknown.includes("today") || (tUnk && !tKnown.length) ? { n: 0, q: true }
+    : { n: tKnown.reduce((s, r) => s + r.today.merged, 0), plus: tUnk };
+  const next = !fresh || proj.unknown.includes("next") || (nUnk && !nKnown.length) ? { n: 0, q: true }
+    : { n: nKnown.length, plus: nUnk };
+  const blocked = !blk.gap && blk.measured ? blk.blockers : 0;
+  const mode = f && f.stall_reason ? "stalled" : now ? "running" : (done.n || next.n || done.q || next.q ? "rail" : "clear");
+  return { done, now, next, blocked, mode };
+}
 
-  if (mode === "stalled") {
+const _railN = c => (c.q ? "?" : `${c.n}${c.plus ? "+" : ""}`);
+
+function focusPipelineHtml(f, c = focusRailCounts(f)) {
+  if (c.now > 0 || c.mode === "rail") {
+    const parts = [];
+    if (c.done.n > 0 || c.done.q) parts.push(["done", c.done, "DONE"]);
+    parts.push([c.now ? "now" : "now-empty", { n: c.now }, "NOW"]);
+    if (c.next.n > 0 || c.next.q) parts.push(["next", c.next, "NEXT"]);
+    const flex = (k, v, rest) => (k === "now-empty" ? "" : ` style="flex:${v.q ? 1 : v.n} ${rest}"`);
+    const segs = parts.map(([k, v]) => `<span class="pipe-seg is-${v.q ? "unknown" : k}"${flex(k, v, "1 0")}></span>`);
+    const lbls = parts.map(([k, v, l]) => `<span class="pipe-lbl is-${v.q ? "unknown" : k}"${flex(k, v, "0 auto")}><b>${_railN(v)}</b> ${l}</span>`);
+    if (c.blocked > 0) lbls.push(`<span class="pipe-lbl is-blocked"><b>${c.blocked}</b> BLOCKED</span>`);
+    return `<div class="pipe-rail is-running" aria-hidden="true">${segs.join("")}</div>`
+      + `<div class="pipe-legend">${lbls.join("")}</div>` + (f && f.stall_reason ? focusStallHtml(f) : "");
+  }
+  if (c.mode === "stalled") {
     return `<div class="pipe-rail is-stalled" aria-hidden="true">`
       + `<span class="pipe-seg is-now-empty"></span>`
       + `<span class="pipe-seg is-waiting"></span>`
       + `</div>`
       + `<div class="pipe-legend is-stalled">`
       + `<span class="pipe-lbl is-now-empty"><b>0</b> NOW</span>`
-      + `<span class="pipe-lbl is-waiting"><b>${nextN}</b> WAITING</span>`
+      + `<span class="pipe-lbl is-waiting"><b>${_railN(c.next)}</b> WAITING</span>`
       + `</div>`
       + focusStallHtml(f);
   }
-
   return `<div class="pipe-clear-rule" aria-hidden="true"></div>`
     + `<div class="pipe-clear-line"><strong>ALL CLEAR</strong> · 0 now · 0 next</div>`;
 }
 
-// Project rows live in focus_projects.js; without it (or without a feed) the rail is the classic pipeline.
-function _focusProjects(owner, data) { return typeof focusProjectsFor === "function" ? focusProjectsFor(owner, data) : null; }
+function _focusDate(iso) { return typeof _projDate === "function" ? _projDate(iso) : iso; }
+
+// Line 4, worst first: an overdue milestone, blocked or down roles, stale project rows, else what is next.
+// Returns { key, text, meta, tone } or null.
+function focusKeyLine(f, proj, team) {
+  const nexts = proj && !proj.unknown.includes("next") ? proj.rows.filter(r => r.next && !r.unknown.includes("next")) : [];
+  const meta = r => [_focusDate(r.next.date), r.next.percent !== null ? `${r.next.percent}%` : ""].filter(Boolean).join(" · ");
+  const late = nexts.find(r => r.next.overdue);
+  if (late) return { key: "OVERDUE", text: `${late.name}: ${late.next.name}`, meta: meta(late), tone: "late" };
+  const c = (team && team.counts) || {};
+  const down = (c.offline || 0) + (c.shell || 0);
+  const blocked = (c.blocked || 0) + (c.error || 0);
+  if (down || blocked) {
+    const of = `of ${team.size} role${team.size === 1 ? "" : "s"}`;
+    const text = down ? `${down} ${of} down${blocked ? ` · ${blocked} blocked` : ""}` : `${blocked} ${of} blocked`;
+    return { key: down ? "DOWN" : "BLOCKED", text, meta: "", tone: "alert" };
+  }
+  if (proj && proj.state !== "fresh") {
+    const age = proj.state === "stale" && proj.age !== null ? _projAge(proj.age).replace(/ ago$/, " old") : "";
+    return { key: "STALE", text: age ? `project rows ${age}` : "project rows unreadable", meta: "", tone: "stale" };
+  }
+  if (proj) {
+    const first = [...nexts].sort((a, b) => (a.next.date || "9999").localeCompare(b.next.date || "9999"))[0];
+    return first ? { key: "NEXT", text: `${first.name}: ${first.next.name}`, meta: meta(first), tone: "" } : null;
+  }
+  const q = f && f.queued[0];
+  return q ? { key: "NEXT", text: String(q.title), meta: String(q.code || q.age || ""), tone: "" } : null;
+}
 
 function focusTeamRowHtml(team, data = typeof lastSystemData !== "undefined" ? lastSystemData : null) {
   const f = focusForTeam(team.owner, data);
-  if (!f) return "";
-  const steerN = steerCountForTeam(team.owner, team, data);
   const proj = _focusProjects(team.owner, data);
-  const mode = proj ? (f.stall_reason ? "stalled" : (f.running.length ? "running" : "clear")) : window.SteerCore.focusPipelineState(f);
+  const steerN = steerCountForTeam(team.owner, team, data);
+  const priSet = focusPrioritySet(f, proj);
+  const c = focusRailCounts(f, proj, team);
+  const line = focusKeyLine(f, proj, team);
   const nameHtml = team.isSystem && typeof ownerChipHtml === "function"
     ? ownerChipHtml(team.owner, "focus-team-name", team.teamName)
     : `<span class="focus-team-name">${esc(team.teamName)}</span>`;
+  const setAge = priSet ? window.SteerCore.focusSetAgeText(f) : "";
   const forYouHtml = steerN > 0
     ? `<span class="focus-for-you"><span class="focus-dot" aria-hidden="true"></span>${steerN} for you</span>`
     : "";
-  const stateSummary = proj
-    ? projectSections(proj, steerN).map(sec => `${sec.label.toLowerCase()}, as of ${sec.age}: ${_projSummary(proj, sec)}`).join(". ")
-    : mode === "running"
-    ? `${f.shipped.length} done, ${f.running.length} now, ${f.queued.length} next`
-    : (mode === "stalled"
-      ? `stalled, ${f.running.length} now, ${f.queued.length} next`
-      : "all clear, 0 now, 0 next");
-  const setAge = window.SteerCore.focusSetAgeText(f);
-  // With project rows the headline's age moves under its PRIORITY label.
-  const setAgeHtml = setAge && !proj ? `<span class="focus-set-age">${esc(setAge)}</span>` : (proj ? `<span class="focus-set-age"></span>` : "");
-  const aria = `${team.teamName}: ${proj ? `priority${proj.prioritySet ? ` ${f.headline}` : " not set"}` : f.headline}${setAge ? ` (${setAge})` : ""}. ${stateSummary}${steerN > 0 ? `. ${steerN} for you` : ""}`;
-  return `<div class="team-row is-focus is-${mode}${team.isSystem ? " is-system" : ""}" id="sys-team-${esc(team.owner)}" data-team="${esc(team.owner)}" data-focus-state="${mode}">`
+  const word = v => (v.q ? "unknown" : _railN(v));
+  const railText = c.mode === "clear" ? "all clear, 0 now, 0 next"
+    : `${c.mode === "stalled" ? "stalled, " : ""}${word(c.done)} done, ${c.now} now, ${word(c.next)} next${c.blocked ? `, ${c.blocked} blocked` : ""}`;
+  const aria = `${team.teamName}: ${priSet ? f.headline : "no priority set"}${setAge ? ` (${setAge})` : ""}. ${railText}`
+    + `${line ? `. ${line.key.toLowerCase()}: ${line.text}${line.meta ? `, ${line.meta}` : ""}` : ""}${steerN > 0 ? `. ${steerN} for you` : ""}`;
+  const lineHtml = line
+    ? `<div class="focus-line${line.tone ? ` is-${line.tone}` : ""}"><span class="focus-line-k">${line.key}</span>`
+      + `<span class="focus-line-t">${esc(line.text)}</span>${line.meta ? `<span class="focus-line-m">${esc(line.meta)}</span>` : ""}</div>`
+    : "";
+  const cls = `${team.isSystem ? " is-system" : ""}${team.active === false ? " is-standby" : ""}${line && line.tone === "alert" ? " is-alert" : ""}`;
+  return `<div class="team-row is-focus is-${c.mode}${cls}" id="sys-team-${esc(team.owner)}" data-team="${esc(team.owner)}" data-focus-state="${c.mode}">`
     + `<button class="team-focus-btn" type="button" data-focus-owner="${esc(team.owner)}" aria-label="${esc(aria)}">`
-    + `<div class="focus-row-top">${nameHtml}${setAgeHtml}${forYouHtml}</div>`
-    + (proj
-      ? projectRailHtml(f, proj, steerN)
-      : `<div class="focus-headline${f.stale ? " is-stale" : ""}">${esc(f.headline)}</div>` + focusPipelineHtml(f))
+    + `<div class="focus-row-top">${nameHtml}${setAge ? `<span class="focus-set-age">${esc(setAge)}</span>` : ""}${forYouHtml}</div>`
+    + `<div class="focus-headline${priSet ? (f.stale ? " is-stale" : "") : " is-unset"}">${priSet ? esc(f.headline) : "No priority set"}</div>`
+    + focusPipelineHtml(f, c) + lineHtml
     + `</button>${typeof teamWaitingHtml === "function" ? teamWaitingHtml(team.pulse) : ""}</div>`;
 }
 
@@ -115,24 +163,29 @@ function _focusTeamLabel(owner) {
   return (ws && ws.label) ? String(ws.label) : (owner ? owner[0].toUpperCase() + owner.slice(1) : "Team");
 }
 
+// The sheet opens for every listed team: with no focus it still carries the roles, Steer and Catch me up.
 function renderFocusSheetHtml(owner, data = typeof lastSystemData !== "undefined" ? lastSystemData : null) {
-  const f = focusForTeam(owner, data);
-  if (!f) return "";
-  const label = _focusTeamLabel(f.owner);
-  const steerN = steerCountForTeam(f.owner, null, data);
-  const proj = _focusProjects(f.owner, data);
-  const runN = f.running.length;
+  const own = String(owner || "");
+  if (!FOCUS_OWNER_RE.test(own)) return "";
+  const f = focusForTeam(own, data);
+  const w = f || { running: [], queued: [], shipped: [], jobs_cap: null };
+  const label = _focusTeamLabel(own);
+  const steerN = steerCountForTeam(own, null, data);
+  const proj = f ? _focusProjects(own, data) : null;
+  const priSet = focusPrioritySet(f, proj);
+  const runN = w.running.length;
   const mode = window.SteerCore.focusPipelineState(f);
-  const capPart = f.jobs_cap !== null ? ` (cap ${f.jobs_cap})` : "";
+  const capPart = w.jobs_cap !== null ? ` (cap ${w.jobs_cap})` : "";
   const runPart = runN > 0
     ? `${runN} running${capPart}`
     : (mode === "stalled" ? `Stalled${capPart}` : `All clear${capPart}`);
-  const setAge = window.SteerCore.focusSetAgeText(f);
+  const setAge = priSet ? window.SteerCore.focusSetAgeText(f) : "";
   const metaLine = `${runPart} · ${steerN} waiting on you${setAge ? ` · focus ${setAge}` : ""}`;
+  const rolesHtml = typeof teamRolesHtml === "function" ? teamRolesHtml(own, data) : "";
 
   const runningHtml = runN > 0
     ? `<div class="fsh-sec"><div class="fsh-sec-h">RUNNING NOW (${runN})</div><div class="fsh-list">`
-      + f.running.map((r, i) => `<div class="fsh-run-row">`
+      + w.running.map((r, i) => `<div class="fsh-run-row">`
         + `<span class="fsh-idx">#${i + 1}</span>`
         + `<span class="fsh-pulse-dot" aria-hidden="true"></span>`
         + `<span class="fsh-run-title">${esc(r.title)}</span>`
@@ -144,15 +197,15 @@ function renderFocusSheetHtml(owner, data = typeof lastSystemData !== "undefined
       + (mode === "clear" ? `<div class="fsh-empty">No autonomous jobs running right now.</div>` : "")
       + `</div>`;
 
-  const queuedHtml = f.queued.length
-    ? `<div class="fsh-sec"><div class="fsh-sec-h">QUEUED NEXT (${f.queued.length})</div><div class="fsh-chips">`
-      + f.queued.map(q => `<span class="fsh-chip">${esc(q.title)}${q.age ? ` · ${esc(q.age)}` : ""}</span>`).join("")
+  const queuedHtml = w.queued.length
+    ? `<div class="fsh-sec"><div class="fsh-sec-h">QUEUED NEXT (${w.queued.length})</div><div class="fsh-chips">`
+      + w.queued.map(q => `<span class="fsh-chip">${esc(q.title)}${q.age ? ` · ${esc(q.age)}` : ""}</span>`).join("")
       + `</div></div>`
     : "";
 
-  const shippedHtml = f.shipped.length
-    ? `<div class="fsh-sec"><div class="fsh-sec-h">SHIPPED TODAY (${f.shipped.length})</div><div class="fsh-list">`
-      + f.shipped.map(s => `<div class="fsh-ship-row">`
+  const shippedHtml = w.shipped.length
+    ? `<div class="fsh-sec"><div class="fsh-sec-h">SHIPPED TODAY (${w.shipped.length})</div><div class="fsh-list">`
+      + w.shipped.map(s => `<div class="fsh-ship-row">`
         + `<span class="fsh-check" aria-hidden="true">✓</span>`
         + `<span class="fsh-ship-title">${esc(s.title)}</span>`
         + (s.age ? `<span class="fsh-age">${esc(s.age)}</span>` : "")
@@ -161,13 +214,13 @@ function renderFocusSheetHtml(owner, data = typeof lastSystemData !== "undefined
     : "";
 
   return `<div class="fsh-head-wrap"><div class="fsh-head">`
-    + `<h2 class="fsh-title${f.stale ? " is-stale" : ""}" id="focusSheetTitle">${esc(label)}${proj && !proj.prioritySet ? "" : ` · ${esc(f.headline)}`}</h2>`
+    + `<h2 class="fsh-title${priSet && f.stale ? " is-stale" : ""}" id="focusSheetTitle">${esc(label)}${priSet ? ` · ${esc(f.headline)}` : ""}</h2>`
     + `<button class="mix-close-x" type="button" aria-label="Close" data-focus-close>×</button>`
     + `</div><div class="fsh-meta">${esc(metaLine)}</div></div>`
-    + `<div class="fsh-body">${mode === "stalled" ? focusStallHtml(f) : ""}${proj ? projectSheetHtml(f, proj, steerN) : runningHtml + queuedHtml + shippedHtml}</div>`
+    + `<div class="fsh-body">${mode === "stalled" ? focusStallHtml(f) : ""}${proj ? projectSheetHtml(f, proj, steerN) : runningHtml + queuedHtml + shippedHtml}${rolesHtml}</div>`
     + `<div class="fsh-foot">`
-    + `<button class="fsh-btn-primary" type="button" data-focus-steer="${esc(f.owner)}">Steer ${esc(label)}</button>`
-    + `<button class="fsh-btn-ghost" type="button" data-focus-catchup="${esc(f.owner)}">Deep Catch Me Up ›</button>`
+    + `<button class="fsh-btn-primary" type="button" data-focus-steer="${esc(own)}">Steer ${esc(label)}</button>`
+    + `<button class="fsh-btn-ghost" type="button" data-focus-catchup="${esc(own)}">Deep Catch Me Up ›</button>`
     + `</div>`;
 }
 
