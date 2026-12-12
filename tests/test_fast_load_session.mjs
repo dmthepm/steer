@@ -1076,3 +1076,54 @@ test("HS630 r8: a warm tab's B answer after another tab confirmed C counts for n
   await settle();
   assert.deepEqual(tab.sent().map(r => JSON.parse(r.opts.body)), [{ item_id: PID, kind: "photo", vote: "down" }]);
 });
+
+// ---- D509: a replied card never comes back from a read the server answered before the reply ----------------
+
+// decide()'s neighbours from other scripts, reduced to no-ops (the real decide() and loadState() run).
+function decidingTab(origin, session, codes) {
+  return liveTab(origin, session, codes).then(tab => {
+    vm.runInContext(`
+      var activeDetailItem = null, lastTapPos = null, steerAttachments = {}, steerLinks = {};
+      const UNDO_WINDOW_SECONDS = 6;
+      function steerReadOnly() { return false; } function triggerHaptic() {} function spawnBurst() {}
+      function clearShownNotification() {} function closeDetail() {} function formatDecisionUndoSummary() { return ""; }
+      function showDecisionUndo() {}
+    `, tab.ctx);
+    tab.ctx.showLiveBanner = () => {};
+    tab.decide = (code, decision) => { const p = tab.ctx.decide(code, decision); p.catch(() => {}); return p; };
+    tab.post = () => tab.sent().filter(r => r.url === "/api/decide").at(-1);
+    return tab;
+  });
+}
+
+for (const when of ["before the tap", "while the reply is in flight"]) {
+  test(`D509: a replied card stays gone when a read sent ${when} lands after the reply`, async () => {
+    const SA = "d509aaaaaaaaaaaa";
+    const tab = await decidingTab(makeOrigin(), SA, ["A1", "B1"]);
+    let stale = when === "before the tap" ? tab.poll() : null;
+    const sent = tab.decide("A1", "ack");
+    await settle();
+    assert.equal(tab.deck(), "B1", "the tap clears the card at once");
+    if (!stale) { stale = tab.poll(); await settle(); }
+    const staleAsk = tab.asks().at(-1);
+    tab.post().answer({ data: { code: "A1", status: "delivered", decision_id: "d1" } });
+    await settle();
+    const freshAsk = tab.asks().at(-1);
+    assert.notEqual(freshAsk, staleAsk, "decide() asks for a fresh deck after the server took the reply");
+    // The server read for the older ask predates the reply: it still lists A1.
+    staleAsk.answer({ session: SA, items: [card("A1"), card("B1")] });
+    await stale;
+    await settle();
+    assert.equal(tab.deck(), "B1", "an answer from before the reply never paints the replied card back");
+    freshAsk.answer({ session: SA, items: [card("B1")] });
+    await sent;
+    assert.equal(tab.deck(), "B1");
+    assert.equal(tab.val("decidedBeforeRead.size"), 0, "the first newer read is the truth and ends the hold");
+    // Later, an agent reopens A1: a read sent after the reply shows it again.
+    const later = tab.poll();
+    await settle();
+    tab.asks().at(-1).answer({ session: SA, items: [card("A1"), card("B1")] });
+    await later;
+    assert.equal(tab.deck(), "A1,B1");
+  });
+}

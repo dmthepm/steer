@@ -1,5 +1,8 @@
 /* ---- Durable Instant Commit + Server-Side 6s Undo + Haptic + Burst ---- */
 const inFlightCodes = new Set();
+// D509: a sent card -> the last /api/state read sent before the server took it. Those reads may predate the
+// reply, so they never paint it back; the first newer read applied is the truth and clears the mark.
+const decidedBeforeRead = new Map();
 
 const WAITING_AUTO_CLOSE_AWAY_MS = 300000;
 let lastHiddenAtMs = null;
@@ -384,6 +387,7 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
       return;
     }
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    decidedBeforeRead.set(code, stateReadSeq);
     inFlightCodes.delete(code);
     showDecisionUndo(code, item, data, restoreDraft, summary, extra);
     await loadState(true);
@@ -826,7 +830,7 @@ async function fetchHistoryLedger(opts) {
   return res.json();
 }
 
-async function _applyStatePayload(data, { fromCache = false, photoRead = 0 } = {}) {
+async function _applyStatePayload(data, { fromCache = false, photoRead = 0, seq = 0 } = {}) {
   if (steerSignedOut) return;
   if (data.config && typeof applyClientConfig === "function") applyClientConfig(data.config);
   if (data.appearance && typeof applyAppearanceState === "function") applyAppearanceState(data.appearance);
@@ -839,12 +843,15 @@ async function _applyStatePayload(data, { fromCache = false, photoRead = 0 } = {
   // The quiet strip under the Balance Deck reads today's cleared count during renderDeck().
   if (data.recent_stats && typeof data.recent_stats === "object") recentStatsCache = data.recent_stats;
   if (Array.isArray(data.active_alerts) && typeof setQuietAlerts === "function") setQuietAlerts(data.active_alerts);
-  let incoming = (data.items || []).filter(i => !inFlightCodes.has(i.code));
+  // A cached deck (seq 0) or a read sent before a card's reply never shows that card again.
+  const held = c => inFlightCodes.has(c) || (decidedBeforeRead.has(c) && seq <= decidedBeforeRead.get(c));
+  if (seq) for (const [c, s] of decidedBeforeRead) if (seq > s) decidedBeforeRead.delete(c);
+  let incoming = (data.items || []).filter(i => !held(i.code));
   if (typeof applyOutboxMaskToItems === "function") {
     incoming = applyOutboxMaskToItems(incoming);
   }
   snoozedItems = data.snoozed || [];
-  parkedActionItems = (data.parked_actions || []).filter(i => !inFlightCodes.has(i.code));
+  parkedActionItems = (data.parked_actions || []).filter(i => !held(i.code));
   // HS228: Working | Later | History panes, the Home pill and header dot paint from one payload.
   if (typeof renderActivityFromState === "function") renderActivityFromState(data);
 
@@ -1096,7 +1103,7 @@ async function loadState(silent = false) {
   rememberSession(session);
   if (typeof saveOfflineSnapshot === "function" && await saveOfflineSnapshot(data, reqAuthGen, session) === false) return;
   if (!current() || confirmedSession() !== session) return;
-  await _applyStatePayload(data, { fromCache: false, photoRead: photoOk ? photoRead : null });
+  await _applyStatePayload(data, { fromCache: false, photoRead: photoOk ? photoRead : null, seq });
   // The one place queued work replays: boot, reconnect, resume and Sync all ask the server first.
   if (
     typeof drainOfflineOutbox === "function" &&
