@@ -582,6 +582,20 @@ class QuotaGuardTests(PrivateFixture):
         self.assertEqual(system_tiles.quota_display(0.25, limit_reached=True)["used"], "75%")
         self.assertEqual(steer_guards.quota_state({"remaining_fraction": .05, "limit_reached": False}), "low")
 
+    def test_agy_placeholder_requires_configuration_or_installation(self):
+        binary = self.root / "agy"
+        with mock.patch.object(system_status, "PINNED_AGY_BIN", binary), \
+             mock.patch.dict(system_status._RT_CFG, agy_bin=""):
+            def agy_pools():
+                pools = system_status.collect_pools(self.root, allow_bg_refresh=False, probe_jev=False)
+                return [p for p in pools if p["id"].startswith("antigravity")]
+
+            self.assertEqual(agy_pools(), [])
+            with mock.patch.dict(system_status._RT_CFG, agy_bin=str(binary)):
+                self.assertTrue(agy_pools()[0]["stale"])
+            binary.touch(mode=0o700)
+            self.assertTrue(agy_pools()[0]["stale"])
+
     def test_agy_probe_preserves_raw_and_sign_out_evidence(self):
         payload = {"command": {"data": {"groups": [{"name": "Gemini", "buckets": [
             {"window": "weekly", "remaining_fraction": 0.00033126},

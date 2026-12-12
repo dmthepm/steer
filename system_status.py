@@ -1528,7 +1528,7 @@ def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True,
                 "cache_writer": a_writer,
                 "note": " · ".join(note_parts),
             })
-    else:
+    elif _RT_CFG.get("agy_bin") or PINNED_AGY_BIN.is_file():
         pools.append({
             "id": "antigravity",
             "pool": "antigravity",
