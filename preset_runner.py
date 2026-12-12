@@ -89,7 +89,9 @@ def execute(spec, conn, db_path, config, now, dry_run):
         if dry_run:
             return "due"
         import steer_guards
-        return steer_guards.check_agent_blocked(config, db_path=db_path, now=now)
+        status = steer_guards.check_agent_blocked(config, db_path=db_path, now=now)
+        steer_guards.check_roles_down(config, db_path=db_path, now=now)
+        return status
     if pid == "host-pressure":
         if not dry_run:
             import host_pressure

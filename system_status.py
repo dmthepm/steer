@@ -1812,9 +1812,28 @@ def normalize_fleet(fleet: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def _is_orchestrator(agent: Dict[str, Any], owner: str) -> bool:
-    name = str(agent.get("name") or "").lower()
-    base = f"{owner}-orchestrator"
-    return name == base or name.startswith(base + "-") or agent.get("role_kind") == "orchestrator"
+    """The team's orchestrator. For a configured workspace that is its `orchestrator`, by exact name and nothing else:
+    another terminal (an idle leftover named <owner>-orchestrator, which format_role_display marks role_kind
+    orchestrator, or a task lane such as <owner>-orchestrator-runner) never stands in for it. Only an unconfigured
+    owner falls back to <owner>-orchestrator or a row whose role_kind says so."""
+    name = str(agent.get("name") or "")
+    if owner in _WORKSPACES_BY_ID:
+        return name == _gate_orchestrator(owner)
+    return name == f"{owner}-orchestrator" or agent.get("role_kind") == "orchestrator"
+
+
+# States that prove a role's agent is running: hc's own OSC 7501 statuses (HC_AGENT_STATUSES), plus gate-prompt's
+# "waiting". Only one of these resolves a down alert; unknown, missing or unrecognized states never do.
+LIVE_ROLE_STATES = frozenset({"idle", "working", "done", "blocked", "error", "waiting"})
+
+
+def down_word(state: Any) -> Optional[str]:
+    """How a role is down, or None: a bare shell, a finished terminal (hc's own word, which gate-prompt passes
+    through as agent_status), or offline (no live terminal answered). "unknown" is never down."""
+    st = str(state or "").lower()
+    if st == "shell":
+        return "bare shell"
+    return "finished" if st in HC_FINISHED_STATES else ("offline" if st == "offline" else None)
 
 
 def team_health(fleet: List[Dict[str, Any]], owner: str) -> Dict[str, Any]:
@@ -1822,10 +1841,11 @@ def team_health(fleet: List[Dict[str, Any]], owner: str) -> Dict[str, Any]:
     agents = [a for a in normalize_fleet(fleet) if a.get("owner") == owner]
     orchs = [a for a in agents if _is_orchestrator(a, owner)]
     orch_states = [str(a.get("state") or "").lower() for a in orchs]
-    down = bool(orchs) and all(st in DOWN_STATES for st in orch_states)
+    down = bool(orchs) and all(down_word(st) for st in orch_states)
     orch_state = None
     if down:
-        orch_state = "shell" if "shell" in orch_states else "offline"
+        orch_state = ("shell" if "shell" in orch_states
+                      else "finished" if any(down_word(st) == "finished" for st in orch_states) else "offline")
     standing = [a for a in agents if a.get("role_kind") != "task"]
     return {
         "orchestrator_down": down,
@@ -1833,16 +1853,46 @@ def team_health(fleet: List[Dict[str, Any]], owner: str) -> Dict[str, Any]:
         "shell_count": sum(str(a.get("state")).lower() == "shell" for a in standing),
         "offline_count": sum(str(a.get("state")).lower() == "offline" for a in standing),
         "unverified_count": sum(str(a.get("state") or "unknown").lower() == "unknown" for a in standing),
-        "orchestrator_unverified": bool(orchs) and not down and all(st in DOWN_STATES | {"unknown", ""}
+        "orchestrator_unverified": bool(orchs) and not down and all(down_word(st) or st in ("unknown", "")
                                                                     for st in orch_states),
     }
+
+
+def standing_roles_down(fleet: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """Standing roles that are down, one row each: a team's orchestrator (all its terminals down) and every
+    configured rescuer (runtime.rescuers) at a bare shell, finished or offline. Both are picked by owner and exact
+    name together: a team's configured orchestrator, and a rescuer only on the local owner hc gives that terminal
+    (_rescuer_ids), so another business's row that shares a rescuer's name never counts. Never a name prefix or
+    keyword. Lanes are never listed: a lane that finished its work is done, not down. Rows carry owner, name, kind,
+    word, who (business and role) and the alert line."""
+    fleet = normalize_fleet(fleet)
+    rescuers = _rescuer_ids()
+    out: List[Dict[str, str]] = []
+    for own in dict.fromkeys(a.get("owner") for a in fleet if a.get("owner")):
+        label = TEAM_LABELS.get(own, _humanize_slug(own))
+        health = team_health(fleet, own)
+        if health["orchestrator_down"]:
+            orch = next(a for a in fleet if a.get("owner") == own and _is_orchestrator(a, own)
+                        and down_word(a.get("state")))
+            word = {"shell": "bare shell"}.get(health["orchestrator_state"], health["orchestrator_state"])
+            out.append({"owner": own, "name": str(orch.get("name") or ""), "kind": "orchestrator", "word": word,
+                        "who": f"{label} orchestrator", "text": f"{label} orchestrator down ({word})"})
+        for a in fleet:
+            word = down_word(a.get("state"))
+            if (a.get("owner") == own and word and (own, a.get("name")) in rescuers
+                    and not _is_orchestrator(a, own)):
+                role = a.get("display_label") or format_role_display(str(a["name"]), own)[0]
+                out.append({"owner": own, "name": str(a["name"]), "kind": "rescuer", "word": word,
+                            "who": f"{label} {role}", "text": f"{label} {role} down ({word})"})
+    return out
 
 
 def fleet_health_alerts(fleet: List[Dict[str, Any]]) -> List[tuple[str, str]]:
     """(level, text) System alerts for dead orchestrators and bare-shell roles, orchestrator alerts first.
 
-    A bare-shell orchestrator is always crit. An offline orchestrator is crit for Pulse teams (always staffed)
-    and warn for the orchestrator-only businesses, whose gate probe can legitimately miss.
+    A bare-shell or finished orchestrator is always crit. An offline orchestrator is crit for Pulse teams (always
+    staffed) and warn for the orchestrator-only businesses, whose gate probe can legitimately miss. A down
+    configured rescuer is warn. A finished lane raises nothing.
     """
     owners: List[str] = []
     for agent in fleet:
@@ -1851,12 +1901,17 @@ def fleet_health_alerts(fleet: List[Dict[str, Any]]) -> List[tuple[str, str]]:
             owners.append(own)
     orch_alerts: List[tuple[str, str]] = []
     shell_alerts: List[tuple[str, str]] = []
+    down = standing_roles_down(fleet)
     for own in owners:
         label = TEAM_LABELS.get(own, _humanize_slug(own))
         health = team_health(fleet, own)
         others = health["shell_count"]
+        rescuers_down = [r for r in down if r["owner"] == own and r["kind"] == "rescuer"]
+        others -= sum(r["word"] == "bare shell" for r in rescuers_down)
         if health["orchestrator_down"]:
-            if health["orchestrator_state"] == "shell":
+            if health["orchestrator_state"] == "finished":
+                orch_alerts.append(("crit", f"{label} orchestrator down (finished)"))
+            elif health["orchestrator_state"] == "shell":
                 orch = next((a for a in normalize_fleet(fleet) if a.get("owner") == own and _is_orchestrator(a, own)
                              and a.get("state") == "shell"), {})
                 import herdr_recovery
@@ -1867,6 +1922,7 @@ def fleet_health_alerts(fleet: List[Dict[str, Any]]) -> List[tuple[str, str]]:
                 orch_alerts.append(("crit" if own in _PULSE_TEAMS else "warn", f"{label} orchestrator offline"))
         elif health["orchestrator_unverified"]:
             orch_alerts.append(("warn", f"{label} orchestrator unverified"))
+        orch_alerts.extend(("warn", r["text"]) for r in rescuers_down)
         if others > 0:
             shell_alerts.append(("warn", f"{label}: {others} role{'s' if others != 1 else ''} at bare shell"))
     return orch_alerts + shell_alerts
@@ -2366,13 +2422,17 @@ def _hc_get_foreground(
 
 
 def _hc_probe_priority(name: str) -> tuple[int, str]:
-    """Orchestrator first, then standing roles and Project PMs, then task lanes."""
+    """Configured standing roles (each served workspace's orchestrator and every rescuer, by exact name) first, so
+    no other row can spend the HC_GET_MAX budget ahead of them; then orchestrator-like rows, then standing roles and
+    Project PMs, then task lanes."""
     owner = _local_fleet_owner(name)
+    if (owner, name) in _local_standing_ids():
+        return 0, name
     _, kind = format_role_display(name, owner)
-    rank = {"orchestrator": 0, "standing": 1, "project_pm": 1}.get(kind, 2)
+    rank = {"orchestrator": 1, "standing": 2, "project_pm": 2}.get(kind, 3)
     orchestrator = _WORKSPACES_BY_ID.get(owner, {}).get("orchestrator") or f"{owner}-orchestrator"
-    if name == orchestrator or name.startswith(f"{orchestrator}-"):
-        rank = 0
+    if name.startswith(f"{orchestrator}-"):
+        rank = 1
     return rank, name
 
 
@@ -2384,6 +2444,32 @@ def _local_fleet_owner(name: str) -> str:
         return max((owner for owner in _WORKSPACES_BY_ID if name.startswith(f"{owner}-")),
                    key=len, default=LOCAL_OWNER)
     return LOCAL_OWNER
+
+
+def _local_standing_names() -> List[str]:
+    """Roles this host's hc must list: the orchestrator of every workspace it serves, then every rescuer."""
+    served = _WORKSPACES_BY_ID.values() if _RT_CFG.get("single_user") else [_WORKSPACES_BY_ID.get(LOCAL_OWNER, {})]
+    names = [str(ws.get("orchestrator") or "") for ws in served] + [str(n) for n in _RT_CFG.get("rescuers") or ()]
+    return [n for n in dict.fromkeys(names) if n]
+
+
+def _local_standing_ids() -> set:
+    """(owner, name) of every role in _local_standing_names(), the owner being the one this host's hc gives it."""
+    return {(_local_fleet_owner(n), n) for n in _local_standing_names()}
+
+
+def _rescuer_ids() -> set:
+    """runtime.rescuers are this host's own hc terminals: each is (the local owner hc gives it, its exact name). A row
+    of another business (a gate-prompt row) never counts as a rescuer, whatever it is called."""
+    return {(_local_fleet_owner(str(n)), str(n)) for n in _RT_CFG.get("rescuers") or () if n}
+
+
+def _missing_local_role(name: str) -> Dict[str, Any]:
+    """A configured standing role with no terminal in a complete `hc ls` answer: offline, like a gate miss."""
+    owner = _local_fleet_owner(name)
+    disp, rkind = format_role_display(name, owner)
+    return {"name": name, "display_label": disp, "role_kind": rkind, "owner": owner,
+            "team_label": TEAM_LABELS.get(owner, owner.title()), "state": "offline", "app": "", "ticket_meta": None}
 
 
 def _resolve_hc_rows(hc_bin: str, rows: List[Dict[str, Any]], env: Dict[str, str]) -> List[Dict[str, Any]]:
@@ -2495,7 +2581,8 @@ def _gate_fleet_targets(
         per_ws.append((biz, [_gate_orchestrator(biz)]))
     ex.shutdown(wait=False, cancel_futures=True)
 
-    # Probe every workspace's configured orchestrator BEFORE any non-orchestrator worker role.
+    # Probe every workspace's configured orchestrator BEFORE any other worker role. runtime.rescuers name local
+    # terminals, so a gate row that shares a rescuer's name gets no priority.
     orchs: List[tuple[str, str]] = []
     workers: List[tuple[str, str]] = []
     for biz, names in per_ws:
@@ -2566,7 +2653,13 @@ def collect_fleet(probe_agents: bool = True) -> List[Dict[str, Any]]:
             proc = subprocess.run([hc_bin, "ls", "--json"], capture_output=True, text=True, timeout=5, env=env)
             if proc.returncode == 0:
                 parsed = json.loads(proc.stdout or "{}")
-                terms = parsed.get("terminals", []) if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+                terms = parsed.get("terminals") if isinstance(parsed, dict) else parsed
+                # Only a well-formed terminal list proves a configured role is absent: `{}`, a missing or
+                # malformed list, or an unnamed entry infers nothing.
+                complete = isinstance(terms, list) and all(
+                    isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"] for t in terms)
+                terms = terms if isinstance(terms, list) else []
+                standing = _local_standing_names()
                 rows: List[Dict[str, Any]] = []
                 # A leftover terminal of a retired workspace (`steer workspace retire`) is not a role of any team:
                 # it raises no orchestrator or bare-shell alert under the workspace it would otherwise fold into.
@@ -2579,10 +2672,16 @@ def collect_fleet(probe_agents: bool = True) -> List[Dict[str, Any]]:
                         continue
                     raw_st = t.get("status")
                     app = t.get("agent") or (raw_st.get("app") if isinstance(raw_st, dict) else "") or ""
-                    # The summary only selects rows; every reported state comes from `hc get` evidence.
-                    if normalize_local_app(_process_name(app)) in HC_FLEET_APPS or any(k in name for k in HC_STANDING_KEYWORDS):
+                    # The summary only selects rows; every reported state comes from `hc get` evidence. A configured
+                    # orchestrator or rescuer is always probed, whatever its summary app (a bare `bash`) or name.
+                    if (name in standing or normalize_local_app(_process_name(app)) in HC_FLEET_APPS
+                            or any(k in name for k in HC_STANDING_KEYWORDS)):
                         rows.append({"term": t, "name": name})
                 fleet.extend(_resolve_hc_rows(hc_bin, rows, env))
+                if complete:
+                    listed = {t["name"] for t in terms}
+                    fleet.extend(_missing_local_role(name) for name in standing
+                                 if name not in listed and not retired(name))
         except Exception:
             pass
 
@@ -2610,6 +2709,15 @@ def collect_fleet(probe_agents: bool = True) -> List[Dict[str, Any]]:
                 fleet.append(_gate_unknown_role(pair[0], pair[1]))
             ex.shutdown(wait=False, cancel_futures=True)
     return fleet
+
+
+def guard_fleet(max_age: float = 90.0) -> List[Dict[str, Any]]:
+    """The fleet for Steer's down-role guard: System's own probed fleet while it is fresh, else one fleet probe."""
+    cached = _CACHE
+    key, snap = cached.get("key"), cached.get("data")
+    if key and key[1] and snap and time.monotonic() - cached["at"] < max_age:
+        return list(snap["fleet"])
+    return normalize_fleet(collect_fleet())
 
 
 def _sanitize_waiting_label(value: Any) -> Optional[str]:

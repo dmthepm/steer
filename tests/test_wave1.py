@@ -310,7 +310,8 @@ class AgentGuardTests(PrivateFixture):
         for pid in steer_presets.PRESET_IDS:
             if not steer_presets.SPECS_BY_ID[pid].get("read_only"):
                 daemon.set_routine_preset(pid, {"enabled": False})
-        with mock.patch.object(steer_guards, "check_agent_blocked", return_value="checked") as check:
+        with mock.patch.object(steer_guards, "check_agent_blocked", return_value="checked") as check, \
+             mock.patch.object(steer_guards, "check_roles_down", return_value="checked") as down:
             preset_runner.tick(self.db, CONFIG, now=NOW, only="agent-blocked")
             check.assert_not_called()
             daemon.set_routine_preset("agent-blocked", {"enabled": True})
@@ -318,6 +319,7 @@ class AgentGuardTests(PrivateFixture):
             check.assert_not_called()
             preset_runner.tick(self.db, CONFIG, now=NOW, only="agent-blocked")
             check.assert_called_once()
+            down.assert_called_once()
         for bad in (True, "300", -1, float("nan")):
             self.assertEqual(steer_guards.blocked_threshold({"runtime": {"agent_blocked_seconds": bad}}), 300)
 

@@ -1,5 +1,6 @@
 """Built-in watch metadata, local watchdog disclosure and the server's quiet timer tick."""
 import contextlib
+import hashlib
 import json
 import math
 import re
@@ -15,7 +16,7 @@ import steer_paths
 LABELS = {"ram_free_pct": "RAM available", "swap_used_pct": "Swap used", "memory_full_psi_pct": "Memory full PSI", "disk_used_pct": "Disk used", "load_per_core": "Load per core"}
 
 GUARD_SPECS = (
-    {"id": "agent-blocked", "title": "Blocked agents", "subtitle": "Alerts after five minutes blocked or in error", "schedule": "* * * * *", "cadence": "Every minute"},
+    {"id": "agent-blocked", "title": "Blocked agents", "subtitle": "Alerts after five minutes blocked, in error, or a standing role down", "schedule": "* * * * *", "cadence": "Every minute"},
     {"id": "host-pressure", "title": "Host pressure watch", "subtitle": "Wakes System only after sustained pressure", "schedule": "* * * * *", "cadence": "Every minute"},
     {"id": "release-updates", "title": "Release updates", "subtitle": "Sends one approval card per release", "schedule": "0 9 * * *", "cadence": "Daily"},
     {"id": "agent-currency", "title": "Agent tools and skills", "subtitle": "Cards you only when a root sync is needed", "schedule": "0 9 * * *", "cadence": "Daily"},
@@ -645,3 +646,81 @@ def check_agent_blocked(config, *, db_path, now):
                 episode["active"] = True
             _meta_write(conn, "agent_blocked", data)
     return "unknown" if states is None else "checked"
+
+
+def role_down_key(owner, name):
+    """The living alert for one business's standing role: agent:<owner>:<role>:down. A role that cannot be carried
+    verbatim (too long next to its business, or a character an alert key cannot hold) becomes
+    agent:<owner>:<readable prefix>:<sha256 of the exact name, 24 hex>:down, which always fits the 96-character key.
+    The extra segment keeps the two forms apart (a verbatim role has no colon), and <owner> stays the first segment
+    so retirement can still find the business (workspace_retire._DOWN_KEY_RE)."""
+    import desk_d
+
+    name = str(name or "")
+    key = f"agent:{owner}:{name}:down"
+    if desk_d.ALERT_KEY_RE.fullmatch(key) and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", name):
+        return key
+    digest = hashlib.sha256(name.encode("utf-8", "surrogatepass")).hexdigest()[:24]
+    room = 96 - len(f"agent:{owner}::{digest}:down")
+    prefix = re.sub(r"[^a-z0-9._-]+", "-", name.lower())[:max(room, 0)].strip("-._")
+    return f"agent:{owner}:{prefix or 'role'}:{digest}:down"
+
+
+def check_roles_down(config, *, db_path, now, fleet=None):
+    """One living alert per standing role (a business's configured orchestrator or a configured rescuer) that stays
+    down, finished or at a bare shell past the blocked threshold. A lane that finished stays quiet.
+
+    Every episode is scoped to its business and role. Only a recognized live state reported for that same business
+    and role resolves it; unknown, missing, malformed or unrecognized reports, and a namesake in another business,
+    leave it alone. A gap in sampling restarts the timer. The alert is raised once at watch severity (one card, one
+    push under the usual quiet hours) and is not escalated on a timer: it stays until the role is live again, the
+    operator closes it, or the business is retired or removed from the config. Then the episode is forgotten, so a
+    later outage raises a fresh card."""
+    import desk_d
+    import system_status
+    import watchdog_heartbeat
+    import workspace_retire
+
+    ids = {str(w.get("id")) for w in config.get("workspaces", []) if isinstance(w, dict)}
+    gone = workspace_retire.retired_ids()  # a retire record counts even before Steer reloads its config
+    fleet = system_status.guard_fleet() if fleet is None else fleet
+    fleet = [a for a in system_status.normalize_fleet(fleet) if a.get("owner") in ids and a.get("owner") not in gone]
+    down = {role_down_key(r["owner"], r["name"]): r for r in system_status.standing_roles_down(fleet)}
+    live = {role_down_key(a["owner"], a.get("name")) for a in fleet
+            if str(a.get("state") or "").lower() in system_status.LIVE_ROLE_STATES}
+    path = Path(db_path)
+    owner = alert_owner(config)
+    with watchdog_heartbeat.state_lock(path.parent / "agent-blocked.lock"), \
+            contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True)) as conn:
+        old = _meta_read(conn, "agent_down")
+        if now < old.get("sampled_at", now):
+            return "checked"
+        continuous = 0 <= now - old.get("sampled_at", now) <= 180
+        roles = {}
+        for key, ep in old.get("roles", {}).items():
+            if not isinstance(ep, dict) or not desk_d.ALERT_KEY_RE.fullmatch(str(key)):
+                continue
+            if ep.get("owner") not in ids or ep.get("owner") in gone:
+                if ep.get("active"):
+                    living_alert(config, path, key, "Agent down", True,
+                                 f"{ep.get('who') or key}: its business is no longer in Steer.")
+                continue
+            if ep.get("active") and not _alert_open(conn, owner, key):
+                continue  # The operator closed it (or a retire resolved it): a later outage starts afresh.
+            if key in down or (ep.get("active") and key not in live):
+                roles[key] = ep
+            elif ep.get("active"):
+                living_alert(config, path, key, "Agent down", True, f"{ep.get('who') or key} is live again.")
+        for key, row in down.items():
+            ep = roles.get(key, {})
+            since = ep.get("since") if continuous else None
+            ep = {**ep, "owner": row["owner"], "name": row["name"], "who": row["who"],
+                  "since": since if type(since) in (int, float) and since <= now else now}
+            roles[key] = ep
+            if not ep.get("active") and now - ep["since"] >= blocked_threshold(config):
+                living_alert(config, path, key, "Agent down", False,
+                             f"{row['text']}. It has not come back for {int(now - ep['since']) // 60} minutes; "
+                             "restart it, or retire the workspace if it is gone for good.")
+                ep["active"] = True
+        _meta_write(conn, "agent_down", {"sampled_at": now, "roles": roles})
+    return "checked"

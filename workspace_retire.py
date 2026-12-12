@@ -46,6 +46,8 @@ PENDING_DELIVERY_STATES = ("queued", "sending", "held", "uncertain")
 PENDING_FILE_STATES = ("queued", "sending", "stored", "uncertain")
 _RECORD_NAME_RE = re.compile(r"([a-z][a-z0-9-]{0,23})\.json")
 _BLOCKED_KEY_RE = re.compile(r"agent:([a-z0-9][a-z0-9-]{0,63}):blocked")
+# steer_guards.role_down_key: a verbatim role, or a readable prefix plus a 24-hex digest of a role too long to carry.
+_DOWN_KEY_RE = re.compile(r"agent:([a-z][a-z0-9-]{0,23}):(?:[a-z0-9][a-z0-9._-]{0,63}|[a-z0-9._-]{1,64}:[0-9a-f]{24}):down")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
 
@@ -366,14 +368,20 @@ def _alert_live(meta_json: Any) -> bool:
 
 
 def _live_alerts(conn: sqlite3.Connection, name: str, system_owner: str, ids: Iterable[str]) -> List[sqlite3.Row]:
-    """The workspace's own open living Alerts, and the System-owned blocked-agent Alerts for its terminals, each
-    with its exact owner: (owner, alert_key) is unique, so nothing is reselected by code or key alone."""
+    """The workspace's own open living Alerts, the System-owned blocked-agent Alerts for its terminals, and the
+    System-owned down Alerts for its standing roles, each with its exact owner: (owner, alert_key) is unique, so
+    nothing is reselected by code or key alone."""
     rows = [r for r in conn.execute("SELECT * FROM items WHERE owner = ? AND status = 'open' AND alert_key IS NOT NULL "
                                     "ORDER BY id", (name,)) if _alert_live(r["alert_meta_json"])]
     for r in conn.execute("SELECT * FROM items WHERE owner = ? AND alert_key LIKE 'agent:%:blocked' ORDER BY id",
                           (system_owner,)):
         m = _BLOCKED_KEY_RE.fullmatch(str(r["alert_key"]))
         if m and terminal_workspace(m.group(1), ids) == name and _alert_live(r["alert_meta_json"]):
+            rows.append(r)
+    for r in conn.execute("SELECT * FROM items WHERE owner = ? AND alert_key LIKE 'agent:%:down' ORDER BY id",
+                          (system_owner,)):
+        m = _DOWN_KEY_RE.fullmatch(str(r["alert_key"]))
+        if m and m.group(1) == name and _alert_live(r["alert_meta_json"]):
             rows.append(r)
     return rows
 
@@ -569,6 +577,7 @@ def _plan(name: str, conf: _Config, playbooks_path: Optional[Path]) -> Dict[str,
         f"{ws['label']} orchestrator down / offline / unverified alerts on the System tile ({ws['orchestrator']} is no longer probed)",
         f"{ws['label']} bare-shell role alerts, and its Live > Teams row and focus entry",
         f"blocked-agent alerts for terminals named {name}-* (the guard stops watching them)",
+        f"{ws['label']} standing-role down alerts (resolved at --apply; the guard forgets them)",
     ]
     if alerts:
         stops.append(f"{len(alerts)} living Alert(s) resolved at --apply: " + ", ".join(a["code"] for a in alerts))

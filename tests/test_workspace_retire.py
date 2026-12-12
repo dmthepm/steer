@@ -288,14 +288,15 @@ class RetiredAlertsStopTests(RetireFixture):
     def test_leftover_local_terminal_of_a_retired_workspace_raises_nothing(self) -> None:
         self._bin("hc", r"""
             import json, sys
-            terms = {"t1": "ops-orchestrator", "t2": "personal-orchestrator"}
+            # product-orchestrator is live too: a configured orchestrator hc does not list would be down (missing).
+            terms = {"t1": "ops-orchestrator", "t2": "personal-orchestrator", "t3": "product-orchestrator"}
             if sys.argv[1] == "ls":
                 print(json.dumps({"terminals": [{"name": n, "address": a, "agent": "claude"} for a, n in terms.items()]}))
             else:
                 addr = sys.argv[2]
-                fg = {"name": "claude", "argv": ["claude"]} if addr == "t1" else {"name": "bash", "argv": ["bash"]}
+                fg = {"name": "claude", "argv": ["claude"]} if addr != "t2" else {"name": "bash", "argv": ["bash"]}
                 print(json.dumps({"address": addr, "name": terms[addr], "state": "live", "foreground": fg,
-                                  "status": {"app": "claude" if addr == "t1" else "", "state": "idle"}}))
+                                  "status": {"app": "claude" if addr != "t2" else "", "state": "idle"}}))
         """)
         self.assertEqual(self.cli("retire", "personal", "--apply")[0], 0)
         after = self._probe(single_user=True)
@@ -320,6 +321,34 @@ class RetiredAlertsStopTests(RetireFixture):
         with closing(sqlite3.connect(self.db_path)) as conn:
             tracked = json.loads(conn.execute("SELECT value FROM meta WHERE key = 'agent_blocked'").fetchone()[0])
         self.assertNotIn("personal-orchestrator", tracked["agents"])
+
+    def test_retire_resolves_a_down_alert_and_restore_lets_a_new_outage_card_again(self) -> None:
+        key = "agent:personal:personal-orchestrator:down"
+        down = [{"name": "personal-orchestrator", "owner": "personal", "state": "finished", "app": "",
+                 "role_kind": "orchestrator"}]
+
+        def guard(start, workspaces=("ops", "personal", "product")):
+            cfg = {"local_owner": "ops", "system_owner": "ops", "runtime": {},
+                   "workspaces": [{"id": w} for w in workspaces]}
+            for now in range(start, start + 360, 60):
+                steer_guards.check_roles_down(cfg, db_path=self.db_path, now=now, fleet=down)
+
+        with mock.patch.object(steer_cli, "push_new_local_card", return_value={}) as push:
+            guard(1_000_000)
+            self.assertEqual(self.alert_severity("ops", key), "watch")
+            rc, out, err = self.cli("retire", "personal", "--apply", "--json")
+            self.assertEqual(rc, 0, err)
+            self.assertIn(("ops", key), {(a["owner"], a["key"]) for a in json.loads(out)["open_alerts"]})
+            self.assertEqual(self.alert_severity("ops", key), "resolved")
+            guard(1_000_360, ("ops", "personal", "product"))  # a server still on the old config stays quiet
+            guard(1_000_720, ("ops", "product"))
+            self.assertEqual((self.alert_severity("ops", key), push.call_count), ("resolved", 1))
+            with closing(sqlite3.connect(self.db_path)) as conn:
+                tracked = json.loads(conn.execute("SELECT value FROM meta WHERE key = 'agent_down'").fetchone()[0])
+            self.assertEqual(tracked["roles"], {})
+            self.assertEqual(self.cli("restore", "personal")[0], 0)
+            guard(1_001_080)
+            self.assertEqual((self.alert_severity("ops", key), push.call_count), ("watch", 2))
 
 
 class BoundStateTests(RetireFixture):

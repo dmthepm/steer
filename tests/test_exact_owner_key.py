@@ -110,6 +110,8 @@ FOLD_SURVIVORS = {
     ("balance_deck.py", "hostname or \"\").lower().removeprefix(\"www.\")"): "A URL's host.",
     ("steer_setup.py", "_existing_alert(daemon, owner, str(args.key or \"\").strip().lower())"): "An alert key.",
     ("steer_setup.py", "target_agent=(args.target_agent or \"\").strip().lower() or None"): "An agent name.",
+    ("steer_guards.py", "prefix = re.sub(r\"[^a-z0-9._-]+\", \"-\", name.lower())"):
+        "role_down_key: a readable key prefix for a role name; the digest of the exact name is the identity.",
 }
 
 # SQL that looks a card up by code without binding its owner in the same line.
