@@ -124,25 +124,34 @@ function focusKeyLine(f, proj, team) {
   return q ? { key: "NEXT", text: String(q.title), meta: String(q.code || q.age || ""), tone: "" } : null;
 }
 
-// Line 4 after the keyed facts: nothing reported, a project blocker with nothing next, a measured clear, or a
-// partial read. ALL CLEAR is only ever said of a measured clear.
-function _focusLine4(f, proj, team, c) {
+// Line 4 after the keyed facts: nothing reported, a project blocker (its title, else the measured total) with nothing
+// next, what is running, a measured clear, or a partial read. ALL CLEAR is only ever said of a measured clear.
+function _focusLine4(f, proj, team, c, run) {
   if (c.mode === "nodata") return { key: "NO DATA", text: "nothing reported yet", meta: "", tone: "stale" };
   const line = focusKeyLine(f, proj, team);
   if (line) return line;
   const hit = c.blocked && proj ? proj.rows.flatMap(r => r.blockers.map(b => ({ r, b })))[0] : null;
   if (hit) return { key: "BLOCKED", text: `${hit.r.name}: ${hit.b.title}`, meta: hit.b.id, tone: "blocked" };
+  if (c.blocked) return { key: "BLOCKED", text: `${c.blocked} project blocker${c.blocked === 1 ? "" : "s"}, not listed`, meta: "", tone: "blocked" };
+  if (run.length) return { key: "NOW", text: String(run[0].title), meta: run.length > 1 ? `+${run.length - 1}` : "", tone: "" };
   if (c.mode === "clear") return { key: "ALL CLEAR", text: "nothing running or waiting", meta: "", tone: "clear" };
   return c.incomplete ? { key: "NO DATA", text: "some projects sent no counts", meta: "", tone: "stale" } : null;
 }
 
-function focusTeamRowHtml(team, data = typeof lastSystemData !== "undefined" ? lastSystemData : null) {
+// One state behind both the card and the sheet: the same focus, feed, running list, counts and keyed line.
+// A blocked or down role is never "clear", so neither surface can say all clear beside it.
+function focusTeamState(team, data) {
   const f = focusForTeam(team.owner, data);
   const proj = _focusProjects(team.owner, data);
-  const steerN = steerCountForTeam(team.owner, team, data);
-  const priSet = focusPrioritySet(f, proj);
+  const run = _focusRunning(f, team);
   const c = focusRailCounts(f, proj, team);
-  const line = _focusLine4(f, proj, team, c);
+  const line = _focusLine4(f, proj, team, c, run);
+  if (c.mode === "clear" && line && line.tone === "alert") c.mode = "rail";
+  return { f, proj, run, c, line, priSet: focusPrioritySet(f, proj), steerN: steerCountForTeam(team.owner, team, data) };
+}
+
+function focusTeamRowHtml(team, data = typeof lastSystemData !== "undefined" ? lastSystemData : null) {
+  const { f, c, line, priSet, steerN } = focusTeamState(team, data);
   const nameHtml = team.isSystem && typeof ownerChipHtml === "function"
     ? ownerChipHtml(team.owner, "focus-team-name", team.teamName)
     : `<span class="focus-team-name">${esc(team.teamName)}</span>`;
@@ -178,22 +187,20 @@ function _focusTeamLabel(owner) {
 function renderFocusSheetHtml(owner, data = typeof lastSystemData !== "undefined" ? lastSystemData : null) {
   const own = String(owner || "");
   if (!FOCUS_OWNER_RE.test(own)) return "";
-  const f = focusForTeam(own, data);
-  const team = typeof teamForOwner === "function" ? teamForOwner(own, data) : null;
+  const team = (typeof teamForOwner === "function" ? teamForOwner(own, data) : null) || { owner: own };
   const label = _focusTeamLabel(own);
-  const steerN = steerCountForTeam(own, team, data);
-  const proj = _focusProjects(own, data);
-  const priSet = focusPrioritySet(f, proj);
-  // The same counts the card drew: a no-focus team's working roles are its RUNNING NOW, never "All clear".
-  const c = focusRailCounts(f, proj, team);
-  const w = { running: _focusRunning(f, team), queued: f ? f.queued : [], shipped: f ? f.shipped : [], jobs_cap: f ? f.jobs_cap : null };
+  // The card's own state: the summary, the RUNNING NOW count and the keyed line say what the card said.
+  const { f, proj, run, c, line, priSet, steerN } = focusTeamState(team, data);
+  const w = { running: run, queued: f ? f.queued : [], shipped: f ? f.shipped : [], jobs_cap: f ? f.jobs_cap : null };
   const runN = w.running.length;
   const mode = c.mode;
   const capPart = w.jobs_cap !== null ? ` (cap ${w.jobs_cap})` : "";
   const runPart = mode === "nodata" ? "No data reported yet" : runN > 0 ? `${runN} running${capPart}`
     : (mode === "stalled" ? `Stalled${capPart}` : mode === "clear" ? `All clear${capPart}` : `Nothing running${capPart}`);
+  const keyed = line && ["alert", "late", "blocked", "stale"].includes(line.tone) && mode !== "nodata"
+    ? ` · ${line.key[0]}${line.key.slice(1).toLowerCase()}: ${line.text}` : "";
   const setAge = priSet ? window.SteerCore.focusSetAgeText(f) : "";
-  const metaLine = `${runPart} · ${steerN} waiting on you${setAge ? ` · focus ${setAge}` : ""}`;
+  const metaLine = `${runPart}${keyed} · ${steerN} waiting on you${setAge ? ` · focus ${setAge}` : ""}`;
   const rolesHtml = typeof teamRolesHtml === "function" ? teamRolesHtml(own, data) : "";
 
   const runningHtml = runN > 0
@@ -206,8 +213,9 @@ function renderFocusSheetHtml(owner, data = typeof lastSystemData !== "undefined
         + (r.app ? providerMarkHtml(r, { live: true }) : (r.model ? `<span class="fsh-model">${esc(r.model)}</span>` : ""))
         + `</div>`).join("")
       + `</div></div>`
-    : `<div class="fsh-sec"><div class="fsh-sec-h">RUNNING NOW (0)</div>`
-      + (mode === "clear" ? `<div class="fsh-empty">No autonomous jobs running right now.</div>` : "")
+    : `<div class="fsh-sec"><div class="fsh-sec-h">RUNNING NOW (${mode === "nodata" ? "?" : 0})</div>`
+      + (mode === "clear" ? `<div class="fsh-empty">No autonomous jobs running right now.</div>`
+        : mode === "nodata" ? `<div class="fsh-empty is-unknown">Nothing reported yet: unknown, not zero.</div>` : "")
       + `</div>`;
 
   const queuedHtml = w.queued.length

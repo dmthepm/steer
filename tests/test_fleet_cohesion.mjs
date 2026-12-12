@@ -195,7 +195,7 @@ test("PWA Live: a card opens the Focus Sheet, whose ROLES list live roles and th
   const ctx = loadPwa();
   const data = { fleet: FLEET, pulse: PULSE, incident_watch: null };
   const html = ctx.renderLiveSegment(data, scopes);
-  assert.match(html, /<button class="team-focus-btn" type="button" data-focus-owner="studio" aria-label="Studio: no priority set\. 0 done, 1 now, 0 next\. 1 for you"/);
+  assert.match(html, /<button class="team-focus-btn" type="button" data-focus-owner="studio" aria-label="Studio: no priority set\. 0 done, 1 now, 0 next\. now: studio-editor\. 1 for you"/);
   const roles = ctx.teamRolesHtml("studio", data);
   assert.match(roles, /<div class="fsh-sec-h">ROLES \(2\)<\/div>/);
   assert.match(roles, /studio-editor/);
@@ -217,6 +217,34 @@ test("PWA Live: a configured team that reports nothing still gets its card, in t
   assert.deepEqual(cards(html), ["ops:nodata", "product:nodata"], "both silent: both cards, neither reads clear");
   assert.doesNotMatch(html, /ALL CLEAR/);
   assert.match(html, /<\/section><div class="sys-empty">No agents reported yet\.<\/div>/, "the setup hint sits under the cards");
+});
+
+// Security HOLD r2 case 1: the sheet reads the card's own state, through the real renderers (no stubbed team).
+test("PWA Live: card and sheet agree for silent, blocked, down, idle and working teams", () => {
+  const roster = [{ id: "ops", label: "System", kind: "system" }, { id: "product", label: "Product" }, { id: "studio", label: "Studio" },
+    { id: "shop", label: "Shop" }, { id: "personal", label: "Personal" }, { id: "quiet", label: "Quiet" }];
+  const ctx = loadPwa({ workspaces: roster, pulseTeams: {} });
+  const data = { fleet: [
+    role("product", "product-qa", "blocked"), role("product", "product-docs", "idle"),
+    role("studio", "studio-orchestrator", "offline", { role_kind: "orchestrator" }), role("studio", "studio-editor", "idle"),
+    role("shop", "shop-catalog", "idle"), role("personal", "personal-notes", "working", { display_label: "Notes lane" }),
+  ], pulse: [], incident_watch: null };
+  vm.runInContext(`lastSystemData = ${JSON.stringify(data)}`, ctx);
+  const card = (own) => { const html = ctx.renderLiveSegment(data, scopes); return html.slice(html.indexOf(`id="sys-team-${own}"`)).split('<div class="team-row ')[0]; };
+  const meta = (own) => (ctx.renderFocusSheetHtml(own, data).match(/<div class="fsh-meta">([^<]*)</) || [])[1];
+  const heading = (own) => (ctx.renderFocusSheetHtml(own, data).match(/RUNNING NOW \(([^)]*)\)/) || [])[1];
+  assert.match(card("quiet"), /<b>\?<\/b> NOW/);
+  assert.deepEqual([meta("quiet"), heading("quiet")], ["No data reported yet · 0 waiting on you", "?"], "silent stays unknown in the sheet");
+  assert.match(card("product"), /focus-line-k">BLOCKED<\/span><span class="focus-line-t">1 of 2 roles blocked</);
+  assert.equal(meta("product"), "Nothing running · Blocked: 1 of 2 roles blocked · 0 waiting on you");
+  assert.match(card("studio"), /focus-line-k">DOWN</);
+  assert.equal(meta("studio"), "Nothing running · Down: 1 of 2 roles down · 0 waiting on you");
+  for (const own of ["product", "studio"]) assert.doesNotMatch(card(own) + ctx.renderFocusSheetHtml(own, data), /ALL CLEAR|All clear/);
+  assert.match(card("shop"), /focus-line-k">ALL CLEAR</);
+  assert.equal(meta("shop"), "All clear · 0 waiting on you");
+  // Security HOLD r2 case 2b: a lone working role is line 4, by its running title.
+  assert.match(card("personal"), /<b>1<\/b> NOW[\s\S]*focus-line-k">NOW<\/span><span class="focus-line-t">Notes lane</);
+  assert.deepEqual([meta("personal"), heading("personal")], ["1 running · 0 waiting on you", "1"]);
 });
 
 test("PWA Live: Needs you appears only while alerting and carries fleet + machine alerts", () => {

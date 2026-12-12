@@ -187,3 +187,15 @@ test("zero merges in one project and TODAY unknown in another is unknown, never 
   clear.focus.alpha.running = [];
   assert.match(load(clear).focusTeamRowHtml(team), /data-focus-state="clear"[\s\S]*focus-line-k">ALL CLEAR</);
 });
+
+// Security HOLD r2 case 2a: a measured blocker total with no list is still line 4, by its count.
+test("only blockers_total: the rail and line 4 both say 2 BLOCKED, never ALL CLEAR", () => {
+  const data = feedData({ ...FRESH, now: [], rows: [{ id: "a", name: "Alpha", today: { merged: 0, proven: 0 }, blockers_total: 2 }] });
+  data.focus.alpha.running = [];
+  const ctx = load(data);
+  const row = ctx.focusTeamRowHtml(team);
+  assert.ok(legend(row).includes("2 BLOCKED:blocked"));
+  assert.deepEqual(keyLine(row), { tone: "is-blocked", key: "BLOCKED", text: "2 project blockers, not listed", meta: "" });
+  assert.doesNotMatch(row, /ALL CLEAR|data-focus-state="clear"/);
+  assert.match(ctx.renderFocusSheetHtml("alpha"), /<div class="fsh-meta">Nothing running · Blocked: 2 project blockers, not listed · /);
+});
