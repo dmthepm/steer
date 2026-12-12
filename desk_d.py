@@ -2026,7 +2026,8 @@ def _check_local_agent_exe(
     trusted_root_prefix: Optional[str] = None,
 ) -> Tuple[Optional[Tuple[str, Tuple[int, int]]], str]:
     """_verify_local_agent_exe's checks, in order, with the one that refused: (result, "") or (None, reason).
-    Only EXE_OUTSIDE_ROOTS means every other check passed and the install folder alone is not allowed."""
+    Only EXE_OUTSIDE_ROOTS means every allowed folder was read and none holds it, every other check passed, and
+    trusting the executable's own folder would let it through; an unreadable allowed folder is inconclusive."""
     if app not in ALLOWED_LOCAL_APPS:
         return None, "app not allowed"
     allowed_roots = (prefixes or DEFAULT_LOCAL_AGENT_EXE_PREFIXES).get(app) or ()
@@ -2054,22 +2055,36 @@ def _check_local_agent_exe(
         return None, "executable path unresolvable"
     if not name_re.fullmatch(exe_resolved.name):
         return None, f"executable name is not {app}"
+    trusted_prefix = TRUSTED_ROOT_PREFIX if trusted_root_prefix is None else trusted_root_prefix
+
+    def shared_install_refusal(root: Path) -> str:
+        # Under configured system-wide trusted tool root, enforce root-owned non-group/world-writable binaries
+        if trusted_prefix and str(root).startswith(trusted_prefix):
+            if st_exe.st_uid != 0 or bool(st_exe.st_mode & 0o022):
+                return "executable under the trusted root must be root's and not group- or world-writable"
+        return ""
+
     matched_root: Optional[Path] = None
+    inconclusive = False
     for root in allowed_roots:
         try:
             rr = root.resolve(strict=True)
+        except FileNotFoundError:
+            continue  # an allowed folder that does not exist holds nothing: still a conclusive miss
         except OSError:
+            inconclusive = True  # unreadable (EACCES, a loop): it might hold the executable
             continue
         if rr in exe_resolved.parents:
             matched_root = rr
             break
     if matched_root is None:
-        return None, EXE_OUTSIDE_ROOTS
-    # Under configured system-wide trusted tool root, enforce root-owned non-group/world-writable binaries
-    trusted_prefix = TRUSTED_ROOT_PREFIX if trusted_root_prefix is None else trusted_root_prefix
-    if trusted_prefix and str(matched_root).startswith(trusted_prefix):
-        if st_exe.st_uid != 0 or bool(st_exe.st_mode & 0o022):
-            return None, "executable under the trusted root must be root's and not group- or world-writable"
+        if inconclusive:
+            return None, "an allowed install folder could not be read, so the executable's folder is unproven"
+        # Name the root mismatch only if trusting the executable's own folder would then let it through.
+        return None, shared_install_refusal(exe_resolved.parent) or EXE_OUTSIDE_ROOTS
+    refusal = shared_install_refusal(matched_root)
+    if refusal:
+        return None, refusal
     return (str(exe_resolved), (st_exe.st_dev, st_exe.st_ino)), ""
 
 

@@ -336,7 +336,7 @@ class AgentExeReasonTests(unittest.TestCase):
         (self.tmp / "elsewhere/bin").mkdir(parents=True)
         self.python = Path(os.path.realpath(sys.executable))
 
-    def reason(self, exe, mode=0o755):
+    def reason(self, exe, mode=0o755, *, roots=None, trusted=""):
         exe.write_bytes(self.python.read_bytes())
         exe.chmod(mode)
         proc = subprocess.Popen([str(exe), "-c", "import time; time.sleep(30)"])
@@ -346,7 +346,8 @@ class AgentExeReasonTests(unittest.TestCase):
             if os.path.realpath(f"/proc/{proc.pid}/exe") == str(exe):
                 break
             time.sleep(0.01)
-        return desk_d._check_local_agent_exe(proc.pid, "codex", {"codex": (self.allowed,)}, trusted_root_prefix="")
+        return desk_d._check_local_agent_exe(proc.pid, "codex", {"codex": roots or (self.allowed,)},
+                                             trusted_root_prefix=trusted)
 
     def test_each_refusal_names_its_own_check(self):
         good, why = self.reason(self.allowed / "bin/codex")
@@ -354,6 +355,26 @@ class AgentExeReasonTests(unittest.TestCase):
         self.assertEqual(self.reason(self.tmp / "elsewhere/bin/codex"), (None, desk_d.EXE_OUTSIDE_ROOTS))
         self.assertEqual(self.reason(self.allowed / "bin/codex-helper"), (None, "executable name is not codex"))
         self.assertEqual(self.reason(self.allowed / "bin/codex2", 0o757)[1], "executable is world-writable")
+        # HS665 round 2: the add-folder hint only when trusting that folder would then let the binary through.
+        # A 0775 binary of ours under the configured trusted prefix would still fail there, so name that instead.
+        def outside(name, mode=0o755, **kwargs):
+            (self.tmp / name / "bin").mkdir(parents=True)
+            return self.reason(self.tmp / name / "bin/codex", mode, **kwargs)
+
+        trusted_why = "executable under the trusted root must be root's and not group- or world-writable"
+        self.assertEqual(outside("shared", 0o775, trusted=str(self.tmp / "shared")), (None, trusted_why))
+        self.assertEqual(outside("shared2", 0o775, trusted=str(self.tmp / "shared2"),
+                                 roots=(self.allowed, self.tmp / "shared2/bin")), (None, trusted_why))
+        # A missing allowed folder is a conclusive miss; an unreadable one is not, so no hint.
+        self.assertEqual(outside("ext", roots=(self.tmp / "gone",))[1], desk_d.EXE_OUTSIDE_ROOTS)
+        if os.geteuid() != 0:
+            locked = self.tmp / "locked"
+            (locked / "root").mkdir(parents=True)
+            locked.chmod(0)
+            self.addCleanup(locked.chmod, 0o755)
+            why = outside("ext2", roots=(locked / "root",))[1]
+            self.assertNotEqual(why, desk_d.EXE_OUTSIDE_ROOTS)
+            self.assertIn("could not be read", why)
         with mock.patch("os.getuid", return_value=os.getuid() + 1):
             if os.getuid() != 0:
                 self.assertEqual(self.reason(self.allowed / "bin/codex3")[1], "executable is owned by another user")

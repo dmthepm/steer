@@ -795,8 +795,40 @@ class HerdrSkillInstallTests(unittest.TestCase):
             with self.subTest(refused=refused):
                 self.refused("not an absolute path|symlink", {"runtime": {"skills_dir": refused}})
         self.assertEqual(steer_setup._writable_dirs(
-            [home / "ordinary/../collaboration", Path("rel/skills"), home / "linked/skills"], self.home, os.getuid()), [])
+            [home / "ordinary/../collaboration", Path("rel/skills"), home / "linked/skills"], self.home, os.getuid()),
+            ([], []))
         self.assertEqual(stat.S_IMODE((home / "collaboration").stat().st_mode), 0o775)
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores directory permissions")
+    def test_chmod_line_skips_a_destination_whose_contents_would_still_be_refused(self):
+        # HS665 round 2: a 0775 folder that already holds a different herdr-core skill would be refused after
+        # the chmod too, so it adds no operand and its permissions stay; the refusal says what blocks it.
+        home = Path(os.path.realpath(self.home))
+        collab = home / "collab/skills"
+        (collab / "herdr-core").mkdir(parents=True)
+        (collab / "herdr-core/SKILL.md").write_bytes(b"a colleague's own skill\n")
+        pinned = home / "pinned/skills"
+        (pinned / "herdr-core").mkdir(parents=True)
+        (pinned / "herdr-core/SKILL.md").write_bytes(self.BODY)
+        empty = home / ".agents/skills"
+        (empty / "herdr-core").mkdir(parents=True)
+        for path in (home / "collab", collab, home / "pinned", pinned, empty):
+            path.chmod(0o775)
+            self.addCleanup(path.chmod, 0o755)
+        cfg = {"runtime": {"skills_dirs": ["~/collab/skills", "~/pinned/skills", "~/.agents/skills"]}}
+        with self.assertRaises(steer_setup.SetupError) as caught:
+            self.install(cfg)
+        message = str(caught.exception)
+        self.assertIn("A chmod will not help: ~/collab/skills/herdr-core/SKILL.md differs from the pinned file", message)
+        line = message.split("Fix with: ", 1)[1].split(". A chmod", 1)[0]
+        ok = [home / "pinned", pinned, empty]
+        self.assertEqual(line, "chmod g-w " + " ".join(shlex.quote(str(path)) for path in ok))
+        self.assertEqual(stat.S_IMODE(collab.stat().st_mode), 0o775)
+        subprocess.run(shlex.split(line), check=True)
+        # The empty and pinned targets now pass custody; the collab one is refused for its own skill, unchanged.
+        self.refused("collab.*writable by other users", cfg)
+        self.assertEqual(self.install({"runtime": {"skills_dirs": ["~/pinned/skills", "~/.agents/skills"]}})[0]["action"], "kept")
+        self.assertEqual((collab / "herdr-core/SKILL.md").read_bytes(), b"a colleague's own skill\n")
 
     @unittest.skipIf(os.geteuid() == 0, "root ignores directory permissions")
     def test_ancestor_custody_and_permissions_are_checked(self):

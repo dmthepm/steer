@@ -2335,13 +2335,18 @@ class _WritableDir(SetupError):
     """A directory on a skill path that other users can write: refused, with a chmod line where we can fix it."""
 
 
-def _writable_dirs(dirs: Sequence[Path], home: Path, uid: int) -> List[Path]:
+def _writable_dirs(dirs: Sequence[Path], home: Path, uid: int,
+                   show: Callable[[Path], str] = str) -> Tuple[List[Path], List[str]]:
     """The folders of ours that a chmod would have to fix before the installer accepts these herdr-core dirs,
     canonical (HOME resolved as _open_custody_chain resolves it). A target the installer would still refuse
     after that chmod (not absolute, a '..', a symlink or non-directory on the way, a folder of another user's,
     or one only root could make safe) contributes nothing, so the line never changes a folder that would not
-    become an install target. Same rules as _open_custody_chain, _open_skill_dir and _custody; read only."""
+    become an install target. Same rules as _open_custody_chain, _open_skill_dir and _custody; read only.
+    An existing herdr-core dir is judged as the preflight judges it (_skill_state): one that would still be
+    refused (a different skill, other files, unreadable) adds no operand, and its refusal is returned instead,
+    so the operator hears what really blocks it. Returns (operands, blocking refusals)."""
     found: List[Path] = []
+    blocked: List[str] = []
     for d in dirs:
         if not d.is_absolute() or ".." in d.parts:
             continue
@@ -2370,8 +2375,22 @@ def _writable_dirs(dirs: Sequence[Path], home: Path, uid: int) -> List[Path]:
                     fix = []
                     break
                 fix.append(path)
+        else:
+            # Every component exists: herdr-core is there, so its contents decide as they would in the preflight.
+            try:
+                sfd = os.open(chain[-1], _DIR_OPEN)
+            except OSError as exc:
+                blocked.append(f"{show(chain[-1])} is unreadable ({exc.strerror})")
+                continue
+            try:
+                _skill_state(sfd, show(chain[-1]), uid)
+            except SetupError as exc:
+                blocked.append(str(exc).removeprefix("herdr-core skill: "))
+                continue
+            finally:
+                os.close(sfd)
         found.extend(path for path in fix if path not in found)
-    return found
+    return found, blocked
 
 
 def _chmod_line(paths: Sequence[Path]) -> str:
@@ -2552,8 +2571,10 @@ def install_herdr_core_skill(env: Env, cfg: Optional[Dict[str, Any]], *,
                 todo.append(d)
     except _WritableDir as exc:
         # Keep refusing, but name every folder of ours that needs it in one command (Ubuntu makes them 0775).
-        loose = _writable_dirs(dirs, env.paths.home, uid)
-        raise SetupError(f"{exc}. Fix with: {_chmod_line(loose)}" if loose else str(exc)) from None
+        loose, blocked = _writable_dirs(dirs, env.paths.home, uid, env.paths.show)
+        fix = f". Fix with: {_chmod_line(loose)}" if loose else ""
+        still = f". A chmod will not help: {'; '.join(blocked)}" if blocked else ""
+        raise SetupError(f"{exc}{fix}{still}") from None
     for d in todo:
         shown = env.paths.show(d / "herdr-core")
         dfd = _open_custody_chain(d, env.paths.home, uid, create=True)
