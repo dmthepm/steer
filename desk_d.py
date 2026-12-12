@@ -336,6 +336,11 @@ def compute_idempotency_request_hash(endpoint: str, canonical_payload: Dict[str,
 MAX_INHERITED_PROJECT_LINKS = 2
 
 
+class DropAlreadySettled(Exception):
+    """An inbox drop whose result is already recorded (its receipt key exists): nothing is applied again. Not a
+    ValueError, so no sender-input handler can mistake it for a bad drop."""
+
+
 class MissingProjectLink(ValueError):
     """The gate's missing-project-link rule failed on a card's final links inside the write transaction."""
 
@@ -3026,6 +3031,7 @@ class DeskDaemon:
         effort: Optional[str] = None,
         proof: str = "",
         until: str = "",
+        receipt_key: str = "",
     ) -> Dict[str, Any]:
         """Lightweight silent Waiting ack: updates waiting_ack:<CODE> (and optional dump title / dismiss) with ZERO new cards.
 
@@ -3039,7 +3045,11 @@ class DeskDaemon:
 
         ``until`` (`steer ack <CODE> "..." --until <time>`, an ISO UTC time the CLI resolved) makes the row a wait:
         Working lists it under Waiting until then, and after it the row is late until the next ack, close or
-        taking-over card. Each ack replaces the due time, so an ack without --until ends the wait."""
+        taking-over card. Each ack replaces the due time, so an ack without --until ends the wait.
+
+        ``receipt_key`` (the inbox's inbox_card:<envelope>) binds a gate drop to its result: the success receipt
+        "acked:<CODE>[:done]" is written in this ack's own transaction, so the ack and its receipt commit together or
+        not at all, and a drop whose receipt already exists raises DropAlreadySettled with nothing applied again."""
         if owner not in OWNERS:
             raise ValueError("unknown owner")
         code_norm = str(code or "").strip().upper()
@@ -3106,6 +3116,8 @@ class DeskDaemon:
         title_applied = False
         self.conn.execute("BEGIN IMMEDIATE")
         try:
+            if receipt_key and self.conn.execute("SELECT 1 FROM meta WHERE key = ?", (receipt_key,)).fetchone():
+                raise DropAlreadySettled(receipt_key)
             row = resolve_item_row(self.conn, code_norm)
             if row is None:
                 raise ValueError("card not found")
@@ -3200,6 +3212,10 @@ class DeskDaemon:
                 self.conn.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')",
                     (f"dismissed_waiting:{canonical}",),
+                )
+            if receipt_key:
+                self.conn.execute(
+                    "INSERT INTO meta(key, value) VALUES (?, ?)", (receipt_key, f"acked:{canonical}{':done' if done else ''}")
                 )
             self.conn.execute("COMMIT")
         except BaseException:

@@ -255,37 +255,66 @@ class UnrepresentableUntilTests(OwedFixture):
         self.ingest()  # a retry is quiet: nothing bounces again
         self.assertEqual(len(self.transport.sent), 2)
 
-    def test_a_fault_after_the_desk_wrote_never_rejects_the_sender_and_the_retry_succeeds(self) -> None:
-        wait, close = self.owed_dump(), self.owed_dump()
-        due = desk_d.iso_utc(self.now + dt.timedelta(hours=4))
+    def history(self, code: str) -> list:
+        return json.loads(self.meta(f"waiting_ack:{code}"))["history"]
+
+    def test_the_ack_and_its_receipt_commit_together_and_a_retry_never_applies_or_validates_again(self) -> None:
         real = inbox_sync._mark_ingested
+        for n, fault in enumerate((TypeError, ValueError), 1):
+            stem, wait = f"ops-000{n}", self.owed_dump()
+            due = desk_d.iso_utc(self.now + dt.timedelta(seconds=60))  # a one-minute wait
 
-        def receipt(conn, key, value):
-            if str(value).startswith("acked:"):
-                raise TypeError("sample receipt fault")
-            return real(conn, key, value)
+            def close_fault(conn, key, value="1", _fault=fault, _stem=stem):
+                if key in (f"inbox_card:{_stem}.json", f"inbox_done:{_stem}.json"):  # any receipt write for it
+                    raise _fault("sample receipt fault")
+                return real(conn, key, value)
 
-        cases = (
-            ("ops-0001", {"action": "ack", "code": wait, "status": "Back at four", "until": due}, f"acked:{wait}",
-             lambda ack: ack["until"] == due),
-            ("ops-0002", {"action": "ack", "code": close, "status": "", "done": True,
-                          "proof": "Renewed; the sample site shows next year"}, f"acked:{close}:done",
-             lambda ack: bool(ack.get("closed_at"))),
-        )
-        for stem, card, ok, saved in cases:
-            self.drop(stem, card)
-            with mock.patch.object(inbox_sync, "_mark_ingested", side_effect=receipt):
-                with self.assertRaisesRegex(TypeError, "sample receipt fault"):
-                    self.ingest()  # the existing internal-error path: raised, the drop left for the next tick
-            self.assertTrue(saved(json.loads(self.meta(f"waiting_ack:{card['code']}"))), "the desk committed it")
-            self.assertIsNone(self.meta(f"inbox_card:{stem}.json"), "no field rejection for a committed drop")
-            self.assertEqual(self.transport.sent, [], "nobody is told to fix and re-drop")
+            self.drop(stem, {"action": "ack", "code": wait, "status": "Back in a minute", "until": due})
+            with mock.patch.object(inbox_sync, "_mark_ingested", side_effect=close_fault):
+                with self.assertRaisesRegex(fault, "sample receipt fault"):
+                    self.ingest()  # raised on the existing internal path, never as a bad drop
+            self.assertEqual(self.meta(f"inbox_card:{stem}.json"), f"acked:{wait}", "the receipt committed with the ack")
+            self.assertEqual(len(self.history(wait)), 1)
+            self.assertEqual(self.transport.sent, [], f"{fault.__name__}: nobody is told to fix and re-drop")
             self.assertFalse(self.d.conn.in_transaction)
-            self.ingest()  # a healthy tick retries it
-            self.assertEqual(self.meta(f"inbox_card:{stem}.json"), ok)
-            self.assertTrue(saved(json.loads(self.meta(f"waiting_ack:{card['code']}"))))
+            self.now += dt.timedelta(seconds=61)  # the retry comes after the deadline has passed
+            self.ingest()
+            self.assertEqual(self.meta(f"inbox_card:{stem}.json"), f"acked:{wait}", "one success receipt, kept")
+            self.assertEqual(self.meta(f"inbox_done:{stem}.json"), "1", "the retry only closed the envelope")
+            self.assertEqual(len(self.history(wait)), 1, "applied exactly once")
+            self.assertEqual(json.loads(self.meta(f"waiting_ack:{wait}"))["until"], due)
+            self.assertEqual(self.transport.sent, [])
         self.ingest()
         self.assertEqual(self.transport.sent, [], "and the inbox stays quiet")
+
+    def test_a_proof_close_and_its_receipt_commit_together(self) -> None:
+        close = self.owed_dump()
+        self.drop("ops-0001", {"action": "ack", "code": close, "status": "", "done": True,
+                               "proof": "Renewed; the sample site shows next year"})
+        real = inbox_sync._mark_ingested
+
+        def close_fault(conn, key, value="1"):
+            if key.startswith(("inbox_card:", "inbox_done:")):
+                raise ValueError("sample receipt fault")
+            return real(conn, key, value)
+
+        with mock.patch.object(inbox_sync, "_mark_ingested", side_effect=close_fault):
+            with self.assertRaisesRegex(ValueError, "sample receipt fault"):
+                self.ingest()
+        self.ingest()
+        self.assertEqual(self.meta("inbox_card:ops-0001.json"), f"acked:{close}:done")
+        self.assertTrue(json.loads(self.meta(f"waiting_ack:{close}")).get("closed_at"))
+        self.assertEqual(len(self.history(close)), 1)
+        self.assertEqual(self.transport.sent, [])
+
+    def test_the_desk_refuses_to_apply_a_settled_drop_again(self) -> None:
+        wait = self.owed_dump()
+        self.d.ack_item(owner="ops", code=wait, status_text="Back at four", receipt_key="inbox_card:ops-0009.json")
+        with self.assertRaises(desk_d.DropAlreadySettled):
+            self.d.ack_item(owner="ops", code=wait, status_text="Back at five", receipt_key="inbox_card:ops-0009.json")
+        self.assertEqual([h["status"] for h in self.history(wait)], ["Back at four"])
+        self.assertEqual(self.meta("inbox_card:ops-0009.json"), f"acked:{wait}")
+        self.assertFalse(self.d.conn.in_transaction)
 
     def test_any_field_a_check_misses_rejects_its_drop_and_never_wedges_the_inbox(self) -> None:
         dump = self.owed_dump()

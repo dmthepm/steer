@@ -467,9 +467,10 @@ def ingest_business_card_drops(
                     focus_state.save_focus_entry(daemon.db_path.parent, owner, card["entry"], allowed_owners=desk_d.OWNERS)
                 else:
                     focus_state.clear_focus_entry(daemon.db_path.parent, owner, allowed_owners=desk_d.OWNERS)
-                _finish_drop(card["kind"])
             except (ValueError, OSError, UnicodeError, RecursionError):
                 _bounce("rejected:invalid-focus", "Focus refused. Supply bounded focus fields without credentials or paths using steer focus.")
+            else:
+                _finish_drop(card["kind"])  # receipt I/O stays outside the sender-input handler
             return
 
         # Standalone silent fold action — folds open unanswered same-owner cards into into_code
@@ -484,7 +485,6 @@ def ingest_business_card_drops(
                     reason=str(card.get("reason") or ""),
                     sender=verified_sender,
                 )
-                _finish_drop(f"folded:{fold_res['into_code']}")
             except ValueError as exc:
                 err_txt = str(exc)
                 safe_reason = (
@@ -498,6 +498,8 @@ def ingest_business_card_drops(
                     "Fix & re-drop: supply same-owner fold_codes (non-empty list of card codes) and an existing "
                     "same-owner into_code, with optional short reason (no local paths or credentials).",
                 )
+            else:
+                _finish_drop(f"folded:{fold_res['into_code']}")
             return
 
         # Standalone lightweight ack action — updates Waiting status or silently clears Waiting
@@ -560,8 +562,13 @@ def ingest_business_card_drops(
                     effort=ack_effort,
                     proof=str(raw_proof or ""),
                     until=str(raw_until or ""),
+                    # The success receipt commits inside the ack's own transaction: a retry of this envelope finds
+                    # it at the top of the loop and only closes the envelope, never applying or validating again.
+                    receipt_key=meta_key,
                 )
-                _finish_drop(f"acked:{ack_res['code']}{':done' if ack_res['done'] else ''}")
+            except desk_d.DropAlreadySettled:
+                _close_envelope(meta_file)
+                return
             except ValueError as exc:
                 ack_error_map = {
                     "invalid card code": "invalid-code",
@@ -599,6 +606,8 @@ def ingest_business_card_drops(
                     'Fix & re-drop: use steer ack <CODE> "<status>" [--done] --send '
                     "with an existing same-owner card code and plain status <=140 chars (no local paths or credentials).",
                 )
+            else:
+                _close_envelope(meta_file)
             return
 
         inferred_kind = card_kind(card.get("kind"))
@@ -755,8 +764,6 @@ def ingest_business_card_drops(
                             links=alert_links,
                             sender=verified_sender,
                         )
-                        created.append(res)
-                        _finish_drop(res["code"])
                     except ValueError as exc:
                         err_txt = str(exc)
                         safe_reason = (
@@ -770,6 +777,9 @@ def ingest_business_card_drops(
                             "Fix & re-drop: keep body <= 2000 chars, put concise details in context (<800 chars; link GitHub PRs/blobs), "
                             "omit local filesystem paths, and never include credentials.",
                         )
+                    else:
+                        created.append(res)
+                        _finish_drop(res["code"])
                     return
         raw_topic_key = card.get("topic_key")
         clean_topic_key: Optional[str] = None
@@ -837,8 +847,6 @@ def ingest_business_card_drops(
                 reply_to=reply_to_norm,
                 enforce_project_link=True,
             )
-            created.append(res)
-            _finish_drop(res["code"])
         except desk_d.MissingProjectLink:
             for dpath in written_diag_paths:
                 try:
@@ -864,6 +872,9 @@ def ingest_business_card_drops(
                 "Fix & re-drop: keep body <= 2000 chars, put concise details in context (<800 chars; link GitHub PRs/blobs), "
                 "omit local filesystem paths, and never include credentials.",
             )
+        else:
+            created.append(res)
+            _finish_drop(res["code"])
 
     for meta_file in sorted(inbox_dir.glob("*.json")):
         drop_state.clear()
