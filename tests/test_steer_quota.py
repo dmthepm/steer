@@ -166,7 +166,7 @@ print(json.dumps({'id': 1, 'error': {'message': 'discard-me'}}), flush=True)
 
     def test_agy_path_local_bin_and_mise_discovery(self):
         with tempfile.TemporaryDirectory() as td:
-            home = Path(td)
+            home = Path(td).resolve()
             for relative in (".local/bin/agy", ".local/share/mise/shims/agy", ".local/share/mise/installs/agy/1/bin/agy"):
                 path = home / relative
                 path.parent.mkdir(parents=True, exist_ok=True)

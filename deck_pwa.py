@@ -273,6 +273,7 @@ class DeckApp:
         self.legacy_recent = Path(legacy_recent) if legacy_recent else None
         self.vapid_path = None if self.demo_mode else (Path(vapid_path) if vapid_path else webpush.DEFAULT_VAPID_PATH)
         self.lock = threading.Lock()
+        self._closed = False
         self._bg_lock = threading.Lock()
         self._bg_running: set = set()
         self._waiting_snapshot: Dict[str, Any] = {"key": None, "at": 0.0, "data": {}}
@@ -308,6 +309,8 @@ class DeckApp:
 
     def close(self) -> None:
         """Stop background work and flush coalesced presence (clean shutdown)."""
+        with self.lock:
+            self._closed = True
         self._presence_stop.set()
         self.flush_presence()
 
@@ -1137,10 +1140,11 @@ class DeckApp:
 
     def _background_drain_nudges(self) -> None:
         with self.lock:
+            if self._closed or self.dry_run_deliveries:
+                return
             d = self._open()
             try:
-                if not self.dry_run_deliveries:
-                    d.drain_deliveries()
+                d.drain_deliveries()
             finally:
                 d.close()
 

@@ -141,7 +141,7 @@ ARTICLE_HTML_SAMPLE = b"""<!doctype html>
 class ReadingMixFetchTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="steer-rmix-fetch-")
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.cfg_dir = self.root / "config"
         self.state_dir = self.root / "state"
         self.cfg_dir.mkdir(mode=0o700)

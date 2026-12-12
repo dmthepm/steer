@@ -950,7 +950,7 @@ class ThinOrchestratorDescendantWorkingTests(unittest.TestCase):
 
         ls_ok = mock.Mock(returncode=0, stdout=ls_payload)
         with mock.patch.dict(system_status._WAIT_META_CACHE, {"key": None, "at": 0.0, "data": {}}), \
-             mock.patch.object(system_status.shutil, "which", return_value="/bin/true"), \
+             mock.patch.object(system_status.shutil, "which", return_value=sys.executable), \
              mock.patch.object(system_status.subprocess, "run", return_value=ls_ok), \
              mock.patch.object(system_status, "_hc_get_foreground", side_effect=fake_fg):
             meta = system_status.collect_verified_waiting_meta([(system_status.LOCAL_OWNER, "ops-orchestrator")])
@@ -977,7 +977,7 @@ class ThinOrchestratorDescendantWorkingTests(unittest.TestCase):
 
         ls_ok = mock.Mock(returncode=0, stdout=ls_payload)
         with mock.patch.dict(system_status._WAIT_META_CACHE, {"key": None, "at": 0.0, "data": {}}), \
-             mock.patch.object(system_status.shutil, "which", return_value="/bin/true"), \
+             mock.patch.object(system_status.shutil, "which", return_value=sys.executable), \
              mock.patch.object(system_status.subprocess, "run", return_value=ls_ok), \
              mock.patch.object(system_status, "_hc_get_foreground", side_effect=fake_fg):
             meta = system_status.collect_verified_waiting_meta([(system_status.LOCAL_OWNER, "ops-orchestrator")])
@@ -1025,7 +1025,7 @@ class ThinOrchestratorDescendantWorkingTests(unittest.TestCase):
 
         ls_ok = mock.Mock(returncode=0, stdout=ls_payload)
         with mock.patch.dict(system_status._WAIT_META_CACHE, {"key": None, "at": 0.0, "data": {}}), \
-             mock.patch.object(system_status.shutil, "which", return_value="/bin/true"), \
+             mock.patch.object(system_status.shutil, "which", return_value=sys.executable), \
              mock.patch.object(system_status.subprocess, "run", return_value=ls_ok), \
              mock.patch.object(system_status, "_hc_get_foreground", side_effect=fake_fg):
             meta = system_status.collect_verified_waiting_meta([(system_status.LOCAL_OWNER, "ops-orchestrator")])
@@ -1057,7 +1057,7 @@ class ThinOrchestratorDescendantWorkingTests(unittest.TestCase):
             return ("unknown", "", {})
 
         with mock.patch.dict(system_status._WAIT_META_CACHE, {"key": None, "at": 0.0, "data": {}}), \
-             mock.patch.object(system_status.shutil, "which", return_value="/bin/true"), \
+             mock.patch.object(system_status.shutil, "which", return_value=sys.executable), \
              mock.patch.object(system_status.subprocess, "run", return_value=ls_ok), \
              mock.patch.object(system_status, "_hc_get_foreground", side_effect=valid_fg):
             meta = system_status.collect_verified_waiting_meta([(system_status.LOCAL_OWNER, "ops-orchestrator")])
@@ -1077,7 +1077,7 @@ class ThinOrchestratorDescendantWorkingTests(unittest.TestCase):
             return ("unknown", "", {})
 
         with mock.patch.dict(system_status._WAIT_META_CACHE, {"key": None, "at": 0.0, "data": {}}), \
-             mock.patch.object(system_status.shutil, "which", return_value="/bin/true"), \
+             mock.patch.object(system_status.shutil, "which", return_value=sys.executable), \
              mock.patch.object(system_status.subprocess, "run", return_value=ls_ok), \
              mock.patch.object(system_status, "_hc_get_foreground", side_effect=reparented_mid_fg):
             meta2 = system_status.collect_verified_waiting_meta([(system_status.LOCAL_OWNER, "ops-orchestrator")])
@@ -1115,7 +1115,7 @@ class ThinOrchestratorDescendantWorkingTests(unittest.TestCase):
             return ("unknown", "", {})
 
         with mock.patch.dict(system_status._WAIT_META_CACHE, {"key": None, "at": 0.0, "data": {}}), \
-             mock.patch.object(system_status.shutil, "which", return_value="/bin/true"), \
+             mock.patch.object(system_status.shutil, "which", return_value=sys.executable), \
              mock.patch.object(system_status.subprocess, "run", return_value=ls_ok), \
              mock.patch.object(system_status, "_hc_get_foreground", side_effect=counting_fg):
             meta = system_status.collect_verified_waiting_meta([
@@ -1148,7 +1148,7 @@ class ThinOrchestratorDescendantWorkingTests(unittest.TestCase):
         t0 = time.monotonic()
         with mock.patch.dict(system_status._WAIT_META_CACHE, {"key": None, "at": 0.0, "data": {}}), \
              mock.patch.object(system_status, "WAIT_META_BUDGET_SEC", 0.25), \
-             mock.patch.object(system_status.shutil, "which", return_value="/bin/true"), \
+             mock.patch.object(system_status.shutil, "which", return_value=sys.executable), \
              mock.patch.object(system_status.subprocess, "run", return_value=slow_ls), \
              mock.patch.object(system_status, "_hc_get_foreground", side_effect=slow_fg):
             system_status.collect_verified_waiting_meta([(system_status.LOCAL_OWNER, "ops-orchestrator")])
@@ -1190,7 +1190,7 @@ class ThinOrchestratorDescendantWorkingTests(unittest.TestCase):
             return mock.Mock(returncode=0, stdout=hc_get_working)
 
         with mock.patch.dict(system_status._WAIT_META_CACHE, {"key": None, "at": 0.0, "data": {}}), \
-             mock.patch.object(system_status.shutil, "which", return_value="/bin/true"), \
+             mock.patch.object(system_status.shutil, "which", return_value=sys.executable), \
              mock.patch.object(system_status.subprocess, "run", side_effect=subproc_ls_then_ok):
             first = system_status.collect_verified_waiting_meta(local_key)
             self.assertEqual(first, {})
@@ -1211,7 +1211,7 @@ class ThinOrchestratorDescendantWorkingTests(unittest.TestCase):
             return mock.Mock(returncode=0, stdout=hc_get_working)
 
         with mock.patch.dict(system_status._WAIT_META_CACHE, {"key": None, "at": 0.0, "data": {}}), \
-             mock.patch.object(system_status.shutil, "which", return_value="/bin/true"), \
+             mock.patch.object(system_status.shutil, "which", return_value=sys.executable), \
              mock.patch.object(system_status.subprocess, "run", side_effect=subproc_hc_get_timeout_then_ok):
             first = system_status.collect_verified_waiting_meta(local_key)
             self.assertEqual(first, {})
@@ -1234,7 +1234,7 @@ class ThinOrchestratorDescendantWorkingTests(unittest.TestCase):
             return mock.Mock(returncode=0, stdout=gp_working)
 
         with mock.patch.dict(system_status._WAIT_META_CACHE, {"key": None, "at": 0.0, "data": {}}), \
-             mock.patch.object(system_status.shutil, "which", return_value="/bin/true"), \
+             mock.patch.object(system_status.shutil, "which", return_value=sys.executable), \
              mock.patch.object(system_status.subprocess, "run", side_effect=subproc_gp_timeout_then_ok):
             first = system_status.collect_verified_waiting_meta(remote_key)
             self.assertEqual(first, {})

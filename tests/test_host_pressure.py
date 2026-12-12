@@ -281,4 +281,4 @@ class PressureTests(unittest.TestCase):
                 steer_guards.tick(path, {}, now=36000)
                 steer_guards.tick(path, {}, now=36060)
                 update.assert_called_once()
-                self.assertEqual(update.call_args.kwargs["db_path"], path)
+                self.assertEqual(update.call_args.kwargs["db_path"], path.resolve())

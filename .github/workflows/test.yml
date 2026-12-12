@@ -26,8 +26,7 @@ jobs:
     name: ${{ matrix.os }}, Python ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    # The macOS rows have not run on a hosted runner yet. They report their result but do not fail the
-    # workflow. Delete this line once both have passed, so a macOS failure fails the workflow like a Linux one.
+    # Keep both macOS rows advisory until both pass on a hosted runner.
     continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
@@ -56,11 +55,13 @@ jobs:
       - name: Install the optional packages the tests exercise
         run: python3 -m pip install cryptography==46.0.5 Pillow==12.1.1
 
-      # Tests that read real Linux /proc entries skip themselves, with the reason, on macOS.
+      # Tests that require Linux process inspection or descriptor execution name the reason when skipped.
       - name: Python tests
         run: python3 -W error::SyntaxWarning -m unittest discover -s tests -p "test_*.py"
 
       - name: PWA tests
+        env:
+          STEER_CHROME: ${{ runner.os == 'macOS' && '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' || '' }}
         run: node --test tests/*.mjs
 
       - name: Herdr Desktop mod tests

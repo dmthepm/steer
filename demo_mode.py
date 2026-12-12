@@ -770,25 +770,27 @@ def run_demo_cli(run_server_fn: Callable[..., Any], host: str, port: int, banner
         validate_demo_host(host)
     except ValueError as exc:
         raise SystemExit(f"desk-deck: {exc}") from None
-    demo_tmp = tempfile.TemporaryDirectory(prefix="steer-demo-")
-    demo_root = Path(demo_tmp.name)
-    db_path = demo_root / "demo.db"
-    seed_demo_workspace(db_path, demo_root / "assets", demo_root / "balance-deck" / "deck.json")
-    demo_cfg = steer_config.load_steer_config(use_starter_only=True)
-    srv = run_server_fn(
-        host=host,
-        port=port,
-        db_path=db_path,
-        banner=banner,
-        demo_mode=True,
-        config=demo_cfg,
-    )
-    print(f"Steer demo ready -> http://{host}:{port} (loopback-only, ephemeral sandbox)", flush=True)
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        srv.server_close()
-        demo_tmp.cleanup()
+    with tempfile.TemporaryDirectory(prefix="steer-demo-") as demo_tmp:
+        demo_root = Path(demo_tmp).resolve()
+        db_path = demo_root / "demo.db"
+        seed_demo_workspace(db_path, demo_root / "assets", demo_root / "balance-deck" / "deck.json")
+        demo_cfg = steer_config.load_steer_config(use_starter_only=True)
+        srv = run_server_fn(
+            host=host,
+            port=port,
+            db_path=db_path,
+            banner=banner,
+            demo_mode=True,
+            config=demo_cfg,
+        )
+        try:
+            print(f"Steer demo ready -> http://{host}:{port} (loopback-only, ephemeral sandbox)", flush=True)
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            try:
+                srv.server_close()
+            finally:
+                srv.deck_app.close()
     return 0

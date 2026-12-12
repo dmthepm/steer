@@ -21,6 +21,10 @@ class ReleaseFlowTests(unittest.TestCase):
         self.path = Path(self.tmp.name) / 'desk.db'
         self.d = desk_d.DeskDaemon(db_path=self.path)
         self.addCleanup(self.d.close)
+        # Release state is independent of Pulse, whose worker can hold the temporary WAL open.
+        pulse = mock.patch("deck_pwa.system_status.get_cached_pulse", return_value=[])
+        pulse.start()
+        self.addCleanup(pulse.stop)
 
     def cards(self):
         return self.d.conn.execute('SELECT * FROM items').fetchall()

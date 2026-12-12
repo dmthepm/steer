@@ -255,12 +255,11 @@ def preflight(spec):
         return "actionable"
     fd = _binary_fd(argv)
     try:
-        if os.path.isdir("/proc/self/fd"):
-            fd_exec = f"/proc/self/fd/{fd}"
-        elif os.path.isdir("/dev/fd"):
-            fd_exec = f"/dev/fd/{fd}"
-        else:
+        # macOS /dev/fd duplicates descriptors for open(), but cannot exec the verified file.
+        # Where the kernel does not expose executable descriptor paths, fail closed.
+        if not os.path.isdir("/proc/self/fd"):
             return "error"
+        fd_exec = f"/proc/self/fd/{fd}"
         result = subprocess.run(argv, executable=fd_exec, pass_fds=(fd,), shell=False,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, timeout=30, cwd="/",

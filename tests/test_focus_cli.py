@@ -158,9 +158,11 @@ class FocusTests(unittest.TestCase):
         os.mkfifo(lock, 0o600)
         with self.assertRaises(ValueError):
             self.save()
-        with tempfile.TemporaryDirectory() as unsafe:
-            with self.assertRaises(ValueError):
-                boxes_state.open_state_dir(unsafe)
+        unsafe = self.root / "unsafe"
+        unsafe.mkdir()
+        unsafe.chmod(0o777)
+        with self.assertRaises(ValueError):
+            boxes_state.open_state_dir(unsafe)
 
     def test_corrupt_oversize_duplicate_and_nonfinite_input_fail_closed(self):
         for raw in (b'{bad', b'{"owners":[]}', b'{"owners":{},"owners":{}}',

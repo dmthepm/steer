@@ -268,6 +268,15 @@ class SecurityHoldTests(EffortCase):
         self.write(".codex/config.toml", "x = " + "[" * 100000 + "]" * 100000 + '\nmodel_reasoning_effort = "high"\n')
         self.assertEqual(self.turn(["codex"])["effort"], "")
 
+    def test_effort_json_depth_boundary_and_quoted_brackets(self) -> None:
+        for depth, wanted in ((steer_cli.EFFORT_JSON_MAX_DEPTH, "high"),
+                              (steer_cli.EFFORT_JSON_MAX_DEPTH + 1, "")):
+            with self.subTest(depth=depth):
+                quoted = json.dumps('quoted " and backslash ' + chr(92) + "[" * 200)
+                self._settings('{"effortLevel":"high","label":' + quoted + ',"x":'
+                               + "[" * (depth - 1) + "null" + "]" * (depth - 1) + "}")
+                self.assertEqual(self._claude_effort(), wanted)
+
     def test_symlinked_fifo_and_directory_settings_omit_effort(self) -> None:
         real = Path(self.tmp.name) / "elsewhere.json"
         real.write_text(json.dumps({"effortLevel": "max"}), encoding="utf-8")

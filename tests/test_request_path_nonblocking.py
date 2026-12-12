@@ -34,7 +34,7 @@ class _Harness(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.db_path = Path(self.tmp.name) / "desk.db"
+        self.db_path = Path(self.tmp.name).resolve() / "desk.db"
 
     def _app(self, **kwargs) -> deck_pwa.DeckApp:
         kwargs.setdefault("dry_run_deliveries", True)
@@ -290,6 +290,12 @@ class WriteDurabilityTests(_Harness):
             c.execute("PRAGMA query_only").fetchone()[0],
         )
 
+    def test_pending_nudge_drain_does_not_open_db_after_close(self) -> None:
+        app = self._app(dry_run_deliveries=False)
+        app.close()
+        self.db_path.unlink()
+        app._background_drain_nudges()
+
     def test_write_connections_fail_fast_and_keep_full_sync(self) -> None:
         app = self._app()
         d = app._open()
@@ -303,14 +309,19 @@ class WriteDurabilityTests(_Harness):
         finally:
             d.close()
 
-        holder, _ = self._hold_writer(6.0)
-        t0 = time.monotonic()
-        with self.assertRaises(sqlite3.OperationalError):
-            app.dismiss_waiting("Q999")
-        elapsed = time.monotonic() - t0
-        self.assertGreater(elapsed, 3.5)
-        self.assertLess(elapsed, 5.5, f"write waited {elapsed:.2f}s; expected ~4s fail-fast, not 30s")
-        holder.join(10)
+        # Hold the write lock until the call returns, so lock release cannot decide the outcome.
+        holder = sqlite3.connect(self.db_path, isolation_level=None)
+        try:
+            holder.execute("BEGIN IMMEDIATE")
+            t0 = time.monotonic()
+            with self.assertRaises(sqlite3.OperationalError) as caught:
+                app.dismiss_waiting("Q999")
+            elapsed = time.monotonic() - t0
+            self.assertEqual(caught.exception.sqlite_errorcode & 0xff, sqlite3.SQLITE_BUSY)
+            self.assertGreater(elapsed, 3.5)
+            self.assertLess(elapsed, 12, f"write waited {elapsed:.2f}s despite a 4s busy timeout")
+        finally:
+            holder.close()
 
     def test_dump_and_decide_write_full_while_ack_and_presence_write_normal(self) -> None:
         app = self._app()

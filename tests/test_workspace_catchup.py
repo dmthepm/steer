@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import io
 import json
 import os
 import socket
@@ -13,8 +14,10 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import redirect_stdout
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -164,6 +167,7 @@ class WorkspaceCatchupTests(unittest.TestCase):
             db_path=self.db_path, demo_mode=True,
             config=steer_config.load_steer_config(use_starter_only=True), now_fn=self.clock,
         )
+        self.addCleanup(app.close)
         d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
         try:
             alert = d.create_item(owner="ops", target_agent="ops-orchestrator", kind="notice",
@@ -180,6 +184,30 @@ class WorkspaceCatchupTests(unittest.TestCase):
         self.assertEqual(res["alert_codes"], [alert["code"]])
         self.assertIn("ops", app.get_state()["catchup_cooldowns"])
 
+    def test_demo_shutdown_closes_app_before_removing_db_with_pending_catchup(self) -> None:
+        def serve(server):
+            self.assertTrue(server.deck_app.request_workspace_catchup("ops")["ok"])
+
+        close = deck_pwa.DeckApp.close
+
+        def close_with_db(app):
+            self.assertTrue(app.db_path.is_file())
+            close(app)
+
+        with (
+            mock.patch.object(ThreadingHTTPServer, "serve_forever", autospec=True, side_effect=serve) as serving,
+            mock.patch.object(deck_pwa.DeckApp, "close", autospec=True, side_effect=close_with_db) as closing,
+            mock.patch.object(threading, "Timer") as timer,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(deck_pwa.main(["--demo", "--port", "0"]), 0)
+
+        app = serving.call_args.args[0].deck_app
+        self.assertFalse(app.db_path.parent.exists())
+        timer.assert_called_once()
+        timer.return_value.start.assert_called_once()
+        timer.call_args.args[1]()
+        closing.assert_called_once_with(app)
 
     def test_second_catchup_threads_onto_previous_card_and_time(self) -> None:
         d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
@@ -523,6 +551,7 @@ trigger_label = "Catch me up button"
             config=steer_config.load_steer_config(use_starter_only=True),
             now_fn=self.clock,
         )
+        self.addCleanup(app.close)
         res = app.request_workspace_catchup("ops")
         self.assertTrue(res["ok"])
         self.assertEqual(res.get("skill"), "catch-up")

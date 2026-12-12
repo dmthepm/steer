@@ -96,7 +96,10 @@ _O_FILE = os.O_RDONLY | _NOFOLLOW | os.O_NONBLOCK | _CLOEXEC
 # A folder that is only passed through is opened for search alone (O_PATH on Linux, O_SEARCH where there is one):
 # that needs no permission to list it, so a folder others may enter but not list (mode 0111) is walked like any
 # other. Listing is asked for only where a folder is actually enumerated (_O_DIR).
-_O_WALK = ((getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0) or os.O_RDONLY)
+# Older Python builds on macOS omit O_SEARCH. Darwin defines it as O_EXEC | O_DIRECTORY.
+_DARWIN_O_EXEC = 0x40000000
+_O_WALK = ((getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0)
+            or (_DARWIN_O_EXEC if sys.platform == "darwin" else os.O_RDONLY))
            | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW | _CLOEXEC)
 # Whatever a name refers to, opened only to say what it is and where it really sits: no permission to read it.
 _O_ANY = (getattr(os, "O_PATH", 0) or (os.O_RDONLY | os.O_NONBLOCK)) | _NOFOLLOW | _CLOEXEC
@@ -372,8 +375,12 @@ def _walk_open(path: Any, *, public: bool, release: str = "", kind: str = "file"
                     pending = [c for c in target.split("/") if c] + pending
                 continue
             # What is there was just looked at, so the wrong kind of thing is a fact and not a failed open.
-            if (pending or kind == "dir") and not stat.S_ISDIR(entry.st_mode):
-                return None, real, "type"
+            if pending or kind == "dir":
+                if not stat.S_ISDIR(entry.st_mode):
+                    return None, real, "type"
+                # O_SEARCH can reject a closed directory before we obtain a descriptor for it.
+                if public and not _all_may(entry.st_mode, 0o1):
+                    return None, real, "private"
             if not pending and kind == "file" and not stat.S_ISREG(entry.st_mode):
                 return None, real, "type"
             flags = _O_WALK if (pending or kind == "dir") else (_O_FILE if kind == "file" else _O_ANY)

@@ -292,7 +292,12 @@ class DoctorTests(_Umask022, SetupTestBase):
         if mode.startswith("child:"):
             _, child, background = mode.split(":")
             mode = f"child:{self.program(child)}:{background}"
-        env = {"PATH": "/usr/bin:/bin"}
+        # The renamed fixture lives outside its interpreter install, including for relocatable Python builds.
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "PYTHONHOME": f"{sys.base_prefix}:{sys.base_exec_prefix}",
+            "LD_LIBRARY_PATH": str(Path(sys.base_exec_prefix) / "lib"),
+        }
         if account:
             env["CLAUDE_CONFIG_DIR" if kind in ("claude", "node") else "CODEX_HOME"] = account
         argv = [exe, *options, str(operand or self.script), mode, *extra]

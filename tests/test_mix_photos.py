@@ -27,6 +27,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import deck_pwa
+import demo_mode
 import mix_photos
 import reading_images
 
@@ -60,9 +61,22 @@ class MixPhotosStoreTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="steer-photos-")
         self.addCleanup(self.tmp.cleanup)
-        self.state_dir = Path(self.tmp.name) / "state"
+        self.state_dir = Path(self.tmp.name).resolve() / "state"
         self.state_dir.mkdir(mode=0o700)
         os.chmod(self.state_dir, 0o700)
+
+    @unittest.skipUnless(mix_photos._HAS_PIL, "Pillow absent")
+    def test_demo_seeds_photos_under_a_symlinked_temp_root(self) -> None:
+        alias = self.state_dir.parent / "tmp-alias"
+        alias.symlink_to(self.state_dir, target_is_directory=True)
+
+        def start(**kwargs):
+            app = deck_pwa.DeckApp(db_path=kwargs["db_path"], demo_mode=True, config=kwargs["config"])
+            self.assertTrue(app.list_mix_photos())
+            return mock.Mock(deck_app=app)
+
+        with mock.patch.object(tempfile, "tempdir", str(alias)), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(demo_mode.run_demo_cli(start, "127.0.0.1", 8788), 0)
 
     def test_heif_fails_closed_without_pillow_or_decoder(self) -> None:
         raw = b"\0\0\0\x10ftypheic\0\0\0\0"
@@ -398,7 +412,7 @@ class MixPhotosHttpTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="steer-photos-http-")
         self.addCleanup(self.tmp.cleanup)
-        self.state_dir = Path(self.tmp.name) / "state"
+        self.state_dir = Path(self.tmp.name).resolve() / "state"
         self.state_dir.mkdir(mode=0o700)
         os.chmod(self.state_dir, 0o700)
         self.token = "tok-" + ("a" * 24)

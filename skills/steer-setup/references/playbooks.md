@@ -53,6 +53,8 @@ enabled = false
 
 An optional `preflight` is an argv array of 1–16 printable strings, each at most 1024 characters. Its first argument must be an existing absolute, non-symlink executable file owned by the operator or root, with no group/world write bits. Ancestors must also be safe. Use a dedicated read-only collector, never a shell interpreter or a command string. Steer invokes it with `shell=False`, a clean environment, closed stdin, discarded output and a 30-second timeout. Exit 10 means quiet skip; 0 means actionable; other exits/timeouts mean error. Output never enters the agent prompt. Preflights are trusted operator-installed code, not a sandbox.
 
+Executing a preflight requires Linux's executable `/proc/self/fd` paths. A playbook with a preflight reports an error on hosts without that capability.
+
 Validate before enabling:
 
 ```bash

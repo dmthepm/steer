@@ -27,7 +27,7 @@ import steer_config
 class ReadingMixBackendTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="steer-reading-mix-")
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.db_path = self.root / "desk.db"
         self.feed_path = self.root / "feed_items.json"
         self.token = "mix-test-token-123456"

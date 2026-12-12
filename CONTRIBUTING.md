@@ -56,8 +56,7 @@ git diff --check
 Things to know about the test environment:
 
 - **Use an ordinary home directory.** Some tests create folders under `$HOME` and then check that every parent folder is safe: owned sensibly, not world-writable, and listable. A `HOME` under `/tmp`, or under a parent you can enter but not list (mode `711`), makes dozens of these custody tests fail for reasons unrelated to your change. The same checks protect real installs, so they are not loosened for tests.
-- **Use an interpreter installed at a fixed path** (your system Python or a pyenv build, directly or through a virtual environment). A few tests copy the Python binary, and a relocatable build such as a uv-managed Python cannot find its standard library after being copied.
-- **Some tests need Linux.** Tests that read real `/proc` entries skip themselves on macOS and say why.
+- **Some tests need Linux.** Tests that require real `/proc` process inspection or execution by file descriptor skip themselves on macOS and say why.
 - **Browser tests skip themselves** when no Chrome or Chromium is found, and say so in the output. They look in the usual Linux locations; elsewhere set `STEER_CHROME` to the browser's actual executable, for example `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` on macOS. If they were skipped, say so in your pull request.
 - **One watchdog test is a CPU-time benchmark.** The "CPU budget" test in `edge/watchdog/test_watchdog.mjs` adds up the user and system CPU time the process spends on a push tick and compares it with fixed limits (median under 5 ms, p95 under 10 ms). The result depends on your CPU and on what else is running, so a miss on a busy machine is worth one re-run on a quiet one before you treat it as a regression.
 

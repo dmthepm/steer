@@ -1214,6 +1214,30 @@ def _provider_from_model_name(raw: Any) -> str:
 
 CLAUDE_MANAGED_SETTINGS = Path("/etc/claude-code/managed-settings.json")
 EFFORT_CONFIG_MAX_BYTES = 256 * 1024
+EFFORT_JSON_MAX_DEPTH = 128
+_EFFORT_JSON_MARKS = re.compile(r'["\\[\]{}]')
+
+
+def _effort_json_too_deep(raw: str) -> bool:
+    # CPython 3.14's C-stack limit depends on the build and the process stack size.
+    depth = escaped_until = 0
+    in_string = False
+    for mark in _EFFORT_JSON_MARKS.finditer(raw):
+        if mark.start() < escaped_until:
+            continue
+        char = mark.group()
+        if char == '"':
+            in_string = not in_string
+        elif in_string:
+            if char == "\\":
+                escaped_until = mark.end() + 1
+        elif char in "[{":
+            depth += 1
+            if depth > EFFORT_JSON_MAX_DEPTH:
+                return True
+        else:
+            depth -= 1
+    return False
 
 
 def _effort_from_file(path: Path, key: str) -> str:
@@ -1249,6 +1273,8 @@ def _effort_from_file(path: Path, key: str) -> str:
             import tomllib
             data: Any = tomllib.loads(raw)
         else:
+            if _effort_json_too_deep(raw):
+                return ""
             data = json.loads(raw)
     except (ValueError, UnicodeError, RecursionError, MemoryError):
         return ""

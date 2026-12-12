@@ -21,6 +21,11 @@ import system_status
 import webpush
 
 
+requires_proc = unittest.skipUnless(
+    Path("/proc/self/exe").exists(), "the real local verifier reads Linux /proc process identity"
+)
+
+
 class LocalDeliveryTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -52,6 +57,7 @@ class LocalDeliveryTests(unittest.TestCase):
     def verify(self, term=None, **kw):
         return self.transport._verify_local_term('ops-orchestrator', self.term if term is None else term, oldest_age_sec=0, **kw)
 
+    @requires_proc
     def test_live_schema_aliases_with_real_executable_and_configured_root(self):
         for alias in ('claude-code', 'claude_code', 'claude'):
             with self.subTest(alias=alias):
@@ -76,6 +82,7 @@ class LocalDeliveryTests(unittest.TestCase):
         self.term['foreground']['pid'] = os.getpid()
         self.assertIsNone(self.verify()[0])
 
+    @requires_proc
     def test_busy_and_dry_verification_are_distinct(self):
         self.term['status']['state'] = 'working'
         self.assertEqual(self.verify()[1][0], 'busy')
@@ -93,6 +100,7 @@ class LocalDeliveryTests(unittest.TestCase):
             with self.subTest(apps=apps), self.assertRaises(ValueError):
                 steer_config.validate_config(cfg)
 
+    @requires_proc
     def test_doctor_uses_real_verifier_for_each_local_workspace(self):
         cfg = copy.deepcopy(self.cfg)
         cfg['runtime']['single_user'] = True
@@ -123,6 +131,7 @@ class LocalDeliveryTests(unittest.TestCase):
             self.assertEqual(self.transport._lookup_local_term('ops-orchestrator', {})[1], ('error', 'terminal not found'))
         self.assertIn("wasn't found", system_status._held_delivery_reason('held', 'not_found', 3))
 
+    @requires_proc
     def test_verification_errors_reach_held_but_busy_does_not_burn_attempts(self):
         now = [desk_d.utc_now()]
         d = desk_d.DeskDaemon(self.root / 'desk.db', transport=self.transport, now_fn=lambda: now[0])

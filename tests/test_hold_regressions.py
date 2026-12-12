@@ -663,7 +663,7 @@ class HerdrSkillInstallTests(unittest.TestCase):
         self.addCleanup(os.umask, os.umask(0o022))  # group-writable dirs are refused; don't inherit a 002 umask
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.home = Path(tmp.name) / "home"
+        self.home = Path(tmp.name).resolve() / "home"
         self.home.mkdir()
         self.env = steer_setup.Env(paths=steer_setup.Paths.default(home=self.home))
         self.skill = self.home / ".agents/skills/herdr-core/SKILL.md"

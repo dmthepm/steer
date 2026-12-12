@@ -2480,6 +2480,8 @@ class InvariantTests(CurrencyBase):
 class RealEntryTests(unittest.TestCase):
     """The real `steer` entry point, with a scratch home and state: the agents phase changes neither and runs nothing."""
 
+    INSTALLED_VERSION = "9.8.7"
+
     def setUp(self) -> None:
         _plain_umask(self)
         self.tmp = tempfile.TemporaryDirectory()
@@ -2488,6 +2490,13 @@ class RealEntryTests(unittest.TestCase):
         self.home, self.state, self.bin = self.root / "home", self.root / "state", self.root / "bin"
         for folder in (self.home, self.state, self.bin):
             folder.mkdir()
+        self.install = self.root / "install"
+        self.install.mkdir()
+        # Use the real entry point in a release-style install with its own version marker.
+        for source in (*ROOT.glob("*.py"), ROOT / "steer"):
+            shutil.copyfile(source, self.install / source.name)
+        shutil.copytree(ROOT / "skills", self.install / "skills")
+        (self.install / "VERSION").write_text(self.INSTALLED_VERSION + "\n")
         self.marker = self.root / "a-tool-was-run"
         # Stand-ins for every agent CLI, first on PATH, with no install path to read a version from. Running one
         # leaves a mark.
@@ -2500,7 +2509,7 @@ class RealEntryTests(unittest.TestCase):
     def steer(self, *argv: str, state: Path | None = None) -> subprocess.CompletedProcess:
         env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.home), "LANG": "C.UTF-8",
                "STEER_STATE_DIR": str(state or self.state)}
-        return subprocess.run([sys.executable, "-B", str(ROOT / "steer"), *argv], env=env, cwd=str(self.root),
+        return subprocess.run([sys.executable, "-B", str(self.install / "steer"), *argv], env=env, cwd=str(self.root),
                               capture_output=True, text=True, timeout=120)
 
     def test_empty_state_stays_empty_and_no_tool_is_run(self) -> None:
@@ -2541,7 +2550,7 @@ class RealEntryTests(unittest.TestCase):
         self.assertFalse(self.marker.exists())
         # The doctor did not use the pending line up: the next ordinary command still says it, once.
         proc = self.steer("version")
-        self.assertIn("steer note: Steer changed 0.0.1 -> ", proc.stderr)
+        self.assertIn(f"steer note: Steer changed 0.0.1 -> {self.INSTALLED_VERSION}.", proc.stderr)
         self.assertNotEqual(stamp.read_bytes(), before[1])
 
     def test_a_state_dir_that_is_not_the_accounts_alone_gets_no_stamp_and_no_line(self) -> None:
@@ -2561,7 +2570,7 @@ class RealEntryTests(unittest.TestCase):
                 self.assertEqual((_tree(folder), (folder / "cli-seen.json").read_text()), (before, seeded))
         # Private again, the same seeded stamp is believed and the pending line is said.
         os.chmod(self.state, 0o700)
-        self.assertIn("steer note: Steer changed 0.0.1 -> ", self.steer("version").stderr)
+        self.assertIn(f"steer note: Steer changed 0.0.1 -> {self.INSTALLED_VERSION}.", self.steer("version").stderr)
 
     def test_a_stamp_that_is_a_fifo_never_blocks_a_command(self) -> None:
         os.mkfifo(self.state / "cli-seen.json")

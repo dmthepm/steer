@@ -22,7 +22,7 @@ class RunnerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.path = Path(self.tmp.name) / "desk.db"
+        self.path = Path(self.tmp.name).resolve() / "desk.db"
         self.daemon = desk_d.DeskDaemon(self.path)
         self.addCleanup(self.daemon.close)
         for pid in steer_presets.PRESET_IDS:
