@@ -7,14 +7,14 @@ body {
   background-color: var(--bg); background-image: var(--theme-art);
   background-repeat: no-repeat; background-size: 100% 620px;
   color: var(--ink);
-  /* D69: clear the iOS 26 status-bar blur feather; viewport-fit=cover keeps the page edge-to-edge (D212). */
+  /* Clear the iOS 26 status-bar blur feather; viewport-fit=cover keeps the page edge-to-edge. */
   padding: calc(var(--safe-top) + var(--header-top-pad)) var(--page-gutter) calc(var(--safe-bottom) + 122px + var(--kb-offset, 0px));
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
 }
 .wrap { max-width: 540px; width: 100%; min-width: 0; margin: 0 auto; transition: opacity var(--dur-reveal) ease; }
 
-/* D212 / HS233: root iOS standalone viewport guard. The page and every slide-in sheet always cover the
+/* Root iOS standalone viewport guard. The page and every slide-in sheet always cover the
    whole screen. .detail-page keeps position: fixed; inset: 0 everywhere and only adds height: 100vh in
    Home Screen mode (never 100dvh), so older pins clear the WebKit bottom chin too. */
 html, body { min-height: 100vh; }
@@ -23,7 +23,7 @@ html, body { min-height: 100vh; }
   .detail-page { height: 100vh; }
 }
 
-/* D212 / D225: calm, light cold-start skeleton. Never hide the shell into a blank void or expose a
+/* Calm, light cold-start skeleton. Never hide the shell into a blank void or expose a
    stray status dot while scripts/state load; instead paint a soft skeleton immediately on frame 0 and
    settle smoothly once cached or live state renders (fail-safe in theme_boot.js). */
 .header-right, .composer-dock { transition: opacity var(--dur-reveal) ease; }
@@ -40,7 +40,7 @@ html.is-booting .brand-status:has(#headerStatusText:empty)::before {
   border-radius: var(--r-pill); background: var(--pill); opacity: 0.6;
 }
 .boot-skeleton { display: flex; flex-direction: column; gap: 12px; }
-/* D441: fast open. The shell paints from the device with no script on the way, then the last-known deck,
+/* Fast open. The shell paints from the device with no script on the way, then the last-known deck,
    then the live one. theme_boot.js sets html[data-boot] before first paint and the first state render
    removes it: "new" (nothing stored yet, so the skeleton stands in for the cards) or "plain" / "tags"
    (a deck is stored and lands at once, so the skeleton stays out of the way). Until then the filter row
@@ -54,7 +54,7 @@ html[data-boot="plain"] .boot-skeleton, html[data-boot="tags"] .boot-skeleton { 
 html[data-boot="tags"] .composer-top { display: flex; }
 .brand-refresh { color: var(--muted); font-weight: 600; white-space: nowrap; }
 .brand-refresh::before { content: "·"; margin-right: 5px; }
-/* HS242: loopback --demo Design System & State Catalog (?demo_view=catalog) */
+/* Loopback --demo Design System & State Catalog (?demo_view=catalog) */
 .cat-panel { display: flex; flex-direction: column; gap: 16px; margin-bottom: 18px; }
 .cat-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .cat-title { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.015em; text-wrap: balance; }
@@ -102,10 +102,23 @@ html[data-boot="tags"] .composer-top { display: flex; }
   pointer-events: none; overflow: hidden; left: -999px; top: -999px;
 }
 
+/* Keep high-contrast notifications below the status area throughout entry, exit and swipe.
+   Sliding through the top edge can leave the iOS bar tinted with the notification's ink. */
+.toast, .live-banner {
+  position: fixed; top: calc(var(--safe-top) + 26px);
+  --bar-lift: -8px;
+  visibility: hidden;
+  transition: transform 0.2s var(--ease-out), opacity 0.2s ease, visibility 0s linear 0.2s;
+}
+.toast.show, .live-banner.show { visibility: visible; transition-delay: 0s; }
+@media (prefers-reduced-motion: reduce) {
+  .toast, .live-banner { transition: none; --bar-lift: 0px; }
+}
+
 /* Live new-card floating banner */
 .live-banner {
-  position: fixed; left: 50%; top: calc(env(safe-area-inset-top) + 26px);
-  transform: translateX(-50%) translateY(calc(-100% - env(safe-area-inset-top) - 48px));
+  left: 50%;
+  transform: translateX(-50%) translateY(var(--bar-lift));
   opacity: 0; pointer-events: none; z-index: var(--z-banner);
   background: var(--approve); color: var(--on-approve);
   border: none; border-radius: 999px;
@@ -113,7 +126,6 @@ html[data-boot="tags"] .composer-top { display: flex; }
   display: inline-flex; align-items: center; gap: 8px; cursor: pointer;
   white-space: nowrap; max-width: calc(100vw - 24px);
   box-shadow: 0 8px 26px rgba(0, 0, 0, 0.34);
-  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
 }
 .live-banner.show { transform: translateX(-50%) translateY(0); opacity: 1; pointer-events: auto; }
 .live-banner:active { transform: translateX(-50%) scale(0.96); }
@@ -123,7 +135,7 @@ html[data-boot="tags"] .composer-top { display: flex; }
 }
 #liveBannerText { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* Minimal quiet header (D164 B+D fusion) */
+/* Minimal quiet header */
 header {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   margin-bottom: 14px; padding: 0 2px;
@@ -132,7 +144,7 @@ header {
   display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
   min-width: 0;
 }
-/* D215: both brand lines reserve their populated height (18px x 1.15 and 12px x 1.25), so the header
+/* Both brand lines reserve their populated height (18px x 1.15 and 12px x 1.25), so the header
    never shifts when the date or status text paints on a cold open. */
 .brand-date-line {
   display: flex; align-items: baseline; gap: 7px; min-width: 0; min-height: calc(18px * 1.15);
@@ -227,7 +239,7 @@ header {
 .fleet-idle-details[open] summary .idle-chev { transform: rotate(90deg); }
 .idle-chev { display: inline-block; transition: transform 0.16s ease; margin-right: 5px; }
 .fleet-idle-body { margin-top: 8px; }
-/* HS202 (D184) Option C: idle recency. Quiet 7px dot + tabular short age; no DONE pill in the idle drawer. */
+/* Idle recency. Quiet 7px dot + tabular short age; no DONE pill in the idle drawer. */
 .idle-active-today { color: var(--muted); font-weight: 600; font-variant-numeric: lining-nums tabular-nums; }
 .idle-active-today.has-active { color: var(--action); }
 .fleet-name.cold { color: var(--muted); font-weight: 550; }
@@ -260,7 +272,7 @@ header {
 .state-pill.ok { color: var(--approve); background: var(--accent-tint); }
 .state-pill.working { color: var(--info); background: var(--pill); }
 .state-pill.blocked { color: var(--urgent-ink); background: var(--urgent-bg); }
-/* HS86 (D108): a role whose agent died to a bare shell is neither running nor ready. */
+/* A role whose agent died to a bare shell is neither running nor ready. */
 .state-pill.shell { color: var(--pulse-warn-ink); background: var(--pulse-warn-bg); }
 .btn-alert-open, .btn-alert-closeout {
   display: inline-flex; align-items: center; gap: 5px;
@@ -417,7 +429,7 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
   .att-thumb-open { transition: none; }
   .att-thumb-open:active { transform: none; }
 }
-/* D116: a pasted link sits in the strip as a compact attachment, not as text. */
+/* A pasted link sits in the strip as a compact attachment, not as text. */
 .att-link {
   display: inline-flex; align-items: center; gap: 6px; max-width: 220px; min-width: 0; height: 34px;
   padding: 0 6px 0 9px; border-radius: 11px; box-sizing: border-box;
@@ -547,7 +559,7 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 /* Card meta row, one grammar for all four primitives (.meta, .notice-top, .alert-meta, .action-meta): the
    tags (owner, model, playbook, kind, hint, revision) sit in .card-tags and wrap beneath themselves; the age
    is its sibling, so it keeps the top-right corner of the first line. As a wrapping flex item the age used to
-   drop alone onto a second line and leave a hole where it belongs (D436 FYI, D437 Action). */
+   drop alone onto a second line and leave a hole where it belongs. */
 .card-tags {
   flex: 1; min-width: 0; min-height: 20px;
   display: flex; align-items: center; flex-wrap: wrap; gap: 4px 7px;
@@ -600,7 +612,7 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
   .btn-ack:active { transform: none; }
 }
 
-/* HS111: Dedicated Living Alert Card & Detail Styling (every theme, light & dark) */
+/* Dedicated Living Alert Card & Detail Styling (every theme, light & dark) */
 .card.is-alert {
   position: relative;
   padding: 15px 16px 14px;
@@ -894,7 +906,7 @@ button.pb-tag.is-live:focus-visible { box-shadow: 0 0 0 2px var(--accent-line); 
 }
 /* Long-press on an inline SVG would copy SVG; tap opens the lightbox, which shows a PNG. */
 .card-img.is-svg { -webkit-touch-callout: none; }
-/* D511: watchImageLoad (primitives.js) sets data-img. Until the visual lands, its box is a calm skeleton
+/* watchImageLoad (primitives.js) sets data-img. Until the visual lands, its box is a calm skeleton
    (no alt text, no broken-image box); after the quiet retries it offers one tap to try again. */
 .img-retry { display: none; }
 .gallery-slide[data-img="loading"], .gallery-slide[data-img="failed"] {
@@ -940,7 +952,7 @@ button.pb-tag.is-live:focus-visible { box-shadow: 0 0 0 2px var(--accent-line); 
 }
 .lightbox.open { display: flex; }
 /* The stage is the scroller: a settled zoom is real layout size (never a CSS scale), so WebKit
-   paints the full-resolution bitmap at 1:1 (D85). margin: auto centres what fits and lets the
+   paints the full-resolution bitmap at 1:1. margin: auto centres what fits and lets the
    overflow scroll from its start edge. */
 .lightbox-stage {
   position: relative; width: 100%; height: 100%; display: flex;
@@ -953,7 +965,7 @@ button.pb-tag.is-live:focus-visible { box-shadow: 0 0 0 2px var(--accent-line); 
   transform-origin: 0 0;
   pointer-events: auto; -webkit-touch-callout: default; -webkit-user-drag: none;
 }
-/* Tall portrait (D154 + D169): full-bleed left-to-right, clears Dynamic Island + lightbox-bar at y=0. */
+/* Tall portrait: full-bleed left-to-right, clears Dynamic Island + lightbox-bar at y=0. */
 .lightbox-stage.is-tall {
   display: block;
   padding-top: calc(env(safe-area-inset-top) + 58px);
@@ -1126,7 +1138,7 @@ button.pb-tag.is-live:focus-visible { box-shadow: 0 0 0 2px var(--accent-line); 
   white-space: nowrap;
 }
 .prov-mark-wrap:has(.prov-word) .prov-mark { width: 14px; height: 14px; }
-/* D459: in a line of text the mark's box sits on its baseline, and a flex box takes that from its first item:
+/* In a line of text the mark's box sits on its baseline, and a flex box takes that from its first item:
    the icon, whose baseline is its bottom edge. The model's name then rode 2.8px above the words beside it.
    The name is the baseline now (it is the tallest item, so centring it is unchanged). */
 .prov-word { align-self: baseline; }
@@ -1265,7 +1277,7 @@ button.pb-tag.is-live:focus-visible { box-shadow: 0 0 0 2px var(--accent-line); 
 .btn-approve:active { background: var(--approve-press); }
 .btn-no { background: var(--hold); color: var(--hold-ink); }
 .btn-steer { background: transparent; border: 1px solid var(--border); color: var(--ink); }
-/* HS328: one keyboard focus ring for every Home and System control; the 2px offset keeps it legible on solid
+/* One keyboard focus ring for every Home and System control; the 2px offset keeps it legible on solid
    --approve fills. */
 .opt-btn:focus-visible, .btn:focus-visible, .btn-ack:focus-visible, .btn-steer-full:focus-visible,
 .btn-snooze:focus-visible, .qsteer-chip:focus-visible, .chip:focus-visible,
@@ -1274,7 +1286,7 @@ button.pb-tag.is-live:focus-visible { box-shadow: 0 0 0 2px var(--accent-line); 
 #setQuietStart:focus-visible, #setQuietEnd:focus-visible { outline: 2px solid var(--approve); outline-offset: 2px; }
 
 /* Full-Page Slide-In Detail View (iOS push navigation) */
-/* Pure inset: 0 (no 100dvh) so iOS standalone PWAs span full height without bottom clipping (D207). */
+/* Pure inset: 0 (no 100dvh) so iOS standalone PWAs span full height without bottom clipping. */
 .detail-page {
   position: fixed; inset: 0; z-index: var(--z-page);
   background: var(--bg); display: flex; flex-direction: column;
@@ -1297,7 +1309,7 @@ html.kb-open .detail-page.open:has(.composer-dock) {
   overflow: hidden;
   box-shadow: 0 50vh 0 100vh var(--bg);
 }
-/* One row, three parts, and no part paints over another (D457: `>_` + DELIVERED needed 113px of a 99px
+/* One row, three parts, and no part paints over another (`>_` + DELIVERED needed 113px of a 99px
    column and sat on the ALERT tag). The right-hand control keeps the width it needs. The side columns stay
    equal while there is room, so the title sits on the page's centre line; when the title needs more, Back
    shortens to its chevron first (30px), and only then does the title itself give way. */
@@ -1355,7 +1367,7 @@ html.kb-open .detail-page.open:has(.composer-dock) {
   font: inherit; font-size: 13px; font-weight: 600; cursor: pointer;
 }
 .detail-hide-waiting:disabled { opacity: 0.6; cursor: default; }
-/* Fix & resend: quiet secondary action; one tap opens an inline confirm with an optional hint (D73). */
+/* Fix & resend: quiet secondary action; one tap opens an inline confirm with an optional hint. */
 .fix-resend { margin-top: 12px; }
 .btn-fix-resend {
   min-height: 36px; padding: 6px 13px; border: 1px dashed var(--border); border-radius: 999px;
@@ -1668,7 +1680,7 @@ html.kb-open .detail-page.open:has(.composer-dock) {
   margin: -6px -8px 8px 0; min-height: 32px;
 }
 .empty-head .empty-kicker { margin: 0; }
-/* HS94 (D118): Balance Deck feedback, two faint ghost icons in the card header. */
+/* Balance Deck feedback, two faint ghost icons in the card header. */
 .empty-actions { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; }
 .empty-act {
   display: inline-flex; align-items: center; justify-content: center;
@@ -1868,7 +1880,7 @@ html.kb-open .detail-page.open:has(.composer-dock) {
   display: inline-flex; align-items: center; justify-content: center; padding: 0;
 }
 .mix-photo-del:disabled { opacity: 0.5; cursor: default; }
-/* HS630: a hidden photo stays in the library, dimmed and marked; × still deletes it. */
+/* A hidden photo stays in the library, dimmed and marked; × still deletes it. */
 .mix-photo-tile.is-hidden .mix-photo-thumb { opacity: 0.38; }
 .mix-photo-flag {
   position: absolute; left: 3px; bottom: 3px; padding: 1px 5px; border-radius: 5px;
@@ -1884,7 +1896,7 @@ html.kb-open .detail-page.open:has(.composer-dock) {
 
 /* Home empty-deck Photo card */
 .qz-sq.is-photos { background: var(--muted); }
-/* HS630: the photo is the card body, edge to edge from under the header to the quiet strip. Cropped to a fixed
+/* The photo is the card body, edge to edge from under the header to the quiet strip. Cropped to a fixed
    4:5 (portrait) or 3:2 (landscape) frame, so it never letterboxes and never shifts layout while it loads. */
 .qz-photo-hide { opacity: 1; }
 .qz-photo-frame {
@@ -2058,7 +2070,7 @@ html.kb-open .detail-page.open:has(.composer-dock) {
   background: var(--pill); color: var(--ink); font: inherit; font-size: 14px; font-weight: 700; cursor: pointer;
 }
 .boot-error-btn:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 2px; }
-/* D441: a sign-out (a 401 here or in any other tab) blanks every private surface at once. Only this
+/* A sign-out (a 401 here or in any other tab) blanks every private surface at once. Only this
    line stays, for the moment before the sign-in page loads or when that page cannot be reached. */
 html[data-signed-out] body > :not(#signedOut) { display: none !important; }
 .signed-out { margin-top: 24px; }
@@ -2123,7 +2135,7 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
   font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;
   background: var(--pill); color: var(--muted); padding: 2.5px 8px; border-radius: 999px; flex-shrink: 0;
 }
-/* D284: a Working row reads topic › the agent's live reply (the hero) › your instruction. The accent (--ok) only
+/* A Working row reads topic › the agent's live reply (the hero) › your instruction. The accent (--ok) only
    marks non-text (rail, dot, wash) so every label stays on --ink / --body / --muted ink in all five schemes. */
 .drawer-item.wait-row { display: block; padding: 12px 14px 8px; }
 .wait-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
@@ -2246,14 +2258,13 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
 }
 
 .toast {
-  position: fixed; top: calc(env(safe-area-inset-top) + 26px); bottom: auto;
   left: 12px; right: 12px; width: auto; max-width: 440px; margin: 0 auto;
-  transform: translateY(calc(-100% - env(safe-area-inset-top) - 48px));
+  transform: translateY(var(--bar-lift));
   opacity: 0; pointer-events: none;
   background: var(--ink); color: var(--bg); padding: 10px 14px; border-radius: 16px;
   font-size: 13.5px; font-weight: 600; line-height: 1.35;
   box-shadow: 0 8px 28px rgba(0,0,0,0.36);
-  transition: transform 0.2s ease, opacity 0.2s ease; z-index: var(--z-toast);
+  z-index: var(--z-toast);
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   box-sizing: border-box; overflow: hidden;
 }
@@ -2304,7 +2315,7 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
   .toast-progress-bar { animation: none; }
 }
 
-/* HS130 (Phase 4): Marco Polo Offline Strip & Conflict Chips (every theme, light/dark) */
+/* Offline Strip & Conflict Chips (every theme, light/dark) */
 .offline-strip {
   display: flex; flex-direction: column; gap: 8px;
   margin-bottom: 12px;
@@ -2316,7 +2327,7 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
   font-size: 12.5px; font-weight: 600; color: var(--body);
   box-shadow: var(--shadow);
 }
-/* D441: an offline open nothing has confirmed is read-only (syncReadOnly, state.js). Its controls are dimmed;
+/* An offline open nothing has confirmed is read-only (syncReadOnly, state.js). Its controls are dimmed;
    they still take a tap, which answers "Offline: read only" (steerReadOnly) instead of opening the card. */
 html[data-read-only] :is(.option-stack, .secondary-bar, .action-card-controls, .notice-action-row, .alert-action-row, .alert-closeout-bar, .actions, .detail-actions, .detail-follow-up, .fix-resend, .nav-snooze, .nav-sys, .composer-top, .attach-circle, .send-circle) {
   opacity: 0.45;
@@ -2374,7 +2385,7 @@ html[data-read-only] :is(.option-stack, .secondary-bar, .action-card-controls, .
 .detail-offline-conflict-top { font-weight: 700; }
 .detail-offline-conflict-actions { display: flex; gap: 8px; margin-top: 2px; }
 
-/* HS175 (dmthepm/steer#2): 4th Core Primitive — Device-neutral Action cards & My Actions shelf */
+/* Device-neutral Action cards & My Actions shelf */
 .card.is-action {
   position: relative;
   border-color: var(--border);
@@ -2495,7 +2506,7 @@ html[data-read-only] :is(.option-stack, .secondary-bar, .action-card-controls, .
   width: 7px; height: 7px; border-radius: 50%; background: var(--action); flex-shrink: 0;
 }
 
-/* HS199=A / D182: quiet Balance Deck footer strip (dot + one calm line + chevron). */
+/* Quiet Balance Deck footer strip (dot + one calm line + chevron). */
 details.quiet-strip { margin: 10px -22px -22px; border-top: 1px solid var(--border); }
 details.quiet-strip > summary {
   display: flex; align-items: center; gap: 9px; min-height: 42px; box-sizing: border-box;
@@ -2647,7 +2658,7 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
   border-radius: 999px; background: var(--ink); opacity: 0.85;
   box-shadow: 0 0 0 1px var(--card); pointer-events: none;
 }
-/* HS262: multi-tank Codex tile (active cycle + reserve reset-credit tanks). */
+/* Multi-tank Codex tile (active cycle + reserve reset-credit tanks). */
 .tile-value-row { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
 .tile-value-row .tile-value { flex-shrink: 0; }
 .tile-subvalue {
@@ -2670,7 +2681,7 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
   display: flex; flex-direction: column; gap: 3px; margin-top: 3px; padding-top: 7px;
   border-top: 1px solid var(--border); font-size: 12px; color: var(--muted);
 }
-/* HS231: the one routine action, inside an expanded tile (pre-fills the Brain Dump, sends nothing). */
+/* The one routine action, inside an expanded tile (pre-fills the Brain Dump, sends nothing). */
 .tile-act-row { display: flex; justify-content: flex-start; margin-top: 4px; }
 .tile-steer-btn {
   min-height: 34px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--approve);
@@ -2802,7 +2813,7 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 .vital-k { font-size: 12.5px; font-weight: 500; color: var(--body); }
 .vital-v { font-size: 12.5px; font-weight: 650; color: var(--ink); font-variant-numeric: lining-nums tabular-nums; }
 .vital .tile-bar { grid-column: 1 / -1; height: 3px; }
-/* HS622: a row's cause word ("Stalled", "Slowing") takes its row's tone in text-safe ink; a blank row is muted. */
+/* A row's cause word ("Stalled", "Slowing") takes its row's tone in text-safe ink; a blank row is muted. */
 .vital.is-word.is-warn .vital-v { color: var(--alert-watch-ink); }
 .vital.is-word.is-crit .vital-v { color: var(--alert-urgent-ink); }
 .vital.is-unknown .vital-v { color: var(--muted); }
@@ -3059,7 +3070,7 @@ div.vitals-col:active { background: transparent; }
 .vitals-host-face { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: -4px; }
 .vitals-host-chev { color: var(--muted); font-size: 16px; line-height: 1; transition: transform var(--dur-reveal) ease; }
 .vitals-host-end { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
-/* HS622: shown only when the host reading is stale ("4m old"); the rows below it read "—". */
+/* Shown only when the host reading is stale ("4m old"); the rows below it read "—". */
 .vitals-host-age {
   font-size: 12px; font-weight: 650; color: var(--alert-watch-ink); white-space: nowrap;
   font-variant-numeric: lining-nums tabular-nums;
@@ -3374,11 +3385,11 @@ div.vitals-col:active { background: transparent; }
 @media (prefers-reduced-motion: reduce) { .hist-pill { transition: none; } }
 
 
-/* ==== HS226: theme-aware component skins (moved verbatim from themes.css so themes stay variable-only). ====
-   Every component above reads tokens directly (HS328 retired the shared remap layer); only each theme's
+/* ==== Theme-aware component skins (moved verbatim from themes.css so themes stay variable-only). ====
+   Every component above reads tokens directly. Only each theme's
    signature skin lives below, scoped by html[data-theme="<name>"]. theme_boot.js always sets data-theme. */
 
-/* HS72 (D93): Appearance switcher in the System view. Swatch colours are fixed literals. */
+/* Appearance switcher in the System view. Swatch colours are fixed literals. */
 .theme-card .sys-card-h { margin-bottom: 10px; }
 .theme-active-name { text-transform: none; letter-spacing: 0; font-weight: 600; font-size: 12px; }
 .theme-chips { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }

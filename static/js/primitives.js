@@ -1,4 +1,4 @@
-/* ---- HS226: shared UI primitives (zero-build, plain globals) ----
+/* ---- Shared UI primitives (zero-build, plain globals) ----
  * One implementation of each recurring gesture/card, reused by settings.js, ui_helpers.js,
  * detail.js, app.js and activity.js. Nothing here touches the DOM at load time.
  *
@@ -7,7 +7,7 @@
  *   resetSwipeUp(el)                  clear any in-flight swipe-up transform + timer on el
  *   renderReceiptCard(opts)           calm neutral "You sent" / "You replied" receipt (3-line clamp)
  *   toggleReceiptCard(el)             expand / collapse a clamped receipt
- *   watchImageLoad(img, host)         calm skeleton, quiet retries, then "Tap to retry" (D511)
+ *   watchImageLoad(img, host)         calm skeleton, quiet retries, then "Tap to retry"
  *   unwatchImageLoad / releaseImageWatches(root)  end one watch / every watch inside a closing view
  */
 
@@ -180,7 +180,8 @@ function bindSwipeUpDismiss(el, onDismiss, opts = {}) {
     }
     if (e.cancelable && typeof e.preventDefault === "function") e.preventDefault();
     dy = Math.min(0, deltaY);
-    el.style.transform = `translateY(${dy}px)`;
+    // Measure the full gesture, but keep the bar within its CSS travel limit.
+    el.style.transform = `translateY(max(var(--bar-lift, -130%), ${dy}px))`;
     el.style.opacity = String(Math.max(0.15, 1 + dy / 90));
   }, { passive: false });
 
@@ -192,10 +193,16 @@ function bindSwipeUpDismiss(el, onDismiss, opts = {}) {
     const elapsed = Math.max(1, Date.now() - startTime);
     const velocity = Math.abs(dy) / elapsed;
     const shouldDismiss = !cancelled && (dy <= -24 || (dy <= -12 && velocity >= 0.35));
+    if (shouldDismiss) onStart();
+    // Settle both release and cancellation before any inline transition can override CSS.
+    if (typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      if (shouldDismiss) done();
+      resetSwipeUp(el);
+      return;
+    }
     if (shouldDismiss) {
-      onStart();
       el.style.transition = "transform 0.14s ease-out, opacity 0.14s ease-out";
-      el.style.transform = "translateY(-130%)";
+      el.style.transform = "translateY(var(--bar-lift, -130%))";
       el.style.opacity = "0";
       el._swipeTimer = setTimeout(() => {
         el._swipeTimer = null;
@@ -261,7 +268,7 @@ function toggleReceiptCard(el) {
   }
 }
 
-/* D511: an attached visual never shows the browser's broken-image box. host[data-img] is "loading"
+/* An attached visual never shows the browser's broken-image box. host[data-img] is "loading"
    (skeleton, image hidden), "ready" or "failed". A failed load retries the same URL at 0.5 s, 1.5 s
    and 4 s, then offers a quiet retry button; coming back to the foreground or online retries again.
    A watch ends when its view closes (unwatchImageLoad / releaseImageWatches) or its image leaves the

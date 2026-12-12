@@ -81,7 +81,7 @@ test("each workspace renders as its own card with a real toggle button, count an
   assert.match(product, /<\/button>\s*<button class="btn-catchup"/);
   assert.match(product, /<div class="wait-group-rows" id="waitGroupRows0">/);
   assert.equal((product.match(/class="drawer-item tappable wait-row/g) || []).length, 2);
-  // D284 row craft stays intact inside the card.
+  // Keep the reply and its controls together inside the card.
   assert.match(product, /<div class="wait-ack">Canary at 25%<\/div>/);
   assert.match(product, /data-nudge-code="PR1"/);
 });
@@ -262,7 +262,7 @@ test("tile is 64px, token-only, with a focus ring and a reduced-motion press", (
   assert.match(CSS, /\.att-thumb-open:focus-visible \{[^}]*outline: 2px solid/);
   assert.match(CSS, /\.att-thumb \.att-rm \{[^}]*background: var\(--ink\); color: var\(--bg\)/);
   assert.match(CSS, /\.att-rm::before \{ content: ""; position: absolute; inset: -6px; \}/);
-  const block = CSS.slice(CSS.indexOf(".composer-attach-bar {"), CSS.indexOf("/* D116: a pasted link sits"));
+  const block = CSS.slice(CSS.indexOf(".composer-attach-bar {"), CSS.indexOf(".att-link {"));
   assert.doesNotMatch(block, /#[0-9a-f]{3,8}\b|rgba?\(/i, "tokens only");
   assert.match(block, /prefers-reduced-motion: reduce/);
 });

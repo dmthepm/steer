@@ -69,7 +69,7 @@ test("no-ack style is muted and tabular", () => {
   assert.match(rule[0], /tabular-nums/);
 });
 
-// D284: topic › the agent's live reply (hero) › your instruction, with Nudge in the footer, never squeezing the reply.
+// Topic › the agent's live reply (hero) › your instruction, with Nudge in the footer, never squeezing the reply.
 test("an agent reply renders as its own full-width callout, separate from the title and your reply", () => {
   const { renderWaitingRow } = loadActivity();
   const html = renderWaitingRow(row({
@@ -96,7 +96,7 @@ test("no update yet stays a quiet line, never a reply callout", () => {
 
 test("reply callout uses tokens only, clamps without clipping a 140-char ack, and Nudge keeps a 44px hit area", () => {
   const css = fs.readFileSync(path.join(ROOT, "static/css/components.css"), "utf8");
-  const block = css.slice(css.indexOf("/* D284:"), css.indexOf(".wait-group + .wait-group"));
+  const block = css.slice(css.indexOf(".drawer-item.wait-row {"), css.indexOf(".wait-group + .wait-group"));
   assert.doesNotMatch(block, /#[0-9a-f]{3,8}\b|rgba?\(/i, "Working rows read --* tokens only");
   assert.match(block, /\.wait-reply \{[^}]*border-left: 2px solid var\(--ok\)/);
   assert.match(block, /\.wait-ack, \.wait-live \{[^}]*color: var\(--ink\)[^}]*line-clamp: 4/);

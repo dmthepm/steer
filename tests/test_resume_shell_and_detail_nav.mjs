@@ -1,7 +1,6 @@
-// Three things only a real browser can show, from one evening on a phone (D455, D457 + HS588, D459). Headless
-// Chrome over CDP against the loopback `deck_pwa.py --demo` server, 390px wide.
+// Mobile behavior in headless Chrome over CDP against the loopback `deck_pwa.py --demo` server, 390px wide.
 //
-// D455, a page that outlives an install. The phone kept painting the card head from before its fix: Steer was
+// A page that outlives an install. The phone kept painting the card head from before its fix: Steer was
 // only ever resumed, and a resumed page keeps the CSS and JS it loaded. The first test serves the demo from a
 // copy of this tree, changes a stylesheet under the open page (an install), then leaves and returns to the
 // app the way a phone does. The page must reload itself onto the new shell: once, and only from the plain
@@ -10,14 +9,14 @@
 // reply, or a file picked a moment ago whose read has not ended (it is in no draft yet). A cache that keeps
 // serving the old page gets one reload for that page, whatever the server names next.
 //
-// D457, the Card Detail nav. `>_` + DELIVERED needed more than their third of the row and painted over the
+// The Card Detail nav. `>_` + DELIVERED needed more than their third of the row and painted over the
 // ALERT tag. The second test opens Detail for every kind of card (open, closed, snoozed, with and without a
 // model, tags, and the cross-card `>_`) at 320px, 375px and 390px in all three themes, and compares painted
 // boxes: Back, the title's tags and the right-hand controls may never overlap, leave the row or be cut.
-// HS588 then thinned the row: an alert carries one tag (its severity; the name read aloud adds "alert") and a
+// An alert carries one tag (its severity; the name read aloud adds "alert") and a
 // closed card's status is said once, by the page's first block, not again in the nav.
 //
-// D459, the Working row's reply head. "· Orchestrator" sat 2.8px below "Opus 5.5": the model mark's flex box
+// The Working row's reply head. "· Orchestrator" sat 2.8px below "Opus 5.5": the model mark's flex box
 // took its baseline from its icon. The third test puts a zero-height probe on each part's baseline.
 //
 // Skips (with the reason) when Chrome, python3 or a WebSocket client is missing.
@@ -75,7 +74,7 @@ function waitForLine(child, stream, re, what, ms = 30000) {
 }
 
 /** The demo server from `root` plus one headless Chrome; `page()` opens a 390px tab with console capture. */
-async function launch(t, root) {
+async function launch(t, root, { standalone = false, scheme = "dark" } = {}) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "steer-resume-nav-"));
   let server, chrome, ws;
   t.after(async () => {
@@ -89,10 +88,13 @@ async function launch(t, root) {
     { cwd: root, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } });
   server.stderr.on("data", () => {});
   await waitForLine(server, "stdout", /Steer demo ready/, "deck_pwa.py --demo");
+  // Start the app window on an inert asset so emulation is in place before the very first deck load.
+  const origin = `http://127.0.0.1:${port}`;
+  const start = `${origin}/icon.svg`;
   // --password-store=basic and the dead D-Bus addresses: otherwise Chrome waits out a 25s D-Bus timeout.
   chrome = spawn(findChrome(), ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run",
     "--no-default-browser-check", "--password-store=basic", "--disable-background-networking", "--hide-scrollbars",
-    "--disable-gpu", "--window-size=390,844", "about:blank"],
+    "--disable-gpu", "--window-size=390,844", standalone ? `--app=${start}` : "about:blank"],
     { stdio: ["ignore", "ignore", "pipe"], env: { ...process.env,
       DBUS_SESSION_BUS_ADDRESS: "unix:path=/nonexistent/bus", DBUS_SYSTEM_BUS_ADDRESS: "unix:path=/nonexistent/sysbus" } });
   const [, wsUrl] = await waitForLine(chrome, "stderr", /DevTools listening on (ws:\/\/\S+)/, "headless Chrome");
@@ -123,7 +125,17 @@ async function launch(t, root) {
   });
 
   async function page(theme = "dither") {
-    const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+    let targetId;
+    if (standalone) {
+      for (let i = 0; i < 100 && !targetId; i++) {
+        targetId = (await send("Target.getTargets")).targetInfos.find(t => t.type === "page" && t.url === start)?.targetId;
+        if (!targetId) await sleep(50);
+      }
+      assert.ok(targetId, "Chrome opened the standalone app window");
+      await send("Target.activateTarget", { targetId });
+    } else {
+      targetId = (await send("Target.createTarget", { url: "about:blank" })).targetId;
+    }
     const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
     const cdp = (method, params) => send(method, params, sessionId);
     const evaluate = async (expression) => {
@@ -141,9 +153,10 @@ async function launch(t, root) {
       return false;
     };
     for (const domain of ["Page", "Runtime", "Log"]) await cdp(`${domain}.enable`);
-    await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
+    await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: scheme }] });
     await cdp("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
-    await cdp("Page.navigate", { url: `http://127.0.0.1:${port}/?demo_theme=${theme}` });
+    if (standalone) await cdp("Emulation.setSafeAreaInsetsOverride", { insets: { top: 59 } });
+    await cdp("Page.navigate", { url: standalone ? `${origin}/` : `${origin}/?demo_theme=${theme}` });
     assert.ok(await booted(), `${theme}: the demo deck booted in its theme`);
     const errors = () => events.filter((ev) => ev.sessionId === sessionId).flatMap((e) => {
       if (e.method === "Runtime.exceptionThrown") return [e.params.exceptionDetails.exception?.description || e.params.exceptionDetails.text];
@@ -157,7 +170,7 @@ async function launch(t, root) {
   return { page };
 }
 
-// ---- D455 ----
+// ---- Shell refresh ----
 
 // Runs in the page. A phone leaving Steer and coming back: hidden, then visible, with the real listeners.
 function leaveAndReturn() {
@@ -246,7 +259,7 @@ const SURFACES = [
   ["a deck scrolled down", `document.body.style.minHeight = "3000px"; window.scrollTo(0, 400)`, `window.scrollTo(0, 0); document.body.style.minHeight = ""`, "scrolled"],
 ];
 
-test("a page left open across an install reloads onto the new shell on a quiet return (D455)", async (t) => {
+test("a page left open across an install reloads onto the new shell on a quiet return", async (t) => {
   const why = skipReason();
   if (why) return t.skip(why);
 
@@ -259,13 +272,13 @@ test("a page left open across an install reloads onto the new shell on a quiet r
   for (const dir of ["static", "shared"]) fs.cpSync(path.join(ROOT, dir), path.join(tree, dir), { recursive: true });
   const css = path.join(tree, "static", "css", "components.css");
   const cssBytes = fs.readFileSync(css, "utf8");
-  const withProbe = (n) => `${cssBytes}\n:root { --d455-probe: ${n}; }\n`;
+  const withProbe = (n) => `${cssBytes}\n:root { --shell-probe: ${n}; }\n`;
 
   const { page } = await launch(t, tree);
   const p = await page();
   const shell = () => p.evaluate(`document.documentElement.getAttribute("data-shell") || ""`);
   const serverShell = () => p.evaluate(`fetch("/api/state").then(r => r.json()).then(s => s.shell_rev || "")`);
-  const probe = () => p.evaluate(`getComputedStyle(document.documentElement).getPropertyValue("--d455-probe").trim()`);
+  const probe = () => p.evaluate(`getComputedStyle(document.documentElement).getPropertyValue("--shell-probe").trim()`);
   const busy = () => p.evaluate(`steerBusyReason()`);
   const mark = () => p.evaluate(`window.__samePage = true`);
   const samePage = () => p.evaluate(`window.__samePage === true`).catch(() => false);
@@ -459,7 +472,7 @@ test("a page left open across an install reloads onto the new shell on a quiet r
   assert.deepEqual(p.errors(), [], "zero console errors and zero JS exceptions");
 });
 
-// ---- D457 ----
+// ---- Detail navigation ----
 
 const MODEL = { provider: "claude", model: "claude-opus-5-5", effort: "high" };
 const NAV_CASES = [
@@ -503,7 +516,7 @@ function navSetup(labels) {
 // Runs in the page. Opens Detail for one card and reports what its nav paints where.
 function navMeasure(c, ids) {
   const iso = new Date(Date.now() - 31 * 60000).toISOString();
-  const item = { id: 9100, code: "D457", owner: c.owner === "sys" ? ids.sys : ids.biz, urgency: "normal", status: "open", options: [],
+  const item = { id: 9100, code: "ITEM1", owner: c.owner === "sys" ? ids.sys : ids.biz, urgency: "normal", status: "open", options: [],
     links: [], media_items: [], subject: "SHOP-WEB-6 still active after 15m", body: "Body.", created_at: iso, updated_at: iso, ...c.item };
   if (c.alert) item.alert_meta = { alert_key: "sentry:SHOP-WEB-6", severity: c.alert, events: 1, users: 0, source: "sentry", short_id: "SHOP-WEB-6" };
   snoozedItems = c.snoozed ? [item] : [];
@@ -552,7 +565,7 @@ function navMeasure(c, ids) {
     }
   }
   if (nav.scrollWidth > nav.clientWidth + 1 || document.documentElement.scrollWidth > window.innerWidth + 1) problems.push("horizontal overflow");
-  // HS588: one tag per alert, and a closed card's status is said by the page, not repeated in the nav.
+  // One tag per alert, and a closed card's status is said by the page, not repeated in the nav.
   if (c.alert) {
     const sev = [...title.querySelectorAll(".alert-sev-badge")];
     if (sev.length !== 1 || title.querySelector(".alert-kind-pill")) problems.push(`an alert shows ${sev.length} severity tags${title.querySelector(".alert-kind-pill") ? " and an ALERT tag" : ""}`);
@@ -566,7 +579,7 @@ function navMeasure(c, ids) {
   return { problems, ownerCut: owner.scrollWidth > owner.clientWidth, ownerWidth: ownerBox.width };
 }
 
-test("Card Detail nav: Back, the title and the right-hand controls never overlap or leave the row (D457)", async (t) => {
+test("Card Detail nav: Back, the title and the right-hand controls never overlap or leave the row", async (t) => {
   const why = skipReason();
   if (why) return t.skip(why);
   const { page } = await launch(t, ROOT);
@@ -604,7 +617,7 @@ test("Card Detail nav: Back, the title and the right-hand controls never overlap
   assert.deepEqual(failures, [], `${failures.length} Detail nav layout failures`);
 });
 
-// ---- D459 ----
+// ---- Reply alignment ----
 
 // Runs in the page. Paints Working rows built from a demo row and reports where every part of each reply head
 // puts its baseline (a zero-height inline-block sits exactly on it).
@@ -648,7 +661,7 @@ function replyHeadBaselines() {
   });
 }
 
-test("Working row: every part of the agent's reply head sits on one baseline (D459)", async (t) => {
+test("Working row: every part of the agent's reply head sits on one baseline", async (t) => {
   const why = skipReason();
   if (why) return t.skip(why);
   const { page } = await launch(t, ROOT);
@@ -692,4 +705,167 @@ test("Working row: every part of the agent's reply head sits on one baseline (D4
   t.diagnostic(`${heads} reply heads measured`);
   assert.deepEqual(pageErrors, [], "zero console errors and zero JS exceptions");
   assert.deepEqual(failures, [], `${failures.length} reply-head alignment failures`);
+});
+
+// Chrome can't show the native status bar. Check both its theme inputs and the fixed
+// notifications that can paint across the top edge, even for a fraction of the exit transition.
+test("Send, sheets and floating notifications keep the status area on the deck theme", async (t) => {
+  const why = skipReason();
+  if (why) return t.skip(why);
+  for (const scheme of ["dark", "light"]) {
+    const { page } = await launch(t, ROOT, { standalone: true, scheme });
+    const p = await page();
+    assert.ok(await p.evaluate('matchMedia("(display-mode: standalone)").matches'));
+    const waitFor = async (condition) => {
+      for (let i = 0; i < 150; i++) {
+        if (await p.evaluate(condition)) return;
+        await sleep(30);
+      }
+      assert.fail(`${scheme} timed out waiting for ${condition}`);
+    };
+    const checkTheme = async (step) => {
+      const { bg, meta, root, body } = await p.evaluate(`(() => {
+        const root = getComputedStyle(document.documentElement);
+        const meta = [...document.querySelectorAll('meta[name="theme-color"]')].find(m => matchMedia(m.media).matches);
+        return { bg: root.getPropertyValue("--bg").trim(), meta: meta.content,
+          root: root.backgroundColor, body: getComputedStyle(document.body).backgroundColor };
+      })()`);
+      assert.equal(bg, scheme === "dark" ? "#0B0B0C" : "#F4F1EA", `${scheme} Dither after ${step}`);
+      const rgb = `rgb(${bg.slice(1).match(/../g).map(x => parseInt(x, 16)).join(", ")})`;
+      assert.deepEqual([meta, root, body], [bg, rgb, rgb], `${scheme} after ${step}`);
+    };
+    const dismiss = async (id, close = "") => {
+      const tops = await p.evaluate(`(async () => {
+        const el = document.getElementById("${id}");
+        if (!el.classList.contains("show")) throw Error("${id} did not open");
+        const top = () => el.getBoundingClientRect().top;
+        const finish = () => el.getAnimations().forEach(a => a.finish());
+        finish();
+        const positions = [top()];
+        // Catch the bell's own expiry in the same frame that removes .show.
+        if (${Boolean(close)}) { ${close}; }
+        else await new Promise((resolve, reject) => {
+          const observer = new MutationObserver(() => {
+            if (el.classList.contains("show")) return;
+            observer.disconnect();
+            clearTimeout(timeout);
+            resolve();
+          });
+          const timeout = setTimeout(() => { observer.disconnect(); reject(Error("toast did not expire")); }, 5000);
+          observer.observe(el, { attributes: true, attributeFilter: ["class"] });
+        });
+        const animations = el.getAnimations();
+        if (!animations.some(a => a.transitionProperty === "opacity")) throw Error("missing exit fade");
+        for (const a of animations) a.currentTime = a.effect.getTiming().duration / 3;
+        positions.push(top());
+        finish();
+        return positions;
+      })()`);
+      await waitFor(`!document.getElementById("${id}").classList.contains("show")`);
+      await p.evaluate(`Promise.all(document.getElementById("${id}").getAnimations().map(a => a.finished))`);
+      tops.push(await p.evaluate(`document.getElementById("${id}").getBoundingClientRect().top`));
+      assert.ok(tops.every(y => y >= 59), `${scheme} ${id} crossed the 59px inset: ${tops}`);
+      await checkTheme(id);
+    };
+
+    // A fresh install has no subscription. Exercise the actual bell and service worker,
+    // simulating only the permission dialog, push service and routes disabled in demo mode.
+    await checkTheme("standalone launch");
+    await p.evaluate(`(() => {
+      const realFetch = window.fetch;
+      window.fetch = (url, opts) => {
+        if (url === "/api/push/key") return Promise.resolve(Response.json({publicKey: "AA"}));
+        if (url === "/api/push/subscribe") return Promise.resolve(Response.json({ok: true}));
+        return realFetch(url, opts);
+      };
+      PushManager.prototype.subscribe = async () => ({ toJSON: () => ({endpoint: "https://example.org/push", keys: {}}) });
+    })()`);
+    for (const [permission, expected] of [["denied", "failed"], ["granted", "on"]]) {
+      await waitFor('!document.getElementById("pushBtn").hidden');
+      await p.evaluate(`Notification.requestPermission = async () => "${permission}"; document.getElementById("pushBtn").click()`);
+      await waitFor('!!document.querySelector("#toast.show")');
+      assert.equal(await p.evaluate("pushUiState"), expected, permission);
+      await dismiss("toast"); // Let the permission toast expire on its own.
+    }
+
+    await p.evaluate("toggleComposerExpand(true)");
+    assert.equal(await p.evaluate("steerBusyReason()"), "dock");
+    await p.evaluate(`(() => {
+      const input = document.getElementById("dumpInput");
+      input.focus(); input.value = "Draft a sample timetable";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      document.getElementById("dumpBtn").click();
+    })()`);
+    await waitFor("undoBarShowing()");
+    assert.ok(await p.evaluate('undoBarShowing() && !document.querySelector("#composerDock.is-expanded")'), "sent and closed");
+    await checkTheme("Send");
+    await dismiss("toast", "cancelActiveUndoToast()");
+
+    await p.evaluate('window.scrollTo(0, 200); showLiveBanner([allItems[0]])');
+    await dismiss("liveBanner", "hideLiveBanner()");
+    await p.evaluate("window.scrollTo(0, 0)");
+
+    for (const [name, open, close, kind] of [
+      ...SURFACES,
+      ["Lightbox", 'openLightboxUrls(["/icon-180.png"], 0)', "closeLightbox()", "lightbox"],
+      ["Reader", 'feedItems = [{id:"sample", title:"Sample", seen:true}]; openReaderSheet("sample")', "closeReaderSheet()", "page"],
+      ["Balance", 'currentFamilyNote = {id:"sample"}; openBalanceSheet()', "closeBalanceSheet()", "sheet"],
+      ["Focus", "openFocusSheet(allItems[0].owner)", "closeFocusSheet()", "sheet"],
+    ]) {
+      if (kind === "filter" || kind === "scrolled") continue;
+      await p.evaluate(`(async () => { ${open}; })()`);
+      assert.equal(await p.evaluate("steerBusyReason()"), kind, name);
+      await p.evaluate(`(() => { ${close}; })()`);
+      assert.notEqual(await p.evaluate("steerBusyReason()"), kind, name);
+      await checkTheme(name);
+    }
+    assert.deepEqual(p.errors(), []);
+    await p.close();
+  }
+});
+
+// Run in the page. Read the dragged style before lifting the finger so a release transition
+// cannot disappear into the same style calculation as the drag.
+function swipeNotification(event) {
+  toast("Saved");
+  const el = document.getElementById("toast");
+  el.getAnimations().forEach(a => a.finish());
+  const touch = (type, y) => el.dispatchEvent(new TouchEvent(type, {
+    touches: y == null ? [] : [new Touch({ identifier: 1, target: el, clientX: 100, clientY: y })],
+  }));
+  touch("touchstart", 100);
+  touch("touchmove", 30);
+  const dragged = el.getBoundingClientRect().top;
+  touch(event);
+  return {
+    dragged, released: el.getBoundingClientRect().top,
+    duration: getComputedStyle(el).transitionDuration,
+    animations: el.getAnimations().map(a => a.transitionProperty).sort(),
+  };
+}
+
+test("notification swipe dismissal and cancellation respect reduced motion", async (t) => {
+  const why = skipReason();
+  if (why) return t.skip(why);
+  const { page } = await launch(t, ROOT, { standalone: true });
+  const p = await page();
+  for (const motion of ["reduce", "no-preference"]) {
+    await p.cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: motion }] });
+    for (const event of ["touchcancel", "touchend"]) {
+      const result = await p.evaluate(`(${swipeNotification})("${event}")`);
+      assert.ok(result.dragged >= 59 && result.released >= 59, `${motion} ${event} kept the inset clear`);
+      if (motion === "reduce") {
+        assert.deepEqual(result.animations, [], event);
+        assert.equal(result.duration, "0s", event);
+      } else {
+        assert.ok(result.animations.includes("opacity"), `${event} fades`);
+        assert.ok(result.animations.every(key => ["opacity", "transform"].includes(key)));
+        await sleep(400);
+      }
+      const cancelled = event === "touchcancel";
+      assert.equal(await p.evaluate('!!document.querySelector("#toast.show")'), cancelled, event);
+      assert.equal(await p.evaluate('getComputedStyle(document.getElementById("toast")).opacity'), cancelled ? "1" : "0");
+    }
+  }
+  assert.deepEqual(p.errors(), []);
 });
