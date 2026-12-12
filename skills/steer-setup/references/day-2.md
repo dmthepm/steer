@@ -106,10 +106,12 @@ else:
     state.touch(mode=0o600, exist_ok=True)
 ```
 
-Copy-ready invocations after substituting marker paths and installing the script:
+Install the script and replace the example paths below. Give the backup job and
+its Watch the same `STEER_STATE_DIR` setting, including when both use the default.
 
 ```sh
-WATCH_STATE="$HOME/.local/state/desk/backup-age.active" python3 /absolute/path/to/watch-age.py backup-age "$HOME/.local/state/desk/backup-success" 86400
+state_dir="${STEER_STATE_DIR:-$HOME/.local/state/desk}"
+WATCH_STATE="$state_dir/backup-age.active" python3 /absolute/path/to/watch-age.py backup-age "$state_dir/backup-success" 86400
 WATCH_STATE="$HOME/.local/state/desk/timer-overdue.active" python3 /absolute/path/to/watch-age.py timer-overdue "$HOME/.local/state/desk/reading-fetch-success" 43200
 ```
 
@@ -140,18 +142,27 @@ and atomically publishes mode 0600. It refuses an existing destination. Only a
 successful database backup updates the marker. Never copy a live database and WAL
 separately.
 
-For a full backup, keep all four parts together under private permissions.
+This checklist covers the database, configuration, keys and media listed below.
+The helper captures only the database. Copy the other files separately from the
+state directory or their configured locations, preserving private permissions.
 
 - The dated database snapshot from the helper
 - The active configuration (`steer.config.json`)
 - The deck token and push keys (`token` and `vapid.json`)
-- Card attachments and uploaded media (`uploads/`)
+- Imported card rasters and diagrams (`media/`)
+- User photos and their index (all of `photos/`, including `photos/index.json`)
+- Uploaded attachments (`uploads/`)
+- Any external media locations referenced by the active configuration or cards
 
-Copy the last three separately from their configured locations. Encrypt and retain
-the set off host. Track capture, off-host pull, backup and restore timestamps
-separately. A successful local backup does not prove off-host coverage or restore.
-Restore into an isolated private directory, run integrity_check and inspect a known
-card before recording a restore-success marker. Never overwrite a running deck.
+Encrypt and retain the set off host. Track capture, off-host pull, backup and
+restore timestamps separately. Never overwrite a running deck.
+
+1. Restore the set into an isolated private directory. Point media references at
+   the restored copies so the test cannot read the originals.
+2. Run `PRAGMA integrity_check` on the restored database and confirm it returns `ok`.
+3. Open a known restored card and its visual. Open a restored photo from the photo
+   library and check a restored attachment if present. Confirm the files display
+   correctly before recording a restore-success marker.
 
 ## Native recovery, memory and scratch
 
