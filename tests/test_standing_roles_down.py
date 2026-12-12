@@ -60,13 +60,97 @@ def hc_run(listing, details=None):
     return run
 
 
-def collect(listing, details=None, rescuers=(), workspaces=None):
-    with mock.patch.object(system_status, "_RT_CFG", {"single_user": True, "rescuers": list(rescuers)}), \
+def collect(listing, details=None, rescuers=(), workspaces=None, *, boot_home=None):
+    with tempfile.TemporaryDirectory() as empty_home, \
+         mock.patch.object(system_status.Path, "home", return_value=boot_home or Path(empty_home)), \
+         mock.patch.object(system_status, "_RT_CFG", {"single_user": True, "rescuers": list(rescuers)}), \
          mock.patch.object(system_status, "_WORKSPACES_BY_ID", workspaces or {"ops": {"id": "ops", "orchestrator": "ops-orchestrator"}}), \
          mock.patch.object(system_status.shutil, "which", return_value="/opt/hc"), \
          mock.patch.object(system_status.Path, "is_file", return_value=True), \
          mock.patch.object(system_status.subprocess, "run", side_effect=hc_run(listing, details)):
         return system_status.collect_fleet()
+
+
+def write_boot_manifest(home, roles):
+    boot = home / ".config" / "herdr-core" / "boot.json"
+    boot.parent.parent.mkdir(mode=0o700, exist_ok=True)
+    boot.parent.mkdir(mode=0o700, exist_ok=True)
+    boot.write_text(json.dumps({"roles": roles}))
+    boot.chmod(0o600)
+
+
+class BareShellFleetTests(unittest.TestCase):
+    def collect_terminal(self, name, foreground, launch=None, *, boot_home=None):
+        orch = {"name": "harbor-orchestrator", "address": "t1", "agent": "claude"}
+        term = {"name": name, "address": "t2"}
+        details = {
+            "t1": {**orch, "state": "live", "status": {"app": "claude", "state": "idle"},
+                   "foreground": {"name": "claude", "argv": ["claude"]}},
+            "t2": {**term, "state": "live", "foreground": {"name": foreground[0], "argv": foreground}},
+        }
+        if launch is not None:
+            details["t2"]["argv"] = launch
+        return collect(json.dumps({"terminals": [orch, term]}), details,
+                       workspaces={"harbor": {"id": "harbor", "orchestrator": orch["name"]}}, boot_home=boot_home)
+
+    def test_running_test_command_never_raises_bare_shell_alert(self):
+        for foreground in (["pytest", "-q"], ["bash", "-lc", "pytest -q"], ["bash", "run-tests.sh"],
+                           ["fish", "--command=pytest -q"]):
+            for launch in (["bash"], ["codex"]):
+                with self.subTest(foreground=foreground, launch=launch):
+                    fleet = self.collect_terminal("harbor-security-test-runner", foreground, launch)
+                    self.assertEqual(system_status.fleet_health_alerts(fleet), [])
+
+    def test_idle_runner_without_agent_launch_stays_quiet(self):
+        for name in ("harbor-test-runner", "harbor-security-test-runner", None):
+            for launch in (["bash"], None):
+                with self.subTest(name=name, launch=launch):
+                    fleet = self.collect_terminal(name, ["bash", "-il"], launch)
+                    self.assertEqual(system_status.fleet_health_alerts(fleet), [])
+
+    def test_idle_boot_role_alerts_without_launch_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            write_boot_manifest(home, [{"name": "harbor-relay"}])
+            for foreground in (["bash", "-il"], ["bash", "-im"], ["zsh", "-f", "-i"]):
+                with self.subTest(foreground=foreground):
+                    fleet = self.collect_terminal("harbor-relay", foreground, boot_home=home)
+                    self.assertEqual(system_status.fleet_health_alerts(fleet), [("warn", "Harbor: 1 role at bare shell")])
+            for foreground in (["bash", "-imc", "true"], ["zsh", "-f", "-i", "-c", "true"],
+                               ["bash", "-im", "run-tests.sh"], ["zsh", "-f", "-i", "run-tests.sh"]):
+                with self.subTest(foreground=foreground):
+                    fleet = self.collect_terminal("harbor-relay", foreground, boot_home=home)
+                    self.assertEqual(system_status.fleet_health_alerts(fleet), [])
+            write_boot_manifest(home, [{"name": "harbor-relay", "enabled": False}])
+            disabled = self.collect_terminal("harbor-relay", ["bash", "-il"], boot_home=home)
+            self.assertEqual(system_status.fleet_health_alerts(disabled), [])
+
+    def test_idle_agent_task_lane_alerts_from_launch_argv(self):
+        for launch in (["/example/bin/codex"], ["sh", "-c", "exec claude"]):
+            with self.subTest(launch=launch):
+                fleet = self.collect_terminal("harbor-f120", ["bash", "-il"], launch)
+                lane = next(a for a in fleet if a["name"] == "harbor-f120")
+                self.assertEqual((lane["role_kind"], lane["state"]), ("task", "shell"))
+                self.assertEqual(system_status.fleet_health_alerts(fleet), [("warn", "Harbor: 1 role at bare shell")])
+
+    def test_configured_roles_get_probed_before_earlier_boot_names(self):
+        orchestrator = "harbor-orchestrator"
+        rescuer = "harbor-standby"
+        names = [f"harbor-boot-{i:02d}" for i in range(12)] + [orchestrator, rescuer]
+        terms = [{"name": name, "address": f"t{i + 1}", "agent": "bash"} for i, name in enumerate(names)]
+        details = {term["address"]: {**term, "state": "live", "foreground": {"name": "bash", "argv": ["bash", "-il"]}}
+                   for term in terms}
+        workspaces = {"harbor": {"id": "harbor", "orchestrator": orchestrator}}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            write_boot_manifest(home, [{"name": name} for name in names])
+            fleet = collect(json.dumps({"terminals": terms}), details, rescuers=[rescuer],
+                            workspaces=workspaces, boot_home=home)
+        states = {row["name"]: row["state"] for row in fleet}
+        self.assertEqual((states[orchestrator], states[rescuer]), ("shell", "shell"))
+        level, alert = system_status.fleet_health_alerts(fleet)[0]
+        self.assertEqual(level, "crit")
+        self.assertIn("Harbor orchestrator down (bare shell)", alert)
 
 
 class FleetAlertTests(unittest.TestCase):
@@ -215,6 +299,33 @@ class DownGuardTests(unittest.TestCase):
         self.assertEqual((severity, self.push.call_count), ("watch", 1))
         self.sample([ORCH_LIVE], 480)
         self.assertEqual(self.card()[1], "resolved")
+
+    def test_remote_running_shell_still_starts_a_down_card(self):
+        # hc-platform-gate's slim_terminal emits this shape for a live bash -il with no agent status.
+        orch = {"name": "harbor-orchestrator", "pane_id": "t1", "agent": "bash", "agent_status": "running"}
+        lane = {**orch, "name": "harbor-f120", "pane_id": "t2"}
+        agents = {row["name"]: row for row in (orch, lane)}
+
+        def gate(argv, **_kw):
+            result = ({"type": "agent_list", "agents": list(agents.values())} if argv[2] == "--list"
+                      else {"type": "agent_info", "agent": agents[argv[3]]})
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": result}), "")
+
+        with mock.patch.object(system_status, "_RT_CFG", MULTI), \
+             mock.patch.object(system_status, "_WORKSPACES_BY_ID", {"harbor": {"id": "harbor", "orchestrator": orch["name"]}}), \
+             mock.patch.object(system_status, "GATE_WORKSPACES", ("harbor",)):
+            with mock.patch.object(system_status.shutil, "which", return_value=None), \
+                 mock.patch.object(system_status.Path, "is_file", lambda path: path.name == "gate-prompt"), \
+                 mock.patch.object(system_status.subprocess, "run", side_effect=gate):
+                fleet = system_status.collect_fleet()
+            self.assertEqual([(row["name"], row["state"]) for row in fleet], [(orch["name"], "shell"), (lane["name"], "shell")])
+            alerts = system_status.fleet_health_alerts(fleet)
+            self.assertEqual([level for level, _ in alerts], ["crit"])
+            self.assertIn("Harbor orchestrator down (bare shell)", alerts[0][1])
+            self.go_down(fleet)
+        body, severity = self.card()
+        self.assertIn("Harbor orchestrator down (bare shell)", body)
+        self.assertEqual((severity, self.push.call_count), ("watch", 1))
 
     def test_only_a_recognized_live_state_of_the_same_business_and_role_resolves(self):
         self.go_down()

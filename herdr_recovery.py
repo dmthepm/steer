@@ -892,6 +892,18 @@ def _boot_roles(home_fd: int, uid: int) -> Dict[str, Dict[str, Any]]:
         return {}
 
 
+def boot_role_names(home: Path) -> set[str]:
+    """Read the enabled names in the local user's hc-boot manifest."""
+    try:
+        fd = os.open(home, _DIR)
+    except OSError:
+        return set()
+    try:
+        return set(_boot_roles(fd, os.getuid()))
+    finally:
+        os.close(fd)
+
+
 def _registry(env: Any) -> Optional[List[Dict[str, Any]]]:
     """Herdr's private terminal registry (owner-only state dir), parsed; never printed. None when unreadable."""
     environ = getattr(env, "environ", {}) or {}

@@ -1795,7 +1795,7 @@ def _app_is_shell(app: Any) -> bool:
 
 
 def normalize_role_state(state: Any, app: Any) -> str:
-    """Return the honest role state: "shell" when the pane's foreground is a bare shell (unless offline)."""
+    """Retain the legacy shell-app mapping for gate and fleet rows."""
     st = str(state or "unknown")
     if _app_is_shell(app) and st.lower() != "offline":
         return "shell"
@@ -1837,7 +1837,7 @@ def down_word(state: Any) -> Optional[str]:
 
 
 def team_health(fleet: List[Dict[str, Any]], owner: str) -> Dict[str, Any]:
-    """Orchestrator liveness plus bare-shell/offline counts for one team (task lanes excluded from counts)."""
+    """Orchestrator liveness and standing-role counts, including task lanes with a verified local shell."""
     agents = [a for a in normalize_fleet(fleet) if a.get("owner") == owner]
     orchs = [a for a in agents if _is_orchestrator(a, owner)]
     orch_states = [str(a.get("state") or "").lower() for a in orchs]
@@ -1850,7 +1850,8 @@ def team_health(fleet: List[Dict[str, Any]], owner: str) -> Dict[str, Any]:
     return {
         "orchestrator_down": down,
         "orchestrator_state": orch_state,
-        "shell_count": sum(str(a.get("state")).lower() == "shell" for a in standing),
+        "shell_count": sum(str(a.get("state")).lower() == "shell" and
+                           (a.get("role_kind") != "task" or a.get("shell_verified") is True) for a in agents),
         "offline_count": sum(str(a.get("state")).lower() == "offline" for a in standing),
         "unverified_count": sum(str(a.get("state") or "unknown").lower() == "unknown" for a in standing),
         "orchestrator_unverified": bool(orchs) and not down and all(down_word(st) or st in ("unknown", "")
@@ -2356,26 +2357,29 @@ HC_AGENT_STATUSES = frozenset({"idle", "working", "done", "blocked", "error"})  
 HC_FINISHED_STATES = frozenset({"finished", "exited", "dead", "stopped"})  # hc reports live | finished
 
 
-def _is_bare_shell(fg_name: str, argv: List[Any]) -> bool:
-    """An interactive shell, not `sh -c …` (an agent's tool command keeps a shell in the foreground)."""
-    if fg_name not in SHELL_APPS:
-        return False
-    return not any(isinstance(a, str) and a.startswith("-") and not a.startswith("--") and "c" in a[1:]
-                   for a in argv[1:])
+def _is_idle_shell(argv: List[Any]) -> bool:
+    """Require shell argv with no command, script, or stdin script."""
+    return bool(argv and _app_is_shell(argv[0]) and all(
+        isinstance(arg, str) and (arg in {"--login", "--noprofile", "--norc", "--no-config"}
+                                 or re.fullmatch(r"[-+][filmr]+", arg))
+        for arg in argv[1:]
+    ))
 
 
 def _hc_get_foreground(
     hc_bin: str,
     address: Any,
-    name: str,
+    name: Optional[str],
     env: Dict[str, str],
     *,
+    standing: bool = False,
     timeout: Optional[float] = None,
     timed_out_ev: Optional[threading.Event] = None,
 ) -> tuple[str, str, Dict[str, Any]]:
     """Resolve one summary-only hc row via `hc get <address> --json` (bounded, address-bound).
 
-    "shell" only for an interactive bare-shell foreground; "offline" only for an explicit finished terminal;
+    "shell" requires an idle shell foreground and a standing role or agent launch argv;
+    "offline" only for an explicit finished terminal;
     an agent state only when status.app names a supported runtime AND the foreground process is that
     runtime; "unknown" for everything else (failure, mismatch, missing or unrecognized state/foreground).
     """
@@ -2411,7 +2415,8 @@ def _hc_get_foreground(
     fg = detail.get("foreground") if isinstance(detail.get("foreground"), dict) else {}
     fg_argv = fg.get("argv") if isinstance(fg.get("argv"), list) else []
     fg_name = _process_name(fg.get("name")) or (_process_name(fg_argv[0]) if fg_argv else "")
-    if _is_bare_shell(fg_name, fg_argv):
+    if (_app_is_shell(fg_name) and _is_idle_shell(fg_argv)
+            and (standing or steer_config.hc_launch({"argv": detail.get("argv")})[0])):
         return "shell", fg_name, detail
     st = detail.get("status") if isinstance(detail.get("status"), dict) else {}
     app = normalize_local_app(_process_name(st.get("app") or detail.get("agent")))
@@ -2421,18 +2426,18 @@ def _hc_get_foreground(
     return unknown
 
 
-def _hc_probe_priority(name: str) -> tuple[int, str]:
-    """Configured standing roles (each served workspace's orchestrator and every rescuer, by exact name) first, so
-    no other row can spend the HC_GET_MAX budget ahead of them; then orchestrator-like rows, then standing roles and
-    Project PMs, then task lanes."""
+def _hc_probe_priority(name: str, *, standing: bool = False) -> tuple[int, str]:
+    """Probe configured orchestrators and rescuers first, then other boot roles, then the remaining rows."""
     owner = _local_fleet_owner(name)
     if (owner, name) in _local_standing_ids():
         return 0, name
+    if standing:
+        return 1, name
     _, kind = format_role_display(name, owner)
-    rank = {"orchestrator": 1, "standing": 2, "project_pm": 2}.get(kind, 3)
+    rank = {"orchestrator": 2, "standing": 3, "project_pm": 3}.get(kind, 4)
     orchestrator = _WORKSPACES_BY_ID.get(owner, {}).get("orchestrator") or f"{owner}-orchestrator"
     if name.startswith(f"{orchestrator}-"):
-        rank = 1
+        rank = 2
     return rank, name
 
 
@@ -2478,22 +2483,30 @@ def _resolve_hc_rows(hc_bin: str, rows: List[Dict[str, Any]], env: Dict[str, str
     The `hc ls` summary (its agent, status and terminal state) only selects which rows to show; it is never
     reported. Rows are probed orchestrator first; rows beyond HC_GET_MAX are "unknown".
     """
-    order = sorted(range(len(rows)), key=lambda i: _hc_probe_priority(rows[i]["name"]))
+    order = sorted(range(len(rows)), key=lambda i: (
+        rows[i].get("shell_candidate", False),
+        _hc_probe_priority(rows[i]["name"], standing=rows[i].get("standing", False)),
+    ))
     probe = order[:HC_GET_MAX]
     resolved: Dict[int, tuple[str, str, Dict[str, Any]]] = {i: ("unknown", "", {}) for i in range(len(rows))}
     if probe:
         with ThreadPoolExecutor(max_workers=len(probe)) as ex:
             for i, res in zip(probe, ex.map(
-                    lambda i: _hc_get_foreground(hc_bin, rows[i]["term"].get("address"), rows[i]["name"], env), probe)):
+                    lambda i: _hc_get_foreground(hc_bin, rows[i]["term"].get("address"),
+                                                 rows[i]["term"].get("name"), env,
+                                                 standing=rows[i].get("standing", False)), probe)):
                 resolved[i] = res
     out: List[Dict[str, Any]] = []
     for i, r in enumerate(rows):
         name = r["name"]
         state, app, detail = resolved[i]
+        if r.get("shell_candidate") and state == "unknown":
+            continue
         owner = _local_fleet_owner(name)
         disp, rkind = format_role_display(name, owner)
         out.append({
             **_fleet_pulse_fields(owner, detail if detail.get("state") == "live" else {}),
+            **({"shell_verified": True} if state == "shell" else {}),
             "name": name,
             "display_label": disp,
             "role_kind": rkind,
@@ -2659,7 +2672,9 @@ def collect_fleet(probe_agents: bool = True) -> List[Dict[str, Any]]:
                 complete = isinstance(terms, list) and all(
                     isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"] for t in terms)
                 terms = terms if isinstance(terms, list) else []
+                import herdr_recovery
                 standing = _local_standing_names()
+                boot_roles = herdr_recovery.boot_role_names(Path.home())
                 rows: List[Dict[str, Any]] = []
                 # A leftover terminal of a retired workspace (`steer workspace retire`) is not a role of any team:
                 # it raises no orchestrator or bare-shell alert under the workspace it would otherwise fold into.
@@ -2667,16 +2682,19 @@ def collect_fleet(probe_agents: bool = True) -> List[Dict[str, Any]]:
                 for t in terms:
                     if not isinstance(t, dict):
                         continue
-                    name = t.get("name") or ""
-                    if not name or (name.startswith("t") and name[1:].isdigit()) or retired(name):
+                    name = t.get("name") or t.get("address")
+                    if not isinstance(name, str) or not name or retired(name):
                         continue
                     raw_st = t.get("status")
                     app = t.get("agent") or (raw_st.get("app") if isinstance(raw_st, dict) else "") or ""
                     # The summary only selects rows; every reported state comes from `hc get` evidence. A configured
                     # orchestrator or rescuer is always probed, whatever its summary app (a bare `bash`) or name.
-                    if (name in standing or normalize_local_app(_process_name(app)) in HC_FLEET_APPS
-                            or any(k in name for k in HC_STANDING_KEYWORDS)):
-                        rows.append({"term": t, "name": name})
+                    named_role = name in standing or name in boot_roles
+                    selected = (named_role or normalize_local_app(_process_name(app)) in HC_FLEET_APPS
+                                or any(k in name for k in HC_STANDING_KEYWORDS))
+                    if selected or not app or _app_is_shell(app):
+                        rows.append({"term": t, "name": name,
+                                     "standing": named_role, "shell_candidate": not selected})
                 fleet.extend(_resolve_hc_rows(hc_bin, rows, env))
                 if complete:
                     listed = {t["name"] for t in terms}
