@@ -79,6 +79,7 @@ from steer_validate import (
     TOPIC_KEY_RE,
     ack_plain_language_problems,
     card_kind,
+    parse_wait_until,
     code_meta_key_sql,
     context_budget_problem,
     credential_like_with_urls,
@@ -1428,6 +1429,7 @@ def send_via_local_desk(
                 model=card.get("model"),
                 effort=card.get("effort"),
                 proof=str(card.get("proof") or ""),
+                until=str(card.get("until") or ""),
             )
             return {"sent": True, "transport": "local-db", "result": res}
         if card.get("_breakdown_alert"):
@@ -2568,6 +2570,21 @@ def handle_focus(
         raise SteerError("focus state unavailable or unsafe") from None
 
 
+def _local_zone() -> dt.tzinfo:
+    """This machine's time zone with its rules (TZ, else /etc/localtime), so a named --until wall time keeps its
+    clock reading across a daylight-saving change. Falls back to the current fixed offset only when no rules load."""
+    try:
+        from zoneinfo import ZoneInfo
+
+        name = os.environ.get("TZ", "").lstrip(":")
+        if name:
+            return ZoneInfo(name)
+        with open("/etc/localtime", "rb") as fh:
+            return ZoneInfo.from_file(fh, key="localtime")
+    except Exception:  # an unknown TZ name, a POSIX TZ string, or no zone file: keep the offset in force now
+        return dt.datetime.now().astimezone().tzinfo or dt.timezone.utc
+
+
 def handle_ack(
     args: argparse.Namespace,
     *,
@@ -2618,10 +2635,22 @@ def handle_ack(
     done = bool(getattr(args, "done", False))
     if not status and not done and not title:
         raise SteerError("ack requires a status message, --title, or --done")
+    until = ""
+    if getattr(args, "until", None) is not None:
+        if done:
+            raise SteerError("--until is for a wait; a close (--done) takes no due time")
+        if not status:
+            raise SteerError('--until needs a status that says what you are waiting for: steer ack CODE "<next step> by <time>" --until <time>')
+        try:
+            until = parse_wait_until(args.until, dt.datetime.now(_local_zone())).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except ValueError as exc:
+            raise SteerError(str(exc)) from None
 
     card: Dict[str, Any] = {"action": "ack", "code": code, "status": status, "done": done}
     if title:
         card["title"] = title
+    if until:
+        card["until"] = until
     if args.out:
         write_regular_file_atomic(Path(args.out), (json.dumps(card, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
 
@@ -3091,6 +3120,10 @@ def _print_owed(res: Dict[str, Any]) -> None:
         update = f"last update: {r['last_update']}" if r.get("last_update") else "no update yet"
         if r.get("delivery") not in (None, "delivered"):
             update = f"delivery {r['delivery']}; {update}"
+        if r.get("state") == "waiting":
+            update = f"waiting until {r['until']}; {update}"
+        elif r.get("state") == "late":
+            update = f"LATE: was due {r['until']}; {update}"
         print(f"  {r['code']:<7} {_fmt_owed_age(r.get('age_seconds')):>7}  {r['owner']:<10} {r['kind']:<9} {r['subject']}  ({update})")
     closed = res.get("closed_24h") or []
     with_proof = sum(1 for r in closed if r.get("how") == "proof")
@@ -3756,6 +3789,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ack.add_argument("--title", default="", help="Clean 5-6 word title for a Thought Dump (<=80c, no paths/secrets)")
     p_ack.add_argument("--done", action="store_true", help="Clear the card from Activity › Working without sending a notice card")
+    p_ack.add_argument("--until", default=None, metavar="TIME",
+                       help="A wait: list the row under Waiting until TIME (ISO, 2h, 5pm, tomorrow 9am, Monday); after it the row is late")
     p_ack.add_argument("--owner", action=OwnerSelector, default=None)
     p_ack.add_argument("--db", default=None)
     p_ack.add_argument("--out", default=None)

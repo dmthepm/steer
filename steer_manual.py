@@ -117,9 +117,12 @@ steer notice \
 ```bash
 steer ack PS12 "Fixing the sign-in redirect bug and verifying on staging." --send
 steer ack D12 "Giving thought dumps cleaner titles in Activity." --title "Cleaner thought dump titles" --send
+steer ack PS12 "Vendor signs the renewal tomorrow; checking back at 9am." --until "tomorrow 9am" --send
 steer done PS12 --proof "Sign-in redirect fixed in 0b2bbbc; verified on staging and live"
 ```
 The status is at most 140 characters. `--title` (at most 80) names a Thought Dump. A thought dump or an answered decision stays owed in Working, with its age, until an agent closes it. `steer done <CODE> --proof "..."` (at most 280 characters; commit ids and links are welcome) sends at once. A close needs something owed: `--proof` and `--done` are both refused while the card still waits on the operator, and proof is also refused on a card nobody owes or one already closed. Proof is written once; a later ack never changes it. A workspace account gets `queued`; the item is closed when `steer owed` lists it under `closed_24h`. `steer ack <CODE> "..." --done` closes with no evidence.
+
+A wait is an ack with `--until <time>` (ISO, `2h`, `45m`, `5pm`, `tomorrow 9am`, `Monday`, `Monday 14:00`; local time, at most 30 days out). Working lists the row under Waiting until then, and the pill reads `N working · M waiting`. Each ack replaces the due time, so an ack without `--until` ends the wait. If the time passes with no new ack, close or taking-over card, the row is back in its workspace marked Late and the owner gets one automatic nudge; `steer owed` prints `waiting until` or `LATE`.
 
 One topic shows one card: a follow-up `steer ask` or `steer action` with `--parent <CODE>` (or the same `--topic <slug>`) takes the thread over, replacing a parent that is still open and clearing an answered one from Working. A `steer notice` closes nothing unless it carries `--closes <CODE>`, and `--closes` counts as a close only for a code that is owed when the card is sent (an open card is replaced instead; a read FYI or an already closed item is left alone). An ack on a replaced code lands on the card that took over.
 

@@ -17,10 +17,10 @@ function activityCounts() {
   return window.SteerCore.activityCounts({ waiting: waitingItems, parkedActions: parkedActionItems, snoozed: snoozedItems, recentStats: recentStatsCache, activity: histState() });
 }
 
-/** "● 3 working · 2 later" / "2 later" / "" (hidden). `head` = what the header pill already says, never repeated. */
+/** "● 3 working · 1 waiting · 2 later" / "2 later" / "" (hidden). `head` = what the header pill already says, never repeated. */
 function activityPillText(c, head = "") {
   const parts = [];
-  if (c.working && head !== "working" && head !== "later") parts.push(`${c.working} working`);
+  if (c.working && head !== "working" && head !== "later") parts.push(window.SteerCore.workingPillLabel(c));
   if (c.later && head !== "later") parts.push(`${c.later} later`);
   return parts.join(" · ");
 }
@@ -65,14 +65,7 @@ function renderActivityChrome() {
 const NO_ACK_AFTER_MS = 2 * 60 * 1000;
 
 function _fmtWaitDur(iso) {
-  if (!iso) return "";
-  const sec = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
-  if (sec < 60) return "<1m";
-  const mins = Math.floor(sec / 60);
-  if (mins < 60) return `${mins}m`;
-  const hrs = Math.floor(mins / 60);
-  const remM = mins % 60;
-  return hrs < 24 ? (remM ? `${hrs}h ${remM}m` : `${hrs}h`) : `${Math.floor(hrs / 24)}d`;
+  return window.SteerCore.waitDurLabel(iso);
 }
 
 function _nudgeButtonHtml(w, ownerLbl) {
@@ -84,17 +77,10 @@ function _nudgeButtonHtml(w, ownerLbl) {
 
 /* D284: one Working row reads top-down as topic › what the agent said › what you said.
  * The agent's latest status is the hero (full width, accent rail, up to 3 lines); each age sits beside its speaker. */
-function renderWaitingRow(w) {
+function renderWaitingRow(w, inWaits = false) {
   const isDump = w.kind === "dump";
-  const rawSubj = String(w.subject || "").trim();
-  const title = (isDump && (!rawSubj || rawSubj === DUMP_SUBJECT_SENTINEL))
-    ? "Thought dump"
-    : (rawSubj || w.code);
-  const core = typeof window !== "undefined" ? window.SteerCore : null;
-  const refLbl = isDump && w.context_ref && core && typeof core.contextRefLabel === "function" ? core.contextRefLabel(w.context_ref) : "";
-  const preview = refLbl ? `↳ ${refLbl}` : (isDump
-    ? String(w.summary || "").replace(/\s+/g, " ").trim().slice(0, 110)
-    : String(w.reply_text || "").replace(/^steer:\s*/i, ""));
+  const core = window.SteerCore, due = core.workingDueState(w);
+  const { title, preview } = core.workingRowText(w, DUMP_SUBJECT_SENTINEL);
   const ownerLbl = ownerName(w.owner);
   const targetRole = (w.target_agent && w.target_agent !== `${w.owner}-orchestrator`)
     ? String(w.target_agent) : "";
@@ -114,6 +100,7 @@ function renderWaitingRow(w) {
   const agentBits = [];
   if (isAgentWorking && !liveLabel) agentBits.push(`<span class="wait-active">Working</span>`);
   if (nudgedAgo) agentBits.push(`<span>Nudged ${esc(nudgedAgo)} ago</span>`);
+  if (due) agentBits.push(due === "late" ? `<span class="wait-late">Due ${esc(_fmtWaitDur(w.waiting_until))} ago</span>` : `<span>${esc(core.waitUntilLabel(w.waiting_until))}</span>`);
   const sep = '<span aria-hidden="true"> · </span>';
   const mark = w.waiting_ack ? providerMarkHtml(w.waiting_ack) : "";
   const reviewer = window.SteerCore.PROVIDER_MARK_LABELS[w.review_target];
@@ -133,8 +120,8 @@ function renderWaitingRow(w) {
   return `
       <div class="drawer-item tappable wait-row${ackStatus || liveLabel ? " has-reply" : ""}" data-card-code="${esc(w.code)}" onclick="openArchivedCard(this.dataset.cardCode)">
         <div class="wait-head">
-          <div class="act-row-title">${esc(title)}</div>
-          ${statusLbl ? `<span class="drawer-status">${esc(statusLbl)}</span>` : ""}
+          ${inWaits ? ownerChipHtml(w.owner) : ""}<div class="act-row-title">${esc(title)}</div>
+          ${statusLbl ? `<span class="drawer-status">${esc(statusLbl)}</span>` : due === "late" ? `<span class="drawer-status is-late">Late</span>` : ""}
           ${ACT_ROW_CHEV}
         </div>
         ${agentBlock}
@@ -189,18 +176,22 @@ function renderWaitingList() {
     return;
   }
   const collapsed = collapsedWaitOwners();
-  list.innerHTML = groupWaitingByOwnerPwa(waiting).map((g, i) => {
-    const shut = collapsed.has(g.owner);
-    const name = ownerName(g.owner);
+  // Waits (`steer ack --until`) gather in one Waiting card under the workspaces until they are due.
+  const split = window.SteerCore.splitWorkingRows(waiting), WAITS = ":waiting";
+  const groups = groupWaitingByOwnerPwa(split.active);
+  if (split.waiting.length) groups.push({ owner: WAITS, items: split.waiting });
+  list.innerHTML = groups.map((g, i) => {
+    const shut = collapsed.has(g.owner), waits = g.owner === WAITS;
+    const name = waits ? "Waiting" : ownerName(g.owner);
     return `
-      <section class="wait-group${shut ? " is-collapsed" : ""}" data-owner="${esc(g.owner)}">
+      <section class="wait-group${shut ? " is-collapsed" : ""}${waits ? " is-waits" : ""}" data-owner="${esc(g.owner)}">
         <div class="wait-group-h">
-          <button class="wait-group-toggle" type="button" aria-expanded="${!shut}" aria-controls="waitGroupRows${i}" data-owner="${esc(g.owner)}" aria-label="${esc(name)}, ${g.items.length} working" onclick="toggleWaitGroup(this.dataset.owner)">
-            ${WAIT_GROUP_CHEV}${ownerChipHtml(g.owner, "wait-group-name")}<span class="wait-group-count">${g.items.length}</span>
+          <button class="wait-group-toggle" type="button" aria-expanded="${!shut}" aria-controls="waitGroupRows${i}" data-owner="${esc(g.owner)}" aria-label="${esc(name)}, ${g.items.length} ${waits ? "waiting" : "working"}" onclick="toggleWaitGroup(this.dataset.owner)">
+            ${WAIT_GROUP_CHEV}${waits ? `<span class="wait-group-name">Waiting</span>` : ownerChipHtml(g.owner, "wait-group-name")}<span class="wait-group-count">${g.items.length}</span>
           </button>
-          ${catchupButtonHtml(g.owner)}
+          ${waits ? "" : catchupButtonHtml(g.owner)}
         </div>
-        <div class="wait-group-rows" id="waitGroupRows${i}"${shut ? " hidden" : ""}>${g.items.map(renderWaitingRow).join("")}</div>
+        <div class="wait-group-rows" id="waitGroupRows${i}"${shut ? " hidden" : ""}>${g.items.map(w => renderWaitingRow(w, waits)).join("")}</div>
       </section>`;
   }).join("");
 }

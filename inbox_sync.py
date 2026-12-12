@@ -517,6 +517,14 @@ def ingest_business_card_drops(
                     'Fix & re-drop with steer done <CODE> --proof "<what shipped and where to check>".',
                 )
                 continue
+            raw_until = card.get("until")
+            if raw_until is not None and not isinstance(raw_until, str):
+                _bounce(
+                    "rejected:invalid-ack-until",
+                    "ack 'until' field must be an ISO time string. "
+                    'Fix & re-drop with steer ack <CODE> "<next step> by <time>" --until <time> --send.',
+                )
+                continue
             try:
                 ack_res = daemon.ack_item(
                     owner=owner,
@@ -529,6 +537,7 @@ def ingest_business_card_drops(
                     model=desk_d.normalize_model(card.get("model")),
                     effort=desk_d.normalize_effort(card.get("effort")),
                     proof=str(raw_proof or ""),
+                    until=str(raw_until or ""),
                 )
                 _finish_drop(f"acked:{ack_res['code']}{':done' if ack_res['done'] else ''}")
             except ValueError as exc:
@@ -556,6 +565,8 @@ def ingest_business_card_drops(
                     "ack proof invalid": "invalid-ack-proof",
                 }
                 safe_reason = ack_error_map.get(str(exc), "invalid-ack")
+                if "until" in str(exc):
+                    safe_reason = "invalid-ack-until (" + str(exc)[:160] + ")"
                 if str(exc).startswith("nothing to close"):
                     safe_reason = "still-open (the card still waits on the operator; nothing to close yet, send the status without --done)"
                 elif str(exc).startswith("nothing owed"):

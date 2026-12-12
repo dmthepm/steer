@@ -1355,6 +1355,9 @@ def _sanitize_ack_entry(raw: Any) -> Optional[Dict[str, Any]]:
     proof = _history_clean_text(raw.get("proof"), limit=desk_d.ACK_MAX_PROOF_CHARS)
     if proof and proof != "[redacted]":
         out["proof"] = proof  # `steer done <CODE> --proof`: the evidence the agent closed with
+    until = raw.get("until")
+    if isinstance(until, str) and desk_d.ALERT_ISO_RE.fullmatch(until):
+        out["until"] = until  # `steer ack <CODE> "..." --until <time>`: a wait, due then
     return clean_turn_meta(raw, out)
 
 
@@ -1443,6 +1446,14 @@ def _age_seconds(iso: Any, now_dt: dt.datetime) -> Optional[int]:
         return None
 
 
+def wait_state(until: Any, now_dt: dt.datetime) -> str:
+    """"waiting" before an ack's --until time, "late" from it on, "" when the row has no due time."""
+    try:
+        return "waiting" if desk_d.parse_iso(str(until)) > now_dt else "late"
+    except (TypeError, ValueError):
+        return ""
+
+
 def load_owed(conn: Any, *, now_dt: dt.datetime, owner: Optional[str] = None, max_rows: Optional[int] = None) -> Dict[str, Any]:
     """The owed list, read-only: what waits on the operator and what agents still owe him, with ages.
 
@@ -1497,6 +1508,9 @@ def load_owed(conn: Any, *, now_dt: dt.datetime, owner: Optional[str] = None, ma
             "delivery": w.get("delivery_status"),
             "last_update": ack.get("status") or None, "last_update_at": ack.get("at") or None,
         }
+        if w.get("waiting_until"):
+            entry["until"] = w["waiting_until"]
+            entry["state"] = wait_state(w["waiting_until"], now_dt)
         owed.append(entry)
     owed.sort(key=lambda e: str(e["since"] or ""))
     # How things left the list in the last day, so a nightly check verifies closes instead of re-deriving them.
@@ -1644,6 +1658,8 @@ def load_waiting_items(
         w["waiting_since"] = first_delivered_at or w.get("resolved_at")
         # The same rule as History and Detail, applied in the statement: a shared code's ack arrives as NULL.
         w["waiting_ack"] = _parse_waiting_ack(w.pop("waiting_ack_json", None))
+        # The latest ack's --until: before it the row is a wait (Working's Waiting group), after it the row is late.
+        w["waiting_until"] = (w["waiting_ack"] or {}).get("until")
         w["context_ref"] = _parse_context_ref(w.pop("context_ref_json", None))
         w["provider"] = working_provider(w)
         if w["context_ref"] and w.get("kind") == "dump":

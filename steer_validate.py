@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import datetime as dt
 import re
 import struct
 from typing import Any, Dict, List, Optional, Tuple
@@ -922,6 +923,99 @@ def ack_plain_language_problems(text: str) -> List[str]:
         reasons.append("internal-plumbing")
     return reasons
 
+
+
+# ---- `steer ack <CODE> "..." --until <time>`: a wait with a due time ----
+
+WAIT_UNTIL_MAX_DAYS = 30
+WAIT_UNTIL_DEFAULT_HOUR = 9
+WAIT_UNTIL_HELP = "an ISO time, or 2h, 45m, 3d, 5pm, tomorrow 9am, Monday, Monday 14:00"
+_WAIT_WEEKDAYS = {
+    "mon": 0, "monday": 0, "tue": 1, "tues": 1, "tuesday": 1, "wed": 2, "weds": 2, "wednesday": 2,
+    "thu": 3, "thur": 3, "thurs": 3, "thursday": 3, "fri": 4, "friday": 4, "sat": 5, "saturday": 5,
+    "sun": 6, "sunday": 6,
+}
+_WAIT_SPAN_RE = re.compile(r"^(?:in\s+)?((?:\d{1,4}\s*(?:m|mins?|minutes?|h|hrs?|hours?|d|days?)\s*){1,3})$")
+_WAIT_SPAN_PART_RE = re.compile(r"(\d{1,4})\s*([mhd])")
+_WAIT_CLOCK_RE = re.compile(r"^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$")
+_WAIT_DAY_RE = re.compile(r"^(?:(today|tonight|tomorrow)|(?:next\s+)?([a-z]+))(?:\s+(?:at\s+)?(.+))?$")
+
+
+def _wait_clock(text: str) -> Tuple[int, int]:
+    m = _WAIT_CLOCK_RE.fullmatch(text.strip())
+    if not m:
+        raise ValueError(f"unreadable time of day {text!r}")
+    hour, minute, half = int(m.group(1)), int(m.group(2) or 0), m.group(3)
+    if half:
+        if not 1 <= hour <= 12:
+            raise ValueError(f"unreadable time of day {text!r}")
+        hour = hour % 12 + (12 if half == "pm" else 0)
+    if hour > 23 or minute > 59:
+        raise ValueError(f"unreadable time of day {text!r}")
+    return hour, minute
+
+
+def parse_wait_until(text: Any, now: dt.datetime) -> dt.datetime:
+    """The due time a `steer ack ... --until <time>` names, as an aware UTC datetime.
+
+    ``now`` is aware and carries the zone that day names and clock times are read in (the CLI passes a zoneinfo
+    zone). A named wall time ("tomorrow 9am", "Monday 14:00", a bare date or local ISO time) uses that zone's rules
+    on the due date, so a daylight-saving change in between never moves it; a span ("2h", "3d") is elapsed time.
+    A day with no clock time means 09:00; a weekday (whole name or a listed abbreviation) means its next date after
+    today; a bare clock time that has passed today means tomorrow. Refused: anything unreadable, not in the future,
+    or more than WAIT_UNTIL_MAX_DAYS ahead."""
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    raw = " ".join(str(text or "").split()).lower()
+    if not raw or len(raw) > 40 or CONTROL_CHAR_RE.search(raw):
+        raise ValueError(f"--until needs {WAIT_UNTIL_HELP}")
+    zone = now.tzinfo
+    utc_now = now.astimezone(dt.timezone.utc)
+    at: Optional[dt.datetime] = None
+
+    def wall(day: dt.date, hour: int, minute: int) -> dt.datetime:
+        # Built fresh in the zone, so the offset is the one in force on that date (never carried from today).
+        return dt.datetime(day.year, day.month, day.day, hour, minute, tzinfo=zone)
+
+    span = _WAIT_SPAN_RE.fullmatch(raw)
+    if span:
+        mult = {"m": 60, "h": 3600, "d": 86400}
+        at = utc_now + dt.timedelta(seconds=sum(int(n) * mult[u] for n, u in _WAIT_SPAN_PART_RE.findall(span.group(1))))
+    elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        at = wall(dt.date.fromisoformat(raw), WAIT_UNTIL_DEFAULT_HOUR, 0)
+    elif re.match(r"\d{4}-\d{2}-\d{2}[t ]\d", raw):
+        try:
+            at = dt.datetime.fromisoformat(raw.upper().replace("Z", "+00:00"))
+        except ValueError:
+            raise ValueError(f"unreadable --until time {text!r}; use {WAIT_UNTIL_HELP}") from None
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=zone)
+    elif _WAIT_CLOCK_RE.fullmatch(raw) and (":" in raw or raw.endswith(("am", "pm"))):
+        hour, minute = _wait_clock(raw)
+        at = wall(now.date(), hour, minute)
+        if at.astimezone(dt.timezone.utc) <= utc_now:
+            at = wall(now.date() + dt.timedelta(days=1), hour, minute)
+    else:
+        m = _WAIT_DAY_RE.fullmatch(raw)
+        if not m or (m.group(2) is not None and m.group(2) not in _WAIT_WEEKDAYS):
+            raise ValueError(f"unreadable --until time {text!r}; use {WAIT_UNTIL_HELP}")
+        word, wday, clock = m.group(1), m.group(2), m.group(3)
+        if word in ("today", "tonight"):
+            ahead = 0
+            if clock is None:
+                raise ValueError(f"--until {word} needs a time, e.g. {word} 5pm")
+        elif word == "tomorrow":
+            ahead = 1
+        else:
+            ahead = (_WAIT_WEEKDAYS[wday] - now.weekday() - 1) % 7 + 1
+        hour, minute = _wait_clock(clock) if clock else (WAIT_UNTIL_DEFAULT_HOUR, 0)
+        at = wall(now.date() + dt.timedelta(days=ahead), hour, minute)
+    at = at.astimezone(dt.timezone.utc)
+    if at <= utc_now:
+        raise ValueError(f"--until {text!r} is not in the future")
+    if at - utc_now > dt.timedelta(days=WAIT_UNTIL_MAX_DAYS):
+        raise ValueError(f"--until {text!r} is more than {WAIT_UNTIL_MAX_DAYS} days away")
+    return at
 
 def delivery_reason(raw: Any) -> str:
     """Expose only fixed diagnostic categories; transport output may contain prompts or secrets."""

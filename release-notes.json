@@ -11,6 +11,7 @@
         "steer doctor --phase agents is a read-only report of agent CLI versions against the reviewed pins and of Steer skill copies; exit 1 on drift or on anything it could not verify. It runs no tool and writes nothing.",
         "New agent-currency Playbook (off by default): a daily check that cards the operator only for root steps.",
         "Owed list: thought dumps and answered decisions stay in Working until an agent closes them with steer done --proof; steer owed prints the list.",
+        "Waits: steer ack <CODE> \"<next step> by <time>\" --until <time> lists the row under Waiting until then; a wait past its time is marked Late and its owner gets one automatic nudge. The Working pill reads N working · M waiting.",
         "Catch me up settles first: the agent closes the Waiting items it verified as finished (steer done --proof) or carried on, before it sends the rollup. A refused steer done names the reply that keeps a Done card out of Working.",
         "The card age sits top-right and the FYI ack is a card button.",
         "Release updates is on by default for new installs: one approval card per newer release; a stored off stays off, and a declined or expired card is not sent again."

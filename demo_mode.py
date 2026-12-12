@@ -413,6 +413,15 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
         _seed_demo_waiting(d, owner="ops", target_agent="ops-orchestrator", minutes_ago=14,
                            subject="Webhook keep-alive fix",
                            reply="steer: Deploy PR #412 in tonight's window")
+        # A wait with a due time (Working's Waiting card) and one past its time (back in Ops, marked Late).
+        _seed_demo_waiting(d, owner="ops", target_agent="ops-orchestrator", minutes_ago=3 * 60,
+                           subject="Vendor contract countersign", reply="steer: Chase legal for the signed copy",
+                           ack=("Legal has the contract. Checking back tomorrow morning once they countersign.", 40),
+                           until_minutes=18 * 60)
+        _seed_demo_waiting(d, owner="product", target_agent="product-orchestrator", minutes_ago=7 * 60,
+                           subject="Pricing page test readout", reply="A: Run it to 2,000 visits",
+                           ack=("Readout by 2pm once the test passes 2,000 visits.", 5 * 60),
+                           until_minutes=-95, decision_id="demo-owed-2")
         # Owed list: an option tap from two days ago that no agent has closed yet, and one message the
         # router could not place (the server cards it as "Which workspace is this for?" at start).
         _seed_demo_waiting(d, owner="ops", target_agent="ops-orchestrator", minutes_ago=2 * 24 * 60 + 95,
@@ -512,10 +521,11 @@ def _demo_answer(d: Any, code: str, reply: str, *, intent: str, target: str = ""
 
 def _seed_demo_waiting(d: Any, *, owner: str, target_agent: str, minutes_ago: int, subject: str, reply: str,
                        ack: Any = None, provider: str = "", model: str = "", effort: str = "",
-                       decision_id: Any = None) -> None:
+                       decision_id: Any = None, until_minutes: Any = None) -> None:
     """A card already answered and delivered to its agent, optionally with the agent's latest status ack.
 
-    ``decision_id`` marks an option tap: it stays in Working until an agent closes it."""
+    ``decision_id`` marks an option tap: it stays in Working until an agent closes it. ``until_minutes`` gives the
+    ack a `--until` that far from now (negative: already late)."""
     item = d.create_item(owner=owner, subject=subject, body=subject, kind="question", target_agent=target_agent)
     now = desk_d.utc_now()
     sent_at = desk_d.iso_utc(now - dt.timedelta(minutes=minutes_ago))
@@ -531,12 +541,16 @@ def _seed_demo_waiting(d: Any, *, owner: str, target_agent: str, minutes_ago: in
     d.conn.commit()
     if ack:
         d.ack_item(owner=owner, code=item["code"], status_text=ack[0], sender=target_agent, provider=provider, model=model,
-                   effort=effort)
+                   effort=effort, until=desk_d.iso_utc(now + dt.timedelta(hours=1)) if until_minutes is not None else "")
         at = desk_d.iso_utc(now - dt.timedelta(minutes=ack[1]))
+        until = desk_d.iso_utc(now + dt.timedelta(minutes=until_minutes or 0))
         d.conn.execute(
             "UPDATE meta SET value = json_set(value, '$.at', ?, '$.history[0].at', ?) WHERE key = ?",
             (at, at, f"waiting_ack:{item['code']}"),
         )
+        if until_minutes is not None:
+            d.conn.execute("UPDATE meta SET value = json_set(value, '$.until', ?) WHERE key = ?",
+                           (until, f"waiting_ack:{item['code']}"))
         d.conn.commit()
 
 

@@ -2220,6 +2220,13 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
   display: inline-grid; place-items: center; font-size: 11px; font-weight: 700; color: var(--ink);
   font-variant-numeric: lining-nums tabular-nums;
 }
+/* Waits (`steer ack --until`) sit in one Waiting card below the workspaces, each row carrying its owner chip;
+   a wait past its time is back in its workspace with a Late tag (the warn pair, AA in all five schemes). */
+.wait-group.is-waits { background: var(--bg); box-shadow: none; }
+.wait-group.is-waits .wait-group-name { color: var(--muted); }
+.wait-head > .owner-label { flex: 0 0 auto; }
+.drawer-status.is-late { background: var(--pulse-warn-bg); color: var(--pulse-warn-ink); }
+.wait-late { color: var(--pulse-warn-ink); font-weight: 600; }
 .wait-group-h .btn-catchup { position: relative; }
 .wait-group-h .btn-catchup::before { content: ""; position: absolute; inset: -7px -4px; }
 @media (prefers-reduced-motion: reduce) {

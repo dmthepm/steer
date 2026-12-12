@@ -2982,7 +2982,7 @@ export function homePillState(data, activity = null, last = "") {
     return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
   };
   const working = count("working");
-  if (working) return { label: `${working} working`, level: "ok", kind: "working", segment: "activity", filter: "working" };
+  if (working) return { label: workingPillLabel(activity), level: "ok", kind: "working", segment: "activity", filter: "working" };
   const later = count("later");
   if (later) return { label: `${later} later`, level: "ok", kind: "later", segment: "activity", filter: "later" };
   const prev = String(last ?? "").replace(/^system:/, "");
@@ -3740,12 +3740,75 @@ export function alertMetricsParts(meta, includeFirstSeen = false, seen = () => "
  * Activity counts from { waiting, parkedActions, snoozed, recentStats, activity }. `history` = threads in the selected
  * History range, the sum of its workspace numbers (historyTabCount).
  */
+// ---- Working rows: waits with a due time (`steer ack <CODE> "..." --until <time>`) --------------------
+
+/** Elapsed time for a Working row: <1m · 7m · 2h 5m · 3d. */
+export function waitDurLabel(iso, nowMs = Date.now()) {
+  const ts = Date.parse(String(iso || ""));
+  if (!Number.isFinite(ts)) return "";
+  const mins = Math.floor(Math.max(0, nowMs - ts) / 60000);
+  if (mins < 1) return "<1m";
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60), rem = mins % 60;
+  return hrs < 24 ? (rem ? `${hrs}h ${rem}m` : `${hrs}h`) : `${Math.floor(hrs / 24)}d`;
+}
+
+/** A Working row's title and "you said" preview: a dump's context ref or words, else the decision reply. */
+export function workingRowText(w, sentinel = "") {
+  const isDump = w?.kind === "dump", subj = String(w?.subject || "").trim();
+  const ref = isDump && w.context_ref ? contextRefLabel(w.context_ref) : "";
+  return {
+    title: isDump && (!subj || subj === sentinel) ? "Thought dump" : (subj || String(w?.code || "")),
+    preview: ref ? `↳ ${ref}` : isDump ? String(w.summary || "").replace(/\s+/g, " ").trim().slice(0, 110)
+      : String(w?.reply_text || "").replace(/^steer:\s*/i, ""),
+  };
+}
+
+/** "waiting" before the latest ack's --until, "late" from it on, "" for a row with no due time. */
+export function workingDueState(w, nowMs = Date.now()) {
+  const ts = Date.parse(String(w?.waiting_until || ""));
+  return Number.isFinite(ts) ? (ts > nowMs ? "waiting" : "late") : "";
+}
+
+/** Working's rows: `active` (owner groups, late rows included) and `waiting` (due later), soonest due first. */
+export function splitWorkingRows(waiting, nowMs = Date.now()) {
+  const active = [], waits = [];
+  for (const w of Array.isArray(waiting) ? waiting : []) {
+    if (w) (workingDueState(w, nowMs) === "waiting" ? waits : active).push(w);
+  }
+  waits.sort((a, b) => Date.parse(a.waiting_until) - Date.parse(b.waiting_until));
+  return { active, waiting: waits };
+}
+
+/** Local due time for a wait: "until 17:00" today, "until tomorrow 09:00", "until Mon 09:00", "until 14 Dec". */
+export function waitUntilLabel(iso, nowMs = Date.now()) {
+  const ts = Date.parse(String(iso || ""));
+  if (!Number.isFinite(ts)) return "";
+  const at = new Date(ts), now = new Date(nowMs);
+  const hm = `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
+  const days = Math.round((new Date(at).setHours(0, 0, 0, 0) - new Date(now).setHours(0, 0, 0, 0)) / 86400000);
+  if (days <= 0) return `until ${hm}`;
+  if (days === 1) return `until tomorrow ${hm}`;
+  if (days < 7) return `until ${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][at.getDay()]} ${hm}`;
+  return `until ${at.getDate()} ${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][at.getMonth()]}`;
+}
+
+/** The Working pill: "3 working · 2 waiting", "3 working", "2 waiting" (waits are owed, not in motion). */
+export function workingPillLabel(c) {
+  const n = (k) => (Number.isFinite(Number(c?.[k])) && Number(c[k]) > 0 ? Math.floor(Number(c[k])) : 0);
+  const waiting = Math.min(n("waiting"), n("working")), active = n("working") - waiting;
+  return [active ? `${active} working` : "", waiting ? `${waiting} waiting` : ""].filter(Boolean).join(" · ");
+}
+
 export function activityCounts(v) {
   const waiting = Array.isArray(v?.waiting) ? v.waiting : [];
   const parked = Array.isArray(v?.parkedActions) ? v.parkedActions.length : 0;
   const snoozed = Array.isArray(v?.snoozed) ? v.snoozed.length : 0;
+  const waits = splitWorkingRows(waiting, Number.isFinite(v?.now) ? v.now : Date.now()).waiting.length;
   return {
     working: waiting.length,
+    waiting: waits,
+    active: waiting.length - waits,
     live: waiting.filter((w) => w && w.active_working_since).length,
     acked: waiting.filter((w) => w && w.waiting_ack && typeof w.waiting_ack.status === "string" && w.waiting_ack.status.trim()).length,
     parked,

@@ -67,6 +67,7 @@ from steer_validate import (
     missing_linear_project_link,
     screen_link_url,
     validate_action_meta,
+    WAIT_UNTIL_MAX_DAYS,
 )
 
 _STEER_CFG = steer_config.get_config()
@@ -3008,6 +3009,7 @@ class DeskDaemon:
         model: Optional[str] = None,
         effort: Optional[str] = None,
         proof: str = "",
+        until: str = "",
     ) -> Dict[str, Any]:
         """Lightweight silent Waiting ack: updates waiting_ack:<CODE> (and optional dump title / dismiss) with ZERO new cards.
 
@@ -3017,7 +3019,11 @@ class DeskDaemon:
         ``proof`` (`steer done <CODE> --proof`) closes an owed dump or answered decision with its evidence; it
         implies done and is refused while the card still waits on the operator. An ack for a card that was
         folded into or replaced by a newer card lands on that newer card (``threaded_to``) instead of
-        updating a row nobody can see."""
+        updating a row nobody can see.
+
+        ``until`` (`steer ack <CODE> "..." --until <time>`, an ISO UTC time the CLI resolved) makes the row a wait:
+        Working lists it under Waiting until then, and after it the row is late until the next ack, close or
+        taking-over card. Each ack replaces the due time, so an ack without --until ends the wait."""
         if owner not in OWNERS:
             raise ValueError("unknown owner")
         code_norm = str(code or "").strip().upper()
@@ -3077,8 +3083,10 @@ class DeskDaemon:
 
         if not clean_status and not done and not clean_title:
             raise ValueError("ack requires a status message, --title, or --done")
+        now_dt = self.now_fn()
+        clean_until = self._wait_until(until, now_dt, status=clean_status, done=done)
 
-        now_str = iso_utc(self.now_fn())
+        now_str = iso_utc(now_dt)
         title_applied = False
         self.conn.execute("BEGIN IMMEDIATE")
         try:
@@ -3154,6 +3162,8 @@ class DeskDaemon:
                 if clean_proof:
                     payload["proof"] = clean_proof
                     payload["status"] = clean_status = clean_status or "Done"
+                if clean_until:
+                    payload["until"] = clean_until
                 if clean_status:
                     same = history and history[-1]["status"] == clean_status and history[-1]["sender"] == effective_sender
                     if same and closed is None:
@@ -3196,6 +3206,8 @@ class DeskDaemon:
         }
         if clean_proof:
             out["proof"] = clean_proof
+        if clean_until:
+            out["until"] = clean_until
         if closes:
             out["closed"] = True  # this ack closed a row that was owed; closed_24h lists it from now on
         elif closed is not None:
@@ -3205,6 +3217,23 @@ class DeskDaemon:
             out["threaded_to"] = canonical
             out["asked_code"] = asked_code
         return out
+
+    @staticmethod
+    def _wait_until(until: Any, now: dt.datetime, *, status: str, done: bool) -> str:
+        """The stored form of an ack's --until: an ISO UTC time ahead of now and at most WAIT_UNTIL_MAX_DAYS out."""
+        raw = str(until or "").strip()
+        if not raw:
+            return ""
+        if done:
+            raise ValueError("--until is for a wait; a close (--done or --proof) takes no due time")
+        if not status:
+            raise ValueError('--until needs a status that says what you are waiting for: steer ack CODE "<next step> by <time>" --until <time>')
+        if not ALERT_ISO_RE.fullmatch(raw):
+            raise ValueError("ack until must be an ISO time")
+        at = parse_iso(raw)
+        if at <= now or at - now > dt.timedelta(days=WAIT_UNTIL_MAX_DAYS):
+            raise ValueError(f"ack until must be in the future and at most {WAIT_UNTIL_MAX_DAYS} days away")
+        return iso_utc(at)
 
     def _owed_in_tx(self, row: sqlite3.Row) -> bool:
         """Is ``row`` an obligation an agent can close right now: owed by Working's own rule (WAITING_OWED_SQL), not
