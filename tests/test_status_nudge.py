@@ -89,6 +89,14 @@ class NudgeWordingTests(OwedFixture):
         self.assertIn('--until "<time>" --send', row)
         self.assertIn("Never answer with a notice", row)
 
+    def test_steer_card_skill_states_one_close_rule(self) -> None:
+        skill = (ROOT / "skills" / "steer-card" / "SKILL.md").read_text(encoding="utf-8")
+        rule = next(line for line in skill.splitlines() if line.startswith("**Close rule:**"))
+        for needle in ('steer done <CODE> --proof "<what shipped, where to check>"', "--closes <CODE>",
+                       "A notice never closes it", 'steer ack <CODE> "<next step> by <time>" --until <time>'):
+            self.assertIn(needle, rule)
+        self.assertEqual(skill.count("**Close rule:**"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
