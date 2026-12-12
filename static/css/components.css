@@ -2227,6 +2227,8 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
 .wait-head > .owner-label { flex: 0 0 auto; }
 .drawer-status.is-late { background: var(--pulse-warn-bg); color: var(--pulse-warn-ink); }
 .wait-late { color: var(--pulse-warn-ink); font-weight: 600; }
+/* A notice on an owed row is its newest word, labelled as a status that closed nothing. */
+.wait-notice { color: var(--body); font-weight: 600; }
 .wait-group-h .btn-catchup { position: relative; }
 .wait-group-h .btn-catchup::before { content: ""; position: absolute; inset: -7px -4px; }
 @media (prefers-reduced-motion: reduce) {

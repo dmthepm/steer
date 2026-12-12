@@ -3764,6 +3764,15 @@ export function workingRowText(w, sentinel = "") {
   };
 }
 
+/** The agent's newest word on a Working row: its ack, or a later notice, which closes nothing (`notice: true`). */
+export function workingUpdate(w) {
+  const ack = w?.waiting_ack, n = w?.latest_notice;
+  const status = typeof ack?.status === "string" ? ack.status.trim() : "";
+  const nAt = Date.parse(String(n?.at || "")), subj = String(n?.subject || "").trim();
+  if (subj && Number.isFinite(nAt) && !(status && Date.parse(String(ack.at || "")) >= nAt)) return { status: subj, at: n.at, notice: true };
+  return { status, at: status ? String(ack.at || "") : "", notice: false };
+}
+
 /** "waiting" before the latest ack's --until, "late" from it on, "" for a row with no due time. */
 export function workingDueState(w, nowMs = Date.now()) {
   const ts = Date.parse(String(w?.waiting_until || ""));

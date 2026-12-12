@@ -112,3 +112,21 @@ test("the late and waiting marks have styles, with a reduced-motion-safe card", 
   }
   assert.match(css, /\.drawer-status\.is-late \{ background: var\(--pulse-warn-bg\); color: var\(--pulse-warn-ink\); \}/);
 });
+
+test("a notice newer than the ack is the row's newest word, labelled as still owed", () => {
+  const ack = { status: "On it", at: iso(-30) };
+  const n = { code: "OP9", subject: "Halfway through the rollout", at: iso(-10), read: true };
+  assert.deepEqual(core.workingUpdate({ waiting_ack: ack, latest_notice: n }), { status: n.subject, at: n.at, notice: true });
+  const later = iso(-2);
+  assert.deepEqual(core.workingUpdate({ waiting_ack: { status: "Rollout done; verifying", at: later }, latest_notice: n }),
+    { status: "Rollout done; verifying", at: later, notice: false }, "an ack after the notice wins");
+  assert.deepEqual(core.workingUpdate({}), { status: "", at: "", notice: false });
+  assert.equal(core.workingUpdate({ latest_notice: { subject: "x", at: "bad" } }).notice, false);
+  const { ctx } = loadActivity();
+  const html = ctx.renderWaitingRow({ code: "OP9", owner: "ops", subject: "Rollout", delivery_status: "delivered", waiting_ack: ack, latest_notice: n });
+  assert.match(html, /<div class="wait-ack">Halfway through the rollout<\/div>/);
+  assert.match(html, /<span class="wait-notice">Notice, still owed<\/span>/);
+  assert.match(html, /10m ago/);
+  const plain = ctx.renderWaitingRow({ code: "OP8", owner: "ops", subject: "Rollout", delivery_status: "delivered", waiting_ack: ack });
+  assert.doesNotMatch(plain, /wait-notice/);
+});

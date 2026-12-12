@@ -22,6 +22,7 @@ for p in (ROOT, TESTS):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
+import deck_views
 import desk_d
 import inbox_sync
 import steer_cli
@@ -229,6 +230,50 @@ class LateWaitNudgeTests(OwedFixture):
         res = inbox_sync.run_tick(db_path=self.db_path, inbox_dir=None, transport=self.transport,
                                   now_fn=lambda: self.now, snapshot_base_dir=self.root / "snaps")
         self.assertEqual(res["late_nudged"], [])
+
+
+class NoticeKeepsParentOwedTests(OwedFixture):
+    """A notice once hid its parent only while unread, so a nudge answered with a notice looked like it did
+    nothing. A notice now never hides an owed row; the row carries it as its newest word."""
+
+    def rows(self):
+        cutoff = desk_d.iso_utc(self.now - dt.timedelta(hours=6))
+        return {w["code"]: w for w in deck_views.load_waiting_items(self.d.conn, cutoff=cutoff, working_starts_provider=None)}
+
+    def test_the_parent_stays_owed_and_labelled_while_the_notice_is_unread_and_after(self) -> None:
+        code = self.ask("Ship the sample reader?")
+        self.tap(code)
+        self.tick()
+        note = self.d.create_item(owner="ops", kind="notice", subject="Reader is halfway; tests next",
+                                  body="Halfway.", parent_code=code)["code"]
+        row = self.rows()[code]
+        self.assertEqual(row["latest_notice"], {"code": note, "subject": "Reader is halfway; tests next",
+                                                "at": desk_d.iso_utc(self.now), "read": False})
+        self.tick()
+        self.d.decide_item(note, "ack", "")
+        self.assertTrue(self.rows()[code]["latest_notice"]["read"], "reading the notice changes its label, not the list")
+        res = self.d.nudge_waiting_item(code, delay_seconds=0)
+        self.assertFalse(res["coalesced"], "a notice is not a reply: Nudge still reaches the agent")
+        self.d.ack_item(owner="ops", code=code, proof="Reader shipped; open the sample library to check")
+        self.assertNotIn(code, self.rows())
+
+    def test_a_topic_notice_labels_the_row_and_a_plain_row_has_none(self) -> None:
+        code = self.ask("Rotate the sample key?", topic_key="sample:key")
+        plain = self.ask("Plain ask?")
+        self.tap(code)
+        self.tap(plain)
+        self.tick()
+        self.d.create_item(owner="ops", kind="notice", subject="Rotation scheduled", body="Tonight.", topic_key="sample:key")
+        rows = self.rows()
+        self.assertEqual(rows[code]["latest_notice"]["subject"], "Rotation scheduled")
+        self.assertIsNone(rows[plain]["latest_notice"])
+
+    def test_a_row_from_before_the_ledger_still_clears_on_a_notice(self) -> None:
+        code = self.d.submit_pwa_dump(text="ops: an old thought")["routes"][0]["code"]
+        self.set_owed_since(self.now + dt.timedelta(minutes=5))
+        self.assertIn(code, self.rows())
+        self.d.create_item(owner="ops", kind="notice", subject="Done", body="Done.", parent_code=code)
+        self.assertNotIn(code, self.rows())
 
 
 if __name__ == "__main__":

@@ -86,12 +86,11 @@ function renderWaitingRow(w, inWaits = false) {
     ? String(w.target_agent) : "";
   const waitDur = _fmtWaitDur(w.waiting_since || w.resolved_at);
   const isAgentWorking = Boolean(w.active_working_since);
-  const ackAtMs = (w.waiting_ack && w.waiting_ack.at) ? Date.parse(w.waiting_ack.at) : 0;
+  const upd = core.workingUpdate(w), ackStatus = upd.status, ackAgo = ackStatus && upd.at ? _fmtWaitDur(upd.at) : "";
+  const ackAtMs = upd.at ? Date.parse(upd.at) : 0;
   const nudgeAtMs = w.last_nudged_at ? Date.parse(w.last_nudged_at) : 0;
   const showNudged = Boolean(w.last_nudged_at) && (!ackAtMs || nudgeAtMs > ackAtMs);
   const nudgedAgo = showNudged ? _fmtWaitDur(w.last_nudged_at) : "";
-  const ackStatus = (w.waiting_ack && typeof w.waiting_ack.status === "string") ? w.waiting_ack.status.trim() : "";
-  const ackAgo = (ackStatus && w.waiting_ack.at) ? _fmtWaitDur(w.waiting_ack.at) : "";
   const liveLabel = (!ackStatus && typeof w.live_label === "string") ? w.live_label.trim() : "";
   const pendingMs = (!ackStatus && w.ack_pending_since) ? Date.now() - Date.parse(w.ack_pending_since) : 0;
   const statusLbl = w.delivery_status === "queued" || w.delivery_status === "sending"
@@ -99,6 +98,7 @@ function renderWaitingRow(w, inWaits = false) {
     : (["uncertain", "held", "failed"].includes(w.delivery_status) ? "check" : "");
   const agentBits = [];
   if (isAgentWorking && !liveLabel) agentBits.push(`<span class="wait-active">Working</span>`);
+  if (upd.notice) agentBits.push(`<span class="wait-notice">Notice, still owed</span>`);
   if (nudgedAgo) agentBits.push(`<span>Nudged ${esc(nudgedAgo)} ago</span>`);
   if (due) agentBits.push(due === "late" ? `<span class="wait-late">Due ${esc(_fmtWaitDur(w.waiting_until))} ago</span>` : `<span>${esc(core.waitUntilLabel(w.waiting_until))}</span>`);
   const sep = '<span aria-hidden="true"> · </span>';

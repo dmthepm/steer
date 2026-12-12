@@ -1386,6 +1386,21 @@ def _parse_waiting_ack(raw_val: Any) -> Optional[Dict[str, Any]]:
     return {**top, "history": history}
 
 
+def _parse_latest_notice(raw_val: Any) -> Optional[Dict[str, Any]]:
+    """The newest notice an agent sent on an owed row, re-checked on read: a status that closed nothing."""
+    try:
+        raw = json.loads(str(raw_val)) if raw_val else None
+    except ValueError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    code, at = str(raw.get("code") or "").upper(), str(raw.get("at") or "")
+    subject = _history_clean_text(raw.get("subject"), limit=140)
+    if not desk_d.CARD_CODE_RE.fullmatch(code) or not desk_d.ALERT_ISO_RE.fullmatch(at) or subject in ("", "[redacted]"):
+        return None
+    return {"code": code, "subject": subject, "at": at, "read": bool(raw.get("read"))}
+
+
 def _parse_context_ref(raw_val: Any) -> Optional[Dict[str, str]]:
     """A stored dump context ref, re-validated on read; anything malformed reads as no ref."""
     if not raw_val:
@@ -1577,9 +1592,10 @@ def load_waiting_items(
 
     Dumps and answered decisions (option taps included) resolved since meta['owed_since'] stay until an agent
     closes them (`steer done --proof` / `steer ack --done`, a card with --closes) or a newer question,
-    approval, action or follow-up dump in the thread or topic takes over. A notice only hides the row while
-    the operator has not read it. Rows resolved before the ledger started keep the caller's short ``cutoff``
-    window and clear on any follow-up, as they always did.
+    approval, action or follow-up dump in the thread or topic takes over. A notice never hides the row:
+    it closes nothing, so the row stays owed and carries the newest one as ``latest_notice`` for its label.
+    Rows resolved before the ledger started keep the caller's short ``cutoff`` window and clear on any
+    follow-up, as they always did.
 
     Every meta key read here is keyed by a bare code (nudge_sent:, waiting_ack:, fix_resend:, dismissed_waiting:,
     waiting_closed_by:) and goes through desk_d.code_meta_key_sql: a code that names more than one row reads as no
@@ -1596,6 +1612,13 @@ def load_waiting_items(
                (SELECT del.delivered_at FROM deliveries del WHERE del.item_id = i.id AND del.status = 'delivered' ORDER BY del.id ASC LIMIT 1) AS first_delivered_at,
                (SELECT m.value FROM meta m WHERE m.key = {key('nudge_sent:')}) AS last_nudged_at,
                (SELECT m.value FROM meta m WHERE m.key = {key('waiting_ack:')}) AS waiting_ack_json,
+               (SELECT json_object('code', n.code, 'subject', SUBSTR(n.subject, 1, 200), 'at', n.created_at,
+                                   'read', n.status != 'open')
+                FROM items n
+                WHERE n.kind = 'notice' AND n.owner = i.owner AND n.created_at >= i.resolved_at
+                  AND (UPPER(n.parent_code) = UPPER(i.code)
+                       OR (i.topic_key IS NOT NULL AND TRIM(i.topic_key) != '' AND n.topic_key = i.topic_key AND n.id > i.id))
+                ORDER BY n.id DESC LIMIT 1) AS latest_notice_json,
                CASE
                    WHEN EXISTS (SELECT 1 FROM attachment_deliveries att WHERE att.item_id = i.id AND att.status = 'uncertain') THEN 'uncertain'
                    ELSE COALESCE(
@@ -1633,14 +1656,11 @@ def load_waiting_items(
           AND (? IS NULL OR i.owner = ?)
           AND NOT EXISTS (
               SELECT 1 FROM items child
-              WHERE {desk_d.WAITING_CHILD_SQL}
-                AND (child.kind != 'notice' OR i.resolved_at < owed.since
-                     OR (child.status = 'open' AND child.created_at >= i.resolved_at))
+              WHERE {desk_d.WAITING_CHILD_SQL} AND (child.kind != 'notice' OR i.resolved_at < owed.since)
           )
           AND NOT EXISTS (
               SELECT 1 FROM items child
-              WHERE {desk_d.WAITING_TOPIC_SQL}
-                AND (child.kind != 'notice' OR i.resolved_at < owed.since OR child.status = 'open')
+              WHERE {desk_d.WAITING_TOPIC_SQL} AND (child.kind != 'notice' OR i.resolved_at < owed.since)
           )
           AND NOT {desk_d.WAITING_CLOSED_SQL}
         ORDER BY i.resolved_at {'ASC' if oldest_first else 'DESC'}
@@ -1660,6 +1680,7 @@ def load_waiting_items(
         w["waiting_ack"] = _parse_waiting_ack(w.pop("waiting_ack_json", None))
         # The latest ack's --until: before it the row is a wait (Working's Waiting group), after it the row is late.
         w["waiting_until"] = (w["waiting_ack"] or {}).get("until")
+        w["latest_notice"] = _parse_latest_notice(w.pop("latest_notice_json", None))
         w["context_ref"] = _parse_context_ref(w.pop("context_ref_json", None))
         w["provider"] = working_provider(w)
         if w["context_ref"] and w.get("kind") == "dump":

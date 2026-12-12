@@ -254,7 +254,7 @@ class CloseTests(OwedFixture):
         self.tap(code)
         self.tick()
         status = self.d.create_item(owner="ops", kind="notice", subject="On it", body="Working on it.", parent_code=code)["code"]
-        self.assertEqual(self.waiting(), [], "while the notice is unread it is the one card for the topic")
+        self.assertEqual(self.waiting(), [code], "a notice never hides the owed ask, read or unread")
         self.tick()
         self.d.decide_item(status, "ack", "")
         self.assertEqual(self.waiting(), [code], "a read status notice never closes the ask")
@@ -267,7 +267,7 @@ class CloseTests(OwedFixture):
         self.tap(code)
         self.tick()
         note = self.d.create_item(owner="ops", kind="notice", subject="Status", body="Halfway.", topic_key="deploy:key")["code"]
-        self.assertEqual(self.waiting(), [])
+        self.assertEqual(self.waiting(), [code], "an unread topic notice does not hide it either")
         self.tick()
         self.d.decide_item(note, "ack", "")
         self.assertEqual(self.waiting(), [code])

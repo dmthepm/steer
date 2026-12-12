@@ -2702,8 +2702,8 @@ WAITING_CLOSED_SQL = (
     "EXISTS (SELECT 1 FROM meta m WHERE m.key IN "
     f"({code_meta_key_sql('dismissed_waiting:', 'i.code')}, {code_meta_key_sql('waiting_closed_by:', 'i.code')}))"
 )
-# The later card that carries row i's obligation on. A notice only covers the row while it is unread, so it is
-# never the card an ack moves to.
+# The later card that carries row i's obligation on. A notice closes nothing and never covers an owed row,
+# so it is never the card an ack moves to.
 WAITING_TAKEOVER_SQL = f"child.kind != 'notice' AND (({WAITING_CHILD_SQL}) OR ({WAITING_TOPIC_SQL}))"
 
 
@@ -5519,8 +5519,9 @@ class DeskDaemon:
             if row["status"] not in ("answered", "delivered"):
                 self.conn.execute("ROLLBACK")
                 raise ValueError(f"{code} is not waiting (status={row['status']})")
+            # A notice is a status, not a reply that carries the row on: nudging past it is the point.
             has_reply = self.conn.execute(
-                "SELECT code FROM items WHERE UPPER(parent_code) = ? AND owner = ? LIMIT 1",
+                "SELECT code FROM items WHERE UPPER(parent_code) = ? AND owner = ? AND kind != 'notice' LIMIT 1",
                 (code, owner),
             ).fetchone()
             if has_reply is not None:
