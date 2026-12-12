@@ -247,6 +247,55 @@ test("PWA Live: card and sheet agree for silent, blocked, down, idle and working
   assert.deepEqual([meta("personal"), heading("personal")], ["1 running · 0 waiting on you", "1"]);
 });
 
+// Security HOLD r3, and the sweep of every input core teamTileModel reads (active, Pulse state, incident p0 / p1 /
+// breaker, orchestrator_down / orchestrator_state, blocking_code, open_cards, queue_ready, and the fleet counts working /
+// shell / blocked / error / offline / unverified / tickets / ready): each one, alone and with no focus, through the real
+// card and sheet. None may read ALL CLEAR except the measured-idle control.
+test("PWA Live: every tile-model input reaches the card and the sheet; only a measured idle team is ALL CLEAR", () => {
+  const roster = [{ id: "ops", label: "System", kind: "system" }, { id: "alpha", label: "Alpha" }];
+  const ctx = loadPwa({ workspaces: roster, pulseTeams: {} });
+  const P = (extra) => [{ owner: "alpha", team_label: "Alpha", ...extra }];
+  const R = (state, extra) => [role("alpha", "alpha-docs", state, extra)];
+  const cases = [
+    ["unknown standing role (_gate_unknown_role)", R("unknown"), [], "?", "UNKNOWN", /1 of 1 role unverified/, /Running: unknown/],
+    ["Pulse-only down, orchestrator offline", [], P({ state: "down", orchestrator_state: "offline" }), "0", "DOWN", /orchestrator offline/, /Down: orchestrator offline/],
+    ["Pulse orchestrator_down flag", [], P({ state: "quiet", orchestrator_down: true }), "0", "DOWN", /orchestrator down/, /Down: /],
+    ["fleet orchestrator offline", [role("alpha", "alpha-orchestrator", "offline", { role_kind: "orchestrator" })], [], "0", "DOWN", /1 of 1 role down/, /Down: /],
+    ["Pulse waiting_on_you with a card", [], P({ state: "waiting_on_you", blocking_code: "S12", blocking_subject: "Ship it?" }), "0", "WAITING", /Ship it\?/, /Waiting: Ship it\?/],
+    ["Pulse waiting with no card", [], P({ state: "waiting", open_cards: 2 }), "0", "WAITING", /Waiting · 2 cards/, /Waiting: /],
+    ["Pulse stalled", [], P({ state: "stalled", queue_ready: 3 }), "0", "STALLED", /3 ready/, /Stalled: /],
+    ["Pulse spinning", [], P({ state: "spinning" }), "0", "SPINNING", /Spinning/, /Spinning: /],
+    ["Pulse quota", [], P({ state: "quota" }), "0", "QUOTA", /Quota/i, /Quota: /i],
+    ["Pulse urgent incident (p0)", [], P({ state: "quiet", incident: { p0: 1, p1: 0 } }), "0", "URGENT", /1 alert/, /Urgent: /],
+    ["Pulse watch incident (p1)", [], P({ state: "quiet", incident: { p0: 0, p1: 2 } }), "0", "WATCH", /2 alerts/, /Watch: /],
+    ["Pulse breaker tripped", [], P({ state: "quiet", incident: { breaker_tripped: true } }), "0", "BREAKER", /tripped/, /Breaker: /],
+    ["Pulse moving, no working role", [], P({ state: "moving", active_count: 2 }), "?", "UNKNOWN", /no working role seen/, /Running: unknown/],
+    ["Pulse working, no working role", [], P({ state: "working" }), "?", "UNKNOWN", /no working role seen/, /Running: unknown/],
+    ["task role in the unknown state", R("unknown", { role_kind: "task" }), [], "?", "UNKNOWN", /1 of 1 role unverified/, /Running: unknown/],
+    ["blocked role", R("blocked"), [], "0", "BLOCKED", /1 of 1 role blocked/, /Blocked: /],
+    ["error role", R("error"), [], "0", "BLOCKED", /1 of 1 role blocked/, /Blocked: /],
+    ["bare-shell role", R("shell", { app: "bash" }), [], "0", "DOWN", /1 of 1 role down/, /Down: /],
+    ["idle role holding a ticket", R("idle", { ticket_meta: { ticket: "A-1" } }), [], "0", "TASKS", /1 held, none running/, /^Nothing running · /],
+    ["working role", R("working", { display_label: "Docs lane" }), [], "1", "NOW", /Docs lane/, /^1 running · /],
+    ["measured idle (control)", R("idle"), P({ state: "caught_up" }), "0", "ALL CLEAR", /nothing running or waiting/, /^All clear · /],
+  ];
+  for (const [name, fleet, pulse, now, key, text, meta] of cases) {
+    const data = { fleet, pulse, incident_watch: null };
+    vm.runInContext(`lastSystemData = ${JSON.stringify(data)}`, ctx);
+    const html = ctx.renderLiveSegment(data, scopes);
+    const card = html.slice(html.indexOf('id="sys-team-alpha"')).split('<div class="team-row ')[0];
+    const sheet = ctx.renderFocusSheetHtml("alpha", data);
+    assert.match(card, new RegExp(`<b>${now === "?" ? "\\?" : now}</b> NOW`), `${name}: NOW`);
+    const [, k, t] = card.match(/focus-line-k">([A-Z ]+)<\/span><span class="focus-line-t">([^<]*)</) || [];
+    assert.equal(k, key, `${name}: line 4 key`);
+    assert.match(t, text, `${name}: line 4 text`);
+    assert.match(sheet.match(/<div class="fsh-meta">([^<]*)</)[1], meta, `${name}: sheet summary`);
+    if (key !== "ALL CLEAR") assert.doesNotMatch(card + sheet, /ALL CLEAR|All clear|data-focus-state="clear"/, `${name}: never clear`);
+    if (now === "?") assert.match(sheet, /RUNNING NOW \(\?\)/, `${name}: the sheet keeps it unknown`);
+    if (now === "1") assert.match(sheet, /RUNNING NOW \(1\)[\s\S]*Docs lane/, `${name}: the sheet lists it`);
+  }
+});
+
 test("PWA Live: Needs you appears only while alerting and carries fleet + machine alerts", () => {
   const ctx = loadPwa();
   const alerting = { fleet: [{ text: "Blocked: Ops QA", level: "warn" }], machine: [{ text: "Disk / at 91%", level: "warn" }], levelFleet: "warn", levelMachine: "warn", level: "warn", levelLive: "warn", levelPlaybooks: "ok" };

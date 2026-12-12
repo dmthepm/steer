@@ -46,6 +46,25 @@ function _focusRunning(f, team) {
     .map(a => ({ title: String(a.display_label || a.name || "Agent") }));
 }
 
+// The team tile's own reading (core teamTileModel over the same fleet counts and Pulse row), so the card never
+// derives a second status of its own. A silent roster stub carries no tile and is computed here.
+function _focusTile(team) {
+  if (!team || !team.owner) return null;
+  return team.tile && team.tile.value !== undefined ? team.tile : window.SteerCore.teamTileModel(team);
+}
+
+// Work no role verifies: roles in the server's unknown state, or Pulse saying it moves with no working role seen.
+// NOW is then "?" rather than a measured zero.
+function _focusUnverified(team) {
+  return [...((team && team.live) || []), ...((team && team.quiet) || [])].filter(a => /^unknown$/i.test(String(a.state || "unknown"))).length;
+}
+
+function _focusNowUnknown(f, team, now) {
+  if (f || now || !team) return false;
+  const p = team.pulse || null;
+  return Boolean(_focusUnverified(team) || (p && /^(moving|working)$/i.test(String(p.state || ""))));
+}
+
 // The rail's counts: { done, now, next, blocked, mode, incomplete }; done / next are { n, q (unknown), plus (lower
 // bound) }. No feed: proof closes, live terminals, owed list. Feed: merged today, live terminals, open milestones and
 // its measured blockers; a stale, unreadable or unknown section is "?" (drawn dashed), never zero. A team that has
@@ -57,8 +76,9 @@ function focusRailCounts(f, proj = null, team = null) {
     return { done: q, now: 0, next: q, blocked: 0, mode: "nodata", incomplete: true };
   }
   if (!proj) {
-    const mode = f ? window.SteerCore.focusPipelineState(f) : (now ? "running" : "clear");
-    return { done: { n: f ? f.shipped.length : 0 }, now, next: { n: f ? f.queued.length : 0 }, blocked: 0, mode, incomplete: false };
+    const nowQ = _focusNowUnknown(f, team, now);
+    const mode = f ? window.SteerCore.focusPipelineState(f) : (now ? "running" : nowQ ? "rail" : "clear");
+    return { done: { n: f ? f.shipped.length : 0 }, now, nowQ, next: { n: f ? f.queued.length : 0 }, blocked: 0, mode, incomplete: nowQ };
   }
   const blk = projectSections(proj, 0)[3];
   const fresh = proj.state === "fresh";
@@ -83,7 +103,7 @@ const _railN = c => (c.q ? "?" : `${c.n}${c.plus ? "+" : ""}`);
 // One rail on every card, always DONE · NOW · NEXT. A zero or unknown segment is drawn dashed; a stalled team's
 // NEXT is the hatched waiting segment and its banner sits under the rail. Labels share their segment's weight.
 function focusPipelineHtml(f, c = focusRailCounts(f)) {
-  const nowC = c.mode === "nodata" ? { n: 0, q: true } : { n: c.now };
+  const nowC = c.mode === "nodata" || c.nowQ ? { n: 0, q: true } : { n: c.now };
   const parts = [["done", c.done, "DONE"], ["now", nowC, "NOW"], ["next", c.next, "NEXT"]].map(([k, v, l]) => {
     const kind = v.q ? "unknown" : !v.n ? "empty" : (k === "next" && c.mode === "stalled" ? "waiting" : k);
     return { kind, w: v.q || !v.n ? 1 : v.n, txt: _railN(v), l };
@@ -112,6 +132,8 @@ function focusKeyLine(f, proj, team) {
     const text = down ? `${down} ${of} down${blocked ? ` · ${blocked} blocked` : ""}` : `${blocked} ${of} blocked`;
     return { key: down ? "DOWN" : "BLOCKED", text, meta: "", tone: "alert" };
   }
+  const status = _focusStatusLine(team);
+  if (status) return status;
   if (proj && proj.state !== "fresh") {
     const age = proj.state === "stale" && proj.age !== null ? _projAge(proj.age).replace(/ ago$/, " old") : "";
     return { key: "STALE", text: age ? `project rows ${age}` : "project rows unreadable", meta: "", tone: "stale" };
@@ -124,6 +146,28 @@ function focusKeyLine(f, proj, team) {
   return q ? { key: "NEXT", text: String(q.title), meta: String(q.code || q.age || ""), tone: "" } : null;
 }
 
+// What the team tile says beyond the role counts above: a down orchestrator, an alert, a stall, a wait with no card
+// to show (a card pill already sits under the card and is said late), and unverified work. Tile tone decides; its
+// value and subvalue are the words.
+function _focusStatusLine(team) {
+  const tile = _focusTile(team);
+  if (!tile) return null;
+  const words = [tile.value, tile.subvalue].filter(Boolean).join(" · ");
+  if (tile.value === "Down") return { key: "DOWN", text: `orchestrator ${tile.subvalue || "down"}`, meta: "", tone: "alert" };
+  // The tile reads a standby team as Quiet even beside an orchestrator_down flag; the card never calls that clear.
+  if (team.pulse && team.pulse.orchestrator_down === true) return { key: "DOWN", text: "orchestrator down", meta: "", tone: "alert" };
+  if ((tile.tone === "crit" || tile.tone === "warn") && !window.SteerCore.waitingPill(team.pulse)) {
+    const named = { Waiting: "WAITING", Urgent: "URGENT", Watch: "WATCH", Breaker: "BREAKER" }[tile.value];
+    const key = named || (/^\d/.test(tile.value) ? (/wait/i.test(String((team.pulse || {}).state || "")) ? "WAITING" : "ATTENTION") : tile.value.toUpperCase());
+    return { key, text: words, meta: "", tone: "alert" };
+  }
+  const c = team.counts || {};
+  const unv = _focusUnverified(team);
+  if (unv) return { key: "UNKNOWN", text: `${unv} of ${team.size} role${team.size === 1 ? "" : "s"} unverified`, meta: "", tone: "stale" };
+  if (_focusNowUnknown(null, team, Number(c.working) || 0)) return { key: "UNKNOWN", text: "Pulse says moving; no working role seen", meta: "", tone: "stale" };
+  return null;
+}
+
 // Line 4 after the keyed facts: nothing reported, a project blocker (its title, else the measured total) with nothing
 // next, what is running, a measured clear, or a partial read. ALL CLEAR is only ever said of a measured clear.
 function _focusLine4(f, proj, team, c, run) {
@@ -134,19 +178,24 @@ function _focusLine4(f, proj, team, c, run) {
   if (hit) return { key: "BLOCKED", text: `${hit.r.name}: ${hit.b.title}`, meta: hit.b.id, tone: "blocked" };
   if (c.blocked) return { key: "BLOCKED", text: `${c.blocked} project blocker${c.blocked === 1 ? "" : "s"}, not listed`, meta: "", tone: "blocked" };
   if (run.length) return { key: "NOW", text: String(run[0].title), meta: run.length > 1 ? `+${run.length - 1}` : "", tone: "" };
+  const pill = window.SteerCore.waitingPill(team && team.pulse);
+  if (pill) return { key: "WAITING", text: pill.text, meta: pill.meta, tone: "alert" };
+  const tickets = team && team.counts ? Number(team.counts.tickets) || 0 : 0;
+  if (tickets) return { key: "TASKS", text: `${tickets} held, none running`, meta: "", tone: "" };
   if (c.mode === "clear") return { key: "ALL CLEAR", text: "nothing running or waiting", meta: "", tone: "clear" };
   return c.incomplete ? { key: "NO DATA", text: "some projects sent no counts", meta: "", tone: "stale" } : null;
 }
 
-// One state behind both the card and the sheet: the same focus, feed, running list, counts and keyed line.
-// A blocked or down role is never "clear", so neither surface can say all clear beside it.
+// One state behind both the card and the sheet: the same focus, feed, running list, counts, tile reading and keyed
+// line. Nothing the tile, roles or feed report can sit beside an all clear on either surface.
 function focusTeamState(team, data) {
   const f = focusForTeam(team.owner, data);
   const proj = _focusProjects(team.owner, data);
   const run = _focusRunning(f, team);
   const c = focusRailCounts(f, proj, team);
   const line = _focusLine4(f, proj, team, c, run);
-  if (c.mode === "clear" && line && line.tone === "alert") c.mode = "rail";
+  // ALL CLEAR is the only line a clear card may carry: anything the tile, roles or feed still say keeps it a rail.
+  if (c.mode === "clear" && (!line || line.key !== "ALL CLEAR")) c.mode = "rail";
   return { f, proj, run, c, line, priSet: focusPrioritySet(f, proj), steerN: steerCountForTeam(team.owner, team, data) };
 }
 
@@ -159,7 +208,7 @@ function focusTeamRowHtml(team, data = typeof lastSystemData !== "undefined" ? l
   // Every card carries the count, so line 1 is one shape; a zero is quiet (no dot, muted).
   const forYouHtml = `<span class="focus-for-you${steerN ? "" : " is-zero"}">${steerN ? `<span class="focus-dot" aria-hidden="true"></span>` : ""}${steerN} for you</span>`;
   const word = v => (v.q ? "unknown" : _railN(v));
-  const railText = `${c.mode === "stalled" ? "stalled, " : ""}${word(c.done)} done, ${c.mode === "nodata" ? "unknown" : c.now} now, ${word(c.next)} next${c.blocked ? `, ${c.blocked} blocked` : ""}`;
+  const railText = `${c.mode === "stalled" ? "stalled, " : ""}${word(c.done)} done, ${c.mode === "nodata" || c.nowQ ? "unknown" : c.now} now, ${word(c.next)} next${c.blocked ? `, ${c.blocked} blocked` : ""}`;
   const aria = `${team.teamName}: ${priSet ? f.headline : "no priority set"}${setAge ? ` (${setAge})` : ""}. ${railText}`
     + `${line ? `. ${line.key.toLowerCase()}: ${line.text}${line.meta ? `, ${line.meta}` : ""}` : ""}. ${steerN} for you`;
   const lineHtml = line
@@ -195,7 +244,8 @@ function renderFocusSheetHtml(owner, data = typeof lastSystemData !== "undefined
   const runN = w.running.length;
   const mode = c.mode;
   const capPart = w.jobs_cap !== null ? ` (cap ${w.jobs_cap})` : "";
-  const runPart = mode === "nodata" ? "No data reported yet" : runN > 0 ? `${runN} running${capPart}`
+  const unknownNow = mode === "nodata" || c.nowQ;
+  const runPart = mode === "nodata" ? "No data reported yet" : c.nowQ ? "Running: unknown" : runN > 0 ? `${runN} running${capPart}`
     : (mode === "stalled" ? `Stalled${capPart}` : mode === "clear" ? `All clear${capPart}` : `Nothing running${capPart}`);
   const keyed = line && ["alert", "late", "blocked", "stale"].includes(line.tone) && mode !== "nodata"
     ? ` · ${line.key[0]}${line.key.slice(1).toLowerCase()}: ${line.text}` : "";
@@ -213,9 +263,9 @@ function renderFocusSheetHtml(owner, data = typeof lastSystemData !== "undefined
         + (r.app ? providerMarkHtml(r, { live: true }) : (r.model ? `<span class="fsh-model">${esc(r.model)}</span>` : ""))
         + `</div>`).join("")
       + `</div></div>`
-    : `<div class="fsh-sec"><div class="fsh-sec-h">RUNNING NOW (${mode === "nodata" ? "?" : 0})</div>`
+    : `<div class="fsh-sec"><div class="fsh-sec-h">RUNNING NOW (${unknownNow ? "?" : 0})</div>`
       + (mode === "clear" ? `<div class="fsh-empty">No autonomous jobs running right now.</div>`
-        : mode === "nodata" ? `<div class="fsh-empty is-unknown">Nothing reported yet: unknown, not zero.</div>` : "")
+        : unknownNow ? `<div class="fsh-empty is-unknown">${mode === "nodata" ? "Nothing reported yet" : "No working role verified"}: unknown, not zero.</div>` : "")
       + `</div>`;
 
   const queuedHtml = w.queued.length
