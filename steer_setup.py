@@ -1566,22 +1566,35 @@ def check_focus_freshness(env: Env, cfg: Dict[str, Any]) -> List[Dict[str, str]]
             for owner in sorted(stale.intersection(owner for owner in active if isinstance(owner, str)))]
 
 
-def check_recovery(cfg: Optional[Dict[str, Any]]) -> Dict[str, str]:
-    """PASS only for a readable config whose rescuers include one verified healthy now; everything else warns."""
+RESCUER_FIXES = {
+    "missing": "start an idle agent in an hc terminal with exactly this name (hc ls), or steer recovery set <idle hc terminal>",
+    "state": "let it finish or restart it so hc shows it idle, or steer recovery set <idle hc terminal>",
+    "quota": "sign that app in or wait for its quota, or add a rescuer on another app",
+    "root": ("if the agent is installed outside mise, add the folder that holds it (readlink -f /proc/<pid>/exe) to "
+             "runtime.local_app_roots.<app> in the config; it must be yours or root's and not group- or world-writable"),
+    "verify": "check runtime.local_apps, runtime.local_app_roots and the terminal foreground agent",
+}
+
+
+def check_recovery(cfg: Optional[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """PASS only for a readable config whose rescuers include one verified healthy now; everything else warns.
+    Each configured rescuer that is not healthy gets its own row with the reason and a fix, as hc.<id> does."""
     if cfg is None:
-        return check("agents.recovery", "warn", "unverified: the config could not be read", "fix the config check above, then rerun")
+        return [check("agents.recovery", "warn", "unverified: the config could not be read", "fix the config check above, then rerun")]
     if not (cfg.get("runtime") or {}).get("rescuers"):
-        return check("agents.recovery", "warn", "no recovery agent; Blocked agents can only alert you",
-                     "steer recovery set <idle hc terminal> (recommended), or keep alerts only")
+        return [check("agents.recovery", "warn", "no recovery agent; Blocked agents can only alert you",
+                      "steer recovery set <idle hc terminal> (recommended), or keep alerts only")]
     import steer_guards
     try:
-        configured, healthy = steer_guards.rescuer_counts(cfg)
+        configured, healthy, problems = steer_guards.rescuer_report(cfg)
     except (OSError, ValueError):
-        return check("agents.recovery", "warn", "unverified: recovery agent health unavailable", "check hc ls, then rerun")
+        return [check("agents.recovery", "warn", "unverified: recovery agent health unavailable", "check hc ls, then rerun")]
     detail = f"{configured} configured, {healthy} healthy"
+    rows = [check(f"agents.recovery.{name}", "warn", reason, RESCUER_FIXES[kind])
+            for name, (kind, reason) in problems.items()]
     if not healthy:
-        return check("agents.recovery", "warn", detail, "start or repair a configured rescuer terminal (hc ls)")
-    return check("agents.recovery", "pass", detail)
+        return [check("agents.recovery", "warn", detail, "see the agents.recovery.<name> rows below"), *rows]
+    return [check("agents.recovery", "pass", detail), *rows]
 
 
 def phase_core(env: Env) -> List[Dict[str, str]]:
@@ -1610,7 +1623,7 @@ def phase_core(env: Env) -> List[Dict[str, str]]:
                           "point snapshot_dir and gate_policy_path inside your state dir (see steer init)")
     out.append(c)
 
-    out.append(check_recovery(cfg))
+    out.extend(check_recovery(cfg))
 
     tc, tst = _mode_owner_check("token", paths.token, env, want_dir=False, fix="steer init")
     if tst is not None:

@@ -353,7 +353,7 @@ class RecoveryGuardTests(PrivateFixture):
     def verify(self, name, term, **_kwargs):
         if term["name"] != name or term.get("wrong_uid"):
             return None, ("error", "uid mismatch")
-        return (term["address"], None, None, None, None, term["app"], term["state"]), ("ok", "")
+        return (term["address"], None, None, None, None, term.get("app_drift", term["app"]), term["state"]), ("ok", "")
 
     def tick(self, offset):
         steer_guards.check_agent_blocked(self.config, db_path=self.db, now=NOW + offset)
@@ -463,9 +463,34 @@ class RecoveryGuardTests(PrivateFixture):
         self.push.assert_called_once()
 
     def test_doctor_checks_live_health_without_dispatch(self):
-        self.assertEqual(steer_guards.rescuer_counts(CONFIG), (0, 0))
+        self.assertEqual(steer_guards.rescuer_report(CONFIG), (0, 0, {}))
         self.agents["recovery-agent"]["wrong_uid"] = True
-        self.assertEqual(steer_guards.rescuer_counts(self.config), (2, 1))
+        self.assertEqual(steer_guards.rescuer_report(self.config), (2, 1, {"recovery-agent": ("verify", "uid mismatch")}))
+        self.transport._deliver_local_hc.assert_not_called()
+
+    def test_doctor_report_keeps_the_reason_each_rescuer_failed(self):
+        self.availability["codex"] = "out"
+        self.agents["recovery-agent"]["app_drift"] = "codex"
+        _, healthy, problems = steer_guards.rescuer_report(self.config)
+        self.assertEqual((healthy, problems), (0, {
+            "backup-agent": ("quota", "codex is signed out or out of quota"),
+            "recovery-agent": ("verify", "hc now reports app=codex, listed as claude")}))
+        self.availability.clear()
+        del self.agents["recovery-agent"]
+        self.agents["backup-agent"]["state"] = "blocked"
+        self.assertEqual(steer_guards.rescuer_report(self.config)[2], {
+            "backup-agent": ("state", "agent state=blocked"),
+            "recovery-agent": ("missing", "no hc terminal with this name")})
+        self.transport._lookup_local_term.side_effect = lambda *_a, **_k: (None, ("error", "terminal not found"))
+        self.agents["backup-agent"]["state"] = "idle"
+        self.assertEqual(steer_guards.rescuer_report(self.config)[2]["backup-agent"], ("verify", "terminal not found"))
+        self.transport._lookup_local_term.side_effect = self.lookup
+        self.transport._verify_local_term.side_effect = lambda *_a, **_k: (
+            None, ("error", "foreground pid 41 executable failed verification for codex"))
+        self.assertEqual(steer_guards.rescuer_report(self.config)[2]["backup-agent"],
+                         ("root", "foreground pid 41 executable failed verification for codex"))
+        with mock.patch.object(steer_guards, "agent_states", return_value=None):
+            self.assertEqual(steer_guards.rescuer_report(self.config)[:2], (2, 0))
         self.transport._deliver_local_hc.assert_not_called()
 
     def test_rescuer_config_is_an_ordered_list_of_names(self):

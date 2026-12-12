@@ -291,29 +291,41 @@ def recovery_transport(config):
                               trusted_root_prefix=runtime.get("trusted_root_prefix"))
 
 
-def _verified_term(transport, lookup, name, app, states):
-    """Return (binding, term) for a live local terminal of this name, app and state, or None."""
+def _verified_term(transport, lookup, name, app, states, why=None):
+    """Return (binding, term) for a live local terminal of this name, app and state, or None. A list passed as
+    why receives the reason it was refused."""
     import desk_d
 
-    term, _ = transport._lookup_local_term(lookup, desk_d._clean_hc_env(), timeout=2)
-    if term is None:
-        return None
-    binding, _ = transport._verify_local_term(name, term, oldest_age_sec=0, require_ready=False)
-    if binding is None or binding[5] != app or binding[6] not in states:
-        return None
-    return binding, term
+    term, err = transport._lookup_local_term(lookup, desk_d._clean_hc_env(), timeout=2)
+    if term is not None:
+        binding, err = transport._verify_local_term(name, term, oldest_age_sec=0, require_ready=False)
+        if binding is not None and binding[5] != app:
+            err = ("error", f"hc now reports app={binding[5]}, listed as {app}")
+        elif binding is not None and binding[6] not in states:
+            err = ("error", f"agent state={binding[6]}")
+        elif binding is not None:
+            return binding, term
+    if why is not None:
+        why.append(err[1] or "terminal failed verification")
+    return None
 
 
-def verified_local(transport, name, agent):
-    """Verify a listed agent by its address; return its target binding, or None."""
+def verified_local(transport, name, agent, why=None):
+    """Verify a listed agent by its address; return its target binding, or None (the reason goes to why)."""
     from steer_config import HC_ADDRESS_RE
 
     address = agent.get("address")
     if transport is None or not isinstance(address, str) or not HC_ADDRESS_RE.fullmatch(address):
+        if why is not None:
+            why.append("hc not found" if transport is None else "hc lists no valid address")
         return None
     states = RESCUE_HEALTHY if agent["state"] in RESCUE_HEALTHY else ("blocked", "error")
-    found = _verified_term(transport, address, name, agent["app"], states)
-    if found is None or found[0][0] != address:
+    found = _verified_term(transport, address, name, agent["app"], states, why)
+    if found is not None and found[0][0] != address:
+        if why is not None:
+            why.append("terminal address changed during the check")
+        return None
+    if found is None:
         return None
     binding, term = found
     created = term.get("created_ms")
@@ -436,20 +448,39 @@ def healthy_rescuers(config, agents, transport, availability, *, stuck_app="", e
         return availability.get(app) != "ok", app == stuck_app
 
     for name in sorted(names, key=rank):
-        agent = agents.get(name, {})
-        if (name not in excluded and agent.get("state") in RESCUE_HEALTHY
-                and availability.get(agent["app"]) != "out" and verified_local(transport, name, agent)):
+        if name not in excluded and rescuer_problem(transport, availability, name, agents.get(name, {})) is None:
             yield name
 
 
-def rescuer_counts(config):
-    """(configured, healthy now) for runtime.rescuers; read only, never dispatches."""
+def rescuer_problem(transport, availability, name, agent):
+    """None when this rescuer can take a request now, else (kind, reason): kind is missing, state, quota, root
+    (its binary is outside every allowed install folder) or verify. Read only."""
+    if not agent:
+        return "missing", "no hc terminal with this name"
+    if agent.get("state") not in RESCUE_HEALTHY:
+        return "state", f"agent state={agent.get('state')}"
+    if availability.get(agent["app"]) == "out":
+        return "quota", f"{agent['app']} is signed out or out of quota"
+    why = []
+    if verified_local(transport, name, agent, why):
+        return None
+    reason = why[-1] if why else "unverified"
+    return ("root" if "executable failed verification" in reason else "verify"), reason
+
+
+def rescuer_report(config):
+    """(configured, healthy now, {name: (kind, reason)} for each unhealthy one) for runtime.rescuers; read only,
+    never dispatches."""
     names = config.get("runtime", {}).get("rescuers", [])
     if not names:
-        return 0, 0
-    agents = agent_states(config, details=True) or {}
-    return len(names), sum(1 for _ in healthy_rescuers(config, agents, recovery_transport(config),
-                                                        provider_availability(config, time.time())))
+        return 0, 0, {}
+    agents = agent_states(config, details=True)
+    if agents is None:
+        return len(names), 0, {name: ("missing", "hc ls failed or hc not found") for name in names}
+    transport, availability = recovery_transport(config), provider_availability(config, time.time())
+    problems = {name: problem for name in names
+                if (problem := rescuer_problem(transport, availability, name, agents.get(name, {})))}
+    return len(names), len(names) - len(problems), problems
 
 
 

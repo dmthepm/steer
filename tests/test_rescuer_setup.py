@@ -272,12 +272,12 @@ class RecoveryVerbTests(RetireFixture):
         self.assertEqual(row["status"], "warn")
         self.assertIn("steer recovery set", row["fix"])
         steer_recovery.set_rescuers(["ops-recovery"])
-        with mock.patch("steer_guards.rescuer_counts", return_value=(1, 1)):
+        with mock.patch("steer_guards.rescuer_report", return_value=(1, 1, {})):
             row = self.recovery_row()
         self.assertEqual((row["status"], row["detail"]), ("pass", "1 configured, 1 healthy"))
-        with mock.patch("steer_guards.rescuer_counts", return_value=(1, 0)):
+        with mock.patch("steer_guards.rescuer_report", return_value=(1, 0, {"ops-recovery": ("missing", "gone")})):
             self.assertEqual(self.recovery_row()["status"], "warn")
-        with mock.patch("steer_guards.rescuer_counts", side_effect=OSError("hc down")):
+        with mock.patch("steer_guards.rescuer_report", side_effect=OSError("hc down")):
             self.assertEqual(self.recovery_row()["status"], "warn")
         for broken in (None, "{not json"):
             with self.subTest(broken=broken):
@@ -289,6 +289,26 @@ class RecoveryVerbTests(RetireFixture):
                 row = self.recovery_row()
                 self.assertEqual(row["status"], "warn")
                 self.assertIn("unverified", row["detail"])
+
+
+    def test_doctor_names_why_each_configured_rescuer_is_not_healthy(self):
+        steer_recovery.set_rescuers(["ops-recovery", "spare"])
+        why = "foreground pid 4242 executable failed verification for codex"
+        report = (2, 0, {"ops-recovery": ("root", why), "spare": ("missing", "no hc terminal with this name")})
+        with mock.patch("steer_guards.rescuer_report", return_value=report):
+            rows = {c["id"]: c for c in steer_setup.phase_core(self.env) if c["id"].startswith("agents.recovery")}
+        self.assertEqual(rows["agents.recovery"]["status"], "warn")
+        self.assertEqual(rows["agents.recovery"]["detail"], "2 configured, 0 healthy")
+        self.assertEqual((rows["agents.recovery.ops-recovery"]["status"], rows["agents.recovery.ops-recovery"]["detail"]),
+                         ("warn", why))
+        self.assertIn("runtime.local_app_roots.<app>", rows["agents.recovery.ops-recovery"]["fix"])
+        self.assertIn("hc terminal with exactly this name", rows["agents.recovery.spare"]["fix"])
+        with mock.patch("steer_guards.rescuer_report", return_value=(2, 1, {"spare": ("state", "agent state=blocked")})):
+            rows = {c["id"]: c for c in steer_setup.phase_core(self.env) if c["id"].startswith("agents.recovery")}
+        self.assertEqual(rows["agents.recovery"]["status"], "pass")
+        self.assertEqual((rows["agents.recovery.spare"]["status"], rows["agents.recovery.spare"]["detail"]),
+                         ("warn", "agent state=blocked"))
+        self.assertNotIn("agents.recovery.ops-recovery", rows)
 
 
 class RecoveryDocsTests(unittest.TestCase):
