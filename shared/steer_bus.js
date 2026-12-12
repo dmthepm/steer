@@ -568,12 +568,30 @@ export function strayPanelCommands(tree) {
 // ---- Layout command planners: pure lists of [command, args] the mods hand to run().
 
 /**
+ * Addresses Herdr lists live now (agents() plus terminals()), or null when this build cannot list
+ * terminals, so nobody can tell. Pure: the mods read the two lists and pass them in.
+ */
+export function liveTerminalAddresses(agentList, terminalList) {
+  if (!Array.isArray(terminalList)) return null;
+  const out = new Set();
+  for (const t of [...(Array.isArray(agentList) ? agentList : []), ...terminalList]) {
+    const addr = own(t, "address");
+    if (typeof addr === "string" && addr) out.add(addr);
+  }
+  return out;
+}
+
+/**
  * Build a `pane.focus` command that hands keyboard focus back to the active terminal or pane.
  * Prefers `focus.terminal` first, then an explicit `fallbackTerminal` (e.g. pinned terminal),
- * then `focus.agent`, then `focus.pane`. Returns null when no target is known.
+ * then `focus.agent`, then `focus.pane`. Returns null when no target is known. A remembered
+ * `fallbackTerminal` is skipped unless it is in `live` (a Set from liveTerminalAddresses): after a
+ * reboot or a closed tab it is gone, and focusing it only raises Herdr's "no such pane" error.
  */
-export function terminalFocusCommand(focus, { fallbackTerminal = "" } = {}) {
-  const term = String(own(focus, "terminal") || fallbackTerminal || own(focus, "agent") || "").trim();
+export function terminalFocusCommand(focus, { fallbackTerminal = "", live = null } = {}) {
+  const pinned = String(fallbackTerminal || "").trim();
+  const remembered = pinned && (!live || live.has(pinned)) ? pinned : "";
+  const term = String(own(focus, "terminal") || remembered || own(focus, "agent") || "").trim();
   if (term && term.length <= 128) return ["pane.focus", { terminal: term }];
   const pane = String(own(focus, "pane") ?? "").trim();
   if (pane && pane.length <= 128) return ["pane.focus", { pane }];
@@ -581,11 +599,11 @@ export function terminalFocusCommand(focus, { fallbackTerminal = "" } = {}) {
 }
 
 /** Switch the stage stack between Coding Mode ("terminals") and Mission Control ("triage"). */
-export function stageSelectCommands(tree, child, { focus = null, fallbackTerminal = "" } = {}) {
+export function stageSelectCommands(tree, child, { focus = null, fallbackTerminal = "", live = null } = {}) {
   if (!findLayoutNode(tree, "stage") || !STAGE_CHILDREN.includes(child)) return [];
   const cmds = [["layout.select", { stack: "stage", child }]];
   if (child === "terminals") {
-    const refoc = terminalFocusCommand(focus, { fallbackTerminal });
+    const refoc = terminalFocusCommand(focus, { fallbackTerminal, live });
     if (refoc) cmds.push(refoc);
   }
   return cmds;
@@ -601,12 +619,12 @@ export function stageToggleCommands(tree, opts = {}) {
  * (and hands keyboard focus back to the terminal when known); any other click shows the
  * panel on that child (leaving Mission Control if needed).
  */
-export function panelToggleCommands(tree, child, { focus = null, fallbackTerminal = "" } = {}) {
+export function panelToggleCommands(tree, child, { focus = null, fallbackTerminal = "", live = null } = {}) {
   if (!findLayoutNode(tree, "panel") || !PANEL_CHILDREN.includes(child)) return [];
   const inTerminals = stackActive(tree, "stage") !== "triage";
   if (inTerminals && panelSelection(tree) === child) {
     const cmds = [["layout.hide", { id: "panel" }]];
-    const refoc = terminalFocusCommand(focus, { fallbackTerminal });
+    const refoc = terminalFocusCommand(focus, { fallbackTerminal, live });
     if (refoc) cmds.push(refoc);
     return cmds;
   }

@@ -17,6 +17,7 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import {
+  agents,
   checking,
   closeOverlay,
   focused,
@@ -31,6 +32,7 @@ import {
   settings,
   shared,
   spaces,
+  terminals,
   theme,
   window as appWindow,
 } from "herdr";
@@ -49,6 +51,7 @@ import {
   isCollapsedWidth,
   jobBarView,
   jobForView,
+  liveTerminalAddresses,
   makeNav,
   nodeHidden,
   pickBarDensity,
@@ -277,7 +280,8 @@ export default class SteerTabs extends View {
     } catch {
       // Ignore storage read failures.
     }
-    return { focus, fallbackTerminal };
+    // A pin saved before a reboot names a terminal that is gone: steer_bus skips it unless Herdr lists it live.
+    return { focus, fallbackTerminal, live: liveTerminalAddresses(safe(() => agents(), null), safe(() => terminals(), null)) };
   }
 
   handleCommand(name) {

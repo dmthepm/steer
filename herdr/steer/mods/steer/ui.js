@@ -5,7 +5,7 @@ import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { agents, exec, run, settings, spaces, terminals } from "herdr";
 import { detectPlatform, feedPayloadViaStdin } from "./auth.js";
-import { ownerKeyForSpace } from "./steer_bus.js";
+import { liveTerminalAddresses, ownerKeyForSpace } from "./steer_bus.js";
 import { extractCopyBlocks as coreExtractCopyBlocks, formatAge, isSystemOwner, safeHttpUrl } from "./steer_core.js";
 import { typeScale } from "./type_scale.js";
 
@@ -624,9 +624,28 @@ export function findAgentTarget(item, liveAgents = null, liveSpaces = null, work
   return null;
 }
 
+/** Addresses Herdr lists live now, or null when this build cannot list terminals (see steer_bus.js). */
+export function liveAddresses() {
+  const read = (fn) => {
+    try {
+      return fn();
+    } catch {
+      return null;
+    }
+  };
+  return liveTerminalAddresses(read(agents), read(terminals));
+}
+
+/** True unless Herdr lists its terminals and this remembered address is not among them. */
+export function isLiveAddress(address, live = liveAddresses()) {
+  return Boolean(address) && (!live || live.has(address));
+}
+
 export function jumpToAgentTarget(target) {
   if (!target) return false;
   if (target.kind === "pane" && target.terminal) {
+    // The chip was drawn earlier: a terminal closed since then fails quietly, never with Herdr's toast.
+    if (!isLiveAddress(target.terminal)) return false;
     run("pane.focus", { terminal: target.terminal });
     return true;
   }

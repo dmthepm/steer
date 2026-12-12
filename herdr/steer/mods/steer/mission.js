@@ -38,6 +38,7 @@ import {
   findAgentTarget,
   iconBtn,
   iconEl,
+  isLiveAddress,
   liveAgentCandidates,
   logicalPx,
   pill,
@@ -329,7 +330,7 @@ export function ensurePinnedTerminal(v, { persist = true } = {}) {
 /** Return focus to the pinned terminal in 1 click without changing the saved pin. */
 export function snapBackToPinned(v, cx) {
   const pin = sanitizePinnedTerminal(v?.pinnedTerminal);
-  if (!pin) return false;
+  if (!pin || !isLiveAddress(pin.terminal)) return false;
   v.peekTerminal = pin.terminal;
   run("agent.focus", { terminal: pin.terminal });
   cx?.notify?.();

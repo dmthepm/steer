@@ -81,6 +81,8 @@ import {
   copyToClipboard,
   iconBtn,
   intentIconEl,
+  isLiveAddress,
+  liveAddresses,
   logicalPx,
   openExternalUrl,
   runCommands,
@@ -434,13 +436,13 @@ export default class SteerMod extends View {
     } catch {
       focus = null;
     }
-    return { focus, fallbackTerminal: this.pinnedTerminal?.terminal || "" };
+    return { focus, fallbackTerminal: this.pinnedTerminal?.terminal || "", live: liveAddresses() };
   }
 
   /** Hand keyboard focus back to the active (or pinned) terminal via pane.focus. */
   focusTerminal() {
-    const { focus, fallbackTerminal } = this.terminalFocusOpts();
-    const cmd = terminalFocusCommand(focus, { fallbackTerminal });
+    const { focus, ...opts } = this.terminalFocusOpts();
+    const cmd = terminalFocusCommand(focus, opts);
     if (!cmd) return false;
     run(cmd[0], cmd[1]);
     return true;
@@ -1065,7 +1067,7 @@ export default class SteerMod extends View {
       if (this.closed) return;
       if (this.handoffBusyCode === spec.code) this.handoffBusyCode = null;
       if (ok) {
-        run("pane.focus", { terminal: spec.terminal });
+        if (isLiveAddress(spec.terminal)) run("pane.focus", { terminal: spec.terminal });
         notify({ title: "Steer", body: `Sent ${spec.code} → ${targetLabel}`, level: "info", timeout: 2500 });
         this.handoffSentKey = sentKey;
         cx.timer.after(2500, (cx) => {

@@ -777,6 +777,53 @@ test("V04-6. Sticky Pin terminal peek: always pinned, auto-capture, snap-back, s
   await reboot.mod.close(reboot.cx);
 });
 
+test("V04-8b. A pin remembered from before a reboot is gone: focus hand-back skips it, so Herdr never toasts", async () => {
+  h.reset();
+  setStage("triage");
+  h.spacesList = [{ id: "s0", name: "Workstation", active: true }];
+  h.agentsList = [];
+  h.terminalsList = [];
+  h.focusedState = { space: "s0" }; // Steer's own pane has focus: no terminal, agent or pane
+  h.ls.set(mission.PINNED_TERMINAL_KEY, JSON.stringify({ terminal: "t-dead", label: "Old" }));
+
+  // The planner skips a remembered terminal Herdr does not list, keeps a live one, and a build that cannot
+  // list terminals (null) keeps the old behavior.
+  assert.equal(bus.terminalFocusCommand({}, { fallbackTerminal: "t-dead", live: new Set(["t2"]) }), null);
+  assert.deepEqual(bus.terminalFocusCommand({}, { fallbackTerminal: "t2", live: new Set(["t2"]) }), ["pane.focus", { terminal: "t2" }]);
+  assert.deepEqual(bus.terminalFocusCommand({ pane: "p7" }, { fallbackTerminal: "t-dead", live: new Set() }), ["pane.focus", { pane: "p7" }]);
+  assert.deepEqual(bus.terminalFocusCommand({}, { fallbackTerminal: "t-dead" }), ["pane.focus", { terminal: "t-dead" }]);
+  assert.equal(bus.liveTerminalAddresses([{ address: "t2" }], undefined), null);
+  assert.deepEqual([...bus.liveTerminalAddresses([{ address: "t2" }], [{ address: "t3" }, {}])], ["t2", "t3"]);
+
+  // Mission boots before Herdr lists terminals, so it keeps the saved pin; then terminals come back without it.
+  const state = { items: [], parked_actions: [], waiting: [], snoozed: [], config: { workspaces: [{ id: "ops", label: "Ops" }] } };
+  const { mod, cx } = await bootMod("mission", state);
+  assert.equal(mod.pinnedTerminal?.terminal, "t-dead");
+  h.agentsList = [{ address: "t2", tab_name: "Orchestrator", status: "idle", space: "s0" }];
+  h.runCalls = [];
+  assert.equal(mod.focusTerminal(), false);
+  mod.handleAppCommand("toggle_mode", cx);
+  assert.equal(mission.snapBackToPinned(mod, cx), false);
+  assert.deepEqual(h.runCalls.filter(([c]) => c === "pane.focus" || c === "agent.focus"), [], "nothing focuses t-dead");
+
+  // The tab bar reads the same saved pin straight from storage: Terminals switches the stage and stops there.
+  const barCx = makeCx();
+  const bar = new SteerTabs();
+  bar.init({ role: "bar" }, barCx);
+  h.runCalls = [];
+  bar.setMode("terminals");
+  assert.deepEqual(h.runCalls, [["layout.select", { stack: "stage", child: "terminals" }]]);
+
+  // Once the pinned terminal is live again, focus goes back to it.
+  h.ls.set(mission.PINNED_TERMINAL_KEY, JSON.stringify({ terminal: "t2", label: "Orchestrator" }));
+  setStage("triage");
+  h.runCalls = [];
+  bar.setMode("terminals");
+  assert.deepEqual(h.runCalls.at(-1), ["pane.focus", { terminal: "t2" }]);
+  await bar.close(barCx);
+  await mod.close(cx);
+});
+
 test("V04-7. Actions Focus Mode: unified open + parked Action queue, workspace filter, parked Detail CTAs & empty state", async () => {
   h.reset();
   setStage("triage");

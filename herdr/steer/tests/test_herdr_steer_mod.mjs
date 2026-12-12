@@ -910,8 +910,16 @@ test("6. Agent-jump matching ladder focuses live terminal or space deterministic
 
   const t1 = ui.findAgentTarget({ owner: "product", target_agent: "product-proj-checkout" }, liveAgents, liveSpaces, ws);
   assert.deepEqual(t1, { kind: "pane", terminal: "t2", label: "product-proj-checkout" });
+  harness.agentsList = liveAgents;
   ui.jumpToAgentTarget(t1);
   assert.deepEqual(harness.runCalls.at(-1), { cmd: "pane.focus", args: { terminal: "t2" } });
+  // The chip was drawn before t2 closed (a reboot, a closed tab): the click fails quietly, so Herdr never toasts
+  // "pane.focus failed: no such pane".
+  harness.runCalls.length = 0;
+  harness.agentsList = [liveAgents[0]];
+  assert.equal(ui.jumpToAgentTarget(t1), false);
+  assert.deepEqual(harness.runCalls, []);
+  harness.agentsList = liveAgents;
 
   const t2 = ui.findAgentTarget({ owner: "product", target_agent: "product-unknown" }, liveAgents, liveSpaces, ws);
   assert.deepEqual(t2, { kind: "pane", terminal: "t1", label: "product-orchestrator" });
