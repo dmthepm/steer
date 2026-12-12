@@ -338,3 +338,15 @@ test("A suspended tab rechecks expiry after the outbox write, just before dispat
   assert.equal(posts, 0);
   assert.equal((await sandbox.idbListOutbox())[0].status, "conflict");
 });
+
+test("Replay requires the original team and exact context before dropping a queued note", async () => {
+  const ref = {kind:"tile",id:"swap"};
+  for (const [owner, context, sent] of [["ops",{...ref,id:"disk"},0],["ops",null,0],["product",ref,0],["ops",ref,1]]) {
+    const data = {status:"routed",rowid:-4,routes:[{action:"route",owner,code:"D5"}],context_ref:context};
+    const {sandbox} = createSandbox({fetch:async()=>({ok:true,status:200,text:async()=>JSON.stringify(data)})});
+    await sandbox.idbPutOutbox({id:1,created_at:Date.now(),endpoint:"/api/dump",status:"queued",
+      payload:{owner:"ops",text:"Review the chart",context_ref:ref},idempotency_key:"example-review-key"});
+    assert.equal((await sandbox.drainOfflineOutbox()).sent, sent);
+    assert.equal((await sandbox.idbListOutbox()).length, 1-sent);
+  }
+});

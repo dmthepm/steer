@@ -4,6 +4,7 @@ function dumpReceipt(data, payload) {
   const code = value => typeof value === "string" && /^[A-Z]{1,3}[1-9][0-9]*$/.test(value);
   if (!data.routes.every(r => r?.action === "route" && typeof r.code === "string" && /^D[1-9][0-9]*$/.test(r.code) && typeof r.owner === "string"
       && r.owner.trim() && (!payload.owner || r.owner === payload.owner))) return false;
+  if (payload.context_ref && (!payload.owner || !sameDumpContext(data, payload))) return false;
   if (data.status === "routed") return data.routes.length > 0;
   // Auto routing may instead save a question asking which team to use.
   return data.status === "needs_clarify" && !payload.owner && data.route_method === "clarify"
@@ -136,7 +137,7 @@ function dumpRestoreButton(row) {
   button.onclick = () => {
     if (generation !== getOfflineAuthGeneration() || !steerOpenConfirmed || steerSignedOut) return;
     if (!dumpInSession(row)) return;
-    if (row.payload.context_ref) return restoreContextDump(row.payload);
+    if (row.payload.context_ref) return restoreContextDump(row);
     const draft = row.restore_draft || {
       rawText: row.payload.text, owner: row.payload.owner, links: row.payload.links,
     };
@@ -167,7 +168,10 @@ function prepareDumpReplay(row) {
 
 // Use the original team-bound dock so the context stays visible through review
 // and the ordinary contextual Send carries the same reference.
-function restoreContextDump({ owner, context_ref, text, links = [] }) {
+function restoreContextDump(row) {
+  const { owner, context_ref, text, links = [] } = row.payload;
+  const review = { id: row.id, session: confirmedSession(), generation: _ctxGen(), epoch: steerAuthEpoch() };
+  if (!contextReviewLive(review)) return toast("Reopen Steer to confirm this sign-in.");
   const ref = _ctxClean(context_ref);
   if (!ref || !_ctxOwners().includes(owner)) return toast("Original context or team unavailable.");
   const st = { owner, ref, bound: true }, key = _ctxKey(st), files = ctxFiles.get(key);
@@ -177,7 +181,7 @@ function restoreContextDump({ owner, context_ref, text, links = [] }) {
   if (!openContextComposer(ref, { owner, bound: true, starters: [] })) return;
   const restored = ctxComposer;
   restored.own = true;
-  restored.files.review = {};
+  restored.files.review = review;
   restored.files.links.push(...links);
   setComposerText(restored.dock.querySelector("textarea"), text);
   _ctxSaveDraft(restored);
@@ -185,22 +189,57 @@ function restoreContextDump({ owner, context_ref, text, links = [] }) {
   toast("Draft restored for review. Nothing sent.");
 }
 
-// The restored dock keeps one unconfirmed attempt with its team and context.
-// The server's idempotency window also applies to a deliberate retry here.
-function contextReviewAttempt(files, payload, attachments) {
-  const prior = files.review, body = JSON.stringify(payload);
-  if (prior.body === body && sameDumpFiles(prior.files, attachments)) return prior;
-  files.review = { body, files: attachments, key: makeIdempotencyKey(), first: null };
-  return files.review;
+function sameDumpContext(a, b) {
+  const ref = b.context_ref;
+  return Boolean(ref?.kind && ref.id && a?.context_ref?.kind === ref.kind && a.context_ref.id === ref.id);
 }
 
-function contextReviewReceipt(data, payload) {
-  const ref = payload.context_ref;
-  return dumpReceipt(data, payload) && data.context_ref?.kind === ref.kind && data.context_ref.id === ref.id;
+function contextReviewLive(review) {
+  return steerOpenConfirmed && !steerSignedOut && review.session &&
+    review.session === confirmedSession() && review.session === storedSession() &&
+    review.generation === _ctxGen() && review.epoch === steerAuthEpoch();
+}
+
+// Read and update the review row in one transaction. Two tabs retrying the
+// same payload get the same key. A discarded row must never be recreated.
+async function saveContextAttempt(review, payload, digest) {
+  const db = await openOfflineDb();
+  if (!db || !contextReviewLive(review)) return null;
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(OFFLINE_STORE_OUTBOX, "readwrite");
+    const store = tx.objectStore(OFFLINE_STORE_OUTBOX);
+    const get = store.get(review.id);
+    let attempt = null;
+    tx.onabort = () => reject(new Error("Could not save the retry. Draft kept."));
+    tx.oncomplete = () => resolve(attempt);
+    get.onsuccess = () => {
+      const row = get.result;
+      if (!contextReviewLive(review) || !dumpInSession(row) || row?.endpoint !== "/api/dump" ||
+          !["conflict", "failed"].includes(row.status) || row.payload.owner !== payload.owner ||
+          !sameDumpContext(row.payload, payload)) return;
+      const saved = row.review_attempt;
+      attempt = saved?.digest === digest ? saved : { digest, key: makeIdempotencyKey(), first: Date.now() };
+      store.put({ ...row, dispatch_session: review.session, review_attempt: attempt });
+    };
+  });
+}
+
+async function postReviewedContext(review, payload, files) {
+  if (!contextReviewLive(review)) return;
+  if (isDeviceOffline()) throw new Error("Reconnect to send this draft.");
+  if (!globalThis.crypto?.subtle) throw new Error("Secure retry unavailable. Draft kept.");
+  const digest = await homeFingerprint({ body: JSON.stringify(payload), files });
+  const attempt = await saveContextAttempt(review, payload, digest);
+  if (!contextReviewLive(review)) return;
+  if (!attempt) throw new Error("Review unavailable. Draft kept.");
+  if (!dumpRetrySafe(attempt.key, attempt.first)) throw new Error("Retry expired. Check History.");
+  if (isDeviceOffline()) throw new Error("Reconnect to send this draft.");
+  return postDump(payload, files, attempt.key);
 }
 
 function dumpReviewMessage(data, payload) {
   if (data?.status === "held") return "Held for possible sensitive content. Message not sent.";
+  if (payload.context_ref && data?.status === "routed") return "Context not confirmed. Check History before resending.";
   // Earlier servers cached a coalesced Auto answer without its question code.
   // Replaying that same key will keep returning it. Retain the row and let later work run.
   if (data?.status === "needs_clarify" && !payload.owner && data.route_method === "clarify" &&

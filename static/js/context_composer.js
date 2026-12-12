@@ -5,7 +5,7 @@ const CTX_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 let ctxComposer = null; // { ref, owner, label, level, starters, dock, page }
 const ctxBusy = new Set();
 const ctxFiles = new Map();
-// Undo-recovered text, in memory only, per team + context: { text, gen }. A dock showing it (st.own) saves here.
+// Recovered text stays in memory per team and context.
 const ctxRecovered = new Map();
 const _ctxGen = () => typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0;
 
@@ -333,18 +333,19 @@ async function _ctxSend(text, { fromStarter, raw }) {
   const payload = { text, owner: st.owner, delay_seconds: UNDO_WINDOW_SECONDS, context_ref: { kind: st.ref.kind, id: st.ref.id } };
   if (links.length) payload.links = links;
   const sendBtn = st.dock.querySelector(".send-circle");
-  const retry = !fromStarter && files.review && contextReviewAttempt(files, payload, attachments);
-  const idem = retry?.key || globalThis.makeIdempotencyKey?.() || "";
+  const review = !fromStarter && files.review, reads = files.reads;
+  const idem = review ? "" : globalThis.makeIdempotencyKey?.() || "";
   const authGen = _ctxGen(), own = st.own, at = { ...st };
+  const valid = () => _ctxGen() === authGen && (!review || contextReviewLive(review));
   const fileKey = _ctxKey(st);
   const clearIfSame = () => {
-    if (fromStarter || ctxFiles.get(fileKey) !== files) return;
+    if (fromStarter || ctxFiles.get(fileKey) !== files || (review && files.reads !== reads)) return;
     const live = ctxComposer, input = live && _ctxKey(live) === fileKey ? live.dock.querySelector("textarea") : null;
     const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
     const saved = own ? ctxRecovered.get(fileKey)?.text || "" : _ctxDraft(at);
     if ((input ? input.value : saved) !== rawText || !same(files.attachments, attachments) || !same(files.links, links)) return;
     files.attachments.length = files.links.length = 0;
-    if (retry) delete files.review;
+    if (review) delete files.review;
     if (own) ctxRecovered.delete(fileKey);
     else _ctxDropDraft(at);
     if (input) { setComposerText(input, ""); live.renderFiles(); }
@@ -360,29 +361,23 @@ async function _ctxSend(text, { fromStarter, raw }) {
   };
   if (sendBtn) sendBtn.disabled = true;
   if (typeof triggerHaptic === "function") triggerHaptic();
-  let data, failure, first = retry?.first ?? null;
+  let data, failure, first = null;
   try {
-    if (typeof isDeviceOffline === "function" && isDeviceOffline()) failure = new TypeError("offline");
-    else {
-      first ??= Date.now();
-      if (retry) {
-        if (!dumpRetrySafe(idem, first)) return toast("Retry expired. Check History.");
-        retry.first = first;
-      }
-      data = await postDump(payload, attachments, idem);
-    }
+    if (review) data = await postReviewedContext(review, payload, attachments);
+    else if (typeof isDeviceOffline === "function" && isDeviceOffline()) failure = new TypeError("offline");
+    else { first = Date.now(); data = await postDump(payload, attachments, idem); }
   } catch (e) {
     failure = e || new Error("send failed");
   } finally {
     ctxBusy.delete(busyKey);
-    if (sendBtn) sendBtn.disabled = false;
+    if (sendBtn && valid()) sendBtn.disabled = false;
   }
-  if (_ctxGen() !== authGen) return;
-  if (failure && retry && first) return toast("Send not confirmed. Draft kept.");
+  if (!valid()) return;
+  if (failure && review) return toast(failure.message || "Send not confirmed. Draft kept.");
   if (failure) return failure.message === "offline" || (typeof isFetchNetworkError === "function" && isFetchNetworkError(failure))
     ? queue() : toast("Error: " + (failure.message || "send failed"), null, 4500);
   if (data?.status === "held") return toast(typeof formatDumpToast === "function" ? formatDumpToast(data) : "Held", null, 6000);
-  if (retry ? !contextReviewReceipt(data, payload) : !["routed", "needs_clarify"].includes(data?.status)) return toast("Not confirmed; your note is kept", null, 4500);
+  if (review ? !dumpReceipt(data, payload) : !["routed", "needs_clarify"].includes(data?.status)) return toast("Not confirmed; your note is kept", null, 4500);
   clearIfSame();
   const shut = ctxComposer === st && st.owner === payload.owner && ta && !ta.value.trim() && !files.attachments.length && !files.links.length && !files.reading;
   if (shut) closeContextComposer();
@@ -391,7 +386,8 @@ async function _ctxSend(text, { fromStarter, raw }) {
   const codes = Array.isArray(data.undo_codes) ? data.undo_codes.filter(Boolean) : [];
   const token = String(data.undo_token || "");
   if (codes.length && token && typeof showUndoToast === "function") {
-    showUndoToast(`Sent to ${owner} ✓`, () => _ctxGen() === authGen && undoServerDump(codes, token, () => {
+    showUndoToast(`Sent to ${owner} ✓`, () => valid() && undoServerDump(codes, token, () => {
+      if (!valid()) return;
       if (fromStarter) return reopen();
       const live = ctxComposer, current = ctxFiles.get(fileKey), input = live?.dock.querySelector("textarea");
       const sameLive = live && _ctxKey(live) === fileKey;

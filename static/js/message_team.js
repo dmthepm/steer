@@ -32,6 +32,7 @@ async function boundSubmit(st) {
   const f = st.files, owner = st.owner, links = f.links.slice(), atts = f.attachments.slice(), reads = f.reads || 0;
   const raw = st.dock.querySelector("textarea")?.value || "", text = raw.trim();
   await f.pending;
+  if (f.review && !contextReviewLive(f.review)) return;
   const ok = ctxComposer === st && st.owner === owner && st.files === f && (f.reads || 0) === reads && !f.reading
     && f.links.length === links.length && links.every((x, i) => f.links[i] === x) && atts.every(a => f.attachments.includes(a));
   if (!ok) return void toast("Changed before sending; nothing sent", null, 3500);

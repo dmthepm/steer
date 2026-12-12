@@ -802,3 +802,137 @@ test("Restore opens the original context for review and only explicit Send posts
   const body = JSON.parse(dumps()[0][2]);
   assert.deepEqual([body.context_ref, body.owner, body.text, body.links], [ref, owner, "Review the chart", ["https://example.org/plan"]]);
 });
+
+async function openReviewedContext(t) {
+  const b = await launch(t);
+  await b.openSignedIn();
+  await b.evaluate(`(async () => {
+    const owner = WORKSPACE_LIST[0].id;
+    await idbAddOutbox({ status:"conflict", endpoint:"/api/dump", dispatch_session:confirmedSession(),
+      payload:{text:"Review the chart",owner,context_ref:{kind:"tile",id:"swap"},links:["https://example.org/plan"]} });
+    await refreshOfflineOutboxCache();
+  })()`);
+  await b.tap(".offline-conflict-btn.is-inspect");
+  await b.until('ctxComposer?.dock.querySelector("textarea").value === "Review the chart"', "restored context");
+  return b;
+}
+
+test("A reviewed context persists the key before dispatch and reuses it after a committed POST and reload", {skip, timeout:120000}, async t => {
+  const b = await openReviewedContext(t);
+  const original = await b.evaluate(`(async () => {
+    const send = fetch;
+    let receipt, attempt, key;
+    window.fetch = async (...args) => {
+      if (args[0] !== "/api/dump") return send(...args);
+      key = args[1].headers["X-Idempotency-Key"];
+      attempt = (await idbListOutbox())[0].review_attempt;
+      receipt = await (await send(...args)).json();
+      return new Response('{"status":"routed"}');
+    };
+    await submitContextComposer();
+    return {receipt,attempt,key};
+  })()`);
+  assert.equal(original.receipt.status, "routed");
+  const doc = await b.docNumber();
+  await b.cdp("Page.reload");
+  await b.until(`Number(sessionStorage.getItem("d441_doc")) > ${doc} && steerOpenConfirmed && document.querySelector(".offline-conflict-btn.is-inspect")`, "review row on reopen");
+  assert.equal(b.posts().filter(([p])=>p==="/api/dump").length, 1);
+  await b.tap(".offline-conflict-btn.is-inspect");
+  const retry = await b.evaluate(`(async () => {
+    const send = fetch;
+    let receipt, attempt, key;
+    window.fetch = async (...args) => {
+      if (args[0] !== "/api/dump") return send(...args);
+      key = args[1].headers["X-Idempotency-Key"];
+      attempt = (await idbListOutbox())[0].review_attempt;
+      const response = await send(...args);
+      receipt = await response.clone().json();
+      return response;
+    };
+    await submitContextComposer();
+    return {receipt,attempt,key};
+  })()`);
+  assert.equal(retry.receipt.rowid, original.receipt.rowid);
+  assert.equal(retry.key, original.key);
+  assert.equal(original.attempt.key, original.key);
+  assert.ok(original.attempt.first > 0);
+  assert.match(original.attempt.digest, /^[a-f0-9]{64}$/);
+  assert.deepEqual(retry.attempt, original.attempt);
+});
+
+test("A reviewed context belongs to the sign-in at Restore through the file wait and response", {skip, timeout:120000}, async t => {
+  const b = await openReviewedContext(t);
+  const result = await b.evaluate(`(async () => {
+    const original = confirmedSession(), files = ctxComposer.files, send = fetch;
+    const switchUser = () => localStorage.setItem(STEER_SESSION_KEY, "abcdef0123456789");
+    let posts = 0, release;
+    const receipt = {status:"routed",rowid:-4,context_ref:ctxComposer.ref,routes:[{action:"route",owner:ctxComposer.owner,code:"D5"}]};
+    window.fetch = async (...args) => {
+      if (args[0] !== "/api/dump") return send(...args);
+      posts++;
+      switchUser();
+      return new Response(JSON.stringify(receipt));
+    };
+    files.pending = new Promise(resolve => {release=resolve;});
+    const pending = submitContextComposer();
+    switchUser();
+    release();
+    await pending;
+    const afterWait = posts;
+    localStorage.setItem(STEER_SESSION_KEY, original);
+    if (ctxComposer) await submitContextComposer();
+    return [afterWait, posts, ctxComposer?.dock.querySelector("textarea").value, files.links];
+  })()`);
+  assert.deepEqual(result, [0, 1, "Review the chart", ["https://example.org/plan"]]);
+});
+
+test("A photo selected after a reviewed Send protects text, links and review before encoding finishes", {skip, timeout:120000}, async t => {
+  const b = await openReviewedContext(t);
+  const result = await b.evaluate(`(async () => {
+    const send = fetch, files = ctxComposer.files;
+    let finish, started, encode, reading;
+    const posted = new Promise(resolve => { started=resolve; });
+    const picked = new Promise(resolve => { reading=resolve; });
+    const receipt = {status:"routed",rowid:-4,context_ref:ctxComposer.ref,routes:[{action:"route",owner:ctxComposer.owner,code:"D5"}]};
+    window.fetch = (...args) => args[0] !== "/api/dump" ? send(...args) :
+      new Promise(resolve => { finish=()=>resolve(new Response(JSON.stringify(receipt))); started(); });
+    encodeImageFile = () => new Promise(resolve => { encode=resolve; reading(); });
+    const pending = submitContextComposer();
+    await posted;
+    const input = ctxComposer.dock.querySelector('input[type=file]');
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(["x"],"later.png",{type:"image/png"}));
+    input.files = transfer.files;
+    input.dispatchEvent(new Event("change"));
+    await picked;
+    finish();
+    await pending;
+    const kept = [ctxComposer?.dock.querySelector("textarea").value, files.links.slice(), !!files.review];
+    encode({size:1,mime:"image/png",data_b64:"eA==",previewUrl:""});
+    await files.pending;
+    return [...kept,files.attachments.length];
+  })()`);
+  assert.deepEqual(result, ["Review the chart", ["https://example.org/plan"], true, 1]);
+});
+
+test("A reviewed context stays local offline and on a failed review transaction", {skip, timeout:120000}, async t => {
+  const b = await openReviewedContext(t);
+  const result = await b.evaluate(`(async () => {
+    const offline = isDeviceOffline;
+    isDeviceOffline = () => true;
+    await submitContextComposer();
+    isDeviceOffline = offline;
+    const put = IDBObjectStore.prototype.put;
+    let aborted = false;
+    IDBObjectStore.prototype.put = function(...args) {
+      const req = put.apply(this,args);
+      if (this.name === OFFLINE_STORE_OUTBOX) { this.transaction.abort(); aborted=true; }
+      return req;
+    };
+    if (ctxComposer) await submitContextComposer();
+    IDBObjectStore.prototype.put = put;
+    return [aborted,ctxComposer?.dock.querySelector("textarea").value,(await idbListOutbox()).map(r=>r.status)];
+  })()`);
+  assert.deepEqual(result, [true, "Review the chart", ["conflict"]]);
+  assert.equal(b.posts().filter(([p])=>p==="/api/dump").length, 0);
+});
