@@ -53,31 +53,17 @@ function _focusTile(team) {
   return team.tile && team.tile.value !== undefined ? team.tile : window.SteerCore.teamTileModel(team);
 }
 
-// Work no role verifies: roles in the server's unknown state, or Pulse saying it moves with no working role seen.
-// NOW is then "?" rather than a measured zero.
-function _focusUnverified(team) {
-  return [...((team && team.live) || []), ...((team && team.quiet) || [])].filter(a => /^unknown$/i.test(String(a.state || "unknown"))).length;
-}
-
-// Pulse's ready queue (biz.queue_ready): work waiting to start, shown as NEXT on a card with no focus.
-function _focusQueued(team) {
-  const n = Number(team && team.pulse ? team.pulse.queue_ready : 0);
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
-}
-
-// ALL CLEAR needs evidence, not silence: Pulse caught_up (a readable desk and an empty queue), or roles that
-// reported and are every one measured idle or done. A quiet Pulse row with no roles is no observation at all.
-function _focusAffirmedClear(team) {
-  if (!team) return false;
-  if (team.pulse && /^caught_up$/i.test(String(team.pulse.state || ""))) return true;
-  const roles = [...(team.live || []), ...(team.quiet || [])];
-  return roles.length > 0 && roles.every(a => /^(idle|done)$/i.test(String(a.state || "")));
-}
-
-function _focusNowUnknown(f, team, now) {
-  if (f || now || !team) return false;
-  const p = team.pulse || null;
-  return Boolean(_focusUnverified(team) || (p && /^(moving|working)$/i.test(String(p.state || ""))));
+// The team's own evidence, read the same with or without a saved headline. roles: role rows seen; unverified: in the
+// server's unknown state; moving: Pulse says work moves; ready: Pulse's biz.queue_ready; clear: Pulse caught_up, or
+// roles seen and every one idle or done. A quiet Pulse row with no roles is no observation: NOW is "?", never clear.
+function _focusEvidence(team) {
+  const roles = [...((team && team.live) || []), ...((team && team.quiet) || [])];
+  const st = String((team && team.pulse && team.pulse.state) || "");
+  const ready = Number(team && team.pulse ? team.pulse.queue_ready : 0);
+  return { roles: roles.length, moving: /^(moving|working)$/i.test(st),
+    unverified: roles.filter(a => /^unknown$/i.test(String(a.state || "unknown"))).length,
+    ready: Number.isFinite(ready) && ready > 0 ? Math.floor(ready) : 0,
+    clear: /^caught_up$/i.test(st) || (roles.length > 0 && roles.every(a => /^(idle|done)$/i.test(String(a.state || "")))) };
 }
 
 // The rail's counts: { done, now, next, blocked, mode, incomplete }; done / next are { n, q (unknown), plus (lower
@@ -91,9 +77,13 @@ function focusRailCounts(f, proj = null, team = null) {
     return { done: q, now: 0, next: q, blocked: 0, mode: "nodata", incomplete: true };
   }
   if (!proj) {
-    const nowQ = _focusNowUnknown(f, team, now);
-    const mode = f ? window.SteerCore.focusPipelineState(f) : (now ? "running" : nowQ ? "rail" : "clear");
-    return { done: { n: f ? f.shipped.length : 0 }, now, nowQ, next: { n: f ? f.queued.length : _focusQueued(team) }, blocked: 0, mode, incomplete: nowQ };
+    const ev = _focusEvidence(team);
+    const nowQ = !now && Boolean(ev.unverified || ev.moving || (!ev.roles && !ev.clear));
+    // The mode is the focus's pipeline or the team's running roles; whether a "clear" is earned is line 4's call.
+    const mode = f ? window.SteerCore.focusPipelineState(f) : now ? "running" : "clear";
+    // Owed items and Pulse's ready queue may be the same work: NEXT is the larger, never their sum.
+    const next = Math.max(f ? f.queued.length : 0, ev.ready);
+    return { done: { n: f ? f.shipped.length : 0 }, now, nowQ, next: { n: next }, blocked: 0, mode, incomplete: nowQ, ev };
   }
   const blk = projectSections(proj, 0)[3];
   const fresh = proj.state === "fresh";
@@ -176,10 +166,9 @@ function _focusStatusLine(team) {
     const key = named || (/^\d/.test(tile.value) ? (/wait/i.test(String((team.pulse || {}).state || "")) ? "WAITING" : "ATTENTION") : tile.value.toUpperCase());
     return { key, text: words, meta: "", tone: "alert" };
   }
-  const c = team.counts || {};
-  const unv = _focusUnverified(team);
-  if (unv) return { key: "UNKNOWN", text: `${unv} of ${team.size} role${team.size === 1 ? "" : "s"} unverified`, meta: "", tone: "stale" };
-  if (_focusNowUnknown(null, team, Number(c.working) || 0)) return { key: "UNKNOWN", text: "Pulse says moving; no working role seen", meta: "", tone: "stale" };
+  const ev = _focusEvidence(team);
+  if (ev.unverified) return { key: "UNKNOWN", text: `${ev.unverified} of ${team.size} role${team.size === 1 ? "" : "s"} unverified`, meta: "", tone: "stale" };
+  if (ev.moving && !Number((team.counts || {}).working)) return { key: "UNKNOWN", text: "Pulse says moving; no working role seen", meta: "", tone: "stale" };
   return null;
 }
 
@@ -197,11 +186,8 @@ function _focusLine4(f, proj, team, c, run) {
   if (pill) return { key: "WAITING", text: pill.text, meta: pill.meta, tone: "alert" };
   const tickets = team && team.counts ? Number(team.counts.tickets) || 0 : 0;
   if (tickets) return { key: "TASKS", text: `${tickets} held, none running`, meta: "", tone: "" };
-  const ready = !proj ? _focusQueued(team) : 0;
-  if (ready) return { key: "READY", text: `${ready} queued, none running`, meta: "", tone: "ready" };
-  if (c.mode === "clear" && !f && !proj && !_focusAffirmedClear(team)) {
-    return { key: "QUIET", text: "nothing observed; not confirmed clear", meta: "", tone: "stale" };
-  }
+  if (c.ev && c.ev.ready) return { key: "READY", text: `${c.ev.ready} queued, none running`, meta: "", tone: "ready" };
+  if (c.mode === "clear" && c.ev && !c.ev.clear) return { key: "QUIET", text: "nothing observed; not confirmed clear", meta: "", tone: "stale" };
   if (c.mode === "clear") return { key: "ALL CLEAR", text: "nothing running or waiting", meta: "", tone: "clear" };
   return c.incomplete ? { key: "NO DATA", text: "some projects sent no counts", meta: "", tone: "stale" } : null;
 }
@@ -216,8 +202,6 @@ function focusTeamState(team, data) {
   const line = _focusLine4(f, proj, team, c, run);
   // ALL CLEAR is the only line a clear card may carry: anything the tile, roles or feed still say keeps it a rail.
   if (c.mode === "clear" && (!line || line.key !== "ALL CLEAR")) c.mode = "rail";
-  // Quiet with no role seen: NOW is unknown, not a measured zero.
-  if (line && line.key === "QUIET" && !team.size) c.nowQ = c.incomplete = true;
   return { f, proj, run, c, line, priSet: focusPrioritySet(f, proj), steerN: steerCountForTeam(team.owner, team, data) };
 }
 

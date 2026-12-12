@@ -41,6 +41,9 @@ function makeEl(id = "") {
   };
 }
 
+// A team that reported one idle role: the measured evidence a fleetByTeam team carries.
+const IDLE = { size: 1, quiet: [{ name: "role", state: "idle" }] };
+
 function loadFocusContext(systemData) {
   const focusSheet = makeEl("focusSheet");
   const focusSheetPanel = makeEl("focusSheetPanel");
@@ -53,6 +56,8 @@ function loadFocusContext(systemData) {
   const ctx = {
     console,
     window: { SteerCore },
+    // The sheet reads the same team as the card: one measured idle role unless a test says otherwise.
+    teamForOwner: (owner) => ({ owner, ...IDLE }),
     setTimeout,
     clearTimeout,
     Math,
@@ -160,7 +165,7 @@ test("Every card draws the same DONE · NOW · NEXT rail: Healthy, Stalled (hatc
   const { ctx } = loadFocusContext(data);
 
   // State 1: Healthy / Running
-  const prodHtml = ctx.focusTeamRowHtml({ owner: "product", teamName: "Product", isSystem: false }, data);
+  const prodHtml = ctx.focusTeamRowHtml({ owner: "product", teamName: "Product", isSystem: false, ...IDLE }, data);
   assert.ok(prodHtml.includes('data-focus-state="running"'));
   assert.ok(prodHtml.includes('<span class="focus-for-you"><span class="focus-dot" aria-hidden="true"></span>1 for you</span>'));
   assert.ok(!prodHtml.includes("2/3"), "row must NOT show /3 slot cap");
@@ -177,7 +182,7 @@ test("Every card draws the same DONE · NOW · NEXT rail: Healthy, Stalled (hatc
   assert.match(prodHtml, /<div class="focus-line"><span class="focus-line-k">NEXT<\/span><span class="focus-line-t">Billing preview<\/span><\/div>/);
 
   // State 2: Stalled (running == 0 && queued > 0)
-  const opsHtml = ctx.focusTeamRowHtml({ owner: "ops", teamName: "Ops", isSystem: false }, data);
+  const opsHtml = ctx.focusTeamRowHtml({ owner: "ops", teamName: "Ops", isSystem: false, ...IDLE }, data);
   assert.ok(opsHtml.includes("is-stalled") && opsHtml.includes('data-focus-state="stalled"'));
   assert.ok(opsHtml.includes('<span class="focus-for-you is-zero">0 for you</span>'), "every card carries the count; a zero is quiet");
   const labels = html => [...html.matchAll(/<span class="pipe-lbl is-([a-z]+)"[^>]*><b>([^<]*)<\/b> ([A-Z]+)</g)].map(m => `${m[2]} ${m[3]}:${m[1]}`);
@@ -191,11 +196,11 @@ test("Every card draws the same DONE · NOW · NEXT rail: Healthy, Stalled (hatc
     steer_counts: { ops: 0 },
     focus: { ops: { headline: "Release queue", running: [], queued: [{ title: "Deploy" }], shipped: [] } },
   };
-  const defStallHtml = ctx.focusTeamRowHtml({ owner: "ops", teamName: "Ops", isSystem: false }, defaultStallData);
+  const defStallHtml = ctx.focusTeamRowHtml({ owner: "ops", teamName: "Ops", isSystem: false, ...IDLE }, defaultStallData);
   assert.ok(defStallHtml.includes("STALLED</span> · paused or waiting — nothing running"));
 
   // State 3: Calm Clear (running == 0 && queued == 0)
-  const clearHtml = ctx.focusTeamRowHtml({ owner: "personal", teamName: "Personal", isSystem: false }, data);
+  const clearHtml = ctx.focusTeamRowHtml({ owner: "personal", teamName: "Personal", isSystem: false, ...IDLE }, data);
   assert.ok(clearHtml.includes('data-focus-state="clear"'));
   assert.ok(clearHtml.includes("0 for you"));
   assert.deepEqual(labels(clearHtml), ["0 DONE:empty", "0 NOW:empty", "0 NEXT:empty"], "the rail stays, drawn dashed");
@@ -241,10 +246,10 @@ test("Live Focus Sheet shows (cap N) ONLY when jobs_cap is set, escapes XSS incl
   const { ctx, focusSheet, focusSheetContent, docListeners, calls } = loadFocusContext(data);
 
   // Row HTML escapes XSS in both running headline and stalled stall_reason
-  const prodRow = ctx.focusTeamRowHtml({ owner: "product", teamName: "Product", isSystem: false }, data);
+  const prodRow = ctx.focusTeamRowHtml({ owner: "product", teamName: "Product", isSystem: false, ...IDLE }, data);
   assert.ok(!prodRow.includes("<img"), "running row escapes XSS");
   assert.ok(prodRow.includes("&lt;img"));
-  const opsRow = ctx.focusTeamRowHtml({ owner: "ops", teamName: "Ops", isSystem: false }, data);
+  const opsRow = ctx.focusTeamRowHtml({ owner: "ops", teamName: "Ops", isSystem: false, ...IDLE }, data);
   assert.ok(!opsRow.includes("<img"), "stalled row escapes stall_reason XSS");
   assert.ok(opsRow.includes("Paused &lt;img"));
 
@@ -292,7 +297,7 @@ test("Pipeline Row and Sheet preserve live work when an explicit stall reason is
   };
   const data = { pulse: [{ owner: "ops", focus }] };
   const { ctx } = loadFocusContext(data);
-  const renderRow = () => ctx.focusTeamRowHtml({ owner: "ops", teamName: "Ops" }, data);
+  const renderRow = () => ctx.focusTeamRowHtml({ owner: "ops", teamName: "Ops", ...IDLE }, data);
   assert.match(renderRow(), /data-focus-state="stalled"/);
   assert.match(renderRow(), /<b>1<\/b> NOW/);
   const sheet = ctx.renderFocusSheetHtml("ops");
@@ -354,7 +359,7 @@ test("hand-set focus shows its age and dims when stale; owed rows show ages; shi
   };
   const { ctx } = loadFocusContext(data);
 
-  const prodRow = ctx.focusTeamRowHtml({ owner: "product", teamName: "Product", isSystem: false }, data);
+  const prodRow = ctx.focusTeamRowHtml({ owner: "product", teamName: "Product", isSystem: false, ...IDLE }, data);
   assert.ok(prodRow.includes('<span class="focus-set-age">set 12m ago</span>'));
   assert.ok(prodRow.includes('<div class="focus-headline">Checkout V2 launch</div>'), "fresh text is not dimmed");
   const prodSheet = ctx.renderFocusSheetHtml("product", data);
@@ -366,13 +371,13 @@ test("hand-set focus shows its age and dims when stale; owed rows show ages; shi
   assert.equal(shippedCount, 2);
   assert.ok(prodRow.includes(`<b>${shippedCount}</b> DONE`), "the row's DONE count is the same list");
 
-  const opsRow = ctx.focusTeamRowHtml({ owner: "ops", teamName: "Ops", isSystem: false }, data);
+  const opsRow = ctx.focusTeamRowHtml({ owner: "ops", teamName: "Ops", isSystem: false, ...IDLE }, data);
   assert.ok(opsRow.includes('<div class="focus-headline is-stale">Release pipeline refresh</div>'));
   assert.ok(opsRow.includes('<span class="focus-set-age">set 5h ago</span>'));
   assert.ok(!opsRow.includes("STALLED"), "an expired stall line is gone, not replaced by a default");
   assert.ok(ctx.renderFocusSheetHtml("ops", data).includes('class="fsh-title is-stale"'));
 
-  const ownRow = ctx.focusTeamRowHtml({ owner: "personal", teamName: "Personal", isSystem: false }, data);
+  const ownRow = ctx.focusTeamRowHtml({ owner: "personal", teamName: "Personal", isSystem: false, ...IDLE }, data);
   assert.ok(!ownRow.includes("focus-set-age"), "a focus derived only from owed work has no hand-set age");
   assert.equal(SteerCore.focusSetAgeText({ set_age_seconds: null, stale: true }), "set a while ago");
   assert.equal(SteerCore.focusSetAgeText({ set_age_seconds: 3 * 86400 }), "set 3d ago");
