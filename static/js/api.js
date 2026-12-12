@@ -1,8 +1,13 @@
 /* ---- Durable Instant Commit + Server-Side 6s Undo + Haptic + Burst ---- */
 const inFlightCodes = new Set();
-// D509: a sent card -> the last /api/state read sent before the server took it. Those reads may predate the
-// reply, so they never paint it back; the first newer read applied is the truth and clears the mark.
-const decidedBeforeRead = new Map();
+// D509: replies the server took, code -> ms, for every page on this device (a day, newest 100; cleared on
+// sign-out). A deck read sent at or before that moment, live or stored, never shows the card.
+const _decided = () => { try { return JSON.parse(localStorage.getItem("steer_decided_v1")) || {}; } catch (_) { return {}; } };
+function markDecided(code, at = Date.now()) {
+  const m = Object.entries({ ..._decided(), [code]: at }).filter(([, t]) => at - t < 864e5).sort((a, b) => b[1] - a[1]);
+  try { localStorage.setItem("steer_decided_v1", JSON.stringify(Object.fromEntries(m.slice(0, 100)))); } catch (_) {}
+}
+const decidedSince = (askedAt, code) => _decided()[code] >= (Number(askedAt) || 0);
 
 const WAITING_AUTO_CLOSE_AWAY_MS = 300000;
 let lastHiddenAtMs = null;
@@ -387,7 +392,7 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
       return;
     }
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    decidedBeforeRead.set(code, stateReadSeq);
+    markDecided(code);
     inFlightCodes.delete(code);
     showDecisionUndo(code, item, data, restoreDraft, summary, extra);
     await loadState(true);
@@ -830,7 +835,8 @@ async function fetchHistoryLedger(opts) {
   return res.json();
 }
 
-async function _applyStatePayload(data, { fromCache = false, photoRead = 0, seq = 0 } = {}) {
+// askedAt: when the deck's read was sent (0 if unknown); seq: its live read number (0 for a stored deck).
+async function _applyStatePayload(data, { fromCache = false, photoRead = 0, seq = 0, askedAt = 0 } = {}) {
   if (steerSignedOut) return;
   if (data.config && typeof applyClientConfig === "function") applyClientConfig(data.config);
   if (data.appearance && typeof applyAppearanceState === "function") applyAppearanceState(data.appearance);
@@ -843,20 +849,22 @@ async function _applyStatePayload(data, { fromCache = false, photoRead = 0, seq 
   // The quiet strip under the Balance Deck reads today's cleared count during renderDeck().
   if (data.recent_stats && typeof data.recent_stats === "object") recentStatsCache = data.recent_stats;
   if (Array.isArray(data.active_alerts) && typeof setQuietAlerts === "function") setQuietAlerts(data.active_alerts);
-  // A cached deck (seq 0) or a read sent before a card's reply never shows that card again.
-  const held = c => inFlightCodes.has(c) || (decidedBeforeRead.has(c) && seq <= decidedBeforeRead.get(c));
-  if (seq) for (const [c, s] of decidedBeforeRead) if (seq > s) decidedBeforeRead.delete(c);
-  let incoming = (data.items || []).filter(i => !held(i.code));
+  // D509: a card in flight, or replied since this deck was asked for, is never shown from it.
+  const held = i => inFlightCodes.has(i.code) || decidedSince(askedAt, i.code);
+  let incoming = (data.items || []).filter(i => !held(i));
   if (typeof applyOutboxMaskToItems === "function") {
     incoming = applyOutboxMaskToItems(incoming);
   }
   snoozedItems = data.snoozed || [];
-  parkedActionItems = (data.parked_actions || []).filter(i => !held(i.code));
+  parkedActionItems = (data.parked_actions || []).filter(i => !held(i));
   // HS228: Working | Later | History panes, the Home pill and header dot paint from one payload.
   if (typeof renderActivityFromState === "function") renderActivityFromState(data);
 
   const toastedCodes = fromCache ? [] : await handlePendingInApp(data.pending_in_app || []);
-  if (steerSignedOut) return;
+  // That await may outlast a newer read's paint or a reply: the newest read paints, and never a replied card.
+  if (steerSignedOut || (seq && seq < stateReadTop)) return;
+  incoming = incoming.filter(i => !held(i));
+  parkedActionItems = parkedActionItems.filter(i => !held(i));
   const toastedSet = new Set(toastedCodes);
   if (!fromCache && knownCodes !== null) {
     const fresh = incoming.filter(i => !knownCodes.has(i.code) && !toastedSet.has(i.code) && !i.quiet_release_welcome);
@@ -978,6 +986,7 @@ function onAuthRevoked() {
   try {
     localStorage.removeItem(STEER_SESSION_KEY);
     localStorage.removeItem(STEER_BOOT_HINT_KEY);
+    localStorage.removeItem("steer_decided_v1");
     localStorage.setItem(STEER_AUTH_EPOCH_KEY, `${Date.now()}.${Math.random().toString(36).slice(2, 8)}`);
   } catch (_) {}
   blankPrivateViews();
@@ -1034,7 +1043,7 @@ async function loadState(silent = false) {
     // Offline: only the last confirmed session's deck, and only if no sign-out landed meanwhile.
     const session = confirmedSession();
     if (rec && rec.data && session && rec.session === session && gen === authGen() && epoch === steerAuthEpoch()) {
-      await _applyStatePayload(rec.data, { fromCache: true });
+      await _applyStatePayload(rec.data, { fromCache: true, askedAt: rec.asked_at });
       return;
     }
     if (typeof renderOfflineStrip === "function") renderOfflineStrip();
@@ -1054,6 +1063,7 @@ async function loadState(silent = false) {
   const reqAuthGen = early ? 0 : authGen();
   const reqEpoch = early ? early.epoch : steerAuthEpoch();
   const seq = ++stateReadSeq, dev = early ? early.dev : devSlot();
+  const askedAt = Date.now() - (early ? performance.now() : 0);
   const current = () => !steerSignedOut && reqAuthGen === authGen() && reqEpoch === steerAuthEpoch() && seq >= stateReadTop;
   // On a first paint the stored deck is read (unpainted) during the request.
   const stored = knownCodes === null ? readStoredDeck() : null;
@@ -1084,7 +1094,7 @@ async function loadState(silent = false) {
     // The server has answered this session: its stored deck may paint while the body arrives.
     const rec = await stored;
     if (rec && session && rec.session === session && current() && knownCodes === null) {
-      await _applyStatePayload(rec.data, { fromCache: true });
+      await _applyStatePayload(rec.data, { fromCache: true, askedAt: rec.asked_at });
       // Still a cold boot: no "new card" banner for what the stored deck showed.
       knownCodes = null;
     }
@@ -1101,9 +1111,9 @@ async function loadState(silent = false) {
   stateReadTop = seq;
   const photoOk = [dev, session].includes(devSlot());
   rememberSession(session);
-  if (typeof saveOfflineSnapshot === "function" && await saveOfflineSnapshot(data, reqAuthGen, session) === false) return;
+  if (typeof saveOfflineSnapshot === "function" && await saveOfflineSnapshot(data, reqAuthGen, session, askedAt) === false) return;
   if (!current() || confirmedSession() !== session) return;
-  await _applyStatePayload(data, { fromCache: false, photoRead: photoOk ? photoRead : null, seq });
+  await _applyStatePayload(data, { fromCache: false, photoRead: photoOk ? photoRead : null, seq, askedAt });
   // The one place queued work replays: boot, reconnect, resume and Sync all ask the server first.
   if (
     typeof drainOfflineOutbox === "function" &&

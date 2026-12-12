@@ -246,7 +246,7 @@ test("app.js opens the deck through loadState() alone: no private paint ahead of
   assert.match(fnSrc(APP_JS, "restoreDumpDraft"), /localStorage\.getItem\(DRAFT_KEY\)/);
   // And in api.js every paint of stored data sits behind a session comparison.
   const api = read("static/js/api.js");
-  const paints = [...api.matchAll(/await _applyStatePayload\((\w+)\.data, \{ fromCache: true \}\);/g)];
+  const paints = [...api.matchAll(/await _applyStatePayload\((\w+)\.data, \{ fromCache: true[^}]*\}\);/g)];
   assert.equal(paints.length, 2);
   for (const m of paints) {
     const guard = api.slice(api.lastIndexOf("if (", m.index), m.index);
@@ -498,14 +498,15 @@ test("deployed-format storage, valid open: the original draft survives a typing 
   assert.deepEqual(after.rows, [MAIN_CONFLICT], "the sent row is gone; the conflict is as it was");
   assert.deepEqual(after.tab, MAIN_TAB, "this tab's reply and context drafts are untouched");
   assert.equal(after.draft, MAIN_DRAFT);
-  assert.deepEqual(Object.keys(after.snapshot).sort(), ["data", "key", "session", "synced_at"], "the snapshot gained only the name of the session that fetched it");
+  // D509 adds asked_at (when that read was sent), which deployed main's reader ignores.
+  assert.deepEqual(Object.keys(after.snapshot).sort(), ["asked_at", "data", "key", "session", "synced_at"], "the snapshot gained only the session that fetched it and when it was asked for");
 
   // What this page writes is what main wrote: same keys for a draft, same fields for a queued row.
   tab.val(`dumpInput.value = "a newer note"; syncComposer()`);
   assert.equal(tab.ctx.localStorage.getItem("desk_dump_draft_v1"), "a newer note");
   const row = await tab.ctx.queueOfflineAction({ endpoint: "/api/decide", payload: { code: "OLD2", decision: "approve" }, label: "Approved OLD2", card_code: "OLD2" });
   assert.deepEqual(Object.keys(row).sort(), Object.keys(MAIN_ROW).sort());
-  const NEW_KEYS = ["steer_session_v1", "steer_boot_v1", "steer_auth_epoch_v1"]; // the lane's own, beside main's
+  const NEW_KEYS = ["steer_session_v1", "steer_boot_v1", "steer_auth_epoch_v1", "steer_decided_v1"]; // the lane's own, beside main's
   assert.deepEqual([...dev.origin.store.keys()].filter(k => !NEW_KEYS.includes(k)), ["desk_dump_draft_v1"]);
   assert.deepEqual(Object.keys(dev.tabStore).sort(), Object.keys(MAIN_TAB).sort());
 });
@@ -1077,53 +1078,147 @@ test("HS630 r8: a warm tab's B answer after another tab confirmed C counts for n
   assert.deepEqual(tab.sent().map(r => JSON.parse(r.opts.body)), [{ item_id: PID, kind: "photo", vote: "down" }]);
 });
 
-// ---- D509: a replied card never comes back from a read the server answered before the reply ----------------
+// ---- D509: a replied card never comes back from a read sent before the server took the reply --------------
 
-// decide()'s neighbours from other scripts, reduced to no-ops (the real decide() and loadState() run).
-function decidingTab(origin, session, codes) {
-  return liveTab(origin, session, codes).then(tab => {
-    vm.runInContext(`
-      var activeDetailItem = null, lastTapPos = null, steerAttachments = {}, steerLinks = {};
-      const UNDO_WINDOW_SECONDS = 6;
-      function steerReadOnly() { return false; } function triggerHaptic() {} function spawnBurst() {}
-      function clearShownNotification() {} function closeDetail() {} function formatDecisionUndoSummary() { return ""; }
-      function showDecisionUndo() {}
-    `, tab.ctx);
-    tab.ctx.showLiveBanner = () => {};
-    tab.decide = (code, decision) => { const p = tab.ctx.decide(code, decision); p.catch(() => {}); return p; };
-    tab.post = () => tab.sent().filter(r => r.url === "/api/decide").at(-1);
-    return tab;
-  });
+const SD = "d509aaaaaaaaaaaa";
+// The clock moves on between a reply and a later read (past the harness boot clock, which reads 40 ms).
+const tick = () => new Promise(r => setTimeout(r, 60));
+
+// decide()'s neighbours from other scripts, reduced to no-ops (the real decide(), loadState() and offline.js run).
+async function decidingTab(origin, codes, opts = {}) {
+  const tab = opts.idb ? openTab(origin, opts) : await liveTab(origin, SD, codes);
+  vm.runInContext(`
+    var activeDetailItem = null, lastTapPos = null, steerAttachments = {}, steerLinks = {};
+    const UNDO_WINDOW_SECONDS = 6;
+    function steerReadOnly() { return false; } function triggerHaptic() {} function spawnBurst() {}
+    function clearShownNotification() {} function closeDetail() {} function formatDecisionUndoSummary() { return ""; }
+    function showDecisionUndo() {}
+  `, tab.ctx);
+  tab.ctx.showLiveBanner = () => {};
+  tab.decide = (code, decision) => { const p = tab.ctx.decide(code, decision); p.catch(() => {}); return p; };
+  tab.post = () => tab.sent().filter(r => r.url === "/api/decide").at(-1);
+  tab.confirm = code => tab.post().answer({ data: { code, status: "delivered", decision_id: "d1" } });
+  return tab;
 }
+const pollAnswered = async (tab, codes) => {
+  const p = tab.poll();
+  await settle();
+  tab.asks().at(-1).answer({ session: SD, items: codes.map(card) });
+  await p;
+  await settle();
+};
 
 for (const when of ["before the tap", "while the reply is in flight"]) {
   test(`D509: a replied card stays gone when a read sent ${when} lands after the reply`, async () => {
-    const SA = "d509aaaaaaaaaaaa";
-    const tab = await decidingTab(makeOrigin(), SA, ["A1", "B1"]);
+    const tab = await decidingTab(makeOrigin(), ["A1", "B1"]);
     let stale = when === "before the tap" ? tab.poll() : null;
     const sent = tab.decide("A1", "ack");
     await settle();
     assert.equal(tab.deck(), "B1", "the tap clears the card at once");
     if (!stale) { stale = tab.poll(); await settle(); }
     const staleAsk = tab.asks().at(-1);
-    tab.post().answer({ data: { code: "A1", status: "delivered", decision_id: "d1" } });
+    tab.confirm("A1");
     await settle();
     const freshAsk = tab.asks().at(-1);
     assert.notEqual(freshAsk, staleAsk, "decide() asks for a fresh deck after the server took the reply");
     // The server read for the older ask predates the reply: it still lists A1.
-    staleAsk.answer({ session: SA, items: [card("A1"), card("B1")] });
+    staleAsk.answer({ session: SD, items: [card("A1"), card("B1")] });
     await stale;
     await settle();
     assert.equal(tab.deck(), "B1", "an answer from before the reply never paints the replied card back");
-    freshAsk.answer({ session: SA, items: [card("B1")] });
+    freshAsk.answer({ session: SD, items: [card("B1")] });
     await sent;
     assert.equal(tab.deck(), "B1");
-    assert.equal(tab.val("decidedBeforeRead.size"), 0, "the first newer read is the truth and ends the hold");
     // Later, an agent reopens A1: a read sent after the reply shows it again.
-    const later = tab.poll();
-    await settle();
-    tab.asks().at(-1).answer({ session: SA, items: [card("A1"), card("B1")] });
-    await later;
+    await tick();
+    await pollAnswered(tab, ["A1", "B1"]);
     assert.equal(tab.deck(), "A1,B1");
   });
 }
+
+for (const order of ["after the fresh deck painted", "before the fresh deck lands"]) {
+  test(`D509 Security 1: an older read held in its notification ack paints nothing stale when it resumes ${order}`, async () => {
+    const tab = await decidingTab(makeOrigin(), ["A1", "B1"]);
+    let release;
+    tab.ctx.handlePendingInApp = () => { tab.ctx.handlePendingInApp = async () => []; return new Promise(r => { release = () => r([]); }); };
+    const old = tab.poll();
+    await settle();
+    tab.asks().at(-1).answer({ session: SD, items: [card("A1"), card("B1")] });
+    await settle();
+    assert.equal(typeof release, "function", "the older read is held inside handlePendingInApp, already filtered");
+    const sent = tab.decide("A1", "ack");
+    await settle();
+    tab.confirm("A1");
+    await settle();
+    const freshAsk = tab.asks().at(-1);
+    if (order === "after the fresh deck painted") {
+      freshAsk.answer({ session: SD, items: [card("B1")] });
+      await sent;
+      assert.equal(tab.deck(), "B1");
+    }
+    release();
+    await old;
+    await settle();
+    assert.equal(tab.deck(), "B1", "the resumed older read never paints A1 back");
+    if (order === "before the fresh deck lands") {
+      freshAsk.answer({ session: SD, items: [card("B1")] });
+      await sent;
+      assert.equal(tab.deck(), "B1");
+    }
+    await tick();
+    await pollAnswered(tab, ["A1", "B1"]);
+    assert.equal(tab.deck(), "A1,B1", "a read sent after the reply may still reopen A1");
+  });
+}
+
+test("D509 Security 2: a deck an older read saved after the reply never shows the replied card on a reopen", async () => {
+  const origin = makeOrigin();
+  const tab = await decidingTab(origin, ["A1", "B1"]);
+  const old = tab.poll();
+  await settle();
+  const oldAsk = tab.asks().at(-1);
+  const sent = tab.decide("A1", "ack");
+  await settle();
+  tab.confirm("A1");
+  await settle();
+  // The fresh read stays pending; the older answer lands now and is the last deck saved on the device.
+  oldAsk.answer({ session: SD, items: [card("A1"), card("B1")] });
+  await old;
+  await settle();
+  assert.equal(tab.deck(), "B1");
+  assert.deepEqual(tab.storedSnapshot().data.items.map(i => i.code), ["A1", "B1"], "the late save still holds the older answer");
+  const reopenFrom = async (src, live) => {
+    const page = await decidingTab(origin, [], { idb: src.idb() });
+    const opened = page.open();
+    await settle();
+    page.requests[0].answer({ session: SD, items: live.map(card), bodyLater: true });
+    await settle();
+    const painted = page.deck();
+    page.requests[0].finishBody();
+    await opened;
+    await settle();
+    return [painted, page.deck()];
+  };
+  assert.deepEqual(await reopenFrom(tab, ["B1"]), ["B1", "B1"], "the stored deck paints without A1 while the live body is held");
+  tab.asks().at(-1).answer({ session: SD, items: [card("B1")] });
+  await sent;
+  // Control: a live read sent after the reply reopens A1, and a reopen from the deck it saved shows A1.
+  await tick();
+  await pollAnswered(tab, ["A1", "B1"]);
+  assert.equal(tab.deck(), "A1,B1");
+  assert.deepEqual(await reopenFrom(tab, ["A1", "B1"]), ["A1,B1", "A1,B1"]);
+});
+
+test("D509: the replied-card marks are kept on the device only until sign-out", async () => {
+  const origin = makeOrigin();
+  const tab = await decidingTab(origin, ["A1", "B1"]);
+  const sent = tab.decide("A1", "ack");
+  await settle();
+  tab.confirm("A1");
+  await settle();
+  tab.asks().at(-1).answer({ session: SD, items: [card("B1")] });
+  await sent;
+  assert.deepEqual(Object.keys(JSON.parse(origin.store.get("steer_decided_v1"))), ["A1"]);
+  await tab.workerSaysRevoked();
+  assert.equal(origin.store.has("steer_decided_v1"), false);
+});

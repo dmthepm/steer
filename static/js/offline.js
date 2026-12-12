@@ -15,8 +15,7 @@ let offlineDraining = false;
 let offlineLastSyncedAt = 0;
 let offlineCachedCardCount = 0;
 let offlineOutboxCache = [];
-// Monotonic auth-generation fence: incremented synchronously on 401/purge so delayed pre-revocation
-// /api/state 200 responses and image prefetches can NEVER repopulate IndexedDB after purge.
+// Auth fence, bumped synchronously on 401/purge: no late pre-revocation read or prefetch refills IndexedDB.
 let offlineAuthGeneration = 0;
 let _activeIdbPurgePromise = Promise.resolve();
 const _prefetchedMediaUrls = new Set();
@@ -238,7 +237,7 @@ function notifySwClearOfflineCaches() {
 }
 
 async function purgeOfflineDataOnAuthFailure() {
-  // Increment authGeneration synchronously BEFORE any await to fence off in-flight pre-401 fetches.
+  // Bumped before any await, fencing in-flight pre-401 fetches.
   offlineAuthGeneration += 1;
   offlineLastSyncedAt = 0;
   offlineCachedCardCount = 0;
@@ -247,9 +246,7 @@ async function purgeOfflineDataOnAuthFailure() {
   _prefetchedMediaUrls.clear();
   if (typeof onAuthRevoked === "function") onAuthRevoked();
   notifySwClearOfflineCaches();
-  const runPurge = async () => {
-    await idbClearAll();
-  };
+  const runPurge = () => idbClearAll();
   _activeIdbPurgePromise = _activeIdbPurgePromise.then(runPurge, runPurge);
   await _activeIdbPurgePromise;
   renderOfflineStrip();
@@ -284,7 +281,7 @@ async function refreshOfflineOutboxCache() {
   return offlineOutboxCache;
 }
 
-async function saveOfflineSnapshot(stateData, expectedAuthGen = null, session = "") {
+async function saveOfflineSnapshot(stateData, expectedAuthGen = null, session = "", askedAt = 0) {
   if (!stateData || typeof stateData !== "object") return false;
   const reqGen = expectedAuthGen === null ? offlineAuthGeneration : expectedAuthGen;
   if (reqGen !== offlineAuthGeneration) return false;
@@ -293,8 +290,9 @@ async function saveOfflineSnapshot(stateData, expectedAuthGen = null, session = 
 
   const nowMs = Date.now();
   const items = Array.isArray(stateData.items) ? stateData.items : [];
-  await idbPutSnapshot({ key: "latest", data: stateData, synced_at: nowMs, session });
-  // Re-check immediately after write: if a 401/purge raced during IDB put, clear again!
+  // D509: asked_at, when the read was sent, hides cards replied since (even on a late save).
+  await idbPutSnapshot({ key: "latest", data: stateData, synced_at: nowMs, session, asked_at: askedAt });
+  // A 401/purge during the put: clear again.
   if (reqGen !== offlineAuthGeneration) {
     await idbClearAll();
     return false;
@@ -650,6 +648,7 @@ async function drainOfflineOutbox() {
       }
 
       if (res.ok) {
+        if (row.endpoint === "/api/decide" && row.card_code && typeof markDecided === "function") markDecided(row.card_code);
         await idbDeleteOutbox(row.id);
         sent += 1;
         continue;
@@ -698,7 +697,7 @@ async function drainOfflineOutbox() {
         continue;
       }
 
-      // Transient 5xx / 408 / 429 -> keep queued for next reconnect (unless revoked)
+      // 5xx/408/429: stays queued for the next reconnect (unless revoked)
       const wroteRetry = await _safeOutboxPut({ ...row, status: "queued" }, drainGen);
       if (!wroteRetry || drainGen !== offlineAuthGeneration) {
         authRevoked = true;
@@ -757,7 +756,7 @@ function renderOfflineStrip() {
   if (typeof el.replaceChildren === "function") el.replaceChildren();
   else el.innerHTML = "";
 
-  // 1. Primary calm status bar (when offline or pending actions exist)
+  // 1. Calm status bar (offline or pending actions)
   if (isOff || pendingCount > 0) {
     const bar = document.createElement("div");
     bar.className = "offline-bar" + (offlineDraining ? " is-syncing" : (isOff ? " is-offline" : " is-ready"));
@@ -793,7 +792,7 @@ function renderOfflineStrip() {
     el.appendChild(bar);
   }
 
-  // 2. Dismissible conflict chips (100% XSS-safe DOM; operator stays in control)
+  // 2. Dismissible conflict chips (XSS-safe DOM)
   for (const row of conflicts) {
     const chip = document.createElement("div");
     chip.className = "offline-conflict";
