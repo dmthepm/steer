@@ -333,7 +333,8 @@ async function _ctxSend(text, { fromStarter, raw }) {
   const payload = { text, owner: st.owner, delay_seconds: UNDO_WINDOW_SECONDS, context_ref: { kind: st.ref.kind, id: st.ref.id } };
   if (links.length) payload.links = links;
   const sendBtn = st.dock.querySelector(".send-circle");
-  const idem = typeof makeIdempotencyKey === "function" ? makeIdempotencyKey() : "";
+  const retry = !fromStarter && files.review && contextReviewAttempt(files, payload, attachments);
+  const idem = retry?.key || globalThis.makeIdempotencyKey?.() || "";
   const authGen = _ctxGen(), own = st.own, at = { ...st };
   const fileKey = _ctxKey(st);
   const clearIfSame = () => {
@@ -343,6 +344,7 @@ async function _ctxSend(text, { fromStarter, raw }) {
     const saved = own ? ctxRecovered.get(fileKey)?.text || "" : _ctxDraft(at);
     if ((input ? input.value : saved) !== rawText || !same(files.attachments, attachments) || !same(files.links, links)) return;
     files.attachments.length = files.links.length = 0;
+    if (retry) delete files.review;
     if (own) ctxRecovered.delete(fileKey);
     else _ctxDropDraft(at);
     if (input) { setComposerText(input, ""); live.renderFiles(); }
@@ -358,10 +360,17 @@ async function _ctxSend(text, { fromStarter, raw }) {
   };
   if (sendBtn) sendBtn.disabled = true;
   if (typeof triggerHaptic === "function") triggerHaptic();
-  let data = null, failure = null, first = null;
+  let data, failure, first = retry?.first ?? null;
   try {
     if (typeof isDeviceOffline === "function" && isDeviceOffline()) failure = new TypeError("offline");
-    else { first = Date.now(); data = await postDump(payload, attachments, idem); }
+    else {
+      first ??= Date.now();
+      if (retry) {
+        if (!dumpRetrySafe(idem, first)) return toast("Retry expired. Check History.");
+        retry.first = first;
+      }
+      data = await postDump(payload, attachments, idem);
+    }
   } catch (e) {
     failure = e || new Error("send failed");
   } finally {
@@ -369,22 +378,19 @@ async function _ctxSend(text, { fromStarter, raw }) {
     if (sendBtn) sendBtn.disabled = false;
   }
   if (_ctxGen() !== authGen) return;
+  if (failure && retry && first) return toast("Send not confirmed. Draft kept.");
   if (failure) return failure.message === "offline" || (typeof isFetchNetworkError === "function" && isFetchNetworkError(failure))
     ? queue() : toast("Error: " + (failure.message || "send failed"), null, 4500);
   if (data?.status === "held") return toast(typeof formatDumpToast === "function" ? formatDumpToast(data) : "Held", null, 6000);
-  // Only a known dump result confirms a send (a 200 HTML page parses to {}).
-  if (!["routed", "needs_clarify"].includes(data?.status)) return toast("Not confirmed; your note is kept", null, 4500);
+  if (retry ? !contextReviewReceipt(data, payload) : !["routed", "needs_clarify"].includes(data?.status)) return toast("Not confirmed; your note is kept", null, 4500);
   clearIfSame();
-  // A confirmed send closes an emptied dock (no file read pending); Undo reopens it.
   const shut = ctxComposer === st && st.owner === payload.owner && ta && !ta.value.trim() && !files.attachments.length && !files.links.length && !files.reading;
   if (shut) closeContextComposer();
-  // ...for the exact team, never over a newer dock.
   const reopen = () => shut && !ctxComposer && !(typeof replyDock !== "undefined" && replyDock) && st.page.classList.contains("open")
     && _ctxOwners().includes(st.owner) && openContextComposer(st.ref, st);
   const codes = Array.isArray(data.undo_codes) ? data.undo_codes.filter(Boolean) : [];
   const token = String(data.undo_token || "");
   if (codes.length && token && typeof showUndoToast === "function") {
-    // Same sign-in only (undoServerDump drops an answer heard after a change).
     showUndoToast(`Sent to ${owner} ✓`, () => _ctxGen() === authGen && undoServerDump(codes, token, () => {
       if (fromStarter) return reopen();
       const live = ctxComposer, current = ctxFiles.get(fileKey), input = live?.dock.querySelector("textarea");
@@ -395,7 +401,6 @@ async function _ctxSend(text, { fromStarter, raw }) {
       restored.attachments.push(...attachments);
       restored.links.push(...links);
       ctxFiles.set(fileKey, restored);
-      // Recovered text: in memory, for this team's dock only.
       if (rawText.trim()) ctxRecovered.set(fileKey, { text: rawText, gen: authGen });
       if (sameLive) { // its files are `restored`
         live.own = true;

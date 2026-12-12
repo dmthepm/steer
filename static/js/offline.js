@@ -646,10 +646,9 @@ async function drainOfflineOutbox() {
         continue;
       }
 
-      const held = dump && res.ok && data?.status === "held";
-      if (held || (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429)) {
-        let conflictMsg = held ? "Held for possible sensitive content. Message not sent."
-          : String(data?.error || (res.status === 409 ? "Card updated while offline" : `Rejected (HTTP ${res.status})`));
+      const review = dump && res.ok && dumpReviewMessage(data, row.payload);
+      if (review || (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429)) {
+        let conflictMsg = review || String(data?.error || (res.status === 409 ? "Card updated while offline" : `Rejected (HTTP ${res.status})`));
         if (res.status === 404 && row.endpoint === "/api/decide" && row.card_code) {
           const rec = await _reconcileClosedDecideConflict(row, drainGen);
           if (rec.authRevoked || drainGen !== offlineAuthGeneration) {

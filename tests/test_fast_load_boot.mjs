@@ -648,7 +648,7 @@ test("an offline reopen is read-only: real taps on Reply, a decision, Snooze, De
   assert.deepEqual(b.documents, [{ status: 200, fromWorker: true }], "the same page throughout");
 });
 
-test("Home restores an ambiguous send after reopen and the desk commits only one dump", { skip, timeout: 120000 }, async t => {
+for (const linked of [false, true]) test(`Home restores an ambiguous send after reopen and the desk commits only one dump (${linked ? "link" : "text"})`, { skip, timeout: 120000 }, async t => {
   const b = await launch(t);
   await b.openSignedIn();
   const owner = await b.evaluate("WORKSPACE_LIST.find(w => w.id !== selectedDumpOwner).id");
@@ -656,6 +656,7 @@ test("Home restores an ambiguous send after reopen and the desk commits only one
     selectedDumpOwner = ${JSON.stringify(owner)};
     dumpOwnerUserSet = true;
     dumpInput.value = "Please review the launch plan";
+    if (${linked}) dumpLinks = ["https://example.org/plan"];
     syncComposer();
     const send = fetch;
     let receipt;
@@ -676,6 +677,17 @@ test("Home restores an ambiguous send after reopen and the desk commits only one
   const dumps = () => b.posts().filter(([p]) => p === "/api/dump");
   assert.equal(dumps().length, 1, "only an explicit retry can send the draft");
   assert.deepEqual(await b.evaluate("[selectedDumpOwner, dumpInput.value]"), [owner, original[1]]);
+  if (linked) {
+    const warning = await b.evaluate(`(async () => {
+      let warning;
+      window.confirm = message => { warning = message; return false; };
+      await submitDump();
+      return warning;
+    })()`);
+    assert.equal(dumps().length, 1, "a missing link never silently becomes a second delivery");
+    assert.match(warning, /link/i);
+    await b.evaluate('dumpLinks = ["https://example.org/plan"]; syncComposer()');
+  }
   const retry = await b.evaluate(`(async () => {
     const send = fetch;
     let receipt;
@@ -724,6 +736,31 @@ test("Identical Auto messages share a real clarification card through Home and r
   assert.equal(new Set(replies.map(r=>r.rowid)).size, 3);
   assert.ok(replies.every(r => r.status === "needs_clarify" && r.clarify_code && r.clarify_code === replies[0].clarify_code));
   assert.equal(result.receipts[3].status, "routed");
+
+  // Reproduce the older server's stored response for the coalesced message.
+  // Replaying the key must read this row, even on a server that now returns the code.
+  const [, key, body] = b.posts().filter(([p]) => p === "/api/dump")[1];
+  const old = spawnSync("python3", ["-c", `
+import json, sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    row = db.execute("SELECT response_json FROM client_idempotency WHERE idempotency_key=?", (sys.argv[2],)).fetchone()
+    receipt = json.loads(row[0])
+    receipt.pop("clarify_code")
+    db.execute("UPDATE client_idempotency SET response_json=? WHERE idempotency_key=?", (json.dumps(receipt), sys.argv[2]))
+`, b.gate("deck.db"), key], { encoding:"utf8" });
+  assert.equal(old.status, 0, old.stderr);
+  const upgrade = await b.evaluate(`(async () => {
+    await queueOfflineAction({ endpoint:"/api/dump", payload:${body}, idempotency_key:${JSON.stringify(key)} });
+    await queueOfflineAction({ endpoint:"/api/dump", payload:{text:"Review the next build",owner:WORKSPACE_LIST[0].id} });
+    const drained = await drainOfflineOutbox();
+    return [drained, await idbListOutbox()];
+  })()`);
+  assert.equal(upgrade[0].sent, 1);
+  assert.equal(upgrade[0].conflicts, 1);
+  assert.equal(upgrade[1].length, 1);
+  assert.equal(upgrade[1][0].status, "conflict");
+  assert.equal(upgrade[1][0].idempotency_key, key);
+  assert.match(upgrade[1][0].conflict_message, /check/i);
 });
 
 test("Restore opens the original context for review and only explicit Send posts the reference", { skip, timeout: 120000 }, async t => {
@@ -743,8 +780,25 @@ test("Restore opens the original context for review and only explicit Send posts
   assert.deepEqual(await b.evaluate('[ctxComposer?.owner, ctxComposer?.ref, ctxComposer?.dock.querySelector("textarea").value, dumpInput.value]'),
     [owner, ref, "Review the chart", ""]);
   await b.shot("restore-context.png");
+  const ambiguous = await b.evaluate(`(async () => {
+    const send = fetch;
+    let key;
+    window.fetch = async (...args) => {
+      if (args[0] !== "/api/dump") return send(...args);
+      key = args[1].headers["X-Idempotency-Key"];
+      return new Response('{"status":"routed"}');
+    };
+    await submitContextComposer();
+    window.fetch = send;
+    return [key, ctxComposer?.dock.querySelector("textarea").value, ctxComposer?.files.links];
+  })()`);
+  assert.ok(ambiguous[0]);
+  assert.deepEqual(ambiguous.slice(1), ["Review the chart", ["https://example.org/plan"]]);
+  assert.equal(dumps().length, 0);
   await b.tap(".ctx-dock .send-circle");
   assert.equal(dumps().length, 1);
+  assert.equal(dumps()[0][1], ambiguous[0]);
+  await b.until("ctxComposer === null", "the real receipt to close the restored dock");
   const body = JSON.parse(dumps()[0][2]);
   assert.deepEqual([body.context_ref, body.owner, body.text, body.links], [ref, owner, "Review the chart", ["https://example.org/plan"]]);
 });

@@ -317,3 +317,71 @@ test("An unconfirmed Home attempt retains its original deadline across pages and
   assert.equal(keys.length, 3);
   assert.notEqual(keys[2], keys[0]);
 });
+
+for (const during of ["fingerprint", "response"]) test(`Home rejects a shared session switch during the ${during}`, async () => {
+  const { ctx, els } = boot();
+  let shared = "5e55aaaaaaaaaaaa", release, started;
+  const pending = new Promise(resolve => { release = resolve; });
+  const reached = new Promise(resolve => { started = resolve; });
+  ctx.localStorage.getItem = key => key === "steer_session_v1" ? shared : null;
+  ctx.rememberSession(shared);
+  ctx.crypto = { subtle: {} };
+  ctx.homeFingerprint = async () => {
+    if (during === "fingerprint") { started(); await pending; }
+    return "payload";
+  };
+  let posts = 0;
+  ctx.postDump = async () => {
+    posts++;
+    started();
+    await pending;
+    return { ...receipt, routes: [{ ...receipt.routes[0], owner: "ops" }] };
+  };
+  els.dumpInput.value = "Review the build";
+  const sending = ctx.submitDump();
+  await reached;
+  shared = "5e55bbbbbbbbbbbb";
+  release();
+  await sending;
+  assert.equal(posts, during === "fingerprint" ? 0 : 1);
+  assert.equal(els.dumpInput.value, "Review the build");
+});
+
+test("Missing or different files need a choice and exact reattachment recovers the key and deadline", async () => {
+  const store = new Map(), keys = [], warnings = [];
+  let n = 0;
+  function page(accept = false) {
+    const {ctx, els, pills} = boot();
+    ctx.localStorage = {getItem: k => store.get(k) ?? null, setItem: (k,v) => store.set(k,v), removeItem: k => store.delete(k)};
+    ctx.crypto = globalThis.crypto;
+    ctx.TextEncoder = TextEncoder;
+    ctx.makeIdempotencyKey = () => "file-attempt-" + (++n);
+    ctx.postDump = async (_, files, key) => { keys.push(key); return { status: "routed" }; };
+    ctx.confirm = msg => { warnings.push(msg); return accept; };
+    els.dumpInput.value = ctx.localStorage.getItem("desk_dump_draft_v1") || "Review the report";
+    pills[0].onclick();
+    ctx.syncComposer();
+    return ctx;
+  }
+  const send = async (ctx, data) => {
+    vm.runInContext(`dumpAttachments = ${data ? JSON.stringify([{ name:"note.txt", mime:"text/plain", data_b64:data }]) : "[]"}`, ctx);
+    await ctx.submitDump();
+  };
+  const original = page();
+  await send(original, "eA==");
+  const saved = original.savedHomeAttempt();
+  assert.ok(saved.first > 0);
+  assert.equal(JSON.stringify(saved).includes("eA=="), false);
+  const again = page();
+  await send(again);
+  await send(again, "eQ==");
+  assert.equal(keys.length, 1);
+  assert.equal(warnings.length, 2);
+  assert.match(warnings[0], /file/i);
+  await send(again, "eA==");
+  assert.deepEqual(keys, [saved.key, saved.key]);
+  assert.equal(again.savedHomeAttempt().first, saved.first);
+  await send(page(true));
+  assert.equal(keys.length, 3);
+  assert.notEqual(keys[2], saved.key);
+});

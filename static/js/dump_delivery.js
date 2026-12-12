@@ -33,9 +33,10 @@ function forgetHomeAttempt(attempt) {
   } catch (_) {}
 }
 
-// Before replacing the stored text, detach any retry that belonged to it.
+// A new text draft releases the old key. Attachment changes still need review.
 function checkHomeDraft(text) {
-  if (localStorage.getItem(DRAFT_KEY)?.trim() !== text.trim()) localStorage.removeItem(HOME_RETRY);
+  if (localStorage.getItem(DRAFT_KEY)?.trim() === text.trim()) return;
+  if (!text.trim() || savedHomeAttempt()?.plain !== false) localStorage.removeItem(HOME_RETRY);
 }
 
 function restoreHomeOwner(session) {
@@ -46,14 +47,18 @@ function restoreHomeOwner(session) {
   syncComposer();
 }
 
+function sameDumpFiles(previous, files) {
+  return previous.length === files.length && files.every((file, i) => {
+    const old = previous[i];
+    return file.name === old.name && file.mime === old.mime && file.data_b64 === old.data_b64;
+  });
+}
+
 function homeDumpAttempt(payload, files, generation) {
   const body = JSON.stringify(payload), session = confirmedSession();
   const previous = homeAttempt;
   if (previous && previous.generation === generation && previous.session === session && previous.body === body
-      && previous.files.length === files.length && files.every((f, i) => {
-        const old = previous.files[i];
-        return f.name === old.name && f.mime === old.mime && f.data_b64 === old.data_b64;
-      })) return previous;
+      && sameDumpFiles(previous.files, files)) return previous;
   homeAttempt = { body, files, generation, session, key: makeIdempotencyKey(), first: null };
   return homeAttempt;
 }
@@ -64,25 +69,42 @@ async function homeFingerprint(attempt) {
   return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, "0")).join("");
 }
 
+function homeSessionCurrent(attempt) {
+  const shared = storedSession();
+  return !steerSignedOut && attempt.session === confirmedSession() &&
+    (shared === null || shared === attempt.session);
+}
+
 function bindHomeAttempt(attempt, draft, payload, offline) {
-  try {
-    const saved = savedHomeAttempt();
-    const sameText = localStorage.getItem(DRAFT_KEY)?.trim() === draft.rawText;
-    // On plain HTTP Web Crypto may be unavailable. Only the exact stored
-    // text and destination can then be recovered, never a file or link.
-    const plain = !attempt.files.length && !payload.links;
-    const same = attempt.digest ? attempt.digest === saved?.digest :
-      sameText && plain && saved?.plain && saved.target === payload.owner;
-    if (same && saved.session === attempt.session && attempt.first === null) {
+  const saved = savedHomeAttempt();
+  let sameText = false;
+  try { sameText = localStorage.getItem(DRAFT_KEY)?.trim() === draft.rawText; } catch (_) {}
+  const plain = !attempt.files.length && !payload.links;
+  if (saved && saved.session === attempt.session) {
+    const same = attempt.digest ? attempt.digest === saved.digest :
+      attempt.key === saved.key || (sameText && plain && saved.plain && saved.target === payload.owner);
+    if (same) {
       attempt.key = saved.key;
       attempt.first = saved.first;
+    } else if (saved.plain === false) {
+      // Reopening restores text only. A fresh key could duplicate a committed send.
+      const warning = "Links or files differ from the earlier message. It may have arrived. " +
+        "Cancel to reattach the originals or check History. Send this version as a new message?";
+      if (!window.confirm?.(warning)) {
+        toast("Draft kept. Check History before resending.");
+        return false;
+      }
+      if (!homeSessionCurrent(attempt)) return false;
     }
-    if (offline || (!plain && !attempt.digest) || !sameText) return;
-    attempt.first ??= Date.now();
-    const { key, first, session, digest } = attempt;
-    const { owner, ownerUserSet } = draft;
+  }
+  if (offline || !sameText) return true;
+  attempt.first ??= Date.now();
+  const { key, first, session, digest } = attempt;
+  const { owner, ownerUserSet } = draft;
+  try {
     localStorage.setItem(HOME_RETRY, JSON.stringify({ key, first, session, digest, owner, ownerUserSet, plain, target: payload.owner }));
   } catch (_) {} // Private browsing may allow this page only.
+  return true;
 }
 
 function homeFilePending() {
@@ -155,9 +177,36 @@ function restoreContextDump({ owner, context_ref, text, links = [] }) {
   if (!openContextComposer(ref, { owner, bound: true, starters: [] })) return;
   const restored = ctxComposer;
   restored.own = true;
+  restored.files.review = {};
   restored.files.links.push(...links);
   setComposerText(restored.dock.querySelector("textarea"), text);
   _ctxSaveDraft(restored);
   restored.renderFiles();
   toast("Draft restored for review. Nothing sent.");
+}
+
+// The restored dock keeps one unconfirmed attempt with its team and context.
+// The server's idempotency window also applies to a deliberate retry here.
+function contextReviewAttempt(files, payload, attachments) {
+  const prior = files.review, body = JSON.stringify(payload);
+  if (prior.body === body && sameDumpFiles(prior.files, attachments)) return prior;
+  files.review = { body, files: attachments, key: makeIdempotencyKey(), first: null };
+  return files.review;
+}
+
+function contextReviewReceipt(data, payload) {
+  const ref = payload.context_ref;
+  return dumpReceipt(data, payload) && data.context_ref?.kind === ref.kind && data.context_ref.id === ref.id;
+}
+
+function dumpReviewMessage(data, payload) {
+  if (data?.status === "held") return "Held for possible sensitive content. Message not sent.";
+  // Earlier servers cached a coalesced Auto answer without its question code.
+  // Replaying that same key will keep returning it. Retain the row and let later work run.
+  if (data?.status === "needs_clarify" && !payload.owner && data.route_method === "clarify" &&
+      Number.isSafeInteger(data.rowid) && data.rowid < 0 && !data.clarify_code &&
+      Array.isArray(data.routes) && !data.routes.length && Array.isArray(data.confirm_required) && !data.confirm_required.length) {
+    return "This may already have a workspace question. Check before resending.";
+  }
+  return "";
 }

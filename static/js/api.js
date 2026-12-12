@@ -732,7 +732,7 @@ async function submitDump() {
   };
   const reqAuthGen = typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0;
   const attempt = homeDumpAttempt(payload, draftSnapshot.attachments, reqAuthGen);
-  const live = () => !steerSignedOut && attempt.session === confirmedSession() &&
+  const live = () => homeSessionCurrent(attempt) &&
     (typeof getOfflineAuthGeneration !== "function" || reqAuthGen === getOfflineAuthGeneration());
   const queueOfflineDump = async () => {
     if (!live()) return;
@@ -773,7 +773,7 @@ async function submitDump() {
     if (globalThis.crypto?.subtle) attempt.digest ??= await homeFingerprint(attempt);
     if (!live()) return;
     const offline = typeof isDeviceOffline === "function" && isDeviceOffline();
-    bindHomeAttempt(attempt, draftSnapshot, payload, offline);
+    if (!bindHomeAttempt(attempt, draftSnapshot, payload, offline) || !live()) return;
     if (attempt.first !== null && !dumpRetrySafe(attempt.key, attempt.first)) {
       return toast("Retry expired. Check History before editing and sending again.", null, 4500);
     }
