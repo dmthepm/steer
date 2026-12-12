@@ -1333,6 +1333,22 @@ def format_steer_reply_hint(code: str, *, owner: Optional[str] = None, include_o
     )
 
 
+def format_status_nudge(code: str, *, owner_flag: str = "") -> str:
+    """The ask at the end of every status nudge: close it with proof now, or record a wait with its due time.
+
+    A nudge once asked "what moved?" and for a follow-up card, and agents answered with a notice that closed nothing.
+    It asks for a close or a wait instead, never for a notice. Each command is whole and runnable as printed once
+    its <...> slots are filled: `steer done --proof` sends at once, the ack carries --send, and both keep the
+    owner flag."""
+    clean_code = str(code or "").strip().upper()
+    c = clean_code if CARD_CODE_RE.fullmatch(clean_code) else "<CODE>"
+    return (
+        f'If finished, close it now: `steer done {c} --proof "<what shipped, where to check>"{owner_flag}`. '
+        f'If not, record the wait: `steer ack {c} "<next step> by <time>" --until "<time>" --send{owner_flag}`. '
+        f"A notice never closes {c}."
+    )
+
+
 def validate_topic_key(topic_key: Any) -> str:
     if not isinstance(topic_key, str) or not TOPIC_KEY_RE.fullmatch(topic_key):
         raise ValueError("invalid topic_key")
@@ -5556,10 +5572,8 @@ class DeskDaemon:
             hhmm = now_str[11:16]
             prompt = sanitize_gate_prompt(
                 f"Desk status nudge for {OWNER_NAME} ({code}, {hhmm}Z). {NON_AUTH_HEADER} "
-                f"{OWNER_NAME} requested a brief status update on {label}: "
-                "1) What moved? 2) If nothing moved, what is blocked? 3) When is the next update expected? "
-                f"Reply as a follow-up Steer card with parent_code={code} so the status surfaces in the same thread. "
-                f"{self._reply_hint(code, owner)}"
+                f"{OWNER_NAME} is checking on {label}; it is still owed in Working. "
+                + format_status_nudge(code, owner_flag=self._owner_flag(owner))
             )
             next_at = iso_utc(now + dt.timedelta(seconds=max(0, int(delay_seconds)))) if delay_seconds > 0 else None
             self.conn.execute(
@@ -7106,6 +7120,12 @@ class DeskDaemon:
     def _reply_hint(self, code: str, owner: Optional[str] = None, *, is_dump: bool = False) -> str:
         include_owner = isinstance(self.transport, HCTransport) and self.transport.single_user and bool(owner) and owner != LOCAL_OWNER
         return format_steer_reply_hint(code, owner=owner, include_owner=include_owner, is_dump=is_dump)
+
+    def _owner_flag(self, owner: Optional[str]) -> str:
+        """" --owner <workspace>" where a single-user host runs every workspace's agents (as in _reply_hint)."""
+        single = isinstance(self.transport, HCTransport) and self.transport.single_user
+        ok = single and bool(owner) and owner != LOCAL_OWNER and re.fullmatch(r"[a-z][a-z0-9-]{0,23}", str(owner))
+        return f" --owner {owner}" if ok else ""
 
     def _format_reply_prompt(
         self,
