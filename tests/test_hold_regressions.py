@@ -678,6 +678,18 @@ class HerdrSkillInstallTests(unittest.TestCase):
         with self.assertRaisesRegex(steer_setup.SetupError, pattern):
             self.install(cfg, **kwargs)
 
+    def chmod_line(self, cfg):
+        """The refusal's last line, as `steer error: ...` prints it: the whole command, nothing else."""
+        with self.assertRaises(steer_setup.SetupError) as caught:
+            self.install(cfg)
+        message = str(caught.exception)
+        last = f"steer error: {message}\n".splitlines()[-1]
+        self.assertTrue(last.startswith("chmod "), message)
+        return message, last
+
+    def run_verbatim(self, line):
+        subprocess.run(line, shell=True, check=True, cwd=self.home)
+
     def test_clean_install_then_identical_install_is_a_no_op(self):
         self.assertEqual([s["action"] for s in self.install()], ["created"])
         self.assertEqual(self.skill.read_bytes(), self.BODY)
@@ -752,14 +764,11 @@ class HerdrSkillInstallTests(unittest.TestCase):
             path.mkdir(exist_ok=True)
             path.chmod(0o775)
             self.addCleanup(path.chmod, 0o755)
-        with self.assertRaises(steer_setup.SetupError) as caught:
-            self.install(cfg)
-        message = str(caught.exception)
+        message, line = self.chmod_line(cfg)
         self.assertIn("writable by other users; nothing installed", message)
-        line = message.split("Fix with: ", 1)[1]
         self.assertEqual(line, "chmod g-w " + " ".join(shlex.quote(str(path)) for path in loose))
         self.assertFalse(self.skill.parent.exists())
-        subprocess.run(shlex.split(line), check=True)
+        self.run_verbatim(line)
         self.assertEqual([s["action"] for s in self.install(cfg)], ["created", "created"])
         # A world-writable folder needs go-w, and a sticky ancestor is not listed (custody accepts it).
         (home / "shared").mkdir()
@@ -768,8 +777,8 @@ class HerdrSkillInstallTests(unittest.TestCase):
         (home / "shared/skills").chmod(0o777)
         self.addCleanup((home / "shared/skills").chmod, 0o755)
         self.addCleanup((home / "shared").chmod, 0o755)
-        with self.assertRaisesRegex(steer_setup.SetupError, "Fix with: chmod go-w ([^ ]*/shared/skills)$"):
-            self.install({"runtime": {"skills_dir": "~/shared/skills"}})
+        _, line = self.chmod_line({"runtime": {"skills_dir": "~/shared/skills"}})
+        self.assertEqual(line, "chmod go-w " + shlex.quote(str(home / "shared/skills")))
 
     @unittest.skipIf(os.geteuid() == 0, "root ignores directory permissions")
     def test_chmod_line_names_only_folders_of_targets_the_installer_would_accept(self):
@@ -787,9 +796,7 @@ class HerdrSkillInstallTests(unittest.TestCase):
             self.addCleanup(path.chmod, 0o755)
         cfg = {"runtime": {"skills_dirs": ["~/.agents/skills", "~/ordinary/../collaboration", "rel/skills",
                                            "~/linked/skills"]}}
-        with self.assertRaisesRegex(steer_setup.SetupError, "Fix with: (.*)$") as caught:
-            self.install(cfg)
-        line = str(caught.exception).split("Fix with: ", 1)[1]
+        _, line = self.chmod_line(cfg)
         self.assertEqual(line, "chmod g-w " + " ".join(shlex.quote(str(path)) for path in valid))
         for refused in ("~/ordinary/../collaboration", "rel/skills", "~/linked/skills"):
             with self.subTest(refused=refused):
@@ -816,19 +823,31 @@ class HerdrSkillInstallTests(unittest.TestCase):
             path.chmod(0o775)
             self.addCleanup(path.chmod, 0o755)
         cfg = {"runtime": {"skills_dirs": ["~/collab/skills", "~/pinned/skills", "~/.agents/skills"]}}
-        with self.assertRaises(steer_setup.SetupError) as caught:
-            self.install(cfg)
-        message = str(caught.exception)
-        self.assertIn("A chmod will not help: ~/collab/skills/herdr-core/SKILL.md differs from the pinned file", message)
-        line = message.split("Fix with: ", 1)[1].split(". A chmod", 1)[0]
+        message, line = self.chmod_line(cfg)
+        # The diagnostic comes first, on the lines before; the last line is the command and only the command.
+        head = message.splitlines()[:-1]
+        self.assertIn("A chmod will not help: ~/collab/skills/herdr-core/SKILL.md differs from the pinned file",
+                      "\n".join(head))
         ok = [home / "pinned", pinned, empty]
         self.assertEqual(line, "chmod g-w " + " ".join(shlex.quote(str(path)) for path in ok))
         self.assertEqual(stat.S_IMODE(collab.stat().st_mode), 0o775)
-        subprocess.run(shlex.split(line), check=True)
+        self.run_verbatim(line)
         # The empty and pinned targets now pass custody; the collab one is refused for its own skill, unchanged.
         self.refused("collab.*writable by other users", cfg)
         self.assertEqual(self.install({"runtime": {"skills_dirs": ["~/pinned/skills", "~/.agents/skills"]}})[0]["action"], "kept")
         self.assertEqual((collab / "herdr-core/SKILL.md").read_bytes(), b"a colleague's own skill\n")
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores directory permissions")
+    def test_chmod_last_line_runs_verbatim_with_spaces_and_quotes_in_folder_names(self):
+        odd = Path(os.path.realpath(self.home)) / "team's skills; rm -rf x"
+        odd.mkdir()
+        odd.chmod(0o775)
+        self.addCleanup(odd.chmod, 0o755)
+        cfg = {"runtime": {"skills_dir": str(odd)}}
+        _, line = self.chmod_line(cfg)
+        self.run_verbatim(line)
+        self.assertEqual(stat.S_IMODE(odd.stat().st_mode), 0o755)
+        self.assertEqual([s["action"] for s in self.install(cfg)], ["created"])
 
     @unittest.skipIf(os.geteuid() == 0, "root ignores directory permissions")
     def test_ancestor_custody_and_permissions_are_checked(self):

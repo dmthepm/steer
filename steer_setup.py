@@ -2572,9 +2572,10 @@ def install_herdr_core_skill(env: Env, cfg: Optional[Dict[str, Any]], *,
     except _WritableDir as exc:
         # Keep refusing, but name every folder of ours that needs it in one command (Ubuntu makes them 0775).
         loose, blocked = _writable_dirs(dirs, env.paths.home, uid, env.paths.show)
-        fix = f". Fix with: {_chmod_line(loose)}" if loose else ""
+        # Diagnostics first; the complete quoted command alone on the last line, so it can be run as printed.
         still = f". A chmod will not help: {'; '.join(blocked)}" if blocked else ""
-        raise SetupError(f"{exc}{fix}{still}") from None
+        fix = f". Fix the folders a chmod can fix with the command on the next line:\n{_chmod_line(loose)}" if loose else ""
+        raise SetupError(f"{exc}{still}{fix}") from None
     for d in todo:
         shown = env.paths.show(d / "herdr-core")
         dfd = _open_custody_chain(d, env.paths.home, uid, create=True)
