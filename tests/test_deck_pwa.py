@@ -173,6 +173,7 @@ class PwaCookieAndCsrfTests(unittest.TestCase):
         self.app = deck_pwa.DeckApp(
             db_path=self.root / "desk.db",
             token=self.token,
+            dry_run_deliveries=True,
             snapshot_base_dir=self.root / "snaps",
         )
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), deck_pwa.make_handler(self.app))

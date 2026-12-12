@@ -2200,6 +2200,8 @@ def _load_gate_business_cfg(owner: str, policy_path: Path = GATE_POLICY_PATH) ->
 
 def _call_platform_socket(cfg: Dict[str, Any], method: str, params: Dict[str, Any], timeout: float = 30.0) -> Optional[Dict[str, Any]]:
     """JSON-RPC over the business Unix socket with SO_PEERCRED UID verification (no prompt on argv)."""
+    if steer_paths.ISOLATE_AGENTS:
+        return {"error": {"code": "gate_unreachable", "message": "agent delivery disabled in tests"}}
     sock_path = cfg.get("platform_socket")
     if not sock_path:
         return {"error": {"code": "gate_unreachable", "message": "missing platform_socket"}}
@@ -2253,10 +2255,17 @@ class HCTransport:
     ) -> None:
         import shutil
         self.single_user = SINGLE_USER_MODE if single_user is None else bool(single_user)
-        self.hc_bin = hc_bin or shutil.which("hc") or str(Path.home() / ".local/bin/hc")
-        self.gate_prompt_bin = gate_prompt_bin or shutil.which("gate-prompt") or "/usr/local/bin/gate-prompt"
-        # Use direct SO_PEERCRED Unix socket by default when no custom gate_prompt_bin override is injected
-        self.use_gate_socket = (gate_prompt_bin is None and GATE_POLICY_PATH.is_file()) if use_gate_socket is None else use_gate_socket
+        if steer_paths.ISOLATE_AGENTS:
+            # No PATH search, fallback or explicit override can reach an executable.
+            # Mock runners still exercise the lookup, verification and JSON-RPC code.
+            self.hc_bin = f"{os.devnull}/hc"
+            self.gate_prompt_bin = f"{os.devnull}/gate-prompt"
+            self.use_gate_socket = False
+        else:
+            self.hc_bin = hc_bin or shutil.which("hc") or str(Path.home() / ".local/bin/hc")
+            self.gate_prompt_bin = gate_prompt_bin or shutil.which("gate-prompt") or "/usr/local/bin/gate-prompt"
+            # Use the verified socket unless the caller supplied a custom gate.
+            self.use_gate_socket = (gate_prompt_bin is None and GATE_POLICY_PATH.is_file()) if use_gate_socket is None else use_gate_socket
         self.verify_local_proc = verify_local_proc
         self.local_exe_prefixes = local_exe_prefixes
         self.trusted_root_prefix = trusted_root_prefix
@@ -2609,7 +2618,7 @@ def run_brain_dump_router(router: Callable[[Dict[str, Any]], List[Dict[str, Any]
 
 def send_attachments_to_business(owner: str, target_agent: str, files: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Send files via gate-prompt and return structured durable receipt status per file."""
-    gp_bin = shutil.which("gate-prompt") or "/usr/local/bin/gate-prompt"
+    gp_bin = os.devnull if steer_paths.ISOLATE_AGENTS else shutil.which("gate-prompt") or "/usr/local/bin/gate-prompt"
     receipts: List[Dict[str, Any]] = []
     if not Path(gp_bin).is_file():
         for f in files:

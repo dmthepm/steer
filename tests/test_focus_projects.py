@@ -163,7 +163,8 @@ class StoreAndGateTests(unittest.TestCase):
                   "steer_cli._RT_CFG['routines'] = [" + repr(source) + "]\n"
                   "sys.exit(steer_cli.main(sys.argv[1:], override_user=" + repr(self.biz + "-agent") + ", gate_cmd='/bin/false'))\n")
         proc = subprocess.run([sys.executable, "-I", "-c", script, "focus", "projects", "--file", rows, "--send", "--json"],
-                              cwd=ROOT, env={"PATH": "/usr/bin:/bin", "PYTHONPATH": str(ROOT), "HOME": str(Path.home())},
+                              cwd=ROOT, env={"PATH": "/usr/bin:/bin", "PYTHONPATH": str(ROOT), "HOME": str(Path.home()),
+                                             "STEER_TEST_ISOLATION": "1"},
                               capture_output=True, text=True, timeout=60, start_new_session=True)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(json.loads(proc.stdout)["delivery"], {"sent": True, "transport": "export"})

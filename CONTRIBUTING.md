@@ -55,6 +55,7 @@ git diff --check
 
 Things to know about the test environment:
 
+- **Keep agent delivery isolated.** Steer's Python tests and Node test servers disable real terminal commands and gate deliveries. Use a fake transport or runner to assert a send. When starting Steer with a replacement environment, include `STEER_TEST_ISOLATION=1` so the child inherits the same restriction.
 - **Use an ordinary home directory.** Some tests create folders under `$HOME` and then check that every parent folder is safe: owned sensibly, not world-writable, and listable. A `HOME` under `/tmp`, or under a parent you can enter but not list (mode `711`), makes dozens of these custody tests fail for reasons unrelated to your change. The same checks protect real installs, so they are not loosened for tests.
 - **Some tests need Linux.** Tests that require real `/proc` process inspection or execution by file descriptor skip themselves on macOS and say why.
 - **Browser tests skip themselves** when no Chrome or Chromium is found, and say so in the output. They look in the usual Linux locations; elsewhere set `STEER_CHROME` to the browser's actual executable, for example `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` on macOS. If they were skipped, say so in your pull request.

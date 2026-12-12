@@ -24,6 +24,7 @@
 //   STEER_NAV_SHOT_DIR=<dir>        save detail-nav-<width>-<case>.png for every Dither dark header
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSteer } from "./helpers/steer_server.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
@@ -84,8 +85,7 @@ async function launch(t, root, { standalone = false, scheme = "dark", motion = "
     fs.rmSync(profile, { recursive: true, force: true });
   });
   const port = await freePort();
-  server = spawn("python3", ["deck_pwa.py", "--demo", "--host", "127.0.0.1", "--port", String(port)],
-    { cwd: root, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } });
+  server = spawnSteer(["deck_pwa.py", "--demo", "--host", "127.0.0.1", "--port", String(port)], root, profile);
   server.stderr.on("data", () => {});
   await waitForLine(server, "stdout", /Steer demo ready/, "deck_pwa.py --demo");
   // Start the app window on an inert asset so emulation is in place before the very first deck load.

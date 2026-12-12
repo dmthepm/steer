@@ -51,7 +51,7 @@ class StateDirTests(unittest.TestCase):
                 " str(watchdog_heartbeat.load_config(need_secret=False)['token_file'])]))"
             )
             env = {"HOME": td, "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "STEER_STATE_DIR": str(sd),
-                   "WATCHDOG_URL": "https://wd.example.workers.dev"}
+                   "WATCHDOG_URL": "https://wd.example.workers.dev", "STEER_TEST_ISOLATION": "1"}
             proc = subprocess.run([sys.executable, "-I", "-c", probe, str(ROOT)], capture_output=True, text=True,
                                   timeout=60, env=env, cwd=td)
             self.assertEqual(proc.returncode, 0, proc.stderr)

@@ -431,7 +431,7 @@ class TransportBoundaryTests(RescueFixture):
         real_run = subprocess.run
 
         def run(argv, *args, **kwargs):
-            if not argv or argv[0] != "/nonexistent/hc":
+            if not argv or argv[0] != transport.hc_bin:
                 return real_run(argv, *args, **kwargs)
             self.ms += 100
             if argv[1] == "get":

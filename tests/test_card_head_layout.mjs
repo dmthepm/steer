@@ -13,6 +13,7 @@
 //   STEER_CARD_HEAD_SHOT_DIR=<dir>      save card-head-<width>-<labels>-<theme>.png for every dark-scheme deck
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSteer } from "./helpers/steer_server.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
@@ -227,8 +228,7 @@ test("card heads: no tag paints across the age at 320px and 390px in any theme",
   });
 
   const port = await freePort();
-  server = spawn("python3", ["deck_pwa.py", "--demo", "--host", "127.0.0.1", "--port", String(port)],
-    { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } });
+  server = spawnSteer(["deck_pwa.py", "--demo", "--host", "127.0.0.1", "--port", String(port)], ROOT, profile);
   server.stderr.on("data", () => {});
   await waitForLine(server, "stdout", /Steer demo ready/, "deck_pwa.py --demo");
   const base = `http://127.0.0.1:${port}`;

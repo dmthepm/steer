@@ -221,7 +221,8 @@ class RoutineProvenanceTests(unittest.TestCase):
             "routine_id": "<script>x</script>",
         })
 
-        d = desk_d.DeskDaemon(db_path=self.db_path, now_fn=self.clock)
+        transport = mock.Mock()
+        d = desk_d.DeskDaemon(db_path=self.db_path, now_fn=self.clock, transport=transport)
         try:
             rejected: list[dict[str, str]] = []
             created = inbox_sync.ingest_business_card_drops(d, inbox, rejected_out=rejected)
@@ -230,6 +231,8 @@ class RoutineProvenanceTests(unittest.TestCase):
             self.assertEqual(row["routine_id"], "release-notes")
             self.assertEqual(len(rejected), 1)
             self.assertIn("invalid-routine-id", rejected[0]["reason"])
+            transport.deliver.assert_called_once()
+            self.assertEqual(transport.deliver.call_args.args[:2], (biz, f"{biz}-orchestrator"))
         finally:
             d.close()
 

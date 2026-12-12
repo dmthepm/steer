@@ -88,7 +88,7 @@ class SharedModuleTests(unittest.TestCase):
             for name in SHARED_BUNDLE_FILES:
                 shutil.copy2(ROOT / name, bundle / name)
             shutil.copy2(ROOT / "shared/design-tokens.json", bundle / "shared/design-tokens.json")
-            env = {"HOME": td, "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+            env = {"HOME": td, "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "STEER_TEST_ISOLATION": "1"}
             probe = (
                 "import sys; sys.path.insert(0, sys.argv[1]); import steer_cli, steer_validate; "
                 "assert steer_cli.preflight_card_problem is steer_validate.preflight_card_problem; "

@@ -1155,7 +1155,10 @@ def send_via_business_gate(
     runner: Callable[..., Any] = subprocess.run,
 ) -> Dict[str, Any]:
     """Send a validated desk-card JSON via prompt-platform --file (list-argv, 0600 temp cleaned in finally)."""
-    bin_path = gate_cmd or shutil.which("prompt-platform") or DEFAULT_GATE_CMD
+    if steer_paths.ISOLATE_AGENTS:
+        bin_path = f"{os.devnull}/prompt-platform"
+    else:
+        bin_path = gate_cmd or shutil.which("prompt-platform") or DEFAULT_GATE_CMD
     tmp_dir = Path(tempfile.mkdtemp(prefix="steer-card-"))
     os.chmod(tmp_dir, 0o700)
     tmp_name = f"steer-card-{secrets.token_hex(6)}.json"

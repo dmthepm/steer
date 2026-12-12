@@ -28,7 +28,7 @@ NOW = 1_800_036_000.0  # mid-morning Pacific, clear of the day boundary
 
 
 def _fake_bin(root: Path, name: str, body: str) -> str:
-    path = root / name
+    path = root / ("fixture-" + name)
     path.write_text(f"#!{sys.executable}\n" + textwrap.dedent(body))
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
     return str(path)

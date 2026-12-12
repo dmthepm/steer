@@ -261,11 +261,13 @@ const cards = await import(path.join(MOD_DIR, "cards.js"));
 const { default: SteerMod } = await import(path.join(MOD_DIR, "main.js"));
 
 function runRealExec(cmd, args, extraEnv = null) {
+  // The desktop harness records agent commands. Only its Python file helpers run.
+  assert.equal(cmd, "python3");
   return new Promise((resolve) => {
     execFile(
       cmd,
       args,
-      { env: extraEnv ? { ...process.env, ...extraEnv } : process.env },
+      { env: { ...process.env, ...extraEnv, STEER_TEST_ISOLATION: "1" } },
       (err, stdout, stderr) => {
         resolve({
           code: err ? (typeof err.code === "number" ? err.code : 1) : 0,
@@ -276,6 +278,12 @@ function runRealExec(cmd, args, extraEnv = null) {
     );
   });
 }
+
+test("the desktop test harness cannot forward terminal commands to the real executor", () => {
+  const env = { PATH: "" };
+  assert.throws(() => runRealExec("hc", ["connect"], env), assert.AssertionError);
+  assert.throws(() => runRealExec("env", ["-u", "HC_SCOPE", "hc", "send"], env), assert.AssertionError);
+});
 
 async function waitFor(pred, timeoutMs = 3000) {
   const start = Date.now();

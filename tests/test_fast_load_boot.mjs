@@ -23,6 +23,7 @@
 //   STEER_BOOT_SHOT_DIR=<dir>       save boot-pending.png and boot-signed-in.png
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSteer } from "./helpers/steer_server.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -165,8 +166,7 @@ async function launch(t) {
     await sleep(300);
     fs.rmSync(work, { recursive: true, force: true });
   });
-  server = spawn("python3", ["-B", "-c", SERVER_PY, ROOT, work, TOKEN, OWNER, HOST, BANNER, ...TEAMS],
-    { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1", STEER_STATE_DIR: path.join(work, "state") } });
+  server = spawnSteer(["-B", "-c", SERVER_PY, ROOT, work, TOKEN, OWNER, HOST, BANNER, ...TEAMS], ROOT, work);
   let serverErr = "";
   server.stderr.on("data", (d) => { serverErr = (serverErr + d).slice(-2000); });
   const [, port] = await waitForLine(server, "stdout", /boot test server ready on (\d+)/, "the boot test server").catch((err) => {

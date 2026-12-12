@@ -2508,7 +2508,7 @@ class RealEntryTests(unittest.TestCase):
 
     def steer(self, *argv: str, state: Path | None = None) -> subprocess.CompletedProcess:
         env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.home), "LANG": "C.UTF-8",
-               "STEER_STATE_DIR": str(state or self.state)}
+               "STEER_STATE_DIR": str(state or self.state), "STEER_TEST_ISOLATION": "1"}
         return subprocess.run([sys.executable, "-B", str(self.install / "steer"), *argv], env=env, cwd=str(self.root),
                               capture_output=True, text=True, timeout=120)
 

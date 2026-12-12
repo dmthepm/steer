@@ -247,8 +247,11 @@ print(json.dumps({"result": {"agent": {"agent_status": "idle", "agent": "claude"
 """
 
 PROBE = r"""
-import json, system_status
-fleet = system_status.collect_fleet()
+import json, shutil, system_status
+from unittest.mock import patch
+which = shutil.which
+with patch.object(shutil, "which", lambda name: which("fixture-" + name)):
+    fleet = system_status.collect_fleet()
 print(json.dumps({"alerts": system_status.fleet_health_alerts(fleet), "names": [a["name"] for a in fleet]}))
 """
 
@@ -257,7 +260,7 @@ class RetiredAlertsStopTests(RetireFixture):
     def _bin(self, name, body):
         bdir = self.root / "bin"
         bdir.mkdir(exist_ok=True)
-        path = bdir / name
+        path = bdir / ("fixture-" + name)
         path.write_text(f"#!{sys.executable}\n" + textwrap.dedent(body), encoding="utf-8")
         path.chmod(0o755)
         return bdir
@@ -270,7 +273,7 @@ class RetiredAlertsStopTests(RetireFixture):
         probe_cfg.write_text(json.dumps(cfg), encoding="utf-8")
         probe_cfg.chmod(0o600)
         env = {"PATH": str(self.root / "bin"), "HOME": str(self.root), "STEER_CONFIG": str(probe_cfg),
-               "STEER_STATE_DIR": str(self.state), "PYTHONPATH": str(ROOT)}
+               "STEER_STATE_DIR": str(self.state), "PYTHONPATH": str(ROOT), "STEER_TEST_ISOLATION": "1"}
         out = subprocess.run([sys.executable, "-c", PROBE], env=env, capture_output=True, text=True, timeout=60,
                              cwd=str(self.root))
         self.assertEqual(out.returncode, 0, out.stderr)
