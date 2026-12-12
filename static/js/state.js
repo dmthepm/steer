@@ -264,6 +264,7 @@ function _hideDetailPage() {
   page.classList.remove("open", "dragging");
   page.style.transform = "";
   page.setAttribute("aria-hidden", "true");
+  if (typeof releaseImageWatches === "function") releaseImageWatches(page); // D511: a hidden Detail never fetches
   activeDetailCode = null;
   activeDetailItem = null;
 }

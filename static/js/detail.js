@@ -343,6 +343,8 @@ function openDetail(code, fetchedItem = null, opts = null) {
         <button class="offline-conflict-btn" type="button" id="detailDiscardConflictBtn">Discard offline action</button>
       </div>
     </div>` : "";
+  // D511: the old card's visuals stop watching (and retrying) before its markup is replaced.
+  if (typeof releaseImageWatches === "function") releaseImageWatches(page);
   page.innerHTML = `
     <div class="detail-nav">
       <button class="nav-back" type="button" onclick="closeDetail()">

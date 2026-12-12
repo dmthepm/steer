@@ -896,7 +896,7 @@ button.pb-tag.is-live:focus-visible { box-shadow: 0 0 0 2px var(--accent-line); 
 .card-img.is-svg { -webkit-touch-callout: none; }
 /* D511: watchImageLoad (primitives.js) sets data-img. Until the visual lands, its box is a calm skeleton
    (no alt text, no broken-image box); after the quiet retries it offers one tap to try again. */
-[data-img] > .img-retry { display: none; }
+.img-retry { display: none; }
 .gallery-slide[data-img="loading"], .gallery-slide[data-img="failed"] {
   min-height: 200px; border-radius: 13px; border: 1px solid var(--border); background: var(--pill);
 }

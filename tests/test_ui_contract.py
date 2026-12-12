@@ -336,7 +336,7 @@ JS_SIZE_BASELINE_BYTES = {
     "detail.js": 34_000,
     "lightbox.js": 46_000,
     "offline.js": 23_000,
-    "primitives.js": 11_000,
+    "primitives.js": 12_000,  # D511: watchImageLoad (skeleton, quiet retries, Tap to retry, teardown with its view)
     "routines.js": 26_000,  # D279: Steer presets (switch rows, Undo, inspector slot select) joined the routine rows
     "settings.js": 14_500,  # moved on review for the editable Quiet FYIs hours
     "state.js": 17_000,
