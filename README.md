@@ -126,6 +126,8 @@ I built it as a PWA so it installs from the iPhone Home Screen in two taps, with
 - **Secret screening.** Cards, notes, links, and Balance edits that contain API keys, bearer tokens, or capability URLs are rejected before storage.
 - **Delivery fencing.** Each reply delivery holds a claim token. A send that times out before confirmation is held until you check it, and Steer does not retry it on its own.
 
+To report a vulnerability privately, and to see which versions get fixes, read [`SECURITY.md`](SECURITY.md).
+
 ## Operator Notes
 
 Local delivery and phone diagnostics, Auto routing, and native usage and Playbooks are in [`docs/OPERATIONS.md`](docs/OPERATIONS.md).

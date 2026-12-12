@@ -63,4 +63,4 @@ The full list is in [`AGENTS.md`](AGENTS.md); read [`docs/DESIGN.md`](docs/DESIG
 
 - Keep each pull request to one change, with tests for the behaviour it adds or fixes.
 - Say what you ran. If you could not run something, say that too.
-- Report security problems privately, not in a public issue or pull request.
+- Report security problems privately, not in a public issue or pull request. [`SECURITY.md`](SECURITY.md) says how.
