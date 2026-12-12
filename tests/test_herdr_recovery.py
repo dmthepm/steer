@@ -234,6 +234,8 @@ time.sleep(120)
 """
 
 
+@unittest.skipUnless(Path("/proc/self/exe").exists(),
+                     "needs Linux /proc: these tests read /proc/<pid>/exe and process metadata of real processes")
 class DoctorTests(_Umask022, SetupTestBase):
     """Record owners are real terminal roots: forked onto their own pty (session leader, foreground group) and exec'd
     as a copy of the Python binary named like the program (claude, codex, node, bash), so /proc/<pid>/exe names it,
