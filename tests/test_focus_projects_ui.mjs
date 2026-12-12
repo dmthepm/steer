@@ -15,6 +15,7 @@ function load(data) {
       .replace(/"/g, "&quot;").replace(/'/g, "&#39;"),
     ownerName: id => id[0].toUpperCase() + id.slice(1),
     lastSystemData: data,
+    teamForOwner: (owner) => (owner === team.owner ? team : null),
     state: { items: [] },
   };
   vm.createContext(ctx);
@@ -22,7 +23,8 @@ function load(data) {
   return ctx;
 }
 
-const team = { owner: "alpha", teamName: "Alpha", isSystem: false };
+// One measured idle role, as fleetByTeam reports it: the feed's own counts are what these tests read.
+const team = { owner: "alpha", teamName: "Alpha", isSystem: false, size: 1, quiet: [{ name: "alpha-docs", state: "idle" }] };
 
 function feedData(projects, extra = {}) {
   return {

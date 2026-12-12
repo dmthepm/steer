@@ -76,9 +76,10 @@ function focusRailCounts(f, proj = null, team = null) {
     const q = { n: 0, q: true };
     return { done: q, now: 0, next: q, blocked: 0, mode: "nodata", incomplete: true };
   }
+  // Every branch (feed, headline, none) reads NOW and clear-ness from the same team evidence.
+  const ev = _focusEvidence(team);
+  const nowQ = !now && Boolean(ev.unverified || ev.moving || (!ev.roles && !ev.clear));
   if (!proj) {
-    const ev = _focusEvidence(team);
-    const nowQ = !now && Boolean(ev.unverified || ev.moving || (!ev.roles && !ev.clear));
     // The mode is the focus's pipeline or the team's running roles; whether a "clear" is earned is line 4's call.
     const mode = f ? window.SteerCore.focusPipelineState(f) : now ? "running" : "clear";
     // Owed items and Pulse's ready queue may be the same work: NEXT is the larger, never their sum.
@@ -100,7 +101,7 @@ function focusRailCounts(f, proj = null, team = null) {
   const incomplete = done.q || done.plus || next.q || next.plus || Boolean(blk.gap) || blk.noData > 0;
   const mode = f && f.stall_reason ? "stalled" : now ? "running"
     : (!next.n && !blocked && !incomplete ? "clear" : "rail");
-  return { done, now, next, blocked, mode, incomplete };
+  return { done, now, nowQ, next, blocked, mode, incomplete, ev };
 }
 
 const _railN = c => (c.q ? "?" : `${c.n}${c.plus ? "+" : ""}`);
@@ -186,8 +187,8 @@ function _focusLine4(f, proj, team, c, run) {
   if (pill) return { key: "WAITING", text: pill.text, meta: pill.meta, tone: "alert" };
   const tickets = team && team.counts ? Number(team.counts.tickets) || 0 : 0;
   if (tickets) return { key: "TASKS", text: `${tickets} held, none running`, meta: "", tone: "" };
-  if (c.ev && c.ev.ready) return { key: "READY", text: `${c.ev.ready} queued, none running`, meta: "", tone: "ready" };
-  if (c.mode === "clear" && c.ev && !c.ev.clear) return { key: "QUIET", text: "nothing observed; not confirmed clear", meta: "", tone: "stale" };
+  if (c.ev.ready) return { key: "READY", text: `${c.ev.ready} queued, none running`, meta: "", tone: "ready" };
+  if (c.mode === "clear" && !c.ev.clear) return { key: "QUIET", text: "nothing observed; not confirmed clear", meta: "", tone: "stale" };
   if (c.mode === "clear") return { key: "ALL CLEAR", text: "nothing running or waiting", meta: "", tone: "clear" };
   return c.incomplete ? { key: "NO DATA", text: "some projects sent no counts", meta: "", tone: "stale" } : null;
 }
@@ -294,7 +295,7 @@ function renderFocusSheetHtml(owner, data = typeof lastSystemData !== "undefined
     + `<h2 class="fsh-title${priSet && f.stale ? " is-stale" : ""}" id="focusSheetTitle">${esc(label)}${priSet ? ` · ${esc(f.headline)}` : ""}</h2>`
     + `<button class="mix-close-x" type="button" aria-label="Close" data-focus-close>×</button>`
     + `</div><div class="fsh-meta">${esc(metaLine)}</div></div>`
-    + `<div class="fsh-body">${mode === "stalled" && f ? focusStallHtml(f) : ""}${proj && f ? projectSheetHtml(f, proj, steerN) : runningHtml + queuedHtml + shippedHtml}${rolesHtml}</div>`
+    + `<div class="fsh-body">${mode === "stalled" && f ? focusStallHtml(f) : ""}${proj && f ? projectSheetHtml(f, proj, steerN, c.nowQ) : runningHtml + queuedHtml + shippedHtml}${rolesHtml}</div>`
     + `<div class="fsh-foot">`
     + `<button class="fsh-btn-primary" type="button" data-focus-steer="${esc(own)}">Steer ${esc(label)}</button>`
     + `<button class="fsh-btn-ghost" type="button" data-focus-catchup="${esc(own)}">Deep Catch Me Up ›</button>`

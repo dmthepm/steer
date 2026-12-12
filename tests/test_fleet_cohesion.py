@@ -460,47 +460,66 @@ console.log(JSON.stringify(out));
 
 
 class PulseToTeamCardTests(unittest.TestCase):
-    """A 2x2: each case with and without a saved headline (parse_focus_entry -> project_live_focus) reads the same."""
+    """A 3x2: each case on every card branch reads the same evidence. Branches: no focus; a saved headline
+    (parse_focus_entry -> project_live_focus); a fresh validated project feed with no milestones or blockers
+    (validate_projects_feed -> project_live_focus -> project_feed_view)."""
+    BRANCHES = ("none", "headline", "feed")
 
-    def _render(self, fleet, db, headline):
+    def _render(self, fleet, db, branch):
+        import datetime as dt
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             _patch_teams(stack)
             path = _cards_db(Path(tmp), []) if db else None
             fleet = system_status.normalize_fleet(fleet)
             pulse = system_status.collect_business_pulse(fleet, [], path, repo_path=Path(tmp), now_ts=NOW)
             manual = {t: focus_state.parse_focus_entry({"headline": f"{LABELS[t]} beta", "updated_at": _iso(NOW - 600)})
-                      for t in TEAMS} if headline else {}
-            focus = system_status.project_live_focus(fleet, manual, TEAMS, now=NOW)
+                      for t in TEAMS} if branch == "headline" else {}
+            feed = focus_state.validate_projects_feed({
+                "schema": focus_state.PROJECTS_SCHEMA, "source": "collector", "as_of": _iso(NOW - 300),
+                "projects": [{"id": "beta", "name": "Beta", "today": {"merged": 0, "proven": 0}, "blockers": []}],
+            }, now=dt.datetime.fromtimestamp(NOW, dt.timezone.utc))
+            projects = {t: feed for t in TEAMS} if branch == "feed" else None
+            focus = system_status.project_live_focus(fleet, manual, TEAMS, now=NOW, projects=projects)
+        if branch == "feed":
+            self.assertTrue(all(focus[t]["projects"]["state"] == "fresh" for t in TEAMS))
         workspaces = [{"id": t, "label": LABELS[t]} for t in TEAMS]
         res = subprocess.run(["node", "--input-type=module", "-e", _RENDER_PROBE], cwd=ROOT, check=True,
                              input=json.dumps({"fleet": fleet, "pulse": pulse, "focus": focus, "workspaces": workspaces}),
                              capture_output=True, text=True)
         out = json.loads(res.stdout)
         for owner in TEAMS:
-            self.assertEqual(out[owner]["headline"], headline, owner)
+            self.assertEqual(out[owner]["headline"], branch == "headline", owner)
         return {r["owner"]: r for r in pulse}, out
+
+    def _unknown_now(self, row, branch):
+        self.assertEqual(row["legend"]["NOW"], "?")
+        if branch == "feed":
+            self.assertIn("No working role verified: unknown, not zero.", row["sheet"])
+            self.assertNotIn("Nothing running.", row["sheet"])
+        else:
+            self.assertEqual(row["heading"], "?")
 
     @staticmethod
     def _orch(owner, labels=None):
         return {"owner": owner, "name": f"{owner}-orchestrator", "display_label": "Orchestrator",
                 "role_kind": "orchestrator", "state": "idle", "state_since_ts": NOW - 7200, "labels": labels or {}}
 
-    def test_quiet_rows_never_read_all_clear_and_a_ready_queue_shows_with_or_without_a_headline(self):
+    def test_quiet_rows_never_read_all_clear_and_a_ready_queue_shows_on_every_branch(self):
         fleet = [self._orch("product", {"biz.queue_ready": 3}), self._orch("shop")]
-        for headline in (False, True):
-            with self.subTest(headline=headline):
-                pulse, out = self._render(fleet, db=False, headline=headline)
+        for branch in self.BRANCHES:
+            with self.subTest(branch=branch):
+                pulse, out = self._render(fleet, db=False, branch=branch)
                 # (a) studio: no fleet and no desk data.
                 self.assertEqual((pulse["studio"]["state"], pulse["studio"]["queue_ready"]), ("quiet", None))
                 studio = out["studio"]
-                self.assertEqual(studio["legend"]["NOW"], "?")
+                self._unknown_now(studio, branch)
                 self.assertEqual(studio["line"], ["QUIET", "nothing observed; not confirmed clear"])
-                self.assertEqual(studio["heading"], "?")
                 self.assertTrue(studio["meta"].startswith("Running: unknown · Quiet: nothing observed"), studio["meta"])
-                # (b) product: one idle orchestrator reporting biz.queue_ready=3, NEXT and line 4 agree.
+                # (b) product: one idle orchestrator reporting biz.queue_ready=3. With a feed NEXT stays its
+                # milestones (none); the ready queue is line 4 either way.
                 self.assertEqual((pulse["product"]["state"], pulse["product"]["queue_ready"]), ("quiet", 3))
                 product = out["product"]
-                self.assertEqual((product["legend"]["NOW"], product["legend"]["NEXT"]), ("0", "3"))
+                self.assertEqual((product["legend"]["NOW"], product["legend"]["NEXT"]), ("0", "0" if branch == "feed" else "3"))
                 self.assertEqual(product["line"], ["READY", "3 queued, none running"])
                 self.assertTrue(product["meta"].startswith("Nothing running · Ready: 3 queued, none running"), product["meta"])
                 # Control: shop's one orchestrator is measured idle with nothing queued.
@@ -512,19 +531,19 @@ class PulseToTeamCardTests(unittest.TestCase):
                     text = out[owner]["card"] + out[owner]["sheet"]
                     self.assertNotRegex(text, r"ALL CLEAR|All clear|data-focus-state=\"clear\"", owner)
 
-    def test_caught_up_is_the_affirmative_clear_with_or_without_a_headline(self):
+    def test_caught_up_is_the_affirmative_clear_on_every_branch(self):
         fleet = [self._orch("personal", {"biz.queue_ready": 0})]
-        for headline in (False, True):
-            with self.subTest(headline=headline):
-                pulse, out = self._render(fleet, db=True, headline=headline)
+        for branch in self.BRANCHES:
+            with self.subTest(branch=branch):
+                pulse, out = self._render(fleet, db=True, branch=branch)
                 self.assertEqual(pulse["personal"]["state"], "caught_up")
                 self.assertEqual(out["personal"]["line"], ["ALL CLEAR", "nothing running or waiting"])
-                self.assertEqual(out["personal"]["heading"], "0")
+                self.assertEqual(out["personal"]["legend"]["NOW"], "0")
                 self.assertTrue(out["personal"]["meta"].startswith("All clear · "), out["personal"]["meta"])
                 # A readable desk alone does not clear a team that reported nothing.
                 self.assertEqual(pulse["studio"]["state"], "quiet")
                 self.assertEqual(out["studio"]["line"][0], "QUIET")
-                self.assertEqual(out["studio"]["legend"]["NOW"], "?")
+                self._unknown_now(out["studio"], branch)
 
 
 class FleetHealthPriorityTests(unittest.TestCase):

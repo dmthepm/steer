@@ -101,7 +101,7 @@ function _projLink(text, link) {
   return link ? `<a class="fsh-proj-link" href="${esc(link)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>` : esc(text);
 }
 
-function projectSheetHtml(f, p, steerN) {
+function projectSheetHtml(f, p, steerN, nowQ = false) {
   const priAge = p.prioritySet && f.set_age_seconds !== null ? _projAge(f.set_age_seconds) : "";
   const out = [`<div class="fsh-sec"><div class="fsh-sec-h">PRIORITY${priAge ? ` · set ${esc(priAge)}` : ""}</div>`
     + `<div class="fsh-proj-pri${f.stale || !p.prioritySet ? " is-stale" : ""}">${p.prioritySet ? esc(f.headline) : "Not set"}</div></div>`];
@@ -128,7 +128,9 @@ function projectSheetHtml(f, p, steerN) {
     const more = s.key === "blocked" && s.blockers > listed
       ? `<div class="fsh-proj-row"><span class="fsh-proj-name">${s.blockers - listed} more not listed</span><span class="fsh-proj-val"></span></div>` : "";
     // "None blocked" only when every project measured zero; a counted but unlisted blocker reads as "not listed".
-    const empty = rows || more ? "" : `<div class="fsh-empty">${esc(s.empty[0].toUpperCase() + s.empty.slice(1))}.</div>`;
+    // NOW with no working role verified is unknown, not "nothing running" (the card's NOW reads ? too).
+    const empty = rows || more ? "" : s.key === "now" && nowQ ? `<div class="fsh-empty is-unknown">No working role verified: unknown, not zero.</div>`
+      : `<div class="fsh-empty">${esc(s.empty[0].toUpperCase() + s.empty.slice(1))}.</div>`;
     out.push(`<div class="fsh-sec">${head}${empty}${rows || more || onYou ? `<div class="fsh-list">${rows}${more}${onYou}</div>` : ""}</div>`);
   }
   if (p.source) out.push(`<div class="fsh-proj-src">Rows from ${esc(p.source)}</div>`);
