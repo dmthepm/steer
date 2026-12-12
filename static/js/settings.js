@@ -157,7 +157,7 @@ function resolvedThemeScheme(key) {
 // tab) render with their own OS scheme, so either would overwrite the stored scheme with one the operator never saw.
 function canReportRenderedTheme() {
   try {
-    if (typeof document !== "undefined" && document.visibilityState && document.visibilityState !== "visible") return false;
+    if (typeof document === "undefined" || document.visibilityState !== "visible") return false;
     if (typeof navigator !== "undefined" && navigator) {
       if (navigator.webdriver) return false;
       if (/HeadlessChrome/.test(String(navigator.userAgent || ""))) return false;
@@ -169,31 +169,37 @@ function canReportRenderedTheme() {
   }
 }
 
-let lastSyncedTheme = "";
+// The report sent or accepted in this foreground interval. Going hidden clears it, so every return to the
+// foreground reports again (another installed client may have written meanwhile); a failed PUT clears it too.
+let themeForegroundReport = "";
 
 // D234: tell the server which theme the operator sees so agents' visuals match it. Silent and best-effort.
-// The scheme is the resolved palette (Kyoto is always dark). A repeat of the last report is skipped unless forced.
+// The scheme is the resolved palette (Kyoto is always dark). Unforced, a repeat within one foreground is skipped.
 function syncThemePreference(key, force = true) {
   if (STEER_CONFIG && STEER_CONFIG.demo_mode) return;
   if (typeof fetch !== "function") return;
   if (!canReportRenderedTheme()) return;
   const theme = themeChoiceKey(key);
   const body = JSON.stringify({ theme, scheme: resolvedThemeScheme(theme) });
-  if (!force && body === lastSyncedTheme) return;
-  lastSyncedTheme = body;
+  if (!force && body === themeForegroundReport) return;
+  themeForegroundReport = body;
+  const failed = () => { if (themeForegroundReport === body) themeForegroundReport = ""; };
   try {
     fetch("/api/preferences", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body,
-    }).catch(() => {});
-  } catch (_) {}
+    }).then(res => { if (!res || !res.ok) failed(); }, failed);
+  } catch (_) {
+    failed();
+  }
 }
 
-// HS658b: a scheme change seen while hidden was not reported; report what the foreground app now renders.
+// HS658b: report what the app renders on each return to the foreground; flips seen while hidden are dropped.
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") syncThemePreference(activeThemeKey(), false);
+    else themeForegroundReport = "";
   });
 }
 

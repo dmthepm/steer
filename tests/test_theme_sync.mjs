@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 function load({ theme = null, dark = true, demo = false, saved = undefined, boot = false, standalone = true, visibility = "visible",
-  navigator = {} } = {}) {
+  navigator = {}, respond = () => Promise.reject(new Error("offline")) } = {}) {
   const calls = [];
   const listeners = {};
   const attrs = { "data-theme": theme };
@@ -25,7 +25,7 @@ function load({ theme = null, dark = true, demo = false, saved = undefined, boot
     STEER_CONFIG: { demo_mode: demo },
     matchMedia: q => ({ matches: q.includes("display-mode") ? standalone : dark, addEventListener() {} }),
     navigator,
-    fetch: (url, opts) => { calls.push({ url, opts }); return Promise.reject(new Error("offline")); },
+    fetch: (url, opts) => { calls.push({ url, opts }); return respond(opts); },
     localStorage: {
       getItem: k => (store.has(k) ? store.get(k) : null),
       setItem: (k, v) => store.set(k, String(v)),
@@ -105,25 +105,78 @@ test("HS658b: only the foreground installed app reports its theme; tabs, agents 
   assert.equal(calls.length, 1);
 });
 
-test("HS658b: a flip seen while hidden is dropped and the foreground app reports what it renders, once", () => {
-  const { ctx, calls, listeners } = load({ theme: "dither", visibility: "hidden" });
+// A fake /api/preferences that stores only accepted writes; `up` false answers 503, "offline" rejects.
+function fakeServer(stored) {
+  const server = { stored, up: true };
+  server.respond = opts => {
+    if (server.up === "offline") return Promise.reject(new Error("offline"));
+    if (!server.up) return Promise.resolve({ ok: false, status: 503 });
+    server.stored = JSON.parse(opts.body);
+    return Promise.resolve({ ok: true, status: 200 });
+  };
+  return server;
+}
+const settle = () => new Promise(r => setTimeout(r, 0));
+
+function foreground(ctx, listeners, state) {
+  ctx.document.visibilityState = state;
+  listeners.visibilitychange();
+}
+
+test("HS658b: a flip seen while hidden is dropped and the foreground app reports what it renders, once per foreground", async () => {
+  const server = fakeServer({ theme: "dither", scheme: "light" });
+  const { ctx, calls, listeners } = load({ theme: "dither", visibility: "hidden", respond: server.respond });
   ctx.syncThemePreference("dither");
   assert.equal(calls.length, 0);
-  ctx.document.visibilityState = "visible";
-  listeners.visibilitychange();
-  listeners.visibilitychange();
+  foreground(ctx, listeners, "visible");
+  await settle();
+  foreground(ctx, listeners, "visible");
+  await settle();
   assert.equal(calls.length, 1);
-  assert.deepEqual(JSON.parse(calls[0].opts.body), { theme: "dither", scheme: "dark" });
+  assert.deepEqual(server.stored, { theme: "dither", scheme: "dark" });
+});
+
+test("HS658b: a failed foreground report stays eligible and the next return corrects the server", async () => {
+  for (const failure of [false, "offline"]) {
+    const server = fakeServer({ theme: "dither", scheme: "light" });
+    server.up = failure;
+    const { ctx, listeners } = load({ theme: "dither", respond: server.respond });
+    ctx.syncThemePreference("dither");
+    await settle();
+    assert.deepEqual(server.stored, { theme: "dither", scheme: "light" }, String(failure));
+    server.up = true;
+    foreground(ctx, listeners, "hidden");
+    foreground(ctx, listeners, "visible");
+    await settle();
+    assert.deepEqual(server.stored, { theme: "dither", scheme: "dark" }, String(failure));
+  }
+});
+
+test("HS658b: a write by another installed client while hidden is corrected on the next return", async () => {
+  const server = fakeServer({ theme: "dither", scheme: "light" });
+  const { ctx, calls, listeners } = load({ theme: "dither", respond: server.respond });
+  ctx.syncThemePreference("dither");
+  await settle();
+  assert.deepEqual(server.stored, { theme: "dither", scheme: "dark" });
+  foreground(ctx, listeners, "hidden");
+  server.stored = { theme: "dither", scheme: "light" };
+  foreground(ctx, listeners, "visible");
+  await settle();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(server.stored, { theme: "dither", scheme: "dark" });
 });
 
 test("HS658b: scheme reports send the resolved palette and skip repeats unless forced", async () => {
-  const { ctx, calls } = load({ dark: false });
+  const server = fakeServer(null);
+  const { ctx, calls } = load({ dark: false, respond: server.respond });
   ctx.syncThemePreference("kyoto");
-  assert.deepEqual(JSON.parse(calls[0].opts.body), { theme: "kyoto", scheme: "dark" });
+  await settle();
+  assert.deepEqual(server.stored, { theme: "kyoto", scheme: "dark" });
   ctx.syncThemePreference("kyoto", false);
   assert.equal(calls.length, 1);
   ctx.syncThemePreference("dither", false);
-  assert.deepEqual(JSON.parse(calls[1].opts.body), { theme: "dither", scheme: "light" });
+  await settle();
+  assert.deepEqual(server.stored, { theme: "dither", scheme: "light" });
   ctx.syncThemePreference("dither");
   assert.equal(calls.length, 3);
 });
