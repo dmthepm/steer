@@ -23,11 +23,24 @@ The command opens `desk.db` strictly read-only (`?mode=ro`). Its JSON carries `t
 List the week's pushed events with their cards. Never open the database read-write:
 
 ```bash
-sqlite3 "file:$HOME/.local/state/desk/desk.db?mode=ro" \
-  "SELECT d.code, i.owner, i.kind, i.urgency, i.subject, MIN(COALESCE(d.pushed_at, d.created_at)) AS at
-   FROM push_deliveries d LEFT JOIN items i ON i.code = d.code
-   WHERE d.state = 'pushed' AND COALESCE(d.pushed_at, d.created_at) >= strftime('%s', 'now', '-7 days')
-   GROUP BY d.event_key ORDER BY at;"
+python3 -I - <<'PY'
+from contextlib import closing
+from pathlib import Path
+import json, os, sqlite3, time
+
+state = Path(os.getenv("STEER_STATE_DIR", "").strip() or "~/.local/state/desk").expanduser()
+uri = (state / "desk.db").absolute().as_uri() + "?mode=ro"
+now = time.time()
+with closing(sqlite3.connect(uri, uri=True)) as db:
+    db.row_factory = sqlite3.Row
+    for row in db.execute("""
+        SELECT d.code, i.owner, i.kind, i.urgency, i.subject, MIN(COALESCE(d.pushed_at, d.created_at)) AS at
+        FROM push_deliveries d LEFT JOIN items i ON i.code = d.code
+        WHERE d.state = 'pushed' AND COALESCE(d.pushed_at, d.created_at) BETWEEN ? AND ?
+        GROUP BY d.event_key ORDER BY at
+    """, (now - 7 * 86400, now)):
+        print(json.dumps(dict(row)))
+PY
 ```
 
 `at` is a Unix timestamp. Convert each to the stats `timezone` and keep only events whose local hour is inside the quiet window (`start_hour` up to `end_hour`, wrapping past midnight). Group them by workspace (`owner`), by kind (`question`, `approval`, `action`, `notice`) and by evening.
