@@ -155,7 +155,9 @@ class AckUntilTests(OwedFixture):
         until = json.loads(self.meta(f"waiting_ack:{dump}"))["until"]
         left = desk_d.parse_iso(until) - desk_d.utc_now()
         self.assertTrue(dt.timedelta(minutes=118) < left <= dt.timedelta(hours=2), until)
-        for argv, msg in ((["--until", "soon"], "unreadable"), (["--until", "2h", "--done"], "takes no due time")):
+        for argv, msg in ((["--until", "soon"], "unreadable"), (["--until", "2h", "--done"], "takes no due time"),
+                          (["--until", "0001-01-01T00:30:00+01:00"], "out of range"),
+                          (["--until", "9999-12-31T23:30:00-01:00"], "out of range")):
             err = io.StringIO()
             with redirect_stdout(io.StringIO()), redirect_stderr(err):
                 rc = steer_cli.main(["ack", dump, "Still waiting", *argv, "--owner", "ops", "--db", str(self.db_path), "--send"],
@@ -205,6 +207,79 @@ class AckUntilTests(OwedFixture):
         drop("ops-0002", {"action": "ack", "code": dump, "status": "Back at four", "until": due})
         inbox_sync.ingest_business_card_drops(self.d, inbox)
         self.assertEqual(json.loads(self.meta(f"waiting_ack:{dump}"))["until"], due)
+
+class UnrepresentableUntilTests(OwedFixture):
+    """A time an offset pushes outside the years Python can carry to UTC is an ordinary bad --until, at the CLI and
+    at the desk, and no bad drop field (this one or any other) can stop the shared inbox."""
+
+    OUT_OF_RANGE = ("0001-01-01T00:30:00+01:00", "9999-12-31T23:30:00-01:00")
+    owed_dump = AckUntilTests.owed_dump
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.inbox = self.root / "inbox"
+        self.inbox.mkdir(mode=0o700)
+
+    def drop(self, stem: str, card: dict) -> None:
+        directory = self.inbox / f"{stem}.d"
+        directory.mkdir(mode=0o700)
+        raw = json.dumps(card).encode()
+        (directory / "card.json").write_bytes(raw)
+        (self.inbox / f"{stem}.json").write_text(json.dumps({
+            "id": stem, "business": "ops", "from": "ops-orchestrator", "text": "desk-card",
+            "file": {"path": str(directory / "card.json"), "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()},
+        }))
+
+    def ingest(self) -> None:
+        inbox_sync.ingest_business_card_drops(self.d, self.inbox)
+
+    def test_both_validators_refuse_it_as_a_bad_until(self) -> None:
+        for text in self.OUT_OF_RANGE:
+            with self.assertRaisesRegex(ValueError, "out of range"):
+                parse_wait_until(text, TUE)
+            with self.assertRaisesRegex(ValueError, "until must be a real ISO time within range"):
+                desk_d.DeskDaemon._wait_until(text, self.now, status="Back soon", done=False)
+
+    def test_a_bad_until_drop_is_rejected_once_and_the_next_drop_goes_through(self) -> None:
+        dump = self.owed_dump()
+        for n, text in enumerate(self.OUT_OF_RANGE, 1):
+            self.drop(f"ops-000{n}", {"action": "ack", "code": dump, "status": "Back soon", "until": text})
+        self.ingest()
+        for n in (1, 2):
+            self.assertTrue(str(self.meta(f"inbox_card:ops-000{n}.json")).startswith("rejected:invalid-ack-until"))
+        self.assertEqual(len(self.transport.sent), 2, "one bounce per bad drop, to its sender")
+        due = desk_d.iso_utc(self.now + dt.timedelta(hours=4))
+        self.drop("ops-0003", {"action": "ack", "code": dump, "status": "Back at four", "until": due})
+        self.ingest()
+        self.assertEqual(self.meta("inbox_card:ops-0003.json"), f"acked:{dump}")
+        self.assertEqual(json.loads(self.meta(f"waiting_ack:{dump}"))["until"], due)
+        self.ingest()  # a retry is quiet: nothing bounces again
+        self.assertEqual(len(self.transport.sent), 2)
+
+    def test_any_field_a_check_misses_rejects_its_drop_and_never_wedges_the_inbox(self) -> None:
+        dump = self.owed_dump()
+        self.drop("ops-0001", {"kind": "notice", "subject": "Sample rollout", "body": "Halfway.", "media": 5})
+        self.drop("ops-0002", {"action": "ack", "code": dump, "status": "Back soon", "provider": "sample"})
+        real = desk_d.normalize_provider
+
+        def provider(value):
+            if value == "sample":
+                raise OverflowError("sample")
+            return real(value)
+
+        with mock.patch.object(desk_d, "normalize_provider", side_effect=provider):
+            self.ingest()
+        self.assertEqual(self.meta("inbox_card:ops-0001.json"), "rejected:invalid-field (TypeError)")
+        self.assertEqual(self.meta("inbox_card:ops-0002.json"), "rejected:invalid-field (OverflowError)")
+        self.assertEqual([t for _o, t, _p in self.transport.sent], ["ops-orchestrator", "ops-orchestrator"])
+        self.assertIn("wrong type or an out-of-range value", self.transport.sent[0][2])
+        self.assertFalse(self.d.conn.in_transaction)
+        self.drop("ops-0003", {"action": "ack", "code": dump, "status": "Back at four"})
+        self.ingest()
+        self.assertEqual(self.meta("inbox_card:ops-0003.json"), f"acked:{dump}")
+        self.ingest()
+        self.assertEqual(len(self.transport.sent), 2, "a retry stays quiet")
+
 
 if __name__ == "__main__":
     unittest.main()

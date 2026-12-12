@@ -306,6 +306,11 @@ def _mark_gate_envelope_done(meta_file: Path, inbox_root: Path) -> bool:
         return False
 
 
+# A drop field that fails a parse or conversion no explicit check names. Not OSError or sqlite3.Error: those can be
+# transient, and the drop stays pending for the next tick.
+DROP_FIELD_ERRORS = (ValueError, TypeError, OverflowError, KeyError, IndexError, AttributeError, RecursionError)
+
+
 def ingest_business_card_drops(
     daemon: desk_d.DeskDaemon,
     inbox_dir: Path = DEFAULT_INBOX_DIR,
@@ -328,26 +333,29 @@ def ingest_business_card_drops(
             rejected_out.append({"file": fname, "reason": reason})
         _close_envelope(inbox_root / fname)
         return claimed
-    for meta_file in sorted(inbox_dir.glob("*.json")):
+    drop_bounce: Dict[str, Any] = {}
+
+    def _ingest_one(meta_file: Path) -> None:
+        """One envelope. Each field check below rejects its own drop; the loop after this is the net for the rest."""
         meta_key = f"inbox_card:{meta_file.name}"
         if _already_ingested(daemon.conn, meta_key):
             # Reconcile any previously ingested desk-card envelope whose done mark failed or predates auto-done.
             _close_envelope(meta_file)
-            continue
+            return
         env = _read_gate_envelope(meta_file, inbox_root)
         if env is None:
-            continue
+            return
         try:
             json.dumps(env, ensure_ascii=False).encode("utf-8")
         except (UnicodeEncodeError, RecursionError):
             # A lone surrogate in envelope paths would fail inside pathlib; mark both keys so ticks move on safely.
             _mark_ingested(daemon.conn, meta_key, "invalid-unicode-envelope")
             _mark_ingested(daemon.conn, f"inbox_done:{meta_file.name}", "invalid-unicode-envelope")
-            continue
+            return
         text = str(env.get("text") or "").strip().lower()
         file_info = env.get("file") if isinstance(env.get("file"), dict) else None
         if not file_info or not text.startswith("desk-card"):
-            continue
+            return
         def _finish_drop(val: str, _mf: Path = meta_file, _mk: str = meta_key) -> None:
             _mark_ingested(daemon.conn, _mk, val)
             _close_envelope(_mf)
@@ -358,7 +366,7 @@ def ingest_business_card_drops(
             resolved_payload = payload_path.resolve(strict=True)
         except OSError:
             _finish_drop("missing-payload")
-            continue
+            return
         if (
             payload_path.is_symlink()
             or resolved_payload.parent != expected_drop_dir
@@ -367,34 +375,34 @@ def ingest_business_card_drops(
             or not resolved_payload.is_file()
         ):
             _finish_drop("invalid-payload-path")
-            continue
+            return
         # Require gate-verified size and sha256 receipt fields on the card payload
         expected_size = file_info.get("size")
         expected_sha = str(file_info.get("sha256") or "").strip().lower()
         if not isinstance(expected_size, int) or isinstance(expected_size, bool) or expected_size <= 0 or len(expected_sha) != 64:
             _record_reject(meta_key, meta_file.name, "missing-payload-receipt")
-            continue
+            return
         if expected_size > MAX_CARD_JSON_BYTES:
             _record_reject(meta_key, meta_file.name, "payload-too-large")
-            continue
+            return
         try:
             with resolved_payload.open("rb") as fh:
                 payload_bytes = fh.read(expected_size + 1)
         except OSError:
             _record_reject(meta_key, meta_file.name, "unreadable-payload")
-            continue
+            return
         if len(payload_bytes) != expected_size or hashlib.sha256(payload_bytes).hexdigest() != expected_sha:
             _record_reject(meta_key, meta_file.name, "payload-digest-mismatch")
-            continue
+            return
         try:
             card = json.loads(payload_bytes.decode("utf-8"), object_pairs_hook=boxes_state._strict_object,
                               parse_constant=boxes_state._reject_constant)
         except (UnicodeDecodeError, ValueError, RecursionError):
             _record_reject(meta_key, meta_file.name, "bad-json")
-            continue
+            return
         if not isinstance(card, dict):
             _record_reject(meta_key, meta_file.name, "missing-body")
-            continue
+            return
 
         # The gate writes one configured workspace id in two places: the envelope's `business` and the file name
         # (<id>-<sequence>.json; the id may itself contain hyphens, so only the final number is the sequence).
@@ -405,7 +413,7 @@ def ingest_business_card_drops(
         owner = desk_d.live_owner(env.get("business"))
         if owner is None or stem is None or stem.group(1) != owner:
             _finish_drop("owner-mismatch")
-            continue
+            return
         own_agent_re = re.compile(rf"^{re.escape(owner)}-[a-z0-9][a-z0-9-]{{0,38}}$")
         env_sender_raw = str(env.get("from") or "").strip().lower()
         verified_sender = env_sender_raw if own_agent_re.fullmatch(env_sender_raw) else None
@@ -421,6 +429,7 @@ def ingest_business_card_drops(
                 daemon.transport.deliver(owner, bounce_target, bounce_msg)
             except Exception:
                 pass
+        drop_bounce["bounce"] = _bounce
 
         # JSON may carry escaped lone surrogates ("\ud800") that cannot become UTF-8. Reject the whole card here,
         # before any field is encoded, written or stored, so one bad drop never aborts the rest of the run.
@@ -428,17 +437,17 @@ def ingest_business_card_drops(
             json.dumps(card, ensure_ascii=False).encode("utf-8")
         except UnicodeEncodeError:
             _bounce("preflight:invalid-unicode", f"invalid-unicode. Use skill steer-card — fix & re-drop: {PREFLIGHT_FIXES['invalid-unicode']}.")
-            continue
+            return
 
         except RecursionError:
             _bounce("preflight:invalid-json", "JSON nesting is too deep. Supply bounded card or focus fields.")
-            continue
+            return
 
         if card.get("kind") == "focus_projects":
             # Project rows are published by the workspace account's own export file, never through the gate.
             _bounce("rejected:focus-projects-export",
                     "Project rows are not taken through the gate. Run steer focus projects --send from the workspace account.")
-            continue
+            return
 
         if card.get("kind") in ("focus_set", "focus_clear"):
             try:
@@ -453,7 +462,7 @@ def ingest_business_card_drops(
                 _finish_drop(card["kind"])
             except (ValueError, OSError, UnicodeError, RecursionError):
                 _bounce("rejected:invalid-focus", "Focus refused. Supply bounded focus fields without credentials or paths using steer focus.")
-            continue
+            return
 
         # Standalone silent fold action — folds open unanswered same-owner cards into into_code
         # with ZERO new cards on the deck.
@@ -480,7 +489,7 @@ def ingest_business_card_drops(
                     "Fix & re-drop: supply same-owner fold_codes (non-empty list of card codes) and an existing "
                     "same-owner into_code, with optional short reason (no local paths or credentials).",
                 )
-            continue
+            return
 
         # Standalone lightweight ack action — updates Waiting status or silently clears Waiting
         # with ZERO new cards on the deck.
@@ -492,7 +501,7 @@ def ingest_business_card_drops(
                     "ack 'done' field must be a boolean (true or false). "
                     'Fix & re-drop with steer ack <CODE> "<status>" [--done] --send.',
                 )
-                continue
+                return
             raw_status = card.get("status")
             if raw_status is not None and not isinstance(raw_status, str):
                 _bounce(
@@ -500,7 +509,7 @@ def ingest_business_card_drops(
                     "ack 'status' field must be a string (<=140 chars). "
                     'Fix & re-drop with steer ack <CODE> "<status>" [--done] --send.',
                 )
-                continue
+                return
             raw_title = card.get("title")
             if raw_title is not None and not isinstance(raw_title, str):
                 _bounce(
@@ -508,7 +517,7 @@ def ingest_business_card_drops(
                     "ack 'title' field must be a string (<=80 chars). "
                     'Fix & re-drop with steer ack <CODE> "<status>" --title "<5-6 word title>" [--done] --send.',
                 )
-                continue
+                return
             raw_proof = card.get("proof")
             if raw_proof is not None and not isinstance(raw_proof, str):
                 _bounce(
@@ -516,7 +525,7 @@ def ingest_business_card_drops(
                     "ack 'proof' field must be a string (<=280 chars). "
                     'Fix & re-drop with steer done <CODE> --proof "<what shipped and where to check>".',
                 )
-                continue
+                return
             raw_until = card.get("until")
             if raw_until is not None and not isinstance(raw_until, str):
                 _bounce(
@@ -524,7 +533,7 @@ def ingest_business_card_drops(
                     "ack 'until' field must be an ISO time string. "
                     'Fix & re-drop with steer ack <CODE> "<next step> by <time>" --until <time> --send.',
                 )
-                continue
+                return
             try:
                 ack_res = daemon.ack_item(
                     owner=owner,
@@ -577,7 +586,7 @@ def ingest_business_card_drops(
                     'Fix & re-drop: use steer ack <CODE> "<status>" [--done] --send '
                     "with an existing same-owner card code and plain status <=140 chars (no local paths or credentials).",
                 )
-            continue
+            return
 
         inferred_kind = card_kind(card.get("kind"))
         raw_action_meta: Optional[Dict[str, Any]] = None
@@ -585,7 +594,7 @@ def ingest_business_card_drops(
             if card.get("action_meta") is not None:
                 if not isinstance(card.get("action_meta"), dict):
                     _bounce("preflight:invalid-action-meta", f"invalid-action-meta. Use skill steer-card — fix & re-drop: {PREFLIGHT_FIXES['invalid-action-meta']}.")
-                    continue
+                    return
                 raw_action_meta = dict(card["action_meta"])
             else:
                 raw_action_meta = {}
@@ -596,14 +605,14 @@ def ingest_business_card_drops(
                 raw_action_meta = validate_action_meta(raw_action_meta)
             except ValueError:
                 _bounce("preflight:invalid-action-meta", f"invalid-action-meta. Use skill steer-card — fix & re-drop: {PREFLIGHT_FIXES['invalid-action-meta']}.")
-                continue
+                return
 
         if not card.get("body"):
             if inferred_kind == "action" and raw_action_meta and (raw_action_meta.get("unblocks") or raw_action_meta.get("steps")):
                 card["body"] = str(raw_action_meta.get("unblocks") or raw_action_meta["steps"][0])
             else:
                 _record_reject(meta_key, meta_file.name, "missing-body")
-                continue
+                return
 
         # Require an explicit gate-authenticated media manifest (env["files"]) with size+sha256 per file.
         # Missing manifest is DENY-by-default (unlisted files are always rejected).
@@ -658,7 +667,7 @@ def ingest_business_card_drops(
                     "preflight:invalid-image",
                     f"invalid-image: {exc}. Use skill steer-visual / steer-card — fix & re-drop: {PREFLIGHT_FIXES['invalid-image']}.",
                 )
-                continue
+                return
         subj = (str(card.get("subject") or "").strip() or str(card.get("title") or "").strip())[:120]
         body_txt = str(card.get("body") or "")
         ctx_txt = str(card.get("context") or "")
@@ -667,7 +676,7 @@ def ingest_business_card_drops(
         problem = preflight_card_problem(card, subj, options, bool(safe_media or diagrams or inline_raster))
         if problem is not None:
             _bounce(f"preflight:{problem}", f"{problem}. Use skill steer-card — fix & re-drop: {PREFLIGHT_FIXES[problem]}.")
-            continue
+            return
         raw_links = card.get("links") if isinstance(card.get("links"), list) else []
         # Extract auto-links from bounded context slice only (avoids scanning huge raw dumps)
         cached_projects: List[Dict[str, str]] = []
@@ -693,7 +702,7 @@ def ingest_business_card_drops(
             reply_to_norm = str(card.get("reply_to") or "").strip().upper()
             if not isinstance(card.get("reply_to"), str) or reply_to_norm != parent_code_norm:
                 _bounce("rejected:invalid-reply", "invalid-reply: reply_to must equal parent_code. Use `steer reply <CODE>`.")
-                continue
+                return
         # HS111: Same-owner notice targeting an existing living Alert card merges in place (no stacking!).
         if parent_code_norm and reply_to_norm is None:
             # The sender's own card first, bound to its workspace; else the one other card the code names (to refuse
@@ -710,13 +719,13 @@ def ingest_business_card_drops(
                         "rejected:cross-owner-alert-parent",
                         "cross-owner parent_code refused: a business may only update its own Alert cards.",
                     )
-                    continue
+                    return
                 if card_kind(card.get("kind")) == "notice" and not options:
                     # An Alert breakdown has no thread step: a cached project fills in as before.
                     alert_links = cached_projects + enriched_links
                     if missing_linear_project_link(subj, body_txt, ctx_txt, alert_links):
                         _bounce(*missing_project_bounce)
-                        continue
+                        return
                     try:
                         # Pass ONLY the gate-authenticated envelope sender (never payload target_agent);
                         # merge_alert_breakdown preserves the Alert card's verified target_agent untouched.
@@ -744,7 +753,7 @@ def ingest_business_card_drops(
                             "Fix & re-drop: keep body <= 2000 chars, put concise details in context (<800 chars; link GitHub PRs/blobs), "
                             "omit local filesystem paths, and never include credentials.",
                         )
-                    continue
+                    return
         raw_topic_key = card.get("topic_key")
         clean_topic_key: Optional[str] = None
         if raw_topic_key is not None and raw_topic_key != "":
@@ -755,7 +764,7 @@ def ingest_business_card_drops(
                     "rejected:invalid-topic-key",
                     f"{exc}. Fix & re-drop: topic_key must match ^[a-z0-9][a-z0-9:._-]{{0,63}}$ (lowercase, max 64 chars).",
                 )
-                continue
+                return
         raw_routine_id = card.get("routine_id")
         clean_routine_id: Optional[str] = None
         if raw_routine_id is not None and raw_routine_id != "":
@@ -766,7 +775,7 @@ def ingest_business_card_drops(
                     "rejected:invalid-routine-id",
                     f"{exc}. Fix & re-drop: routine_id must match ^[a-z0-9][a-z0-9._-]{{0,63}}$ (lowercase, max 64 chars).",
                 )
-                continue
+                return
         written_diag_paths: List[Path] = []
         stem = re.sub(r"[^A-Za-z0-9_-]", "-", meta_file.stem)[:48] or "media"
         if inline_raster is not None:
@@ -836,6 +845,24 @@ def ingest_business_card_drops(
                 "Fix & re-drop: keep body <= 2000 chars, put concise details in context (<800 chars; link GitHub PRs/blobs), "
                 "omit local filesystem paths, and never include credentials.",
             )
+
+    for meta_file in sorted(inbox_dir.glob("*.json")):
+        drop_bounce.clear()
+        try:
+            _ingest_one(meta_file)
+        except DROP_FIELD_ERRORS as exc:
+            # A field no check above caught (a wrong type, or a value a conversion cannot carry) rejects this drop
+            # once, with a receipt, and the tick moves on to the next envelope: one bad field never wedges the
+            # inbox. Database and OS errors are not caught here, so a transient lock never rejects a valid drop.
+            if daemon.conn.in_transaction:
+                daemon.conn.execute("ROLLBACK")
+            reason = f"rejected:invalid-field ({type(exc).__name__})"
+            fix = ("a field has the wrong type or an out-of-range value. Use skill steer-card, fix & re-drop with "
+                   "the steer CLI, which builds valid fields.")
+            if "bounce" in drop_bounce:
+                drop_bounce["bounce"](reason, fix)
+            else:
+                _record_reject(f"inbox_card:{meta_file.name}", meta_file.name, reason)
     return created
 
 

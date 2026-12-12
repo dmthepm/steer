@@ -3246,7 +3246,10 @@ class DeskDaemon:
             raise ValueError('--until needs a status that says what you are waiting for: steer ack CODE "<next step> by <time>" --until <time>')
         if not ALERT_ISO_RE.fullmatch(raw):
             raise ValueError("ack until must be an ISO time")
-        at = parse_iso(raw)
+        try:
+            at = parse_iso(raw)
+        except (ValueError, OverflowError):  # month 13, or a year-1/9999 time an offset pushes past UTC's range
+            raise ValueError("ack until must be a real ISO time within range") from None
         if at <= now or at - now > dt.timedelta(days=WAIT_UNTIL_MAX_DAYS):
             raise ValueError(f"ack until must be in the future and at most {WAIT_UNTIL_MAX_DAYS} days away")
         return iso_utc(at)

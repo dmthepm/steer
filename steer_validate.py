@@ -956,6 +956,15 @@ def _wait_clock(text: str) -> Tuple[int, int]:
 
 
 def parse_wait_until(text: Any, now: dt.datetime) -> dt.datetime:
+    """The due time a `steer ack ... --until <time>` names (see _parse_wait_until). A time Python cannot carry to
+    UTC (a year-1 or year-9999 date with an offset) is an ordinary unreadable --until, never an OverflowError."""
+    try:
+        return _parse_wait_until(text, now)
+    except OverflowError:
+        raise ValueError(f"--until {text!r} is out of range; use {WAIT_UNTIL_HELP}") from None
+
+
+def _parse_wait_until(text: Any, now: dt.datetime) -> dt.datetime:
     """The due time a `steer ack ... --until <time>` names, as an aware UTC datetime.
 
     ``now`` is aware and carries the zone that day names and clock times are read in (the CLI passes a zoneinfo
@@ -1016,6 +1025,7 @@ def parse_wait_until(text: Any, now: dt.datetime) -> dt.datetime:
     if at - utc_now > dt.timedelta(days=WAIT_UNTIL_MAX_DAYS):
         raise ValueError(f"--until {text!r} is more than {WAIT_UNTIL_MAX_DAYS} days away")
     return at
+
 
 def delivery_reason(raw: Any) -> str:
     """Expose only fixed diagnostic categories; transport output may contain prompts or secrets."""
