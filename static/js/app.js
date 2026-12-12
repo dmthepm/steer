@@ -251,12 +251,13 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 window.addEventListener("pagehide", () => {
-  // D213: commit only already-expired deferred Undo entries; never prematurely send a Nudge before its 6s deadline.
+  // Commit expired Undo entries only. Preserve the six-second Nudge deadline.
   if (typeof syncPendingUndoables === "function") syncPendingUndoables();
   markAppHidden();
   reportPresence(false);
 });
 window.addEventListener("pageshow", ev => {
+  updateDockKeyboardOffset();
   if (typeof syncPendingUndoables === "function") syncPendingUndoables();
   if (ev.persisted) {
     viewEpoch++;

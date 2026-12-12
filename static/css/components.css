@@ -21,6 +21,9 @@ html, body { min-height: 100vh; }
 @media (display-mode: standalone), (display-mode: fullscreen) {
   html, body { min-height: 100vh; }
   .detail-page { height: 100vh; }
+  /* When standalone 100vh exceeds the visible screen, the last flex row
+     (System tabs) falls below it. Keyboard positioning is handled separately. */
+  html:not(.kb-open) .sys-page { max-height: var(--vv-height, 100%); }
 }
 
 /* Calm, light cold-start skeleton. Never hide the shell into a blank void or expose a

@@ -74,7 +74,7 @@ function waitForLine(child, stream, re, what, ms = 30000) {
 }
 
 /** The demo server from `root` plus one headless Chrome; `page()` opens a 390px tab with console capture. */
-async function launch(t, root, { standalone = false, scheme = "dark" } = {}) {
+async function launch(t, root, { standalone = false, scheme = "dark", motion = "no-preference" } = {}) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "steer-resume-nav-"));
   let server, chrome, ws;
   t.after(async () => {
@@ -153,9 +153,11 @@ async function launch(t, root, { standalone = false, scheme = "dark" } = {}) {
       return false;
     };
     for (const domain of ["Page", "Runtime", "Log"]) await cdp(`${domain}.enable`);
-    await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: scheme }] });
+    await cdp("Emulation.setEmulatedMedia", { features: [
+      { name: "prefers-color-scheme", value: scheme }, { name: "prefers-reduced-motion", value: motion },
+    ] });
     await cdp("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
-    if (standalone) await cdp("Emulation.setSafeAreaInsetsOverride", { insets: { top: 59 } });
+    if (standalone) await cdp("Emulation.setSafeAreaInsetsOverride", { insets: { top: 59, bottom: 34 } });
     await cdp("Page.navigate", { url: standalone ? `${origin}/` : `${origin}/?demo_theme=${theme}` });
     assert.ok(await booted(), `${theme}: the demo deck booted in its theme`);
     const errors = () => events.filter((ev) => ev.sessionId === sessionId).flatMap((e) => {
@@ -165,7 +167,14 @@ async function launch(t, root, { standalone = false, scheme = "dark" } = {}) {
       return [];
     });
     const on = (method, fn) => subs.push({ sessionId, method, fn });
-    return { cdp, evaluate, booted, errors, on, close: () => send("Target.closeTarget", { targetId }) };
+    const waitFor = async (condition) => {
+      for (let i = 0; i < 150; i++) {
+        if (await evaluate(condition)) return;
+        await sleep(30);
+      }
+      assert.fail(`${scheme} timed out waiting for ${condition}`);
+    };
+    return { cdp, evaluate, waitFor, booted, errors, on, close: () => send("Target.closeTarget", { targetId }) };
   }
   return { page };
 }
@@ -707,6 +716,98 @@ test("Working row: every part of the agent's reply head sits on one baseline", a
   assert.deepEqual(failures, [], `${failures.length} reply-head alignment failures`);
 });
 
+function sendSample() {
+  const input = document.getElementById("dumpInput");
+  input.focus(); input.value = "Draft a sample timetable";
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  document.getElementById("dumpBtn").click();
+}
+
+// Home owns the composer. System > Working owns the tabs, in the sheet's last flex row.
+// Check the painted controls on each surface, including whether a tap would reach them.
+async function checkBottomControls(notification) {
+  const byId = id => document.getElementById(id);
+  const finish = el => el.getAnimations().forEach(a => a.finish());
+  const check = id => {
+    const el = byId(id);
+    const r = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+    if (!el.checkVisibility({ opacityProperty: true, visibilityProperty: true }) ||
+        !r.width || !r.height || r.left < 0 || r.top < 0 || r.right > innerWidth ||
+        r.bottom > visualViewport.height || !el.contains(hit)) {
+      throw Error(id + " clipped or covered: " + JSON.stringify(r) + ", hit " + hit?.id);
+    }
+  };
+  const checkNotice = () => {
+    for (const id of ["toast", "liveBanner"]) {
+      const el = byId(id);
+      finish(el);
+      const shown = el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+      if (shown !== (id === notification)) throw Error("unexpected state of " + id);
+    }
+  };
+  checkNotice();
+  check("composerDock");
+  check("dumpInput");
+  const sheet = byId("sysPage");
+  await openSystemPage(false, "", "activity:working");
+  finish(sheet);
+  checkNotice();
+  // Chrome normally gives 100vh and the visible screen the same height. Also
+  // model WebKit reporting a sheet one status inset taller than the screen.
+  for (const height of ["", "calc(100vh + 59px)"]) {
+    sheet.style.height = height;
+    for (const id of ["sysSegBar", "sysSeg-activity", "sysSeg-live", "sysSeg-playbooks"]) check(id);
+  }
+  sheet.style.height = "";
+  closeSystemPage();
+  finish(sheet);
+}
+
+test("standalone Home composer and System tabs stay on screen through Send, bell and banner", async t => {
+  const why = skipReason();
+  if (why) return t.skip(why);
+  for (const scheme of ["dark", "light"]) for (const motion of ["no-preference", "reduce"]) {
+    const { page } = await launch(t, ROOT, { standalone: true, scheme, motion });
+    const p = await page();
+    assert.ok(await p.evaluate('matchMedia("(display-mode: standalone)").matches && innerWidth === 390 && innerHeight === 844'));
+    const check = async (step, notice = "") => {
+      await p.evaluate(`(${checkBottomControls})("${notice}")`).catch(e => {
+        assert.fail(`${scheme} ${motion} ${step}: ${e.message}`);
+      });
+    };
+    await check("boot");
+    await p.evaluate("toggleComposerExpand(true)");
+    await p.evaluate(`(${sendSample})()`);
+    await p.waitFor("undoBarShowing()");
+    await check("Send", "toast");
+    await p.evaluate("cancelActiveUndoToast()");
+    await check("Undo hidden");
+
+    await p.waitFor('!document.getElementById("pushBtn").hidden');
+    await p.evaluate('Notification.requestPermission = async () => "denied"; document.getElementById("pushBtn").click()');
+    await p.waitFor('pushUiState === "failed" && !!document.querySelector("#toast.show")');
+    await check("bell", "toast");
+    await p.waitFor('!document.querySelector("#toast.show")');
+    await check("bell toast expired");
+
+    await p.evaluate("window.scrollTo(0, 200); showLiveBanner([allItems[0]])");
+    await check("banner", "liveBanner");
+    await p.evaluate("hideLiveBanner()");
+    await check("banner hidden");
+
+    // A restored sheet can have a smaller visual viewport before any resize event.
+    await p.evaluate(`(async () => {
+      await openActivityPage("working");
+      Object.defineProperty(visualViewport, "height", { value: 785 });
+      window.dispatchEvent(new PageTransitionEvent("pageshow"));
+    })()`);
+    assert.equal(await p.evaluate('document.getElementById("sysSegBar").getBoundingClientRect().bottom'), 785);
+    assert.deepEqual(p.errors(), []);
+    await p.close();
+  }
+});
+
 // Chrome can't show the native status bar. Check both its theme inputs and the fixed
 // notifications that can paint across the top edge, even for a fraction of the exit transition.
 test("Send, sheets and floating notifications keep the status area on the deck theme", async (t) => {
@@ -716,13 +817,6 @@ test("Send, sheets and floating notifications keep the status area on the deck t
     const { page } = await launch(t, ROOT, { standalone: true, scheme });
     const p = await page();
     assert.ok(await p.evaluate('matchMedia("(display-mode: standalone)").matches'));
-    const waitFor = async (condition) => {
-      for (let i = 0; i < 150; i++) {
-        if (await p.evaluate(condition)) return;
-        await sleep(30);
-      }
-      assert.fail(`${scheme} timed out waiting for ${condition}`);
-    };
     const checkTheme = async (step) => {
       const { bg, meta, root, body } = await p.evaluate(`(() => {
         const root = getComputedStyle(document.documentElement);
@@ -761,7 +855,7 @@ test("Send, sheets and floating notifications keep the status area on the deck t
         finish();
         return positions;
       })()`);
-      await waitFor(`!document.getElementById("${id}").classList.contains("show")`);
+      await p.waitFor(`!document.getElementById("${id}").classList.contains("show")`);
       await p.evaluate(`Promise.all(document.getElementById("${id}").getAnimations().map(a => a.finished))`);
       tops.push(await p.evaluate(`document.getElementById("${id}").getBoundingClientRect().top`));
       assert.ok(tops.every(y => y >= 59), `${scheme} ${id} crossed the 59px inset: ${tops}`);
@@ -781,22 +875,17 @@ test("Send, sheets and floating notifications keep the status area on the deck t
       PushManager.prototype.subscribe = async () => ({ toJSON: () => ({endpoint: "https://example.org/push", keys: {}}) });
     })()`);
     for (const [permission, expected] of [["denied", "failed"], ["granted", "on"]]) {
-      await waitFor('!document.getElementById("pushBtn").hidden');
+      await p.waitFor('!document.getElementById("pushBtn").hidden');
       await p.evaluate(`Notification.requestPermission = async () => "${permission}"; document.getElementById("pushBtn").click()`);
-      await waitFor('!!document.querySelector("#toast.show")');
+      await p.waitFor('!!document.querySelector("#toast.show")');
       assert.equal(await p.evaluate("pushUiState"), expected, permission);
       await dismiss("toast"); // Let the permission toast expire on its own.
     }
 
     await p.evaluate("toggleComposerExpand(true)");
     assert.equal(await p.evaluate("steerBusyReason()"), "dock");
-    await p.evaluate(`(() => {
-      const input = document.getElementById("dumpInput");
-      input.focus(); input.value = "Draft a sample timetable";
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-      document.getElementById("dumpBtn").click();
-    })()`);
-    await waitFor("undoBarShowing()");
+    await p.evaluate(`(${sendSample})()`);
+    await p.waitFor("undoBarShowing()");
     assert.ok(await p.evaluate('undoBarShowing() && !document.querySelector("#composerDock.is-expanded")'), "sent and closed");
     await checkTheme("Send");
     await dismiss("toast", "cancelActiveUndoToast()");
