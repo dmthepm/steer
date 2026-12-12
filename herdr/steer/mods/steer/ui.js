@@ -636,9 +636,9 @@ export function liveAddresses() {
   return liveTerminalAddresses(read(agents), read(terminals));
 }
 
-/** True unless Herdr lists its terminals and this remembered address is not among them. */
+/** True only when Herdr's terminal list was read and lists this remembered address. */
 export function isLiveAddress(address, live = liveAddresses()) {
-  return Boolean(address) && (!live || live.has(address));
+  return Boolean(address) && live instanceof Set && live.has(address);
 }
 
 export function jumpToAgentTarget(target) {

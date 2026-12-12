@@ -2004,6 +2004,9 @@ def _proc_uid_and_start(pid: int) -> Optional[Tuple[int, str]]:
         return None
 
 
+EXE_OUTSIDE_ROOTS = "executable is outside every allowed install folder"
+
+
 def _verify_local_agent_exe(
     pid: int,
     app: str,
@@ -2012,31 +2015,45 @@ def _verify_local_agent_exe(
     trusted_root_prefix: Optional[str] = None,
 ) -> Optional[Tuple[str, Tuple[int, int]]]:
     """Verify /proc/<pid>/exe resolves inside a reviewed install prefix for APP with matching basename."""
+    return _check_local_agent_exe(pid, app, prefixes, trusted_root_prefix=trusted_root_prefix)[0]
+
+
+def _check_local_agent_exe(
+    pid: int,
+    app: str,
+    prefixes: Optional[Dict[str, Tuple[Path, ...]]] = None,
+    *,
+    trusted_root_prefix: Optional[str] = None,
+) -> Tuple[Optional[Tuple[str, Tuple[int, int]]], str]:
+    """_verify_local_agent_exe's checks, in order, with the one that refused: (result, "") or (None, reason).
+    Only EXE_OUTSIDE_ROOTS means every other check passed and the install folder alone is not allowed."""
     if app not in ALLOWED_LOCAL_APPS:
-        return None
+        return None, "app not allowed"
     allowed_roots = (prefixes or DEFAULT_LOCAL_AGENT_EXE_PREFIXES).get(app) or ()
     name_re = LOCAL_AGENT_EXE_BASENAME_RE.get(app)
     if not allowed_roots or name_re is None:
-        return None
+        return None, "no install folder allowed for this app"
     exe_link = Path(f"/proc/{pid}/exe")
     try:
         raw_target = os.readlink(exe_link)
         st_exe = os.stat(exe_link)
     except OSError:
-        return None
+        return None, "executable unreadable"
     if not stat.S_ISREG(st_exe.st_mode) or not (st_exe.st_mode & 0o111):
-        return None
-    if st_exe.st_uid not in (0, os.getuid()) or bool(st_exe.st_mode & 0o002):
-        return None
+        return None, "executable is not a regular executable file"
+    if st_exe.st_uid not in (0, os.getuid()):
+        return None, "executable is owned by another user"
+    if st_exe.st_mode & 0o002:
+        return None, "executable is world-writable"
     deleted = raw_target.endswith(" (deleted)")
     clean_target = raw_target[:-10] if deleted else raw_target
     try:
         target_path = Path(clean_target)
         exe_resolved = target_path if deleted else target_path.resolve(strict=True)
     except OSError:
-        return None
+        return None, "executable path unresolvable"
     if not name_re.fullmatch(exe_resolved.name):
-        return None
+        return None, f"executable name is not {app}"
     matched_root: Optional[Path] = None
     for root in allowed_roots:
         try:
@@ -2047,13 +2064,13 @@ def _verify_local_agent_exe(
             matched_root = rr
             break
     if matched_root is None:
-        return None
+        return None, EXE_OUTSIDE_ROOTS
     # Under configured system-wide trusted tool root, enforce root-owned non-group/world-writable binaries
     trusted_prefix = TRUSTED_ROOT_PREFIX if trusted_root_prefix is None else trusted_root_prefix
     if trusted_prefix and str(matched_root).startswith(trusted_prefix):
         if st_exe.st_uid != 0 or bool(st_exe.st_mode & 0o022):
-            return None
-    return str(exe_resolved), (st_exe.st_dev, st_exe.st_ino)
+            return None, "executable under the trusted root must be root's and not group- or world-writable"
+    return (str(exe_resolved), (st_exe.st_dev, st_exe.st_ino)), ""
 
 
 def _load_gate_business_cfg(owner: str, policy_path: Path = GATE_POLICY_PATH) -> Optional[Dict[str, Any]]:
@@ -2182,9 +2199,10 @@ class HCTransport:
             if proc_info is None or proc_info[0] != os.getuid():
                 return None, ("error", f"foreground pid {fg_pid} uid check failed")
             fg_start = proc_info[1]
-            exe_res = _verify_local_agent_exe(fg_pid, app, self.local_exe_prefixes, trusted_root_prefix=self.trusted_root_prefix)
+            exe_res, exe_why = _check_local_agent_exe(fg_pid, app, self.local_exe_prefixes,
+                                                      trusted_root_prefix=self.trusted_root_prefix)
             if exe_res is None:
-                return None, ("error", f"foreground pid {fg_pid} executable failed verification for {app}")
+                return None, ("error", f"foreground pid {fg_pid} executable failed verification for {app}: {exe_why}")
             exe_path, exe_id = exe_res
             recheck = _proc_uid_and_start(fg_pid)
             if recheck is None or recheck != (os.getuid(), fg_start):

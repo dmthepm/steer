@@ -568,13 +568,13 @@ export function strayPanelCommands(tree) {
 // ---- Layout command planners: pure lists of [command, args] the mods hand to run().
 
 /**
- * Addresses Herdr lists live now (agents() plus terminals()), or null when this build cannot list
- * terminals, so nobody can tell. Pure: the mods read the two lists and pass them in.
+ * Addresses Herdr lists live now (agents() plus terminals()), or null when either list could not be read
+ * (missing on this build, or it threw), so nobody can tell. Pure: the mods read the two lists and pass them in.
  */
 export function liveTerminalAddresses(agentList, terminalList) {
-  if (!Array.isArray(terminalList)) return null;
+  if (!Array.isArray(agentList) || !Array.isArray(terminalList)) return null;
   const out = new Set();
-  for (const t of [...(Array.isArray(agentList) ? agentList : []), ...terminalList]) {
+  for (const t of [...agentList, ...terminalList]) {
     const addr = own(t, "address");
     if (typeof addr === "string" && addr) out.add(addr);
   }
@@ -585,12 +585,13 @@ export function liveTerminalAddresses(agentList, terminalList) {
  * Build a `pane.focus` command that hands keyboard focus back to the active terminal or pane.
  * Prefers `focus.terminal` first, then an explicit `fallbackTerminal` (e.g. pinned terminal),
  * then `focus.agent`, then `focus.pane`. Returns null when no target is known. A remembered
- * `fallbackTerminal` is skipped unless it is in `live` (a Set from liveTerminalAddresses): after a
- * reboot or a closed tab it is gone, and focusing it only raises Herdr's "no such pane" error.
+ * `fallbackTerminal` is used only when `live` (a Set from liveTerminalAddresses) lists it: after a
+ * reboot or a closed tab it is gone, and focusing it only raises Herdr's "no such pane" error. An
+ * unknown inventory (null) proves nothing, so the remembered terminal is skipped then too.
  */
 export function terminalFocusCommand(focus, { fallbackTerminal = "", live = null } = {}) {
   const pinned = String(fallbackTerminal || "").trim();
-  const remembered = pinned && (!live || live.has(pinned)) ? pinned : "";
+  const remembered = pinned && live instanceof Set && live.has(pinned) ? pinned : "";
   const term = String(own(focus, "terminal") || remembered || own(focus, "agent") || "").trim();
   if (term && term.length <= 128) return ["pane.focus", { terminal: term }];
   const pane = String(own(focus, "pane") ?? "").trim();

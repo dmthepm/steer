@@ -786,13 +786,16 @@ test("V04-8b. A pin remembered from before a reboot is gone: focus hand-back ski
   h.focusedState = { space: "s0" }; // Steer's own pane has focus: no terminal, agent or pane
   h.ls.set(mission.PINNED_TERMINAL_KEY, JSON.stringify({ terminal: "t-dead", label: "Old" }));
 
-  // The planner skips a remembered terminal Herdr does not list, keeps a live one, and a build that cannot
-  // list terminals (null) keeps the old behavior.
+  // The planner uses a remembered terminal only when Herdr's list was read and names it. An empty list, a
+  // list this build cannot give (null) or a read that threw all skip it; a current pane still gets focus.
   assert.equal(bus.terminalFocusCommand({}, { fallbackTerminal: "t-dead", live: new Set(["t2"]) }), null);
   assert.deepEqual(bus.terminalFocusCommand({}, { fallbackTerminal: "t2", live: new Set(["t2"]) }), ["pane.focus", { terminal: "t2" }]);
   assert.deepEqual(bus.terminalFocusCommand({ pane: "p7" }, { fallbackTerminal: "t-dead", live: new Set() }), ["pane.focus", { pane: "p7" }]);
-  assert.deepEqual(bus.terminalFocusCommand({}, { fallbackTerminal: "t-dead" }), ["pane.focus", { terminal: "t-dead" }]);
+  assert.equal(bus.terminalFocusCommand({}, { fallbackTerminal: "t2" }), null, "no inventory: nothing remembered is focused");
+  assert.equal(bus.terminalFocusCommand({}, { fallbackTerminal: "t2", live: null }), null);
+  assert.deepEqual(bus.terminalFocusCommand({ pane: "p7" }, { fallbackTerminal: "t2", live: null }), ["pane.focus", { pane: "p7" }]);
   assert.equal(bus.liveTerminalAddresses([{ address: "t2" }], undefined), null);
+  assert.equal(bus.liveTerminalAddresses(null, [{ address: "t2" }]), null, "a failed agents() read is unknown too");
   assert.deepEqual([...bus.liveTerminalAddresses([{ address: "t2" }], [{ address: "t3" }, {}])], ["t2", "t3"]);
 
   // Mission boots before Herdr lists terminals, so it keeps the saved pin; then terminals come back without it.
@@ -813,6 +816,29 @@ test("V04-8b. A pin remembered from before a reboot is gone: focus hand-back ski
   h.runCalls = [];
   bar.setMode("terminals");
   assert.deepEqual(h.runCalls, [["layout.select", { stack: "stage", child: "terminals" }]]);
+
+  // A terminal list that throws is unknown: the stage still switches, and the live pin is not focused blind.
+  h.ls.set(mission.PINNED_TERMINAL_KEY, JSON.stringify({ terminal: "t2", label: "Orchestrator" }));
+  const listed = h.terminalsList;
+  h.terminalsList = undefined; // the mock's terminals() returns undefined: not an array, so unread
+  setStage("triage");
+  h.runCalls = [];
+  bar.setMode("terminals");
+  assert.deepEqual(h.runCalls, [["layout.select", { stack: "stage", child: "terminals" }]]);
+  h.runCalls = [];
+  mod.pinnedTerminal = { terminal: "t2", label: "Orchestrator" };
+  assert.equal(mod.focusTerminal(), false);
+  assert.equal(mission.snapBackToPinned(mod, cx), false);
+  assert.equal(ui.jumpToAgentTarget({ kind: "pane", terminal: "t2", label: "Orchestrator" }), false);
+  assert.deepEqual(h.runCalls, [], "an unread inventory sends no focus");
+  // And a terminals() that throws (the lookup itself failed).
+  Object.defineProperty(h, "terminalsList", { configurable: true, get() { throw new Error("hc down"); } });
+  setStage("triage");
+  bar.setMode("terminals");
+  assert.equal(mod.focusTerminal(), false);
+  assert.equal(ui.jumpToAgentTarget({ kind: "pane", terminal: "t2", label: "Orchestrator" }), false);
+  assert.deepEqual(h.runCalls, [["layout.select", { stack: "stage", child: "terminals" }]], "a throwing lookup sends no focus");
+  Object.defineProperty(h, "terminalsList", { configurable: true, writable: true, enumerable: true, value: listed });
 
   // Once the pinned terminal is live again, focus goes back to it.
   h.ls.set(mission.PINNED_TERMINAL_KEY, JSON.stringify({ terminal: "t2", label: "Orchestrator" }));

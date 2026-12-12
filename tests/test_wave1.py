@@ -9,7 +9,9 @@ from pathlib import Path
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -320,6 +322,43 @@ class AgentGuardTests(PrivateFixture):
             self.assertEqual(steer_guards.blocked_threshold({"runtime": {"agent_blocked_seconds": bad}}), 300)
 
 
+@unittest.skipUnless(Path("/proc/self/exe").exists(), "needs /proc")
+class AgentExeReasonTests(unittest.TestCase):
+    """HS665 security hold 1: only an executable that passes every other check and sits outside every allowed
+    folder is a root mismatch; inside the allowed folder, a wrong name or mode is never one."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(os.path.realpath(tmp.name))
+        self.allowed = self.tmp / "allowed"
+        (self.allowed / "bin").mkdir(parents=True)
+        (self.tmp / "elsewhere/bin").mkdir(parents=True)
+        self.python = Path(os.path.realpath(sys.executable))
+
+    def reason(self, exe, mode=0o755):
+        exe.write_bytes(self.python.read_bytes())
+        exe.chmod(mode)
+        proc = subprocess.Popen([str(exe), "-c", "import time; time.sleep(30)"])
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        for _ in range(100):  # until the kernel shows the new image
+            if os.path.realpath(f"/proc/{proc.pid}/exe") == str(exe):
+                break
+            time.sleep(0.01)
+        return desk_d._check_local_agent_exe(proc.pid, "codex", {"codex": (self.allowed,)}, trusted_root_prefix="")
+
+    def test_each_refusal_names_its_own_check(self):
+        good, why = self.reason(self.allowed / "bin/codex")
+        self.assertEqual((good[0], why), (str(self.allowed / "bin/codex"), ""))
+        self.assertEqual(self.reason(self.tmp / "elsewhere/bin/codex"), (None, desk_d.EXE_OUTSIDE_ROOTS))
+        self.assertEqual(self.reason(self.allowed / "bin/codex-helper"), (None, "executable name is not codex"))
+        self.assertEqual(self.reason(self.allowed / "bin/codex2", 0o757)[1], "executable is world-writable")
+        with mock.patch("os.getuid", return_value=os.getuid() + 1):
+            if os.getuid() != 0:
+                self.assertEqual(self.reason(self.allowed / "bin/codex3")[1], "executable is owned by another user")
+
+
 class RecoveryGuardTests(PrivateFixture):
     def setUp(self):
         super().setUp()
@@ -485,10 +524,13 @@ class RecoveryGuardTests(PrivateFixture):
         self.agents["backup-agent"]["state"] = "idle"
         self.assertEqual(steer_guards.rescuer_report(self.config)[2]["backup-agent"], ("verify", "terminal not found"))
         self.transport._lookup_local_term.side_effect = self.lookup
-        self.transport._verify_local_term.side_effect = lambda *_a, **_k: (
-            None, ("error", "foreground pid 41 executable failed verification for codex"))
-        self.assertEqual(steer_guards.rescuer_report(self.config)[2]["backup-agent"],
-                         ("root", "foreground pid 41 executable failed verification for codex"))
+        prefix = "foreground pid 41 executable failed verification for codex: "
+        for why, kind in ((desk_d.EXE_OUTSIDE_ROOTS, "root"), ("executable name is not codex", "verify"),
+                          ("executable is owned by another user", "verify"), ("executable is world-writable", "verify"),
+                          ("executable unreadable", "verify")):
+            with self.subTest(why=why):
+                self.transport._verify_local_term.side_effect = lambda *_a, why=why, **_k: (None, ("error", prefix + why))
+                self.assertEqual(steer_guards.rescuer_report(self.config)[2]["backup-agent"], (kind, prefix + why))
         with mock.patch.object(steer_guards, "agent_states", return_value=None):
             self.assertEqual(steer_guards.rescuer_report(self.config)[:2], (2, 0))
         self.transport._deliver_local_hc.assert_not_called()

@@ -1570,9 +1570,11 @@ RESCUER_FIXES = {
     "missing": "start an idle agent in an hc terminal with exactly this name (hc ls), or steer recovery set <idle hc terminal>",
     "state": "let it finish or restart it so hc shows it idle, or steer recovery set <idle hc terminal>",
     "quota": "sign that app in or wait for its quota, or add a rescuer on another app",
-    "root": ("if the agent is installed outside mise, add the folder that holds it (readlink -f /proc/<pid>/exe) to "
-             "runtime.local_app_roots.<app> in the config; it must be yours or root's and not group- or world-writable"),
-    "verify": "check runtime.local_apps, runtime.local_app_roots and the terminal foreground agent",
+    "root": ("only if this is your real install of that agent: add the narrow folder that holds it "
+             "(readlink -f /proc/<pid>/exe) to runtime.local_app_roots.<app>; it must be root's or yours and not "
+             "group- or world-writable"),
+    "verify": ("fix what the reason names (the terminal's foreground agent, or its binary's name, owner or mode); "
+               "do not widen runtime.local_app_roots for it"),
 }
 
 
@@ -2334,30 +2336,41 @@ class _WritableDir(SetupError):
 
 
 def _writable_dirs(dirs: Sequence[Path], home: Path, uid: int) -> List[Path]:
-    """Every existing directory of ours that _custody refuses as group- or world-writable on the way to these
-    herdr-core dirs: HOME and below (or from / for a path outside HOME), the skill dir and herdr-core. A sticky
-    ancestor passes, as in _custody. Read only; feeds the chmod line, never the decision."""
+    """The folders of ours that a chmod would have to fix before the installer accepts these herdr-core dirs,
+    canonical (HOME resolved as _open_custody_chain resolves it). A target the installer would still refuse
+    after that chmod (not absolute, a '..', a symlink or non-directory on the way, a folder of another user's,
+    or one only root could make safe) contributes nothing, so the line never changes a folder that would not
+    become an install target. Same rules as _open_custody_chain, _open_skill_dir and _custody; read only."""
     found: List[Path] = []
     for d in dirs:
+        if not d.is_absolute() or ".." in d.parts:
+            continue
         try:
-            cur, rel = Path(os.path.realpath(home)), d.relative_to(home).parts
-            chain = [cur]
+            parts = [*Path(os.path.realpath(home)).parts[1:], *d.relative_to(home).parts]
         except ValueError:
-            cur, rel, chain = Path("/"), d.parts[1:], []
-        for part in (*rel, "herdr-core"):
-            cur = cur / part
-            chain.append(cur)
+            parts = list(d.parts[1:])
+        chain = [Path("/")]
+        for part in (*parts, "herdr-core"):
+            chain.append(chain[-1] / part)
+        fix: List[Path] = []
         for index, path in enumerate(chain):
             try:
                 st = os.lstat(path)
+            except FileNotFoundError:
+                break  # the installer creates the rest itself (0755, ours)
             except OSError:
+                fix = []
                 break
-            if not stat.S_ISDIR(st.st_mode):
+            ours = index >= len(chain) - 2  # the skill dir and its herdr-core must be ours alone
+            if not stat.S_ISDIR(st.st_mode) or (st.st_uid != uid and (ours or st.st_uid != 0)):
+                fix = []
                 break
-            ancestor = index < len(chain) - 2
-            if (st.st_uid == uid and st.st_mode & 0o022 and not (ancestor and st.st_mode & stat.S_ISVTX)
-                    and path not in found):
-                found.append(path)
+            if st.st_mode & 0o022 and (ours or not st.st_mode & stat.S_ISVTX):
+                if st.st_uid != uid:
+                    fix = []
+                    break
+                fix.append(path)
+        found.extend(path for path in fix if path not in found)
     return found
 
 

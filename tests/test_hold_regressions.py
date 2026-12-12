@@ -772,6 +772,33 @@ class HerdrSkillInstallTests(unittest.TestCase):
             self.install({"runtime": {"skills_dir": "~/shared/skills"}})
 
     @unittest.skipIf(os.geteuid() == 0, "root ignores directory permissions")
+    def test_chmod_line_names_only_folders_of_targets_the_installer_would_accept(self):
+        # HS665 security hold 3: a '..' target, a relative one and one through a symlink are refused by the
+        # installer whatever their modes, so the line must not touch their folders.
+        home = Path(os.path.realpath(self.home))
+        for path in (home / "ordinary", home / "collaboration", home / "real", home / "real/skills", home / "rel"):
+            path.mkdir()
+        (home / "linked").symlink_to(home / "real")
+        valid = [home / ".agents", home / ".agents/skills"]
+        for path in valid:
+            path.mkdir(exist_ok=True)
+        for path in (*valid, home / "collaboration", home / "real", home / "real/skills"):
+            path.chmod(0o775)
+            self.addCleanup(path.chmod, 0o755)
+        cfg = {"runtime": {"skills_dirs": ["~/.agents/skills", "~/ordinary/../collaboration", "rel/skills",
+                                           "~/linked/skills"]}}
+        with self.assertRaisesRegex(steer_setup.SetupError, "Fix with: (.*)$") as caught:
+            self.install(cfg)
+        line = str(caught.exception).split("Fix with: ", 1)[1]
+        self.assertEqual(line, "chmod g-w " + " ".join(shlex.quote(str(path)) for path in valid))
+        for refused in ("~/ordinary/../collaboration", "rel/skills", "~/linked/skills"):
+            with self.subTest(refused=refused):
+                self.refused("not an absolute path|symlink", {"runtime": {"skills_dir": refused}})
+        self.assertEqual(steer_setup._writable_dirs(
+            [home / "ordinary/../collaboration", Path("rel/skills"), home / "linked/skills"], self.home, os.getuid()), [])
+        self.assertEqual(stat.S_IMODE((home / "collaboration").stat().st_mode), 0o775)
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores directory permissions")
     def test_ancestor_custody_and_permissions_are_checked(self):
         # Round 4 finding 4: a non-sticky directory other users can write, anywhere on the way, is refused.
         shared = self.home / "shared"

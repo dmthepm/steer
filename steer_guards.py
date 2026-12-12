@@ -454,7 +454,7 @@ def healthy_rescuers(config, agents, transport, availability, *, stuck_app="", e
 
 def rescuer_problem(transport, availability, name, agent):
     """None when this rescuer can take a request now, else (kind, reason): kind is missing, state, quota, root
-    (its binary is outside every allowed install folder) or verify. Read only."""
+    (its binary passed every other check and only its install folder is not allowed) or verify. Read only."""
     if not agent:
         return "missing", "no hc terminal with this name"
     if agent.get("state") not in RESCUE_HEALTHY:
@@ -464,8 +464,12 @@ def rescuer_problem(transport, availability, name, agent):
     why = []
     if verified_local(transport, name, agent, why):
         return None
+    import desk_d
+
     reason = why[-1] if why else "unverified"
-    return ("root" if "executable failed verification" in reason else "verify"), reason
+    # Only a proven install-folder mismatch may suggest widening runtime.local_app_roots; every other refusal
+    # (name, owner, mode, unreadable) is a diagnostic, never a reason to extend trust.
+    return ("root" if reason.endswith(f": {desk_d.EXE_OUTSIDE_ROOTS}") else "verify"), reason
 
 
 def rescuer_report(config):

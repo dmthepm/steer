@@ -293,7 +293,7 @@ class RecoveryVerbTests(RetireFixture):
 
     def test_doctor_names_why_each_configured_rescuer_is_not_healthy(self):
         steer_recovery.set_rescuers(["ops-recovery", "spare"])
-        why = "foreground pid 4242 executable failed verification for codex"
+        why = "foreground pid 4242 executable failed verification for codex: executable is outside every allowed install folder"
         report = (2, 0, {"ops-recovery": ("root", why), "spare": ("missing", "no hc terminal with this name")})
         with mock.patch("steer_guards.rescuer_report", return_value=report):
             rows = {c["id"]: c for c in steer_setup.phase_core(self.env) if c["id"].startswith("agents.recovery")}
@@ -302,6 +302,12 @@ class RecoveryVerbTests(RetireFixture):
         self.assertEqual((rows["agents.recovery.ops-recovery"]["status"], rows["agents.recovery.ops-recovery"]["detail"]),
                          ("warn", why))
         self.assertIn("runtime.local_app_roots.<app>", rows["agents.recovery.ops-recovery"]["fix"])
+        # Any other refusal (name, owner, mode) never suggests extending trust.
+        named = "foreground pid 4242 executable failed verification for codex: executable name is not codex"
+        with mock.patch("steer_guards.rescuer_report", return_value=(1, 0, {"ops-recovery": ("verify", named)})):
+            row = next(c for c in steer_setup.phase_core(self.env) if c["id"] == "agents.recovery.ops-recovery")
+        self.assertEqual(row["detail"], named)
+        self.assertIn("do not widen runtime.local_app_roots", row["fix"])
         self.assertIn("hc terminal with exactly this name", rows["agents.recovery.spare"]["fix"])
         with mock.patch("steer_guards.rescuer_report", return_value=(2, 1, {"spare": ("state", "agent state=blocked")})):
             rows = {c["id"]: c for c in steer_setup.phase_core(self.env) if c["id"].startswith("agents.recovery")}
