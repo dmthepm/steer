@@ -1756,6 +1756,17 @@ export function historyRowTitle(r) {
   return pick || "Thought dump";
 }
 
+/** A dump can have both a rewritten subject and a newer card as its title. */
+export function historyNoteLine(r) {
+  if (ownValue(r, "root_kind") !== "dump") return "";
+  const note = historyText(ownValue(r, "root_note"), 140);
+  const title = historyRowTitle(r);
+  const outcome = formatHistoryOutcome(ownValue(r, "outcome"));
+  if (!note || note === title || (title.endsWith("…") && note.startsWith(title.slice(0, -1)))
+      || (outcome.tone === "note" && note === outcome.text)) return "";
+  return `You · ${note}`;
+}
+
 function historyCount(raw) {
   return Number.isSafeInteger(raw) && raw > 0 ? raw : 0;
 }
@@ -2085,7 +2096,7 @@ export function historyRowAriaLabel(r, nowMs = Date.now()) {
   const o = formatHistoryOutcome(ownValue(r, "outcome"));
   const turns = Number(ownValue(r, "turns")) || 1;
   const when = historyTimeLabel(ownValue(r, "last_at") || ownValue(r, "resolved_at"), nowMs);
-  return [historyRowTitle(r), o.line, turns > 1 ? `${turns} turns` : "", when].filter(Boolean).join(", ");
+  return [historyRowTitle(r), historyNoteLine(r), o.line, turns > 1 ? `${turns} turns` : "", when].filter(Boolean).join(", ");
 }
 
 const POOL_BRANDS = lookupTable({

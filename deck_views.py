@@ -985,10 +985,20 @@ def _history_title(subject: Any, summary: Any) -> str:
     return _history_clean_text(first, 80) or "Thought dump"
 
 
-_HISTORY_COLS = (
-    "id, code, kind, owner, status, subject, SUBSTR(body, 1, 140) AS summary, reply_text, created_at, resolved_at, "
-    "routine_id, folded_into, (options_json IS NOT NULL AND options_json NOT IN ('', '[]')) AS has_options"
+# Thread titles and previews share this projection. Only archived dumps can supply
+# either, and History must screen their entire first line before clipping it.
+_THREAD_SUMMARY = (
+    "CASE WHEN kind != 'dump' THEN SUBSTR(body, 1, 140) "
+    "WHEN status IN ('answered', 'delivered') THEN body END"
 )
+
+
+def _history_cols(*, threaded: bool = False) -> str:
+    summary = _THREAD_SUMMARY if threaded else "SUBSTR(body, 1, 140)"
+    return (
+        f"id, code, kind, owner, status, subject, {summary} AS summary, reply_text, created_at, resolved_at, "
+        "routine_id, folded_into, (options_json IS NOT NULL AND options_json NOT IN ('', '[]')) AS has_options"
+    )
 
 
 # A workspace id as archived on a row: the History ledger and Detail match it exactly, never through today's config.
@@ -1169,7 +1179,7 @@ def _query_recent_activity(
         where_sql = " AND ".join(where)
         total = int(d.conn.execute(f"SELECT COUNT(*) FROM items WHERE {where_sql}", params).fetchone()[0] or 0)
         rows = [dict(r) for r in d.conn.execute(
-            f"SELECT {_HISTORY_COLS} FROM items WHERE {where_sql} ORDER BY id DESC LIMIT ? OFFSET ?",
+            f"SELECT {_history_cols()} FROM items WHERE {where_sql} ORDER BY id DESC LIMIT ? OFFSET ?",
             [*params, lim, off],
         ).fetchall()]
         acks = load_waiting_acks(d.conn, [r["code"] for r in rows])
@@ -1287,7 +1297,7 @@ def _query_history_threads(
     last_ids = [t["last_id"] for t in page]
     marks = ",".join("?" * len(last_ids))
     last_rows = {r["id"]: dict(r) for r in d.conn.execute(
-        f"SELECT {_HISTORY_COLS} FROM items WHERE id IN ({marks})", last_ids).fetchall()}
+        f"SELECT {_history_cols(threaded=True)} FROM items WHERE id IN ({marks})", last_ids).fetchall()}
     want = {(t["owner"], t["root"]) for t in page}
     want |= {(r["owner"], str(r.get("folded_into") or "").upper()) for r in last_rows.values() if r.get("folded_into")}
     want = {w for w in want if w[1]}
@@ -1296,7 +1306,8 @@ def _query_history_threads(
         pairs = sorted(want)
         pmarks = " OR ".join("(owner = ? AND UPPER(code) = ?)" for _ in pairs)
         for r in d.conn.execute(
-            f"SELECT UPPER(code) AS ucode, owner, kind, subject, SUBSTR(body, 1, 140) AS summary FROM items "
+            "SELECT UPPER(code) AS ucode, owner, kind, status, context_ref, subject, "
+            f"{_THREAD_SUMMARY} AS summary FROM items "
             f"WHERE {pmarks} ORDER BY id", [v for pair in pairs for v in pair]).fetchall():
             root_rows.setdefault((r["owner"], r["ucode"]), dict(r))
     acks = load_waiting_acks(d.conn, [r["code"] for r in last_rows.values()])
@@ -1334,6 +1345,13 @@ def _query_history_threads(
             "routine_id": last.get("routine_id"),
             "outcome": _drop_title_echo(history_outcome(last, acks.get(str(last["code"]).upper()), now_dt), latest_title),
         }
+        # Acknowledgements can retitle the root. Keep the sender's words even when only a
+        # descendant is in range, without exposing an open or held ancestor's body.
+        if root.get("kind") == "dump" and root.get("status") in ("answered", "delivered"):
+            summary = str(root.get("summary") or "")
+            if root.get("context_ref"):
+                summary = summary.partition("\n")[2]  # skip the generated Re: line
+            out["root_note"] = _history_clean_text(strip_wire_prefix(summary.strip().split("\n", 1)[0]), limit=140)
         items.append(clean_routine_meta(out, out))
     return items, counts, more, False
 

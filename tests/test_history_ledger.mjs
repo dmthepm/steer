@@ -1187,3 +1187,14 @@ test('D454 R5 PWA: hidden completion releases the old drain despite collapsed Pr
   assert.equal(vm.runInContext('histState().more.product.before', ctx), 'p1');
   assert.equal(fetched.some(q => q.owner === 'product'), false);
 });
+
+test("History keeps the original note visible and accessible beside the latest title, without echoes", () => {
+  const { ctx } = loadPwa();
+  const row = { ...ROWS[0], root_kind: "dump", root_note: "Ship <today>?", title: "Build complete", turns: 1 };
+  const html = ctx._histRowHtml(row, NOW);
+  assert.match(html, /hist-title">Build complete</);
+  assert.match(html, /hist-out">You · Ship &#60;today&#62;\?</);
+  assert.match(html, /aria-label="Build complete, You · Ship &#60;today&#62;\?, Chose B/);
+  assert.doesNotMatch(ctx._histRowHtml({ ...row, title: row.root_note }, NOW), /You ·/);
+  assert.doesNotMatch(ctx._histRowHtml({ ...row, outcome: { type: "note", text: row.root_note } }, NOW), /You ·/);
+});

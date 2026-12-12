@@ -32,6 +32,7 @@ import {
   groupHistoryByWorkspace,
   nextHistoryLoad,
   historyRefreshDue,
+  historyNoteLine,
   historyRowTitle,
   newHistoryState,
   resetHistory,
@@ -646,7 +647,7 @@ export function renderHistoryRow(v, t, r, nowMs = Date.now()) {
   // A row is (workspace, thread): the same code in another workspace is another row, and opens its own card.
   const selected = v.detailCode === code && (!v.detailOwner || v.detailOwner === r.owner);
   const turns = Number(r.turns) || 1;
-  const o = formatHistoryOutcome(r.outcome);
+  const o = formatHistoryOutcome(r.outcome), note = historyNoteLine(r);
   const outLine = h_flex().id(`activity-outcome-${code}`).gap(5).items_center().min_w(0);
   if (o.tone === "chose" && o.letter) {
     outLine.child(
@@ -683,6 +684,7 @@ export function renderHistoryRow(v, t, r, nowMs = Date.now()) {
         .child(div().flex_none().text_size(ts.pill).text_color(t.muted).child(historyTimeLabel(r.last_at || r.resolved_at, nowMs))),
     )
     .child(div().w_full().text_size(ts.cardTitle).font_semibold().text_color(t.foreground).child(historyRowTitle(r)))
+    .when(Boolean(note), (el) => el.child(div().w_full().text_size(ts.sub).text_color(sc.body).child(note)))
     .when(Boolean(r.outcome), (el) => el.child(outLine));
 }
 

@@ -300,13 +300,14 @@ const HIST_COLLAPSED_KEY = "steer_history_collapsed_v1";
 const HIST_EMPTY = { today: "today", week: "this week", all: "in your history" };
 
 function _histRowHtml(r, now) {
-  const core = window.SteerCore, o = core.formatHistoryOutcome(r.outcome);
+  const core = window.SteerCore, o = core.formatHistoryOutcome(r.outcome), note = core.historyNoteLine(r);
   const turns = Number(r.turns) || 1;
   const mark = o.tone === "chose" && o.letter ? `<span class="hist-letter">${esc(o.letter)}</span>`
     : o.tone === "done" ? `<span class="hist-mark" aria-hidden="true">✓</span>` : o.tone === "waiting" ? `<span class="hist-dot" aria-hidden="true"></span>` : "";
   return `<button type="button" class="hist-row" data-card-code="${esc(r.root_code || r.code)}" data-owner="${esc(r.owner)}" aria-label="${esc(core.historyRowAriaLabel(r, now))}" onclick="openArchivedCard(this.dataset.cardCode, null, this.dataset.owner)">
     <span class="hist-meta">${turns > 1 ? `<span class="hist-turns">${turns} turns</span>` : ""}<span class="hist-time">${esc(core.historyTimeLabel(r.last_at || r.resolved_at, now))}</span></span>
     <span class="hist-title">${esc(core.historyRowTitle(r))}</span>
+    ${note ? `<span class="hist-out">${esc(note)}</span>` : ""}
     ${r.outcome ? `<span class="hist-out is-${esc(o.tone)}">${mark}<span class="hist-out-l">${esc(o.label)}</span>${o.text ? ` · ${esc(o.text)}` : ""}</span>` : ""}
   </button>`;
 }

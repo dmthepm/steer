@@ -141,6 +141,53 @@ class ThreadRollupTests(LedgerFixture):
         self.assertEqual(out["items"][1]["code"], solo)
         self.assertEqual(out["items"][1]["outcome"], {"type": "chose", "text": "Approved"})
 
+    def test_settled_note_survives_retitle_followup_and_local_midnight(self):
+        root = self.card(kind="dump", subject="Release timing", body="When can we launch?\nMore detail", at=ago(hours=13))
+        self.d.conn.execute("INSERT INTO meta VALUES (?, '1')", (f"dismissed_waiting:{root}",))
+        self.d.conn.commit()
+        self.assertEqual(self.threads(window="today", tz_name="America/Los_Angeles")["total"], 0)
+        last = self.card(kind="notice", subject="Build is green", parent=root, reply="Acknowledged")
+        for filters in (dict(window="today"), dict(window="week", owner="product"), dict(window="all", q="launch")):
+            page = self.threads(tz_name="America/Los_Angeles", **filters)
+            self.assertEqual(page["counts"], {"product": 1})
+            row, = page["items"]
+            self.assertEqual((row["code"], row["last_code"], row["title"]), (root, last, "Build is green"))
+            self.assertEqual(row["root_note"], "When can we launch?")
+            self.assertEqual(row["outcome"]["type"], "read")
+
+    def test_root_note_uses_history_redaction_and_omits_unarchived_bodies(self):
+        for status in ("open", "held", "delivered"):
+            root = self.card(kind="dump", status=status, subject="Review", body="/tmp/private/file.txt")
+            self.card(kind="notice", parent=root, subject="Reviewed", reply="Acknowledged")
+            row = next(r for r in self.threads(window="all")["items"] if r["code"] == root)
+            self.assertNotIn("private/file", json.dumps(row))
+            if status != "delivered":
+                self.assertNotIn("root_note", row)
+
+    def test_unarchived_dump_bodies_never_supply_titles(self):
+        for status in ("open", "held"):
+            root = self.card(kind="dump", status=status, subject=desk_d.DUMP_SUBJECT_SENTINEL,
+                             body=" " * 145 + "Unarchived operator words")
+            self.card(kind="notice", parent=root, subject="Reviewed", reply="Acknowledged")
+            row = next(r for r in self.threads(window="all")["items"] if r["code"] == root)
+            self.assertNotIn("Unarchived", json.dumps(row))
+            self.assertEqual(row["root_subject"], "Thought dump")
+            self.assertNotIn("root_note", row)
+
+    def test_note_screens_the_whole_operator_line_before_spending_its_140_characters(self):
+        for context in (False, True):
+            header = "Re: Service " + "a" * 130 + "\n" if context else ""
+            for suffix in (" /tmp/private/example", " more words"):
+                text = "A" * 144 + suffix
+                root = self.card(kind="dump", subject="Review", body=header + text + "\nSecond line")
+                if context:
+                    self.d.conn.execute("UPDATE items SET context_ref = ? WHERE code = ?", ('{"kind":"team","id":"ops"}', root))
+                    self.d.conn.commit()
+                self.card(kind="notice", parent=root, subject="Reviewed", reply="Acknowledged")
+                row = next(r for r in self.threads(window="all")["items"] if r["code"] == root)
+                expected = "[redacted]" if "private" in suffix else "A" * 139 + "…"
+                self.assertEqual(row["root_note"], expected)
+
     def test_thread_pages_by_root_not_by_row(self) -> None:
         for i in range(5):
             r = self.card(subject=f"T{i}", reply="Done", at=ago(minutes=60 - i))
