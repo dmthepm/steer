@@ -1,0 +1,72 @@
+name: tests
+
+# The same checks contributors run locally (CONTRIBUTING.md). No secrets are used: every test runs on
+# synthetic state inside the runner's throwaway home directory.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }}, Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.11", "3.14"]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+
+      # Steer itself needs only the standard library. These two optional packages (phone push, photo uploads)
+      # are installed because part of the suite exercises those features and fails without them.
+      - name: Install the optional packages the tests exercise
+        run: python3 -m pip install cryptography==46.0.5 Pillow==12.1.1
+
+      - name: Python tests
+        run: python3 -W error::SyntaxWarning -m unittest discover -s tests -p "test_*.py"
+
+      - name: PWA tests
+        run: node --test tests/*.mjs
+
+      - name: Herdr Desktop mod tests
+        run: node --test herdr/steer/tests/*.mjs
+
+      # The CPU-budget test measures wall-clock milliseconds against a fixed limit, so it only means something
+      # on a quiet machine. It is skipped here by name; run the file without the flag locally.
+      - name: Outage watchdog tests
+        run: node --test --test-skip-pattern="CPU budget" edge/watchdog/test_watchdog.mjs
+
+      - name: JavaScript syntax
+        run: find static/js shared herdr/steer edge -name '*.js' -o -name '*.mjs' | xargs -n1 node --check
+
+      - name: Whitespace in this pull request
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: git diff --check "$BASE_SHA" HEAD
