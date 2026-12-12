@@ -8,8 +8,10 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-function load({ theme = null, dark = true, demo = false, saved = undefined, boot = false } = {}) {
+function load({ theme = null, dark = true, demo = false, saved = undefined, boot = false, standalone = true, visibility = "visible",
+  navigator = {} } = {}) {
   const calls = [];
+  const listeners = {};
   const attrs = { "data-theme": theme };
   const store = new Map(saved === undefined ? [] : [["steer_theme_v1", saved]]);
   const metas = ["(prefers-color-scheme: light)", "(prefers-color-scheme: dark)"].map(media => {
@@ -21,7 +23,8 @@ function load({ theme = null, dark = true, demo = false, saved = undefined, boot
     setTimeout,
     clearTimeout,
     STEER_CONFIG: { demo_mode: demo },
-    matchMedia: () => ({ matches: dark, addEventListener() {} }),
+    matchMedia: q => ({ matches: q.includes("display-mode") ? standalone : dark, addEventListener() {} }),
+    navigator,
     fetch: (url, opts) => { calls.push({ url, opts }); return Promise.reject(new Error("offline")); },
     localStorage: {
       getItem: k => (store.has(k) ? store.get(k) : null),
@@ -37,6 +40,8 @@ function load({ theme = null, dark = true, demo = false, saved = undefined, boot
       },
       querySelectorAll: sel => (sel.includes("theme-color") ? metas : []),
       getElementById: () => null,
+      visibilityState: visibility,
+      addEventListener: (type, fn) => { listeners[type] = fn; },
     },
   };
   vm.createContext(ctx);
@@ -45,7 +50,7 @@ function load({ theme = null, dark = true, demo = false, saved = undefined, boot
   for (const f of files) {
     vm.runInContext(fs.readFileSync(path.join(ROOT, f), "utf8"), ctx, { filename: f });
   }
-  return { ctx, calls, attrs, store, metas: metas.map(x => x.m) };
+  return { ctx, calls, attrs, store, listeners, metas: metas.map(x => x.m) };
 }
 
 test("syncThemePreference PUTs the theme with the OS scheme and swallows network errors", async () => {
@@ -79,6 +84,48 @@ test("syncThemePreference is a no-op in demo mode", () => {
   const { ctx, calls } = load({ demo: true });
   ctx.syncThemePreference("kyoto");
   assert.equal(calls.length, 0);
+});
+
+test("HS658b: only the foreground installed app reports its theme; tabs, agents and hidden pages never overwrite it", async () => {
+  const silent = [
+    { standalone: false },
+    { visibility: "hidden" },
+    { navigator: { webdriver: true } },
+    { navigator: { userAgent: "Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/140.0.0.0 Safari/537.36" } },
+    { navigator: { standalone: true, webdriver: true } },
+  ];
+  for (const opts of silent) {
+    const { ctx, calls } = load(opts);
+    ctx.syncThemePreference("dither");
+    assert.equal(calls.length, 0, JSON.stringify(opts));
+  }
+  // iOS Home Screen app: navigator.standalone counts even where display-mode does not match.
+  const { ctx, calls } = load({ standalone: false, navigator: { standalone: true } });
+  ctx.syncThemePreference("dither");
+  assert.equal(calls.length, 1);
+});
+
+test("HS658b: a flip seen while hidden is dropped and the foreground app reports what it renders, once", () => {
+  const { ctx, calls, listeners } = load({ theme: "dither", visibility: "hidden" });
+  ctx.syncThemePreference("dither");
+  assert.equal(calls.length, 0);
+  ctx.document.visibilityState = "visible";
+  listeners.visibilitychange();
+  listeners.visibilitychange();
+  assert.equal(calls.length, 1);
+  assert.deepEqual(JSON.parse(calls[0].opts.body), { theme: "dither", scheme: "dark" });
+});
+
+test("HS658b: scheme reports send the resolved palette and skip repeats unless forced", async () => {
+  const { ctx, calls } = load({ dark: false });
+  ctx.syncThemePreference("kyoto");
+  assert.deepEqual(JSON.parse(calls[0].opts.body), { theme: "kyoto", scheme: "dark" });
+  ctx.syncThemePreference("kyoto", false);
+  assert.equal(calls.length, 1);
+  ctx.syncThemePreference("dither", false);
+  assert.deepEqual(JSON.parse(calls[1].opts.body), { theme: "dither", scheme: "light" });
+  ctx.syncThemePreference("dither");
+  assert.equal(calls.length, 3);
 });
 
 test("resolvedThemeScheme mirrors the server mapping (steer_config.SCHEME_PAIRED_THEME_KEYS)", () => {

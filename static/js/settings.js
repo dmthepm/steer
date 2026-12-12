@@ -152,18 +152,49 @@ function resolvedThemeScheme(key) {
   return SCHEME_PAIRED_THEME_KEYS.includes(themeChoiceKey(key)) ? osColorScheme() : "dark";
 }
 
+// HS658b: only the operator's own installed app, in the foreground, may report what it renders. iOS flips the
+// appearance while it snapshots a backgrounded app, and browser tabs (agents' headless or CDP Chrome, a laptop
+// tab) render with their own OS scheme, so either would overwrite the stored scheme with one the operator never saw.
+function canReportRenderedTheme() {
+  try {
+    if (typeof document !== "undefined" && document.visibilityState && document.visibilityState !== "visible") return false;
+    if (typeof navigator !== "undefined" && navigator) {
+      if (navigator.webdriver) return false;
+      if (/HeadlessChrome/.test(String(navigator.userAgent || ""))) return false;
+      if (navigator.standalone === true) return true;
+    }
+    return typeof matchMedia === "function" && matchMedia("(display-mode: standalone)").matches;
+  } catch (_) {
+    return false;
+  }
+}
+
+let lastSyncedTheme = "";
+
 // D234: tell the server which theme the operator sees so agents' visuals match it. Silent and best-effort.
-function syncThemePreference(key) {
+// The scheme is the resolved palette (Kyoto is always dark). A repeat of the last report is skipped unless forced.
+function syncThemePreference(key, force = true) {
   if (STEER_CONFIG && STEER_CONFIG.demo_mode) return;
   if (typeof fetch !== "function") return;
+  if (!canReportRenderedTheme()) return;
   const theme = themeChoiceKey(key);
+  const body = JSON.stringify({ theme, scheme: resolvedThemeScheme(theme) });
+  if (!force && body === lastSyncedTheme) return;
+  lastSyncedTheme = body;
   try {
     fetch("/api/preferences", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ theme, scheme: osColorScheme() }),
+      body,
     }).catch(() => {});
   } catch (_) {}
+}
+
+// HS658b: a scheme change seen while hidden was not reported; report what the foreground app now renders.
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") syncThemePreference(activeThemeKey(), false);
+  });
 }
 
 function setPushUiState(state) {
