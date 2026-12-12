@@ -22,20 +22,22 @@ labels: bug
 - Operating system:
 - Python version (`python3 --version`):
 - Where it shows up: phone PWA / laptop browser / Herdr Desktop / `steer` CLI
-- Does it also happen in demo mode (`python3 deck_pwa.py --demo`)?
+- Does it also happen in demo mode (`python3 deck_pwa.py --demo --port 8788`)?
 
-## Doctor report
+## The failing doctor check
 
 <!--
-Paste the output of `steer doctor --json`. Doctor never prints secrets, but it does show
-hostnames, paths, workspace names and agent names. Read it first and replace anything
-you would not post in public with [redacted].
+Run `steer doctor --phase <phase>` for the area that is failing (core, service, expose, phone, herdr or alerts)
+and paste only the lines for the checks that fail or warn. Please do not paste the whole report.
+
+Doctor output includes workspace names, agent names, URLs, hostnames and paths. Replace each of those with
+[redacted] before you post. Never paste a token, a key, real card text or raw server logs into a public issue.
 -->
 
-```json
+```
 
 ```
 
 ## Anything else
 
-<!-- Screenshots, server log lines, or the card text involved. Redact the same way. -->
+<!-- A screenshot with private text covered, or a description of the kind of card involved, is enough. -->
