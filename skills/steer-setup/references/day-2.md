@@ -122,20 +122,33 @@ not successful useful work. Inspect the job's receipt too.
 
 ## Consistent SQLite backup and restore proof
 
-From the installed release, run the bundled helper with an existing private output
-directory whose ancestors are owner/root-owned and not group/world writable:
+Run the bundled helper from the installed release. Use a private output directory
+whose ancestors are owner/root-owned and not group/world writable.
 
 ```sh
 umask 077
-mkdir -p "$HOME/.local/state/steer-backups"
-python3 /absolute/path/to/sqlite_backup.py "$HOME/.local/state/desk/desk.db" "$HOME/.local/state/steer-backups/desk.db"
-touch "$HOME/.local/state/desk/backup-success"
+state_dir="${STEER_STATE_DIR:-$HOME/.local/state/desk}"
+backup_dir="$HOME/.local/state/steer-backups"
+mkdir -p "$backup_dir" &&
+stamp=$(date -u +%Y%m%dT%H%M%SZ) &&
+python3 /absolute/path/to/sqlite_backup.py "$state_dir/desk.db" "$backup_dir/desk-$stamp.db" &&
+touch "$state_dir/backup-success"
 ```
 
 The helper uses `sqlite3.Connection.backup()`, verifies `PRAGMA integrity_check`,
-and atomically publishes mode 0600. Never copy a live database and WAL separately.
-Copy config, keys and attachments separately with private permissions and external
-retention/encryption. Track capture, off-host pull, backup and restore timestamps
+and atomically publishes mode 0600. It refuses an existing destination. Only a
+successful database backup updates the marker. Never copy a live database and WAL
+separately.
+
+For a full backup, keep all four parts together under private permissions.
+
+- The dated database snapshot from the helper
+- The active configuration (`steer.config.json`)
+- The deck token and push keys (`token` and `vapid.json`)
+- Card attachments and uploaded media (`uploads/`)
+
+Copy the last three separately from their configured locations. Encrypt and retain
+the set off host. Track capture, off-host pull, backup and restore timestamps
 separately. A successful local backup does not prove off-host coverage or restore.
 Restore into an isolated private directory, run integrity_check and inspect a known
 card before recording a restore-success marker. Never overwrite a running deck.
