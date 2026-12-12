@@ -18,14 +18,19 @@ Demo mode is loopback-only and uses a throwaway database, so it is safe to run n
 
 ## Before you run the CLI from a checkout
 
-If you already use Steer on this machine, point the checkout at its own state folder first:
+If you already use Steer on this machine, a checkout's `./steer` shares `~/.local/state/desk` with your installed Steer. Even `./steer version` records the checkout's version there, and your real install then reports a version change on its next run. For that command, a separate state folder is enough:
 
 ```bash
-export STEER_STATE_DIR="$(mktemp -d)"
-./steer version
+STEER_STATE_DIR="$(mktemp -d)" ./steer version
 ```
 
-Without this, a checkout's `./steer` shares `~/.local/state/desk` with your installed Steer. Even `./steer version` records the checkout's version there, and your real install then reports a version change on its next run.
+`STEER_STATE_DIR` does not isolate the installer. `steer init` still writes its config and token under `$HOME/.local/state/desk`, links `$HOME/.local/bin/steer`, and with `--service` writes unit files under `$HOME`, whatever `STEER_STATE_DIR` says. To try the installer or `steer doctor` from a checkout, give the command a disposable home instead:
+
+```bash
+HOME="$(mktemp -d)" ./steer init --workspace app:App:app-orchestrator --service
+```
+
+Nothing in that home is enabled or started, and you can delete the folder afterwards.
 
 ## Check your change
 
@@ -60,8 +65,10 @@ Things to know about the test environment:
 
 The workflow in `.github/workflows/test.yml` runs the commands above.
 
-- **Gates a pull request:** the two Ubuntu rows (Python 3.11 and 3.14). They run every check except the CPU-budget benchmark.
-- **Reports without gating:** the two macOS rows, until they have passed on a hosted runner, and the "Watchdog CPU budget" job, which runs the benchmark on its own and publishes the measured CPU time in its job summary.
+- **Required for the workflow to succeed:** the two Ubuntu rows (Python 3.11 and 3.14). They run every check except the CPU-budget benchmark.
+- **Advisory:** the two macOS rows, until they have passed on a hosted runner, and the "Watchdog CPU budget" job, which runs the benchmark on its own and publishes the measured CPU time in its job summary. A failure shows on the job, and the workflow still succeeds.
+
+A failed workflow is a signal for the reviewer. Whether it blocks a merge is decided by the repository's branch rules, not by the workflow file.
 
 ## Rules that reviews enforce
 

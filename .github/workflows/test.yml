@@ -3,9 +3,10 @@ name: tests
 # The same checks contributors run locally (CONTRIBUTING.md). No secrets are used: every test runs on
 # synthetic state inside the runner's throwaway home directory.
 #
-# What gates a pull request: the two ubuntu rows of the "test" job.
-# What reports without gating: the two macos rows (until they have passed on a hosted runner) and the
-# watchdog CPU-budget benchmark job.
+# Required for this workflow to succeed: the two ubuntu rows of the "test" job.
+# Advisory (a failure shows on the job, the workflow still succeeds): the two macos rows, until they have
+# passed on a hosted runner, and the watchdog CPU-budget benchmark job.
+# Whether a failed workflow blocks a merge is decided by the repository's branch rules, not by this file.
 
 on:
   push:
@@ -26,7 +27,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     # The macOS rows have not run on a hosted runner yet. They report their result but do not fail the
-    # workflow. Delete this line once both have passed, so macOS gates like Linux.
+    # workflow. Delete this line once both have passed, so a macOS failure fails the workflow like a Linux one.
     continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
@@ -67,7 +68,7 @@ jobs:
 
       # One test in this file is a benchmark: it adds up the user and system CPU time the process spends on
       # a push tick and compares it with fixed limits. That number depends on the runner's CPU, so it runs
-      # in the job below instead of here. Every other watchdog test runs here and gates.
+      # in the job below instead of here. Every other watchdog test runs here and must pass.
       - name: Outage watchdog tests (all but the CPU-budget benchmark)
         run: node --test --test-skip-pattern="CPU budget" edge/watchdog/test_watchdog.mjs
 
@@ -81,7 +82,7 @@ jobs:
         run: git diff --check "$BASE_SHA" HEAD
 
   watchdog-cpu-budget:
-    name: Watchdog CPU budget (benchmark, does not gate)
+    name: Watchdog CPU budget (benchmark, advisory)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # A miss here shows as a failed job but does not fail the workflow. The measured line is published in
