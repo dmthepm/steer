@@ -50,7 +50,7 @@ const FRESH = {
 
 const legend = row => [...row.matchAll(/<span class="pipe-lbl is-([a-z-]+)"[^>]*><b>([^<]*)<\/b> ([A-Z]+)<\/span>/g)].map(m => `${m[2]} ${m[3]}:${m[1]}`);
 const keyLine = row => {
-  const m = row.match(/<div class="focus-line([^"]*)"><span class="focus-line-k">([A-Z]+)<\/span><span class="focus-line-t">([^<]*)<\/span>(?:<span class="focus-line-m">([^<]*)<\/span>)?<\/div>/);
+  const m = row.match(/<div class="focus-line([^"]*)"><span class="focus-line-k">([A-Z ]+)<\/span><span class="focus-line-t">([^<]*)<\/span>(?:<span class="focus-line-m">([^<]*)<\/span>)?<\/div>/);
   return m ? { tone: m[1].trim(), key: m[2], text: m[3], meta: m[4] || "" } : null;
 };
 
@@ -159,4 +159,31 @@ test("no feed: the same card, the rail from proof closes, live terminals and the
   assert.deepEqual(legend(row), ["1 DONE:done", "1 NOW:now", "1 NEXT:next"]);
   assert.deepEqual(keyLine(row), { tone: "", key: "NEXT", text: "Oldest owed card", meta: "A7" });
   assert.doesNotMatch(row, /prail/);
+});
+
+// Security HOLD on 22315804, case 1: ALL CLEAR is only a measured clear. Known blockers and incomplete counts keep
+// the rail, the line and the accessible name honest even with nothing running.
+test("two measured blockers with no merges, milestone or terminal never read ALL CLEAR", () => {
+  const data = feedData({ ...FRESH, now: [], rows: [{ id: "a", name: "Alpha", today: { merged: 0, proven: 0 },
+    blockers: [{ id: "A-1", title: "Keys" }, { id: "A-2", title: "Legal" }] }] });
+  data.focus.alpha.running = [];
+  const row = load(data).focusTeamRowHtml(team);
+  assert.deepEqual(legend(row), ["0 DONE:empty", "0 NOW:empty", "0 NEXT:empty", "2 BLOCKED:blocked"]);
+  assert.deepEqual(keyLine(row), { tone: "is-blocked", key: "BLOCKED", text: "Alpha: Keys", meta: "A-1" });
+  assert.match(row, /aria-label="[^"]*0 done, 0 now, 0 next, 2 blocked\. blocked: Alpha: Keys, A-1/);
+  assert.doesNotMatch(row, /ALL CLEAR|all clear|data-focus-state="clear"/);
+});
+
+test("zero merges in one project and TODAY unknown in another is unknown, never ALL CLEAR", () => {
+  const data = feedData({ ...FRESH, now: [], rows: [{ id: "a", name: "Alpha", today: { merged: 0, proven: 0 }, blockers: [] },
+    { id: "b", name: "Beta", unknown: ["today"], blockers: [] }] });
+  data.focus.alpha.running = [];
+  const row = load(data).focusTeamRowHtml(team);
+  assert.deepEqual(legend(row), ["? DONE:unknown", "0 NOW:empty", "0 NEXT:empty"]);
+  assert.deepEqual(keyLine(row), { tone: "is-stale", key: "NO DATA", text: "some projects sent no counts", meta: "" });
+  assert.doesNotMatch(row, /ALL CLEAR|all clear|data-focus-state="clear"/);
+  // Every project measured, nothing next or blocked: that is the one clear.
+  const clear = feedData({ ...FRESH, now: [], rows: [{ id: "a", name: "Alpha", today: { merged: 0, proven: 0 }, blockers: [] }] });
+  clear.focus.alpha.running = [];
+  assert.match(load(clear).focusTeamRowHtml(team), /data-focus-state="clear"[\s\S]*focus-line-k">ALL CLEAR</);
 });

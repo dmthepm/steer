@@ -135,7 +135,7 @@ test("Live: System row pinned regardless of state; host column head is the host 
   const html = ctx.renderLiveSegment({ fleet, pulse: [], incident_watch: null, machine: { host: "my-workstation.local" },
     tiles: [{ id: "memory", group: "host", label: "Memory", value: "40%", pct: 40, level: "ok" }] }, scopes);
   const order = [...html.matchAll(/id="sys-team-([a-z]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(order, ["ops", "product"], "a standby System still leads");
+  assert.deepEqual(order, ["ops", "product", "personal"], "a standby System still leads; a silent configured team still gets its card");
   assert.match(html, /class="team-row is-focus is-clear is-system is-standby" id="sys-team-ops"[\s\S]*?<span class="focus-team-name owner-chip is-system">/);
   assert.match(html, /<span>Teams · 1 active<\/span>/);
   assert.match(html, /<span class="vitals-k vitals-host-name">My Workstation<\/span>/);

@@ -3576,6 +3576,7 @@ html[data-theme="dither"] .quiet-dot.is-decision { background: var(--dither); }
   background: color-mix(in srgb, var(--meter) 10%, var(--surface));
   color: var(--ink); white-space: nowrap; flex-shrink: 0;
 }
+.focus-for-you.is-zero { border-color: var(--border); background: transparent; color: var(--muted); font-weight: 500; }
 .focus-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--meter); flex-shrink: 0; }
 .focus-headline {
   font-size: 16px; font-weight: 650; line-height: 1.25; letter-spacing: -0.01em; color: var(--ink);
@@ -3608,14 +3609,9 @@ html[data-theme="dither"] .quiet-dot.is-decision { background: var(--dither); }
   background-size: 4px 4px;
   box-shadow: inset 0 0 0 1px var(--border);
 }
-.pipe-seg.is-now-empty {
-  flex: 0 0 22%; min-width: 58px; background: transparent;
-  border: 1.5px dashed color-mix(in srgb, var(--muted) 72%, var(--border));
-}
-/* A stale, unreadable or unknown count: dashed and "?", never drawn as zero. */
-.pipe-seg.is-unknown { background: transparent; border: 1.5px dashed color-mix(in srgb, var(--muted) 72%, var(--border)); }
+/* A zero, or a stale / unreadable / unknown count ("?", never drawn as zero): a dashed empty segment. */
+.pipe-seg.is-empty, .pipe-seg.is-unknown { background: transparent; border: 1.5px dashed color-mix(in srgb, var(--muted) 72%, var(--border)); }
 .pipe-seg.is-waiting {
-  flex: 1 1 0;
   background-color: color-mix(in srgb, var(--warn) 24%, var(--surface));
   background-image: repeating-linear-gradient(
     -45deg,
@@ -3635,9 +3631,8 @@ html[data-theme="dither"] .quiet-dot.is-decision { background: var(--dither); }
 .pipe-lbl.is-now { color: var(--meter); }
 .pipe-lbl.is-now b { color: var(--meter); }
 .pipe-lbl.is-next b { color: var(--body); }
-.pipe-lbl.is-now-empty { flex: 0 0 22%; min-width: 58px; color: var(--muted); }
-.pipe-lbl.is-now-empty b { color: var(--ink); }
-.pipe-lbl.is-waiting { flex: 1 1 0; color: var(--alert-watch-ink); }
+.pipe-lbl.is-empty b { color: var(--ink); }
+.pipe-lbl.is-waiting { color: var(--alert-watch-ink); }
 .pipe-lbl.is-waiting b { color: var(--warn); }
 .pipe-lbl.is-unknown b { color: var(--muted); }
 .pipe-lbl.is-blocked { flex: none; margin-left: auto; font-weight: 700; color: var(--alert-watch-ink); }
@@ -3653,9 +3648,12 @@ html[data-theme="dither"] .quiet-dot.is-decision { background: var(--dither); }
 .focus-line-t { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .focus-line-m { flex-shrink: 0; font-size: 12px; color: var(--muted); white-space: nowrap; }
 .focus-line.is-late .focus-line-k { font-weight: 700; color: var(--alert-urgent-ink); }
-.focus-line.is-alert .focus-line-k, .focus-line.is-alert .focus-line-t { font-weight: 600; color: var(--alert-watch-ink); }
+.focus-line.is-alert .focus-line-k, .focus-line.is-alert .focus-line-t,
+.focus-line.is-blocked .focus-line-k { font-weight: 600; color: var(--alert-watch-ink); }
 .focus-line.is-stale .focus-line-k { color: var(--alert-watch-ink); }
 .focus-line.is-stale .focus-line-t { font-style: italic; color: var(--muted); }
+.focus-line.is-clear .focus-line-k { font-weight: 700; color: var(--ink); }
+.focus-line.is-clear .focus-line-t { color: var(--muted); }
 .pipe-stall-banner {
   border-left: 2.5px solid var(--warn); background: var(--alert-watch-wash);
   padding: 7px 10px; border-radius: 0 5px 5px 0; margin-top: 2px;
@@ -3665,12 +3663,6 @@ html[data-theme="dither"] .quiet-dot.is-decision { background: var(--dither); }
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700;
   letter-spacing: 0.05em; color: var(--alert-watch-ink);
 }
-.pipe-clear-rule { width: 100%; height: 1px; background: var(--border); margin: 4px 0 1px; }
-.pipe-clear-line {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; line-height: 1.25;
-  letter-spacing: 0.03em; color: var(--muted); font-variant-numeric: tabular-nums;
-}
-.pipe-clear-line strong { color: var(--ink); font-weight: 700; }
 /* Project rows (a workspace's own feed) in the Focus Sheet: one section per rail line, each with its own as-of. */
 .prail-overdue { font-weight: 700; color: var(--alert-watch-ink); }
 .fsh-proj-pri { font-size: 15px; font-weight: 650; line-height: 1.3; color: var(--ink); text-wrap: balance; }

@@ -203,6 +203,22 @@ test("PWA Live: a card opens the Focus Sheet, whose ROLES list live roles and th
   assert.equal(ctx.teamRolesHtml("nowhere", data), "");
 });
 
+// Security HOLD on 22315804, case 3: cards come from the configured roster as well as from reports. No Pulse or Focus
+// row is injected for the silent team.
+test("PWA Live: a configured team that reports nothing still gets its card, in the no-data state", () => {
+  const roster = [{ id: "ops", label: "System", kind: "system" }, { id: "product", label: "Product" }];
+  const ctx = loadPwa({ workspaces: roster, pulseTeams: {} });
+  const cards = (html) => [...html.matchAll(/id="sys-team-([a-z]+)" data-team="[a-z]+" data-focus-state="([a-z]+)"/g)].map((m) => `${m[1]}:${m[2]}`);
+  let html = ctx.renderLiveSegment({ fleet: [role("ops", "ops-orchestrator", "idle", { role_kind: "orchestrator" })], pulse: [], incident_watch: null }, scopes);
+  assert.deepEqual(cards(html), ["ops:clear", "product:nodata"]);
+  assert.match(html, /id="sys-team-product"[\s\S]*?focus-line-k">NO DATA<\/span><span class="focus-line-t">nothing reported yet</);
+  assert.doesNotMatch(html, /sys-empty/, "a team has reported, so no setup hint");
+  html = ctx.renderLiveSegment({ fleet: [], pulse: [], incident_watch: null }, scopes);
+  assert.deepEqual(cards(html), ["ops:nodata", "product:nodata"], "both silent: both cards, neither reads clear");
+  assert.doesNotMatch(html, /ALL CLEAR/);
+  assert.match(html, /<\/section><div class="sys-empty">No agents reported yet\.<\/div>/, "the setup hint sits under the cards");
+});
+
 test("PWA Live: Needs you appears only while alerting and carries fleet + machine alerts", () => {
   const ctx = loadPwa();
   const alerting = { fleet: [{ text: "Blocked: Ops QA", level: "warn" }], machine: [{ text: "Disk / at 91%", level: "warn" }], levelFleet: "warn", levelMachine: "warn", level: "warn", levelLive: "warn", levelPlaybooks: "ok" };

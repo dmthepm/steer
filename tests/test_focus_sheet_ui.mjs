@@ -115,7 +115,7 @@ test("focus_sheet.js is registered in static_assets.py, index.html, and stays un
   assert.ok(indexHtml.includes('id="focusSheet"'));
 });
 
-test("Pipeline Rail renders Healthy (DONE/NOW/NEXT), Stalled (0 NOW + WAITING + banner), and Calm Clear states", () => {
+test("Every card draws the same DONE · NOW · NEXT rail: Healthy, Stalled (hatched NEXT + banner) and Calm Clear (dashed zeros)", () => {
   const data = {
     steer_counts: { product: 1, ops: 0, personal: 0 },
     focus: {
@@ -162,7 +162,7 @@ test("Pipeline Rail renders Healthy (DONE/NOW/NEXT), Stalled (0 NOW + WAITING + 
   // State 1: Healthy / Running
   const prodHtml = ctx.focusTeamRowHtml({ owner: "product", teamName: "Product", isSystem: false }, data);
   assert.ok(prodHtml.includes('data-focus-state="running"'));
-  assert.ok(prodHtml.includes("1 for you"), "shows quiet '1 for you' pill when steer_count > 0");
+  assert.ok(prodHtml.includes('<span class="focus-for-you"><span class="focus-dot" aria-hidden="true"></span>1 for you</span>'));
   assert.ok(!prodHtml.includes("2/3"), "row must NOT show /3 slot cap");
   assert.ok(!prodHtml.includes("Engine"), "row must NOT show Engine wording");
   assert.ok(!prodHtml.includes("cap 3"), "row must NOT show cap 3");
@@ -179,11 +179,11 @@ test("Pipeline Rail renders Healthy (DONE/NOW/NEXT), Stalled (0 NOW + WAITING + 
   // State 2: Stalled (running == 0 && queued > 0)
   const opsHtml = ctx.focusTeamRowHtml({ owner: "ops", teamName: "Ops", isSystem: false }, data);
   assert.ok(opsHtml.includes("is-stalled") && opsHtml.includes('data-focus-state="stalled"'));
-  assert.ok(!opsHtml.includes("for you"), "omits 'for you' pill when steer_count === 0");
-  assert.ok(opsHtml.includes("pipe-seg is-now-empty"), "renders dashed 0 NOW gap");
-  assert.ok(opsHtml.includes("pipe-seg is-waiting"), "renders amber WAITING bar");
-  assert.ok(opsHtml.includes("<b>0</b> NOW"));
-  assert.ok(opsHtml.includes("<b>3</b> WAITING"));
+  assert.ok(opsHtml.includes('<span class="focus-for-you is-zero">0 for you</span>'), "every card carries the count; a zero is quiet");
+  const labels = html => [...html.matchAll(/<span class="pipe-lbl is-([a-z]+)"[^>]*><b>([^<]*)<\/b> ([A-Z]+)</g)].map(m => `${m[2]} ${m[3]}:${m[1]}`);
+  assert.deepEqual(labels(opsHtml), ["0 DONE:empty", "0 NOW:empty", "3 NEXT:waiting"], "one label set; NEXT is the hatched waiting segment");
+  assert.ok(opsHtml.includes('class="pipe-seg is-waiting" style="flex:3 1 0"'));
+  assert.doesNotMatch(opsHtml, /WAITING</);
   assert.ok(opsHtml.includes("STALLED</span> · quota or paused, nothing running"));
 
   // Default stall reason when stall_reason is omitted
@@ -197,20 +197,24 @@ test("Pipeline Rail renders Healthy (DONE/NOW/NEXT), Stalled (0 NOW + WAITING + 
   // State 3: Calm Clear (running == 0 && queued == 0)
   const clearHtml = ctx.focusTeamRowHtml({ owner: "personal", teamName: "Personal", isSystem: false }, data);
   assert.ok(clearHtml.includes('data-focus-state="clear"'));
-  assert.ok(!clearHtml.includes("for you"), "omits 'for you' pill when steer_count === 0");
-  assert.ok(clearHtml.includes("pipe-clear-rule"));
-  assert.ok(clearHtml.includes("<strong>ALL CLEAR</strong> · 0 now · 0 next"));
-  assert.ok(!clearHtml.includes("pipe-rail"), "no progress bar bloat on calm clear");
+  assert.ok(clearHtml.includes("0 for you"));
+  assert.deepEqual(labels(clearHtml), ["0 DONE:empty", "0 NOW:empty", "0 NEXT:empty"], "the rail stays, drawn dashed");
+  assert.match(clearHtml, /<div class="focus-line is-clear"><span class="focus-line-k">ALL CLEAR<\/span><span class="focus-line-t">nothing running or waiting<\/span><\/div>/);
 
-  assert.doesNotMatch(clearHtml, /focus-line/, "ALL CLEAR already says 0 next; no empty line 4");
-
-  // No focus at all: the same card, "No priority set", ALL CLEAR, no age, and it still opens the sheet.
-  const noneHtml = ctx.focusTeamRowHtml({ owner: "finance", teamName: "Finance", isSystem: false, active: true, size: 0, counts: {} }, data);
+  // No focus, roles all idle: the same card, "No priority set", a measured ALL CLEAR, no age.
+  const noneHtml = ctx.focusTeamRowHtml({ owner: "finance", teamName: "Finance", isSystem: false, active: true, size: 2, counts: {}, live: [] }, data);
   assert.match(noneHtml, /<div class="team-row is-focus is-clear" id="sys-team-finance" data-team="finance" data-focus-state="clear">/);
   assert.match(noneHtml, /<div class="focus-headline is-unset">No priority set<\/div>/);
-  assert.match(noneHtml, /<strong>ALL CLEAR<\/strong>/);
-  assert.match(noneHtml, /data-focus-owner="finance" aria-label="Finance: no priority set\. all clear, 0 now, 0 next"/);
+  assert.deepEqual(labels(noneHtml), ["0 DONE:empty", "0 NOW:empty", "0 NEXT:empty"]);
+  assert.match(noneHtml, /data-focus-owner="finance" aria-label="Finance: no priority set\. 0 done, 0 now, 0 next\. all clear: nothing running or waiting\. 0 for you"/);
   assert.doesNotMatch(noneHtml, /focus-set-age|btn-catchup/);
+
+  // A team that has reported nothing at all (no roles, Pulse or focus) is unknown, never clear.
+  const silentHtml = ctx.focusTeamRowHtml({ owner: "finance", teamName: "Finance", isSystem: false, active: false, size: 0, counts: {}, live: [], pulse: null }, data);
+  assert.match(silentHtml, /data-focus-state="nodata"/);
+  assert.deepEqual(labels(silentHtml), ["? DONE:unknown", "? NOW:unknown", "? NEXT:unknown"]);
+  assert.match(silentHtml, /focus-line-k">NO DATA<\/span><span class="focus-line-t">nothing reported yet</);
+  assert.doesNotMatch(silentHtml, /ALL CLEAR|all clear/);
 });
 
 test("Live Focus Sheet shows (cap N) ONLY when jobs_cap is set, escapes XSS including stall_reason, and routes Steer + Catch Me Up", () => {
@@ -384,13 +388,13 @@ test("roles on the card: a blocked or down role is line 4 (worst first), a stand
   };
   const { ctx } = loadFocusContext(data);
   const card = (owner, extra) => ctx.focusTeamRowHtml({ owner, teamName: owner[0].toUpperCase() + owner.slice(1), isSystem: false, active: true, size: 3, counts: {}, ...extra }, data);
-  const line = html => (html.match(/<div class="focus-line[^"]*"><span class="focus-line-k">([A-Z]+)<\/span><span class="focus-line-t">([^<]*)</) || []).slice(1);
+  const line = html => (html.match(/<div class="focus-line[^"]*"><span class="focus-line-k">([A-Z ]+)<\/span><span class="focus-line-t">([^<]*)</) || []).slice(1);
 
   const product = card("product", { counts: { blocked: 1 } });
   assert.match(product, /<div class="focus-headline is-unset">No priority set<\/div>/, "a focus derived from the owed list is not a priority");
   assert.deepEqual(line(product), ["BLOCKED", "1 of 3 roles blocked"], "a blocked role beats the next owed card");
   assert.match(product, /class="team-row is-focus is-stalled is-alert"/);
-  assert.match(product, /<b>1<\/b> WAITING/);
+  assert.match(product, /<span class="pipe-lbl is-waiting"[^>]*><b>1<\/b> NEXT/);
 
   const ops = card("ops", { counts: { offline: 1, blocked: 1, error: 1 } });
   assert.match(ops, /<div class="focus-headline is-unset">No priority set<\/div>/, "'Live work' is a placeholder, not a priority");
@@ -399,18 +403,36 @@ test("roles on the card: a blocked or down role is line 4 (worst first), a stand
 
   const calm = card("personal", { active: false, size: 1 });
   assert.match(calm, /class="team-row is-focus is-clear is-standby"/);
-  assert.doesNotMatch(calm, /focus-line|is-alert/);
+  assert.deepEqual(line(calm), ["ALL CLEAR", "nothing running or waiting"]);
+  assert.doesNotMatch(calm, /is-alert/);
 });
 
 test("the sheet opens for a team with no focus: roles, Steer and Catch me up, no priority in the title", () => {
   const { ctx, focusSheetContent } = loadFocusContext({ steer_counts: { ops: 1 }, focus: {} });
   ctx.teamRolesHtml = owner => `<div class="fsh-sec fsh-roles">ROLES for ${owner}</div>`;
+  const idle = { owner: "ops", teamName: "Ops", size: 2, counts: {}, live: [], pulse: null, active: false };
+  ctx.teamForOwner = () => idle;
   assert.equal(ctx.openFocusSheet("ops"), true);
-  const html = focusSheetContent.innerHTML;
+  let html = focusSheetContent.innerHTML;
   assert.match(html, /<h2 class="fsh-title" id="focusSheetTitle">Ops<\/h2>/);
   assert.match(html, /All clear · 1 waiting on you/);
   assert.match(html, /ROLES for ops/);
   assert.match(html, /data-focus-steer="ops">Steer Ops</);
   assert.match(html, /data-focus-catchup="ops"/);
   assert.equal(ctx.renderFocusSheetHtml('x"><img'), "", "an owner that is not a workspace id opens nothing");
+
+  // Security case 2: a working terminal and no focus reads the same on the card and in the sheet.
+  const busy = { ...idle, active: true, counts: { working: 1 }, live: [{ name: "ops-lane", display_label: "Cache lane", state: "working" }] };
+  ctx.teamForOwner = () => busy;
+  assert.match(ctx.focusTeamRowHtml(busy), /<b>1<\/b> NOW/);
+  html = ctx.renderFocusSheetHtml("ops");
+  assert.match(html, /1 running · 1 waiting on you/);
+  assert.match(html, /RUNNING NOW \(1\)[\s\S]*Cache lane/);
+  assert.doesNotMatch(html, /All clear|RUNNING NOW \(0\)/);
+
+  // A silent team's sheet says it has no data, never "All clear".
+  ctx.teamForOwner = () => ({ ...idle, size: 0 });
+  html = ctx.renderFocusSheetHtml("ops");
+  assert.match(html, /No data reported yet · 1 waiting on you/);
+  assert.doesNotMatch(html, /All clear|No autonomous jobs/);
 });

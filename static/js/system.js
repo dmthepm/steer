@@ -568,11 +568,26 @@ function idleDrawerHtml(owner, list) {
     </details>`;
 }
 
+// Live > Teams: every reported team (core order: System, active, standby), then every configured workspace that
+// has reported nothing yet, so a silent team still gets its card (in the no-data state), never a gap.
+function liveTeams(data) {
+  const ws = teamWorkspaces();
+  const t = window.SteerCore.fleetByTeam(data && data.fleet, data && data.pulse, { teamOrder: ws.map(w => w.id), workspaces: ws, focus: data && data.focus });
+  const all = t.teams || [...t.active, ...t.inactive];
+  const roster = (Array.isArray(WORKSPACE_LIST) ? WORKSPACE_LIST : []).filter(w => w && TEAM_OWNER_RE.test(String(w.id || "")));
+  const silent = roster.filter(w => !all.some(x => x.owner === w.id)).map(w => ({ owner: w.id, teamName: pulseTeamLabel({ owner: w.id }),
+    pulse: null, live: [], quiet: [], size: 0, counts: {}, active: false, isSystem: false, focus: null, tile: { detail: "" } }));
+  return { all: [...all, ...silent], activeN: typeof t.activeCount === "number" ? t.activeCount : t.active.length };
+}
+
+// The one team the Focus Sheet is about (focus_sheet.js calls this), so its counts match the card's.
+function teamForOwner(owner, data = lastSystemData) {
+  return data ? liveTeams(data).all.find(x => x.owner === owner) || null : null;
+}
+
 // The Focus Sheet's ROLES: live / down roles, then the idle drawer (focus_sheet.js calls this; "" with none).
 function teamRolesHtml(owner, data = lastSystemData) {
-  const ws = teamWorkspaces();
-  const t = data ? (window.SteerCore.fleetByTeam(data.fleet, data.pulse, { teamOrder: ws.map(w => w.id), workspaces: ws, focus: data.focus })
-    .teams || []).find(x => x.owner === owner) : null;
+  const t = teamForOwner(owner, data);
   if (!t || !t.size) return "";
   return `<div class="fsh-sec fsh-roles"><div class="fsh-sec-h">ROLES (${t.size})</div>`
     + (t.live.length ? `<div class="fleet-grid">${fleetRowsHtml(t.live)}</div>` : "")
@@ -677,18 +692,17 @@ function renderLiveSegment(data, scopes) {
     .filter(([id]) => openSystemTiles.has(`band:${id}`) && byId(id))
     .map(([id, dom]) => tileGroupHtml(id === "host" ? _liveHostGroup(byId(id), data) : byId(id), dom)).join("");
   const needs = needsYouHtml(data);
-  const workspaces = teamWorkspaces();
-  const teams = window.SteerCore.fleetByTeam(data.fleet, data.pulse, { teamOrder: workspaces.map(w => w.id), workspaces, focus: data.focus });
-  // Pinned System row (any state) · hairline · businesses; the count covers every listed row.
-  const all = teams.teams || [...teams.active, ...teams.inactive];
-  const activeN = typeof teams.activeCount === "number" ? teams.activeCount : teams.active.length;
-  // A pinned System row alone (no roles, Pulse, or Focus yet) is still "no agents reported": the empty state.
-  const teamsHtml = all.some(team => team.size || team.pulse || team.focus)
+  const { all, activeN } = liveTeams(data);
+  // Pinned System card (any state) · businesses · configured teams that are still silent. Until any team reports,
+  // the setup hint sits under the cards.
+  const reported = all.some(team => team.size || team.pulse || team.focus);
+  const hint = `<div class="sys-empty">No agents reported yet.</div>${_setupRow("teams")}`;
+  const teamsHtml = all.length
     ? `<section class="tile-group" id="sysTeams" data-tile-group="teams">
         <div class="sys-sec-h"><span>Teams${activeN ? ` · ${activeN} active` : ""}</span></div>
-        <div class="team-list">${all.map(team => focusTeamRowHtml(team, data)).join("")}</div>
-      </section>`
-    : `<div class="sys-empty">No agents reported yet.</div>${_setupRow("teams")}`;
+        <div class="team-list">${typeof focusTeamRowHtml === "function" ? all.map(team => focusTeamRowHtml(team, data)).join("") : ""}</div>
+      </section>${reported ? "" : hint}`
+    : hint;
   return `${band}${expanded}${needs}${teamsHtml}${infraFooterHtml(data, groups)}`;
 }
 
