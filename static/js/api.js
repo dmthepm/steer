@@ -1,13 +1,5 @@
 /* ---- Durable Instant Commit + Server-Side 6s Undo + Haptic + Burst ---- */
 const inFlightCodes = new Set();
-// D509: replies the server took, code -> ms, for every page on this device (a day, newest 100; cleared on
-// sign-out). A deck read sent at or before that moment, live or stored, never shows the card.
-const _decided = () => { try { return JSON.parse(localStorage.getItem("steer_decided_v1")) || {}; } catch (_) { return {}; } };
-function markDecided(code, at = Date.now()) {
-  const m = Object.entries({ ..._decided(), [code]: at }).filter(([, t]) => at - t < 864e5).sort((a, b) => b[1] - a[1]);
-  try { localStorage.setItem("steer_decided_v1", JSON.stringify(Object.fromEntries(m.slice(0, 100)))); } catch (_) {}
-}
-const decidedSince = (askedAt, code) => _decided()[code] >= (Number(askedAt) || 0);
 
 const WAITING_AUTO_CLOSE_AWAY_MS = 300000;
 let lastHiddenAtMs = null;
@@ -296,6 +288,7 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
   if (linkPayload.length) bodyObj.links = linkPayload;
 
   const reqAuthGen = typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0;
+  const ticket = typeof decidedTicket === "function" ? decidedTicket() : null; // D509 (decided.js)
   // A late callback after sign-out (or a 401) gives nothing back: no text, files or links.
   const authLive = () => typeof getOfflineAuthGeneration !== "function" || reqAuthGen === getOfflineAuthGeneration();
   const restoreCardLocal = () => {
@@ -392,7 +385,7 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
       return;
     }
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    markDecided(code);
+    if (ticket) ackDecided(ticket, code, res, data);
     inFlightCodes.delete(code);
     showDecisionUndo(code, item, data, restoreDraft, summary, extra);
     await loadState(true);
@@ -836,7 +829,7 @@ async function fetchHistoryLedger(opts) {
 }
 
 // askedAt: when the deck's read was sent (0 if unknown); seq: its live read number (0 for a stored deck).
-async function _applyStatePayload(data, { fromCache = false, photoRead = 0, seq = 0, askedAt = 0 } = {}) {
+async function _applyStatePayload(data, { fromCache = false, photoRead = 0, seq = 0, askedAt = 0, session = "" } = {}) {
   if (steerSignedOut) return;
   if (data.config && typeof applyClientConfig === "function") applyClientConfig(data.config);
   if (data.appearance && typeof applyAppearanceState === "function") applyAppearanceState(data.appearance);
@@ -850,7 +843,7 @@ async function _applyStatePayload(data, { fromCache = false, photoRead = 0, seq 
   if (data.recent_stats && typeof data.recent_stats === "object") recentStatsCache = data.recent_stats;
   if (Array.isArray(data.active_alerts) && typeof setQuietAlerts === "function") setQuietAlerts(data.active_alerts);
   // D509: a card in flight, or replied since this deck was asked for, is never shown from it.
-  const held = i => inFlightCodes.has(i.code) || decidedSince(askedAt, i.code);
+  const held = i => inFlightCodes.has(i.code) || (typeof decidedSince === "function" && decidedSince(askedAt, i.code, session));
   let incoming = (data.items || []).filter(i => !held(i));
   if (typeof applyOutboxMaskToItems === "function") {
     incoming = applyOutboxMaskToItems(incoming);
@@ -983,10 +976,10 @@ function onAuthRevoked() {
   steerSignedOut = true;
   steerSession = "";
   if (typeof steerBootState !== "undefined") steerBootState = null;
+  if (typeof clearDecided === "function") clearDecided();
   try {
     localStorage.removeItem(STEER_SESSION_KEY);
     localStorage.removeItem(STEER_BOOT_HINT_KEY);
-    localStorage.removeItem("steer_decided_v1");
     localStorage.setItem(STEER_AUTH_EPOCH_KEY, `${Date.now()}.${Math.random().toString(36).slice(2, 8)}`);
   } catch (_) {}
   blankPrivateViews();
@@ -1043,7 +1036,7 @@ async function loadState(silent = false) {
     // Offline: only the last confirmed session's deck, and only if no sign-out landed meanwhile.
     const session = confirmedSession();
     if (rec && rec.data && session && rec.session === session && gen === authGen() && epoch === steerAuthEpoch()) {
-      await _applyStatePayload(rec.data, { fromCache: true, askedAt: rec.asked_at });
+      await _applyStatePayload(rec.data, { fromCache: true, askedAt: rec.asked_at, session: rec.session });
       return;
     }
     if (typeof renderOfflineStrip === "function") renderOfflineStrip();
@@ -1094,7 +1087,7 @@ async function loadState(silent = false) {
     // The server has answered this session: its stored deck may paint while the body arrives.
     const rec = await stored;
     if (rec && session && rec.session === session && current() && knownCodes === null) {
-      await _applyStatePayload(rec.data, { fromCache: true, askedAt: rec.asked_at });
+      await _applyStatePayload(rec.data, { fromCache: true, askedAt: rec.asked_at, session: rec.session });
       // Still a cold boot: no "new card" banner for what the stored deck showed.
       knownCodes = null;
     }
@@ -1113,7 +1106,7 @@ async function loadState(silent = false) {
   rememberSession(session);
   if (typeof saveOfflineSnapshot === "function" && await saveOfflineSnapshot(data, reqAuthGen, session, askedAt) === false) return;
   if (!current() || confirmedSession() !== session) return;
-  await _applyStatePayload(data, { fromCache: false, photoRead: photoOk ? photoRead : null, seq, askedAt });
+  await _applyStatePayload(data, { fromCache: false, photoRead: photoOk ? photoRead : null, seq, askedAt, session });
   // The one place queued work replays: boot, reconnect, resume and Sync all ask the server first.
   if (
     typeof drainOfflineOutbox === "function" &&

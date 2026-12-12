@@ -290,7 +290,7 @@ async function saveOfflineSnapshot(stateData, expectedAuthGen = null, session = 
 
   const nowMs = Date.now();
   const items = Array.isArray(stateData.items) ? stateData.items : [];
-  // D509: asked_at, when the read was sent, hides cards replied since (even on a late save).
+  // D509: asked_at (read sent) hides cards replied after it, even saved late.
   await idbPutSnapshot({ key: "latest", data: stateData, synced_at: nowMs, session, asked_at: askedAt });
   // A 401/purge during the put: clear again.
   if (reqGen !== offlineAuthGeneration) {
@@ -548,6 +548,7 @@ async function drainOfflineOutbox() {
     return { sent: 0, conflicts: 0, skipped: true };
   }
   const drainGen = offlineAuthGeneration;
+  const ticket = globalThis.decidedTicket?.();
   await _activeIdbPurgePromise;
   if (drainGen !== offlineAuthGeneration) {
     return { sent: 0, conflicts: 0, authRevoked: true };
@@ -648,7 +649,7 @@ async function drainOfflineOutbox() {
       }
 
       if (res.ok) {
-        if (row.endpoint === "/api/decide" && row.card_code && typeof markDecided === "function") markDecided(row.card_code);
+        if (ticket && row.endpoint === "/api/decide") ackDecided(ticket, row.card_code, res, data);
         await idbDeleteOutbox(row.id);
         sent += 1;
         continue;
@@ -697,7 +698,7 @@ async function drainOfflineOutbox() {
         continue;
       }
 
-      // 5xx/408/429: stays queued for the next reconnect (unless revoked)
+      // 5xx/408/429: stays queued till reconnect (unless revoked)
       const wroteRetry = await _safeOutboxPut({ ...row, status: "queued" }, drainGen);
       if (!wroteRetry || drainGen !== offlineAuthGeneration) {
         authRevoked = true;

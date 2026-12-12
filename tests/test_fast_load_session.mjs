@@ -146,12 +146,14 @@ function openTab(origin, { onLine = true, stored = null, now = 40, outbox = [], 
         fail: () => reject(new TypeError("Failed to fetch")),
         // answer() delivers the status line and headers; with bodyLater the JSON body arrives on finishBody().
         // `data` replaces the whole parsed body; `unparsable` is a body that is not JSON at all (HTML, or none).
-        answer({ status = 200, session: sid = "", items = [], bodyLater = false, data = { items }, unparsable = false } = {}) {
+        // `type` is the Content-Type: JSON unless the body is not JSON.
+        answer({ status = 200, session: sid = "", items = [], bodyLater = false, data = { items }, unparsable = false, type = unparsable ? "text/html" : "application/json" } = {}) {
           let finish;
           const body = bodyLater ? new Promise(r => { finish = () => r(data); }) : Promise.resolve(data);
           req.finishBody = finish || (() => {});
           const json = () => (unparsable ? Promise.reject(new SyntaxError("Unexpected token '<'")) : body);
-          resolve({ status, ok: status >= 200 && status < 300, headers: { get: k => (k === "X-Steer-Session" ? sid || null : null) }, json, text: async () => JSON.stringify(await body) });
+          const head = { "X-Steer-Session": sid || null, "Content-Type": type };
+          resolve({ status, ok: status >= 200 && status < 300, headers: { get: k => head[k] ?? null }, json, text: async () => (unparsable ? "<!doctype html><title>Sign in</title>" : JSON.stringify(await body)) });
         },
         resolveWith: resolve,
       };
@@ -204,6 +206,7 @@ function openTab(origin, { onLine = true, stored = null, now = 40, outbox = [], 
   `, ctx);
   vm.runInContext(read("static/js/theme_boot.js"), ctx, { filename: "theme_boot.js" });
   vm.runInContext(GATE_SRC, ctx, { filename: "state_gate.js" });
+  vm.runInContext(read("static/js/decided.js"), ctx, { filename: "decided.js" });
   vm.runInContext(read("static/js/offline.js"), ctx, { filename: "offline.js" });
   vm.runInContext(read("static/js/api.js"), ctx, { filename: "api.js" });
   vm.runInContext(OPEN_SRC, ctx, { filename: "open_like_app.js" });
@@ -1218,7 +1221,100 @@ test("D509: the replied-card marks are kept on the device only until sign-out", 
   await settle();
   tab.asks().at(-1).answer({ session: SD, items: [card("B1")] });
   await sent;
-  assert.deepEqual(Object.keys(JSON.parse(origin.store.get("steer_decided_v1"))), ["A1"]);
+  assert.deepEqual(JSON.parse(origin.store.get("steer_decided_v1")), { session: SD, marks: { A1: tab.val("_decidedMem.get('A1').at") } });
   await tab.workerSaysRevoked();
   assert.equal(origin.store.has("steer_decided_v1"), false);
 });
+
+// ---- D509 Security r2: a mark is made only by this card's acknowledgement, for this sign-in, and holds in memory ----
+
+const marks = origin => origin.store.get("steer_decided_v1") ?? null;
+
+test("D509 Security r2-1: a reply answered after sign-out writes no mark, and a later sign-in inherits none", async () => {
+  const origin = makeOrigin();
+  const tab = await decidingTab(origin, ["A1", "B1"]);
+  const sent = tab.decide("A1", "ack");
+  await settle();
+  await tab.workerSaysRevoked(); // sign-out purges the device while the reply is still out
+  tab.confirm("A1"); // a valid answer for A1, arriving late
+  await sent;
+  await settle();
+  assert.equal(marks(origin), null, "the purged record is not recreated");
+  assert.equal(tab.val("_decidedMem.size"), 0, "and the old page keeps no mark either");
+  // A fresh sign-in on the device paints A1 from its first live read.
+  const next = await decidingTab(origin, ["A1", "B1"]);
+  assert.equal(next.deck(), "A1,B1");
+});
+
+test("D509 Security r2-2: when the device copy cannot be written, this tab still never repaints the replied card", async () => {
+  const origin = makeOrigin();
+  const tab = await decidingTab(origin, ["A1", "B1"]);
+  const setItem = tab.ctx.localStorage.setItem;
+  tab.ctx.localStorage.setItem = (k, v) => {
+    if (k === "steer_decided_v1") throw Object.assign(new Error("QuotaExceededError"), { name: "QuotaExceededError" });
+    return setItem(k, v);
+  };
+  const stale = tab.poll();
+  const sent = tab.decide("A1", "ack");
+  await settle();
+  const staleAsk = tab.asks().at(-1);
+  tab.confirm("A1");
+  await settle();
+  const freshAsk = tab.asks().at(-1);
+  assert.equal(marks(origin), null, "the write failed");
+  staleAsk.answer({ session: SD, items: [card("A1"), card("B1")] });
+  await stale;
+  await settle();
+  assert.equal(tab.deck(), "B1", "the in-memory mark keeps A1 off Home");
+  freshAsk.answer({ session: SD, items: [card("B1")] });
+  await sent;
+  await tick();
+  await pollAnswered(tab, ["A1", "B1"]);
+  assert.equal(tab.deck(), "A1,B1", "a read sent after the reply still reopens A1");
+});
+
+for (const [why, reply] of [
+  ["a 200 sign-in page", { unparsable: true }],
+  ["JSON served as HTML", { data: { code: "A1", status: "delivered" }, type: "text/html" }],
+  ["another card's answer", { data: { code: "B1", status: "delivered" } }],
+  ["a JSON body without the card", { data: { status: "delivered" } }],
+]) {
+  test(`D509 Security r2-3: ${why} marks nothing, sent directly or replayed from the offline queue`, async () => {
+    // Direct send.
+    const origin = makeOrigin();
+    const tab = await decidingTab(origin, ["A1", "B1"]);
+    const stale = tab.poll();
+    const sent = tab.decide("A1", "ack");
+    await settle();
+    const staleAsk = tab.asks().at(-1);
+    tab.post().answer(reply);
+    await settle();
+    assert.equal(marks(origin), null);
+    assert.equal(tab.val("_decidedMem.size"), 0);
+    staleAsk.answer({ session: SD, items: [card("A1"), card("B1")] });
+    await stale;
+    tab.asks().at(-1).answer({ session: SD, items: [card("A1"), card("B1")] });
+    await sent;
+    await settle();
+    assert.equal(tab.deck(), "A1,B1", "no confirmed reply, so nothing hides A1");
+    // Replay of a queued reply.
+    for (const [answer, marked] of [[reply, false], [{ data: { code: "A1", status: "delivered" } }, true]]) {
+      const dev = makeOrigin();
+      const row = { ...MAIN_ROW, card_code: "A1", payload: { ...MAIN_ROW.payload, code: "A1" }, restore_draft: null };
+      const page = openTab(dev, { outbox: [row] });
+      const opened = page.open();
+      await settle();
+      page.requests[0].answer({ session: SD, items: [card("A1"), card("B1")] });
+      await opened;
+      await settle();
+      await new Promise(r => setTimeout(r, 50));
+      const post = page.sent().find(r => r.url === "/api/decide");
+      assert.ok(post, "the queued reply is replayed");
+      post.answer(answer);
+      await settle();
+      await new Promise(r => setTimeout(r, 50));
+      const got = marks(dev) ? Object.keys(JSON.parse(marks(dev)).marks) : [];
+      assert.deepEqual(got, marked ? ["A1"] : [], marked ? "Steer's JSON acknowledgement of A1 marks it" : "the replay marks nothing");
+    }
+  });
+}
