@@ -173,6 +173,20 @@ class InitTests(SetupTestBase):
             self.init(vapid_contact="mailto:steer@localhost")
         self.assertEqual(json.loads(self.paths.config.read_text()), original)
 
+    def test_interactive_init_asks_for_contact_only_when_none_valid_is_saved(self) -> None:
+        env = self.make_env(interactive=True)
+        with mock.patch("builtins.input", return_value="") as ask:
+            self.init(env)  # fresh install: the starter contact is the legacy default, so it asks
+        self.assertEqual(ask.call_count, 1)
+        self.init(vapid_contact="mailto:ops@example.com")
+        with mock.patch("builtins.input", side_effect=AssertionError("prompted")) as ask:
+            self.init(env)
+        ask.assert_not_called()
+        self.assertEqual(json.loads(self.paths.config.read_text())["mail_subject"], "mailto:ops@example.com")
+        with mock.patch("builtins.input", side_effect=AssertionError("prompted")):
+            self.init(env, vapid_contact="https://example.com")  # the flag still replaces a saved contact
+        self.assertEqual(json.loads(self.paths.config.read_text())["mail_subject"], "https://example.com")
+
     def test_existing_config_merges_workspaces_and_preserves_settings(self) -> None:
         self.init(workspace=["ops:Ops:ops-orchestrator"])
         original = json.loads(self.paths.config.read_text())

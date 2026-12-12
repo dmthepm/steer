@@ -8,6 +8,8 @@ Zero build step · Python stdlib + SQLite WAL · Offline PWA · MIT
 
 You need Git and Python 3.11 or newer, on Linux or macOS; the demo needs nothing else. Live delivery to real agents also needs [Herdr](https://github.com/herdrdev/herdr-core) (`hc`), covered in [How It Works](#how-it-works).
 
+On macOS today the demo and the phone deck work, but replies do not yet reach local agents: the check that proves which process receives a reply reads Linux `/proc`. On macOS the Host pressure watch sees only load and disk use; its memory, swap, memory-pressure, thermal and per-process readings come from Linux `/proc` and `/sys`.
+
 ```bash
 git clone https://github.com/dmthepm/steer.git
 cd steer

@@ -41,7 +41,7 @@ Daily release approval cards are on by default (System → Playbooks → Release
 
 Before running `steer init`, ask these five questions in **one short message**:
 
-1. **Machines:** One laptop/desktop, or an always-on server/mini-PC plus a laptop? *(Recommend the always-on box so pushes and phone replies work while the laptop sleeps; if laptop-only, note sleep limits honestly.)*
+1. **Machines:** One laptop/desktop, or an always-on server/mini-PC plus a laptop? *(Recommend the always-on box so pushes and phone replies work while the laptop sleeps; if laptop-only, note sleep limits honestly. Agents that receive phone replies need Linux today; on macOS the deck works but replies are not delivered.)*
 2. **Exposure:** Already on Tailscale, or prefer Caddy/nginx on a private LAN/VPN?
 3. **Workspaces:** Which 1–3 workspaces or projects will send cards first, and what are their exact `hc` orchestrator terminal names?
 4. **Off-host outage alerts:** Start local-only (all keys and push subscriptions stay on your home box), or opt into the Cloudflare Worker watchdog so your phone still buzzes if home loses power or internet? *(Disclose upfront: Watchdog keeps card content at home, but stores the VAPID private key, heartbeat secret, admin token, and push subscription data in your own Cloudflare Worker secrets/D1 so outage pushes can fire while home is offline.)*

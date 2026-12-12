@@ -897,10 +897,23 @@ def port_from_service(env: Env) -> Optional[int]:
 # ---- steer init ----
 
 
+def _saved_vapid_contact(paths: "Paths") -> Optional[str]:
+    """The config's saved VAPID contact when it validates, else None (no config, unreadable, or the legacy default)."""
+    if _lstat(paths.config) is None:
+        return None
+    import steer_recovery
+    try:
+        raw, _ = steer_recovery.read_config(paths.config)
+        return steer_config.validate_vapid_contact(raw.get("mail_subject"))
+    except (OSError, ValueError):
+        return None
+
+
 def run_init(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
     paths = env.paths
     contact = getattr(args, "vapid_contact", None)
-    if contact is None and env.interactive and not getattr(args, "json", False):
+    # A saved contact that already validates is kept without asking; --vapid-contact still replaces it.
+    if contact is None and env.interactive and not getattr(args, "json", False) and not _saved_vapid_contact(paths):
         contact = input("VAPID contact (mailto:ops@example.com or https://example.com; blank to keep): ").strip() or None
     if contact is not None:
         try:
@@ -2226,8 +2239,9 @@ def phase_herdr(env: Env) -> List[Dict[str, str]]:
             if local:
                 import desk_d
                 rt = cfg["runtime"]
-                roots = {app: (env.paths.home / ".local/share/mise/installs" / ("antigravity-cli" if app == "antigravity" else app), *(Path(p) for p in rt.get("local_app_roots", {}).get(app, []))) for app in steer_config.ALLOWED_LOCAL_APPS}
-                transport = desk_d.HCTransport(hc_bin=env.which("hc"), local_exe_prefixes=roots, local_apps=rt.get("local_apps"), trusted_root_prefix=rt.get("trusted_root_prefix", ""))
+                versioned = {"claude": (env.paths.home / ".local/share/claude/versions",)}
+                roots = {app: (env.paths.home / ".local/share/mise/installs" / ("antigravity-cli" if app == "antigravity" else app), *versioned.get(app, ()), *(Path(p) for p in rt.get("local_app_roots", {}).get(app, []))) for app in steer_config.ALLOWED_LOCAL_APPS}
+                transport = desk_d.HCTransport(hc_bin=env.which("hc"), local_exe_prefixes=roots, local_apps=rt.get("local_apps"), trusted_root_prefix=rt.get("trusted_root_prefix", ""), versioned_exe_roots=versioned)
                 try:
                     proc = env.run([transport.hc_bin, "get", name, "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, env=desk_d._clean_hc_env())
                     term = json.loads(proc.stdout) if proc.returncode == 0 else None

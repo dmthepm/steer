@@ -285,8 +285,8 @@ def recovery_transport(config):
         return None
     runtime = config.get("runtime", {})
     extra = runtime.get("local_app_roots", {})
-    roots = {app: (defaults[0], *(Path(root) for root in extra.get(app, [])))
-             for app, defaults in desk_d.DEFAULT_LOCAL_AGENT_EXE_PREFIXES.items()}
+    roots = {app: (*defaults, *(Path(root) for root in extra.get(app, [])))
+             for app, defaults in desk_d.BUILTIN_LOCAL_AGENT_EXE_PREFIXES.items()}
     return desk_d.HCTransport(hc_bin=binary, single_user=True, verify_local_proc=True,
                               local_apps=runtime.get("local_apps"), local_exe_prefixes=roots,
                               trusted_root_prefix=runtime.get("trusted_root_prefix"))

@@ -147,17 +147,29 @@ FIX_RESEND_REPLY = "Fix & resend"
 MAX_FIX_NOTE_CHARS = 500
 DEFAULT_EXPIRY_HOURS = 48
 DUMP_RETENTION_DAYS = 30
+# Claude's native installer keeps each build at ~/.local/share/claude/versions/<version>, symlinked from
+# ~/.local/bin/claude, so hc names that foreground by its version ("2.1.346"), not "claude".
+CLAUDE_NATIVE_VERSIONS_ROOT = Path.home() / ".local/share/claude/versions"
+# Install folders whose builds are named by version alone. A version-named executable is accepted only directly
+# inside one of these (see _versioned_exe_refusal), and only when the process check is on.
+VERSIONED_LOCAL_AGENT_EXE_ROOTS: Dict[str, Tuple[Path, ...]] = {"claude": (CLAUDE_NATIVE_VERSIONS_ROOT,)}
+VERSIONED_EXE_BASENAME_RE = re.compile(r"^\d+\.\d+\.\d+$")
+BUILTIN_LOCAL_AGENT_EXE_PREFIXES: Dict[str, Tuple[Path, ...]] = {
+    "claude": (Path.home() / ".local/share/mise/installs/claude", CLAUDE_NATIVE_VERSIONS_ROOT),
+    "codex": (Path.home() / ".local/share/mise/installs/codex",),
+    "antigravity": (Path.home() / ".local/share/mise/installs/antigravity-cli",),
+}
 DEFAULT_LOCAL_AGENT_EXE_PREFIXES: Dict[str, Tuple[Path, ...]] = {
     "claude": (
-        Path.home() / ".local/share/mise/installs/claude",
+        *BUILTIN_LOCAL_AGENT_EXE_PREFIXES["claude"],
         *(Path(p) for p in _EXTRA_APP_ROOTS.get("claude", [])),
     ),
     "codex": (
-        Path.home() / ".local/share/mise/installs/codex",
+        *BUILTIN_LOCAL_AGENT_EXE_PREFIXES["codex"],
         *(Path(p) for p in _EXTRA_APP_ROOTS.get("codex", [])),
     ),
     "antigravity": (
-        Path.home() / ".local/share/mise/installs/antigravity-cli",
+        *BUILTIN_LOCAL_AGENT_EXE_PREFIXES["antigravity"],
         *(Path(p) for p in _EXTRA_APP_ROOTS.get("antigravity", [])),
     ),
 }
@@ -2035,9 +2047,70 @@ def _verify_local_agent_exe(
     prefixes: Optional[Dict[str, Tuple[Path, ...]]] = None,
     *,
     trusted_root_prefix: Optional[str] = None,
+    versioned_roots: Optional[Dict[str, Tuple[Path, ...]]] = None,
 ) -> Optional[Tuple[str, Tuple[int, int]]]:
     """Verify /proc/<pid>/exe resolves inside a reviewed install prefix for APP with matching basename."""
-    return _check_local_agent_exe(pid, app, prefixes, trusted_root_prefix=trusted_root_prefix)[0]
+    return _check_local_agent_exe(pid, app, prefixes, trusted_root_prefix=trusted_root_prefix,
+                                  versioned_roots=versioned_roots)[0]
+
+
+def _versioned_exe_refusal(
+    app: str,
+    exe_resolved: Path,
+    exe_mode: int,
+    allowed_roots: Tuple[Path, ...],
+    versioned_roots: Optional[Dict[str, Tuple[Path, ...]]],
+    *,
+    named: bool,
+) -> str:
+    """The versioned-folder rule for APP's executable, '' when it passes, else the reason.
+
+    A versioned install folder holds only direct, version-named builds (e.g. "2.1.346"): anything else at any depth
+    below it is refused, even an executable named like the app (`named`) that another allowed folder would cover.
+    A version-named executable passes only directly inside such a folder that is also an allowed folder, owned by
+    the user or root and not group- or world-writable, and only when the executable itself is not group- or
+    world-writable. Never EXE_OUTSIDE_ROOTS: trusting the executable's own folder would not let it through."""
+    roots = (VERSIONED_LOCAL_AGENT_EXE_ROOTS if versioned_roots is None else versioned_roots).get(app) or ()
+    version_named = not named and bool(VERSIONED_EXE_BASENAME_RE.fullmatch(exe_resolved.name))
+    if not roots:
+        return "" if named else f"executable name is not {app}"
+    containing: List[Tuple[Path, Optional[os.stat_result]]] = []
+    for root in roots:
+        try:
+            rr = root.resolve(strict=True)
+            st_root: Optional[os.stat_result] = os.stat(rr)
+        except FileNotFoundError:
+            continue  # a versioned folder that does not exist holds nothing
+        except (OSError, RuntimeError):  # Python 3.11/3.12 raise RuntimeError on a symlink loop
+            # Unusable (unreadable, a loop): it authorizes nothing; judge by its own path and fail closed below.
+            rr, st_root = root.absolute(), None
+        if rr in exe_resolved.parents:
+            containing.append((rr, st_root))
+    if not containing:
+        return "" if named else (f"a version-named executable must sit directly in {app}'s versioned install folder"
+                                 if version_named else f"executable name is not {app}")
+    rr, st_root = containing[0]
+    if not version_named or exe_resolved.parent != rr:
+        return f"{app}'s versioned install folder accepts only version-named builds directly inside it"
+    if st_root is None:
+        return "versioned install folder could not be read"
+    allowed_resolved = set()
+    for root in allowed_roots:
+        try:
+            allowed_resolved.add(root.resolve(strict=True))
+        except (OSError, RuntimeError):  # an unusable allowed folder allows nothing
+            continue
+    if rr not in allowed_resolved:
+        return "versioned install folder is not an allowed install folder"
+    if not stat.S_ISDIR(st_root.st_mode):
+        return "versioned install folder is not a folder"
+    if st_root.st_uid not in (0, os.getuid()):
+        return "versioned install folder is owned by another user"
+    if st_root.st_mode & 0o022:
+        return "versioned install folder is group- or world-writable"
+    if exe_mode & 0o022:
+        return "version-named executable is group- or world-writable"
+    return ""
 
 
 def _check_local_agent_exe(
@@ -2046,6 +2119,7 @@ def _check_local_agent_exe(
     prefixes: Optional[Dict[str, Tuple[Path, ...]]] = None,
     *,
     trusted_root_prefix: Optional[str] = None,
+    versioned_roots: Optional[Dict[str, Tuple[Path, ...]]] = None,
 ) -> Tuple[Optional[Tuple[str, Tuple[int, int]]], str]:
     """_verify_local_agent_exe's checks, in order, with the one that refused: (result, "") or (None, reason).
     Only EXE_OUTSIDE_ROOTS means every allowed folder was read and none holds it, every other check passed, and
@@ -2073,10 +2147,12 @@ def _check_local_agent_exe(
     try:
         target_path = Path(clean_target)
         exe_resolved = target_path if deleted else target_path.resolve(strict=True)
-    except OSError:
+    except (OSError, RuntimeError):
         return None, "executable path unresolvable"
-    if not name_re.fullmatch(exe_resolved.name):
-        return None, f"executable name is not {app}"
+    version_refusal = _versioned_exe_refusal(app, exe_resolved, st_exe.st_mode, allowed_roots, versioned_roots,
+                                             named=bool(name_re.fullmatch(exe_resolved.name)))
+    if version_refusal:
+        return None, version_refusal
     trusted_prefix = TRUSTED_ROOT_PREFIX if trusted_root_prefix is None else trusted_root_prefix
 
     def shared_install_refusal(root: Path) -> str:
@@ -2093,7 +2169,7 @@ def _check_local_agent_exe(
             rr = root.resolve(strict=True)
         except FileNotFoundError:
             continue  # an allowed folder that does not exist holds nothing: still a conclusive miss
-        except OSError:
+        except (OSError, RuntimeError):  # Python 3.11/3.12 raise RuntimeError on a symlink loop
             inconclusive = True  # unreadable (EACCES, a loop): it might hold the executable
             continue
         if rr in exe_resolved.parents:
@@ -2173,6 +2249,7 @@ class HCTransport:
         single_user: Optional[bool] = None,
         local_apps: Optional[List[str]] = None,
         trusted_root_prefix: Optional[str] = None,
+        versioned_exe_roots: Optional[Dict[str, Tuple[Path, ...]]] = None,
     ) -> None:
         import shutil
         self.single_user = SINGLE_USER_MODE if single_user is None else bool(single_user)
@@ -2183,6 +2260,7 @@ class HCTransport:
         self.verify_local_proc = verify_local_proc
         self.local_exe_prefixes = local_exe_prefixes
         self.trusted_root_prefix = trusted_root_prefix
+        self.versioned_exe_roots = versioned_exe_roots
         self.local_apps = frozenset(_RUNTIME_CFG.get("local_apps", ALLOWED_LOCAL_APPS) if local_apps is None else local_apps) & ALLOWED_LOCAL_APPS
 
     def deliver(
@@ -2224,8 +2302,20 @@ class HCTransport:
         if app not in self.local_apps:
             return None, ("error", f"unverified agent app={app if re.fullmatch(r'[a-z][a-z0-9_-]{0,31}', app) else 'unknown'}")
         allowed_comms = ALLOWED_LOCAL_COMMS_BY_APP[app]
-        if not fg_name or fg_name in SHELL_COMMS or fg_name not in allowed_comms:
-            return None, ("error", f"unverified foreground={fg_name if re.fullmatch(r'[a-z][a-z0-9_-]{0,31}', fg_name) else 'unknown'} for app={app}")
+        versioned = (VERSIONED_LOCAL_AGENT_EXE_ROOTS if self.versioned_exe_roots is None
+                     else self.versioned_exe_roots).get(app)
+        # A version-shaped name ("2.1.346": Claude's native install) is never proof by itself. It passes only when
+        # the process check is on and the executable it names is proven below. hc's argv[0] is a hint for the log.
+        version_named = bool(versioned) and bool(VERSIONED_EXE_BASENAME_RE.fullmatch(fg_name))
+        shown_fg = fg_name if (re.fullmatch(r'[a-z][a-z0-9_-]{0,31}', fg_name) or version_named) else 'unknown'
+        fg_argv = fg.get("argv") if isinstance(fg.get("argv"), list) else []
+        argv0 = str(fg_argv[0]).rsplit("/", 1)[-1] if fg_argv and isinstance(fg_argv[0], str) else ""
+        hint = f" (argv[0] {argv0})" if version_named and argv0 in allowed_comms else ""
+        if not fg_name or fg_name in SHELL_COMMS or (fg_name not in allowed_comms and not version_named):
+            return None, ("error", f"unverified foreground={shown_fg} for app={app}")
+        if version_named and not self.verify_local_proc:
+            return None, ("error", f"unverified foreground={shown_fg} for app={app}{hint}: "
+                                   "a version-named foreground needs the process check")
         fg_start: Optional[str] = None
         exe_path: Optional[str] = None
         exe_id: Optional[Tuple[int, int]] = None
@@ -2237,10 +2327,13 @@ class HCTransport:
                 return None, ("error", f"foreground pid {fg_pid} uid check failed")
             fg_start = proc_info[1]
             exe_res, exe_why = _check_local_agent_exe(fg_pid, app, self.local_exe_prefixes,
-                                                      trusted_root_prefix=self.trusted_root_prefix)
+                                                      trusted_root_prefix=self.trusted_root_prefix,
+                                                      versioned_roots=self.versioned_exe_roots)
             if exe_res is None:
-                return None, ("error", f"foreground pid {fg_pid} executable failed verification for {app}: {exe_why}")
+                return None, ("error", f"foreground pid {fg_pid} executable failed verification for {app}: {exe_why}{hint}")
             exe_path, exe_id = exe_res
+            if version_named and Path(exe_path).name != fg_name:
+                return None, ("error", f"foreground pid {fg_pid} name {shown_fg} is not its executable's name{hint}")
             recheck = _proc_uid_and_start(fg_pid)
             if recheck is None or recheck != (os.getuid(), fg_start):
                 return None, ("error", f"foreground pid {fg_pid} changed during verification")
