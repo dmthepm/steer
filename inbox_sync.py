@@ -1139,6 +1139,8 @@ def run_tick(
             legacy_res = legacy_bridge.sync_from_legacy(daemon, Path(ledger_path), recent_path)
         rejected_drops: List[Dict[str, str]] = []
         drop_res = ingest_business_card_drops(daemon, inbox_dir, rejected_out=rejected_drops) if inbox_dir else []
+        # After the drops: a close, ack or taking-over card already in the inbox settles its wait before the scan.
+        late_nudged = [r["code"] for r in daemon.nudge_late_waits() if not r.get("coalesced")]
         # HS146: only push once per alert cycle when merge_alert_breakdown signals notify_push=True.
         breakdown_push_by_code = {
             r["code"]: r for r in drop_res
@@ -1275,6 +1277,7 @@ def run_tick(
             "drops_created": [r["code"] for r in drop_res],
             "drops_rejected": rejected_drops,
             "woken": sorted(woken_codes),
+            "late_nudged": late_nudged,
             "new_notified": [it["code"] for it in new_items],
             "push": pushed,
             "in_app_deferred": in_app_deferred,

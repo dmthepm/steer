@@ -4,6 +4,8 @@ Fictional fixtures only."""
 
 from __future__ import annotations
 
+import datetime as dt
+import hashlib
 import io
 import json
 import re
@@ -21,6 +23,7 @@ for p in (ROOT, TESTS):
         sys.path.insert(0, str(p))
 
 import desk_d
+import inbox_sync
 import steer_cli
 from test_owed_ledger import OwedFixture
 
@@ -96,6 +99,136 @@ class NudgeWordingTests(OwedFixture):
                        "A notice never closes it", 'steer ack <CODE> "<next step> by <time>" --until <time>'):
             self.assertIn(needle, rule)
         self.assertEqual(skill.count("**Close rule:**"), 1)
+
+
+class LateWaitNudgeTests(OwedFixture):
+    def owed_wait(self, minutes: int = 60) -> str:
+        code = self.d.submit_pwa_dump(text="ops: renew the sample certificate")["routes"][0]["code"]
+        self.d.ack_item(owner="ops", code=code, status_text="Vendor answers within the hour",
+                        until=desk_d.iso_utc(self.now + dt.timedelta(minutes=minutes)))
+        self.d.drain_deliveries()
+        return code
+
+    def nudges(self, code: str):
+        return [r["prompt_text"] for r in self.d.conn.execute(
+            "SELECT d.prompt_text FROM deliveries d JOIN items i ON i.id = d.item_id "
+            "WHERE i.code = ? AND d.prompt_text LIKE 'Desk status nudge%' ORDER BY d.id", (code,))]
+
+    def test_a_late_wait_gets_exactly_one_nudge_per_due_time(self) -> None:
+        code = self.owed_wait()
+        self.assertEqual(self.d.nudge_late_waits(), [], "nothing is late before its time")
+        self.tick(minutes=61)
+        res = self.d.nudge_late_waits()
+        self.assertEqual([(r["code"], r["coalesced"]) for r in res], [(code, False)])
+        prompts = self.nudges(code)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("was due ", prompts[0])
+        self.assertIn("and is late; it is still owed in Working.", prompts[0])
+        self.assertIn(f"If finished, close it now: `steer done {code} --proof", prompts[0])
+        self.assertIn('--until "<time>" --send`', prompts[0])
+        self.d.drain_deliveries()
+        self.tick(hours=3)
+        self.assertEqual(self.d.nudge_late_waits(), [], "deduped: one automatic nudge per due time")
+        self.assertEqual(len(self.nudges(code)), 1)
+        # A fresh wait that also lapses earns its own nudge.
+        self.d.ack_item(owner="ops", code=code, status_text="Vendor moved it to this afternoon",
+                        until=desk_d.iso_utc(self.now + dt.timedelta(hours=2)))
+        self.tick(hours=2, minutes=1)
+        self.assertEqual([r["code"] for r in self.d.nudge_late_waits()], [code])
+        self.assertEqual(len(self.nudges(code)), 2)
+
+    def test_a_new_ack_or_a_close_before_the_sweep_means_no_nudge(self) -> None:
+        acked, closed = self.owed_wait(), self.owed_wait()
+        self.tick(minutes=61)
+        self.d.ack_item(owner="ops", code=acked, status_text="Vendor replied; renewing now")
+        self.d.ack_item(owner="ops", code=closed, proof="Renewed; the sample site shows next year's expiry")
+        self.assertEqual(self.d.nudge_late_waits(), [])
+        self.assertEqual(self.nudges(acked) + self.nudges(closed), [])
+
+    def test_a_manual_nudge_in_cooldown_does_not_swallow_the_late_one(self) -> None:
+        code = self.owed_wait()
+        self.tick(minutes=50)
+        self.d.nudge_waiting_item(code, delay_seconds=0)
+        self.d.drain_deliveries()
+        self.tick(minutes=11)
+        self.assertEqual([r["coalesced"] for r in self.d.nudge_late_waits()], [False])
+        self.assertEqual(len(self.nudges(code)), 2)
+
+    def due(self, code: str) -> str:
+        return json.loads(self.meta(f"waiting_ack:{code}"))["until"]
+
+    def test_a_close_or_a_new_due_time_after_the_scan_wins_inside_the_transaction(self) -> None:
+        closed, moved = self.owed_wait(), self.owed_wait()
+        self.tick(minutes=61)
+        stale = {c: self.due(c) for c in (closed, moved)}  # what the scan read
+        self.d.ack_item(owner="ops", code=closed, proof="Renewed; the sample site shows next year")
+        self.d.ack_item(owner="ops", code=moved, status_text="Vendor moved it to tomorrow",
+                        until=desk_d.iso_utc(self.now + dt.timedelta(days=1)))
+        for code in (closed, moved):
+            res = self.d.nudge_waiting_item(code, cooldown_seconds=0, delay_seconds=0, late_due=stale[code])
+            self.assertEqual(res["reason"], "late_stale", code)
+            self.assertEqual(self.nudges(code), [])
+            self.assertIsNone(self.meta(f"late_nudged:{code}"), "nothing marked for a deadline that no longer stands")
+        early = self.owed_wait(minutes=120)
+        res = self.d.nudge_waiting_item(early, cooldown_seconds=0, delay_seconds=0, late_due=self.due(early))
+        self.assertEqual(res["reason"], "late_stale", "a due time still ahead is not late")
+
+    def test_a_queued_plain_nudge_is_rewritten_to_carry_the_late_notice(self) -> None:
+        code = self.owed_wait()
+        self.tick(minutes=50)
+        self.d.nudge_waiting_item(code, delay_seconds=0)  # the operator's own nudge, still queued
+        self.tick(minutes=11)
+        res = self.d.nudge_late_waits()
+        self.assertEqual([r["code"] for r in res], [code])
+        prompts = self.nudges(code)
+        self.assertEqual(len(prompts), 1, "one queued nudge, not two")
+        self.assertIn("was due ", prompts[0])
+        self.assertEqual(self.meta(f"late_nudged:{code}"), self.due(code))
+
+    def test_a_plain_nudge_already_sending_leaves_the_deadline_for_the_next_tick(self) -> None:
+        code = self.owed_wait()
+        self.tick(minutes=50)
+        self.d.nudge_waiting_item(code, delay_seconds=0)
+        with self.d.conn:
+            self.d.conn.execute("UPDATE deliveries SET status = 'sending' WHERE prompt_text LIKE 'Desk status nudge%'")
+        self.tick(minutes=11)
+        self.assertEqual([r.get("reason") for r in self.d.nudge_late_waits()], ["already_sending"])
+        self.assertIsNone(self.meta(f"late_nudged:{code}"))
+        with self.d.conn:
+            self.d.conn.execute("UPDATE deliveries SET status = 'delivered' WHERE status = 'sending'")
+        self.assertEqual([r["coalesced"] for r in self.d.nudge_late_waits()], [False])
+        self.assertIn("was due ", self.nudges(code)[-1])
+
+    def test_a_close_waiting_in_the_inbox_suppresses_that_ticks_nudge(self) -> None:
+        code = self.owed_wait()
+        self.tick(minutes=61)
+        inbox = self.root / "inbox"
+        inbox.mkdir(mode=0o700)
+        card = {"action": "ack", "code": code, "status": "", "done": True, "proof": "Renewed; the sample site shows next year"}
+        raw = json.dumps(card).encode()
+        (inbox / "ops-0001.d").mkdir(mode=0o700)
+        (inbox / "ops-0001.d" / "card.json").write_bytes(raw)
+        (inbox / "ops-0001.json").write_text(json.dumps({
+            "id": "ops-0001", "business": "ops", "from": "ops-orchestrator", "text": "desk-card",
+            "file": {"path": str(inbox / "ops-0001.d" / "card.json"), "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()},
+        }))
+        res = inbox_sync.run_tick(db_path=self.db_path, inbox_dir=inbox, transport=self.transport,
+                                  now_fn=lambda: self.now, snapshot_base_dir=self.root / "snaps")
+        self.assertEqual(res["late_nudged"], [], "the drop is ingested before the scan")
+        self.assertEqual(self.nudges(code), [])
+        self.assertTrue(json.loads(self.meta(f"waiting_ack:{code}")).get("closed_at"))
+
+    def test_the_sync_tick_sends_the_late_nudge(self) -> None:
+        code = self.owed_wait()
+        self.tick(minutes=61)
+        res = inbox_sync.run_tick(db_path=self.db_path, inbox_dir=None, transport=self.transport,
+                                  now_fn=lambda: self.now, snapshot_base_dir=self.root / "snaps")
+        self.assertEqual(res["late_nudged"], [code])
+        sent = [t for (_o, _a, t) in self.transport.sent if t.startswith("Desk status nudge") and f"({code}," in t]
+        self.assertEqual(len(sent), 1, "queued with no delay, so the same tick delivers it")
+        res = inbox_sync.run_tick(db_path=self.db_path, inbox_dir=None, transport=self.transport,
+                                  now_fn=lambda: self.now, snapshot_base_dir=self.root / "snaps")
+        self.assertEqual(res["late_nudged"], [])
 
 
 if __name__ == "__main__":

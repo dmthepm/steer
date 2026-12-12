@@ -5488,8 +5488,16 @@ class DeskDaemon:
         *,
         cooldown_seconds: int = NUDGE_COOLDOWN_SECONDS,
         delay_seconds: int = 5,
+        late_due: str = "",
     ) -> Dict[str, Any]:
-        """Queue a status-check nudge to an item's owning role, coalescing repeat nudges."""
+        """Queue a status-check nudge to an item's owning role, coalescing repeat nudges.
+
+        ``late_due`` (nudge_late_waits) is the --until time a wait went late at. Inside this transaction the row
+        must still be owed (not closed, dismissed or taken over) and its ack must still carry exactly that due
+        time, which has passed; otherwise nothing is queued or marked ("late_stale"), so a close or a new --until
+        that lands after the scan wins. late_nudged:<CODE> = that time is written only together with a queued
+        delivery that carries the late notice: a plain nudge still queued is rewritten to carry it, and one already
+        being sent leaves the deadline unmarked for the next tick. Each due time gets one automatic nudge."""
         key = str(code_or_id).strip()
         if not key:
             raise ValueError("empty code")
@@ -5526,6 +5534,21 @@ class DeskDaemon:
                     "reply_code": has_reply["code"],
                 }
 
+            late_key = f"late_nudged:{code}"
+            if late_due:
+                seen = self.conn.execute("SELECT value FROM meta WHERE key = ?", (late_key,)).fetchone()
+                if seen is not None and seen["value"] == late_due:
+                    self.conn.execute("ROLLBACK")
+                    return {"code": code, "owner": owner, "target_agent": target, "coalesced": True, "reason": "late_already_nudged"}
+                ack_row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (f"waiting_ack:{code}",)).fetchone()
+                try:
+                    ack_obj = json.loads(ack_row["value"]) if ack_row is not None and ack_row["value"] else None
+                except ValueError:
+                    ack_obj = None
+                due_now = ack_obj.get("until") if isinstance(ack_obj, dict) else None
+                if due_now != late_due or late_due > now_str or not self._owed_in_tx(row):
+                    self.conn.execute("ROLLBACK")
+                    return {"code": code, "owner": owner, "target_agent": target, "coalesced": True, "reason": "late_stale"}
             meta_key = f"nudge_sent:{code}"
             prev_meta = self.conn.execute("SELECT value FROM meta WHERE key = ?", (meta_key,)).fetchone()
             if prev_meta and prev_meta["value"] and cd > 0:
@@ -5546,16 +5569,34 @@ class DeskDaemon:
                 except ValueError:
                     pass
 
+            subj = str(row["subject"] or "").strip()
+            label = f"{code} ({subj[:72]})" if subj and subj != DUMP_SUBJECT_SENTINEL else code
+            hhmm = now_str[11:16]
+            prompt = sanitize_gate_prompt(
+                f"Desk status nudge for {OWNER_NAME} ({code}, {hhmm}Z). {NON_AUTH_HEADER} "
+                + (f"{label} was due {late_due[:16]}Z and is late; " if late_due else f"{OWNER_NAME} is checking on {label}; ")
+                + "it is still owed in Working. "
+                + format_status_nudge(code, owner_flag=self._owner_flag(owner))
+            )
+            late_line = f"was due {late_due[:16]}Z and is late" if late_due else ""
             pending = self.conn.execute(
                 """
-                SELECT id, created_at FROM deliveries
+                SELECT id, created_at, status, prompt_text FROM deliveries
                 WHERE item_id = ? AND status IN ('queued', 'sending')
                   AND prompt_text LIKE ?
-                LIMIT 1
+                ORDER BY id LIMIT 1
                 """,
                 (row["id"], f"Desk status nudge for {OWNER_NAME}%"),
             ).fetchone()
+            if pending is not None and late_due and late_line not in str(pending["prompt_text"] or ""):
+                if pending["status"] != "queued":
+                    # Already on its way without the late notice: leave the deadline unmarked for the next tick.
+                    self.conn.execute("ROLLBACK")
+                    return {"code": code, "owner": owner, "target_agent": target, "coalesced": True, "reason": "already_sending"}
+                self.conn.execute("UPDATE deliveries SET prompt_text = ? WHERE id = ? AND status = 'queued'", (prompt, pending["id"]))
             if pending is not None:
+                if late_due:
+                    self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (late_key, late_due))
                 self.conn.execute("COMMIT")
                 return {
                     "code": code,
@@ -5567,14 +5608,6 @@ class DeskDaemon:
                     "next_allowed_at": iso_utc(now + dt.timedelta(seconds=cd)),
                 }
 
-            subj = str(row["subject"] or "").strip()
-            label = f"{code} ({subj[:72]})" if subj and subj != DUMP_SUBJECT_SENTINEL else code
-            hhmm = now_str[11:16]
-            prompt = sanitize_gate_prompt(
-                f"Desk status nudge for {OWNER_NAME} ({code}, {hhmm}Z). {NON_AUTH_HEADER} "
-                f"{OWNER_NAME} is checking on {label}; it is still owed in Working. "
-                + format_status_nudge(code, owner_flag=self._owner_flag(owner))
-            )
             next_at = iso_utc(now + dt.timedelta(seconds=max(0, int(delay_seconds)))) if delay_seconds > 0 else None
             self.conn.execute(
                 """
@@ -5587,6 +5620,8 @@ class DeskDaemon:
                 "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                 (meta_key, now_str),
             )
+            if late_due:
+                self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (late_key, late_due))
             self.conn.execute("COMMIT")
         except Exception:
             if self.conn.in_transaction:
@@ -5600,6 +5635,38 @@ class DeskDaemon:
             "nudged_at": now_str,
             "next_allowed_at": iso_utc(now + dt.timedelta(seconds=cd)),
         }
+
+    def nudge_late_waits(self) -> List[Dict[str, Any]]:
+        """One automatic nudge per late wait: an owed row whose latest ack's --until has passed with no new
+        ack, close or taking-over card. Read under the shared-code rule; a row already nudged for this due time
+        (late_nudged:<CODE>) is skipped, and a fresh --until earns its own nudge when it, too, passes."""
+        if self.read_only:
+            return []
+        now_str = iso_utc(self.now_fn())
+        rows = self.conn.execute(
+            f"""
+            SELECT i.code, json_extract(m.value, '$.until') AS due
+            FROM {WAITING_FROM_SQL} JOIN meta m ON m.key = {code_meta_key_sql('waiting_ack:', 'i.code')}
+            WHERE json_valid(m.value) AND json_extract(m.value, '$.until') <= ?
+              AND {WAITING_OWED_SQL} AND NOT {WAITING_CLOSED_SQL}
+              AND NOT EXISTS (SELECT 1 FROM items child WHERE {WAITING_TAKEOVER_SQL})
+              AND NOT EXISTS (SELECT 1 FROM meta lm WHERE lm.key = {code_meta_key_sql('late_nudged:', 'i.code')}
+                              AND lm.value = json_extract(m.value, '$.until'))
+            ORDER BY i.id LIMIT 50
+            """,
+            (now_str,),
+        ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            due = str(r["due"] or "")
+            if not ALERT_ISO_RE.fullmatch(due):
+                continue
+            try:
+                res = self.nudge_waiting_item(str(r["code"]), cooldown_seconds=0, delay_seconds=0, late_due=due)
+            except (KeyError, ValueError, sqlite3.Error):
+                continue  # a retired owner or a code two rows share: Working still shows it late
+            out.append({**res, "due": due})
+        return out
 
     def _fix_tools_available(self) -> bool:
         role = str(_RUNTIME_CFG.get("tools_role") or "").strip()
