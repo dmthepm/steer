@@ -7,6 +7,7 @@
  *   resetSwipeUp(el)                  clear any in-flight swipe-up transform + timer on el
  *   renderReceiptCard(opts)           calm neutral "You sent" / "You replied" receipt (3-line clamp)
  *   toggleReceiptCard(el)             expand / collapse a clamped receipt
+ *   watchImageLoad(img, host)         calm skeleton, quiet retries, then "Tap to retry" (D511)
  */
 
 /**
@@ -257,4 +258,91 @@ function toggleReceiptCard(el) {
     btn.setAttribute("aria-expanded", expanded ? "true" : "false");
     btn.textContent = expanded ? "Show less ▴" : "Show full reply ▾";
   }
+}
+
+/* D511: an attached visual never shows the browser's broken-image box. host[data-img] is "loading"
+   (skeleton, image hidden), "ready" or "failed". A failed load retries the same URL at 0.5 s, 1.5 s
+   and 4 s, then offers a quiet retry button; coming back to the foreground or online retries again. */
+const IMG_RETRY_DELAYS_MS = [500, 1500, 4000];
+const _imgWatches = new Set();
+let _imgWakeBound = false;
+
+function _retryWatchedImages() {
+  for (const w of _imgWatches) {
+    if (!w.img.isConnected) _imgWatches.delete(w);
+    else if (w.host.getAttribute("data-img") !== "ready") w.restart();
+  }
+}
+
+function watchImageLoad(img, host = img && img.parentElement) {
+  if (!img || !host || typeof img.addEventListener !== "function") return null;
+  let w = img._imgWatch;
+  if (!w) {
+    w = img._imgWatch = { img, host, src: "", tries: 0, timer: null };
+    const set = state => {
+      w.host.setAttribute("data-img", state);
+      if (state === "ready") _imgWatches.delete(w); else _imgWatches.add(w);
+    };
+    const reload = () => {
+      clearTimeout(w.timer);
+      w.timer = null;
+      if (!w.src || img.getAttribute("src") !== w.src) return;
+      img.removeAttribute("src");
+      img.setAttribute("src", w.src);
+    };
+    w.restart = () => {
+      if (!w.src || img.getAttribute("src") !== w.src) return;
+      w.tries = 0;
+      set("loading");
+      reload();
+    };
+    img.addEventListener("load", () => {
+      if (img.getAttribute("src") !== w.src) return;
+      clearTimeout(w.timer);
+      set("ready");
+    });
+    img.addEventListener("error", () => {
+      if (!w.src || img.getAttribute("src") !== w.src) return;
+      if (w.tries < IMG_RETRY_DELAYS_MS.length) {
+        set("loading");
+        clearTimeout(w.timer);
+        w.timer = setTimeout(reload, IMG_RETRY_DELAYS_MS[w.tries++]);
+      } else {
+        set("failed");
+      }
+    });
+    w.set = set;
+  }
+  w.host = host;
+  w.src = img.getAttribute("src") || "";
+  w.tries = 0;
+  clearTimeout(w.timer);
+  if (!w.btn || w.btn.parentNode !== host) {
+    w.btn = document.createElement("button");
+    w.btn.type = "button";
+    w.btn.className = "img-retry";
+    w.btn.textContent = "Couldn\u2019t load the visual. Tap to retry";
+    w.btn.addEventListener("click", e => { e.stopPropagation(); w.restart(); });
+    host.appendChild(w.btn);
+  }
+  w.set(w.src && img.complete && img.naturalWidth > 0 ? "ready" : "loading");
+  if (!_imgWakeBound && typeof document.addEventListener === "function") {
+    _imgWakeBound = true;
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") _retryWatchedImages(); });
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("online", _retryWatchedImages);
+      window.addEventListener("pageshow", _retryWatchedImages);
+    }
+  }
+  return w;
+}
+
+// Stop watching (the lightbox closing or switching to a diagram): no timer, no wake retry, no state.
+function unwatchImageLoad(img) {
+  const w = img && img._imgWatch;
+  if (!w) return;
+  clearTimeout(w.timer);
+  w.src = "";
+  _imgWatches.delete(w);
+  w.host.removeAttribute("data-img");
 }

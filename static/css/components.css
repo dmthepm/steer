@@ -894,6 +894,25 @@ button.pb-tag.is-live:focus-visible { box-shadow: 0 0 0 2px var(--accent-line); 
 }
 /* Long-press on an inline SVG would copy SVG; tap opens the lightbox, which shows a PNG. */
 .card-img.is-svg { -webkit-touch-callout: none; }
+/* D511: watchImageLoad (primitives.js) sets data-img. Until the visual lands, its box is a calm skeleton
+   (no alt text, no broken-image box); after the quiet retries it offers one tap to try again. */
+[data-img] > .img-retry { display: none; }
+.gallery-slide[data-img="loading"], .gallery-slide[data-img="failed"] {
+  min-height: 200px; border-radius: 13px; border: 1px solid var(--border); background: var(--pill);
+}
+.gallery-slide[data-img="loading"] { animation: routine-skel 1.2s ease-in-out infinite alternate; }
+.gallery-slide[data-img="loading"] > .card-img, .gallery-slide[data-img="failed"] > .card-img {
+  position: absolute; inset: 0; height: 100%; opacity: 0; pointer-events: none;
+}
+.lightbox-stage[data-img="loading"] > img, .lightbox-stage[data-img="failed"] > img { opacity: 0; pointer-events: none; }
+[data-img="failed"] > .img-retry {
+  display: flex; align-items: center; justify-content: center; position: absolute; inset: 0; z-index: 1;
+  width: 100%; min-height: 44px; padding: 16px; border: 0; border-radius: inherit; background: transparent;
+  color: var(--muted); font: inherit; font-size: 13.5px; font-weight: 600; text-align: center; cursor: pointer;
+}
+.lightbox-stage[data-img="failed"] > .img-retry { color: rgba(255, 255, 255, 0.78); }
+.img-retry:focus-visible { outline: 2px solid currentColor; outline-offset: -6px; }
+@media (prefers-reduced-motion: reduce) { .gallery-slide[data-img="loading"] { animation: none; } }
 .card-video {
   width: 100%; max-width: 100%; max-height: 62dvh; border-radius: 13px; border: 1px solid var(--border);
   display: block; background: #000;

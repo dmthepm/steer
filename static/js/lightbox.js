@@ -257,6 +257,7 @@ function openLightboxDiagram(urlsOrUrl, idx = 0) {
   lb.classList.add("open");
   if (typeof _syncBodyOverflow === "function") _syncBodyOverflow();
   document.getElementById("lightboxImg").style.display = "none";
+  if (typeof unwatchImageLoad === "function") unwatchImageLoad(document.getElementById("lightboxImg"));
   const wrap = document.getElementById("lightboxDiagramWrap");
   wrap.classList.add("open");
   renderLightbox();
@@ -270,6 +271,7 @@ function setLightboxImg(src, safe) {
   const epoch = ++lightboxImgEpoch;
   if (!safe) img.classList.add("is-svg-raw");
   img.src = src;
+  if (typeof watchImageLoad === "function") watchImageLoad(img, document.getElementById("lightboxStage"));
   if (!safe || !img.classList.contains("is-svg-raw")) return;
   let expected;
   try { expected = new URL(src, location.origin).href; } catch (_) { return; }
@@ -837,6 +839,7 @@ function closeLightbox() {
   resetLightboxZoom(false);
   clearLightboxRaster();
   const img = document.getElementById("lightboxImg");
+  if (typeof unwatchImageLoad === "function") unwatchImageLoad(img);
   if (/^data:/.test(img.getAttribute("src") || "")) img.removeAttribute("src"); // drop a composer preview's bytes
   if (typeof _syncBodyOverflow === "function") _syncBodyOverflow();
   const back = lightboxReturnFocus;
