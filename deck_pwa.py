@@ -2973,7 +2973,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             except Exception as exc:
                 print(f"desk-deck: guard tick failed ({type(exc).__name__})", file=sys.stderr, flush=True)
 
-    threading.Thread(target=_guard_sweeper, name="steer-guards", daemon=True).start()
+    if not args.dry_run_deliveries:
+        # The guard tick runs the Playbook scheduler and live guards, which wake agents: never in preview mode.
+        threading.Thread(target=_guard_sweeper, name="steer-guards", daemon=True).start()
     sweeper = threading.Thread(target=_fallback_sweeper, name="steer-push-fallback", daemon=True)
     sweeper.start()
     print(f"desk-deck listening on http://{args.host}:{args.port} (db={args.db})", flush=True)

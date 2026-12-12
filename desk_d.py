@@ -15,6 +15,7 @@ Replaces legacy ad-hoc relay scripts with:
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime as dt
 import hashlib
 import json
@@ -2233,6 +2234,78 @@ def _call_platform_socket(cfg: Dict[str, Any], method: str, params: Dict[str, An
         return json.loads(line)
     except ValueError:
         return {"error": {"code": "gate_uncertain" if sent_request else "gate_upstream", "message": "invalid json from platform gate"}}
+
+
+# Scheduled Playbook wakes (built-in presets and user Playbooks) ride the card delivery queue: the same
+# drain, busy deferral, retry backoff and held-after-MAX_DELIVERY_ATTEMPTS. A wake row has no card
+# (item_id NULL); its decision_id is "wake:<runner>:<id>:<slot>", which keys it to one scheduled slot.
+SCHEDULED_WAKE_PREFIX = "wake:"
+# What a run receipt records for each queue state of its wake. A missing row is unknown, never "missed".
+SCHEDULED_WAKE_OUTCOMES = {"queued": "queued", "sending": "busy-retrying", "delivered": "woken",
+                           "uncertain": "uncertain", "held": "gave-up", "failed": "gave-up", "dismissed": "gave-up"}
+
+
+def scheduled_wake_key(runner: str, run_id: str, slot: str) -> str:
+    return f"{SCHEDULED_WAKE_PREFIX}{runner}:{run_id}:{slot}"
+
+
+def is_scheduled_wake_row(row: Any) -> bool:
+    return row["item_id"] is None and str(row["decision_id"] or "").startswith(SCHEDULED_WAKE_PREFIX)
+
+
+def enqueue_scheduled_wake(conn: sqlite3.Connection, owner: str, target_agent: str, prompt_text: str,
+                           key: str, now_ts: float) -> int:
+    """Queue one wake inside the caller's write transaction. One row per slot key, so a repeat call
+    returns the existing row and can never queue a second wake for the same slot."""
+    if not key.startswith(SCHEDULED_WAKE_PREFIX):
+        raise ValueError("invalid scheduled wake key")
+    row = conn.execute("SELECT id FROM deliveries WHERE item_id IS NULL AND decision_id = ? ORDER BY id LIMIT 1",
+                       (key,)).fetchone()
+    if row is not None:
+        return int(row[0])
+    cur = conn.execute(
+        "INSERT INTO deliveries(item_id, owner, target_agent, prompt_text, status, created_at, decision_id) "
+        "VALUES (NULL, ?, ?, ?, 'queued', ?, ?)",
+        (owner, target_agent, sanitize_gate_prompt(prompt_text),
+         iso_utc(dt.datetime.fromtimestamp(now_ts, dt.timezone.utc)), key),
+    )
+    return int(cur.lastrowid)
+
+
+def scheduled_wake_outcome(conn: sqlite3.Connection, delivery_id: int) -> str:
+    row = conn.execute("SELECT status, last_error FROM deliveries WHERE id = ? AND item_id IS NULL",
+                       (delivery_id,)).fetchone()
+    if row is None:
+        return "uncertain"
+    outcome = SCHEDULED_WAKE_OUTCOMES.get(str(row[0]), "uncertain")
+    # A queued row that already has an error was tried and deferred (busy) or is waiting out a retry.
+    return "busy-retrying" if outcome == "queued" and row[1] else outcome
+
+
+def settle_scheduled_wake(conn: sqlite3.Connection, receipt: Dict[str, Any], *, still_due: bool) -> bool:
+    """Update a run receipt whose wake is queued, inside the caller's write transaction. The slot counts as
+    done only once the wake is delivered. A wake still queued when its slot stops being due (window closed,
+    a newer slot, or the Playbook turned off) is taken off the queue and counted in missed_runs. True when
+    the receipt changed."""
+    did = receipt.get("delivery_id")
+    if receipt.get("status") != "busy" or type(did) is not int:
+        return False
+    outcome = scheduled_wake_outcome(conn, did)
+    if outcome in ("queued", "busy-retrying") and not still_due:
+        cur = conn.execute("DELETE FROM deliveries WHERE id = ? AND item_id IS NULL AND status = 'queued'", (did,))
+        outcome = "gave-up" if cur.rowcount == 1 else scheduled_wake_outcome(conn, did)
+    if outcome in ("queued", "busy-retrying"):
+        if receipt.get("last_result") == outcome:
+            return False
+        receipt["last_result"] = outcome
+        return True
+    receipt["last_result"] = outcome
+    receipt["status"] = {"woken": "woken", "uncertain": "ambiguous"}.get(outcome, "missed")
+    if outcome == "woken":
+        receipt["last_useful_at"] = receipt.get("last_run_at")
+    elif outcome == "gave-up":
+        receipt["missed_runs"] = int(receipt.get("missed_runs") or 0) + 1
+    return True
 
 
 class HCTransport:
@@ -8039,6 +8112,16 @@ class DeskDaemon:
                 self.conn.execute("ROLLBACK")
             raise
 
+    def _scheduled_wake_transport(self) -> Any:
+        """A scheduled wake always takes the same-UID local path with the foreground-process proof, also on a
+        multi-user install whose replies go through the business gate."""
+        transport = self.transport
+        if isinstance(transport, HCTransport) and not (transport.single_user and transport.verify_local_proc):
+            transport = copy.copy(transport)
+            transport.single_user = True
+            transport.verify_local_proc = True
+        return transport
+
     def drain_deliveries(self, *, on_failure: Optional[Callable[[Dict[str, Any]], None]] = None) -> Dict[str, int]:
         counts = {"delivered": 0, "deferred": 0, "held": 0, "uncertain": 0}
         # Up to 5 bounded passes so ordered multi-part continuations unlock and send back-to-back
@@ -8119,7 +8202,10 @@ class DeskDaemon:
                             counts["deferred"] += len(group)
                             continue
 
-                    for chunk in self._chunk_delivery_group(group):
+                    # A scheduled wake is never batched into a reply bundle: it goes alone, after the replies.
+                    wakes = [row for row in group if is_scheduled_wake_row(row)]
+                    replies = [row for row in group if not is_scheduled_wake_row(row)]
+                    for chunk in self._chunk_delivery_group(replies) + [[row] for row in wakes]:
                         claim_tokens = {row["id"]: secrets.token_hex(12) for row in chunk}
                         cur = self.conn.executemany(
                             "UPDATE deliveries SET status = 'sending', claimed_at = ?, claim_token = ? "
@@ -8154,12 +8240,14 @@ class DeskDaemon:
                         f"{numbered}\n\n"
                         "Handle each item cleanly in one pass; send follow-up Steer cards with parent_code where needed."
                     )
-                if getattr(self.transport, "accepts_age", False):
-                    status, detail = self.transport.deliver(
+                transport = (self._scheduled_wake_transport() if len(chunk) == 1 and is_scheduled_wake_row(chunk[0])
+                             else self.transport)
+                if getattr(transport, "accepts_age", False):
+                    status, detail = transport.deliver(
                         owner, target_agent, prompt_text, oldest_age_sec=oldest_age_sec
                     )
                 else:
-                    status, detail = self.transport.deliver(owner, target_agent, prompt_text)
+                    status, detail = transport.deliver(owner, target_agent, prompt_text)
                 failures = []
                 with self.conn:
                     for row in chunk:

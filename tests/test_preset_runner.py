@@ -151,21 +151,148 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(self.tick()["runs"], [])
             self.assertEqual(self.tick(now=SUNDAY + 5 * 3600)["runs"][0]["status"], "quiet")
 
-    def test_local_wake_uses_verified_transport_and_bounded_approval_prompt(self):
-        with mock.patch.object(desk_d, "HCTransport") as transport:
-            transport.return_value.deliver.return_value = ("delivered", "")
-            status = runner.wake(steer_presets.SPECS_BY_ID["evenings-back"], CONFIG)
-            self.assertEqual(status, "woken")
-            transport.assert_called_once_with(single_user=True, verify_local_proc=True)
-            owner, target, prompt = transport.return_value.deliver.call_args.args
-            self.assertEqual((owner, target), ("ops", "ops-orchestrator"))
-            self.assertIn("at most one approval card", prompt)
-            self.assertIn("before operator approval", prompt)
+    def test_local_wake_queues_bounded_approval_prompt_without_sending(self):
+        request = runner.wake(steer_presets.SPECS_BY_ID["evenings-back"], CONFIG)
+        self.assertEqual((request["owner"], request["target"]), ("ops", "ops-orchestrator"))
+        self.assertIn("at most one approval card", request["prompt"])
+        self.assertIn("before operator approval", request["prompt"])
+        self.enable("evenings-back")
+        with mock.patch.object(runner, "preflight", return_value=0), \
+                mock.patch.object(desk_d.HCTransport, "deliver") as deliver:
+            run = self.tick()["runs"][0]
+            deliver.assert_not_called()
+        self.assertEqual((run["status"], run["last_result"]), ("busy", "queued"))
+        rows = self.wake_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["id"], rows[0]["status"], rows[0]["target_agent"]),
+                         (run["delivery_id"], "queued", "ops-orchestrator"))
+        self.assertEqual(rows[0]["decision_id"], "wake:preset:evenings-back:2026-12-06")
 
-    def test_actual_transport_rejects_dead_terminal_without_send(self):
-        with mock.patch.object(desk_d.HCTransport, "_lookup_local_term", return_value=({"name": "ops-orchestrator", "state": "dead"}, ("ok", ""))), mock.patch.object(desk_d.HCTransport, "_hc_connect_send") as send:
-            self.assertEqual(runner.wake(steer_presets.SPECS_BY_ID["evenings-back"], CONFIG), "error")
+    def test_queued_wake_takes_verified_local_path_and_dead_terminal_never_sends(self):
+        with self.owners():
+            with self.daemon.conn:
+                desk_d.enqueue_scheduled_wake(self.daemon.conn, "ops", "ops-orchestrator", "Run it.",
+                                              desk_d.scheduled_wake_key("preset", "evenings-back", "2026-12-06"), SUNDAY)
+            # A multi-user drain transport would use the business gate for replies; a wake never does.
+            drain = desk_d.DeskDaemon(self.path, transport=desk_d.HCTransport(single_user=False, verify_local_proc=False))
+            self.addCleanup(drain.close)
+            dead = ({"name": "ops-orchestrator", "state": "dead"}, ("ok", ""))
+            with mock.patch.object(desk_d.HCTransport, "_lookup_local_term", autospec=True, return_value=dead) as lookup, \
+                    mock.patch.object(desk_d.HCTransport, "_deliver_business_gate") as gate, \
+                    mock.patch.object(desk_d.HCTransport, "_hc_connect_send") as send:
+                drain.drain_deliveries()
+            gate.assert_not_called()
             send.assert_not_called()
+            used = lookup.call_args.args[0]
+            self.assertTrue(used.single_user and used.verify_local_proc)
+            self.assertFalse(drain.transport.single_user or drain.transport.verify_local_proc)
+            self.assertEqual(self.wake_rows()[0]["status"], "queued")
+
+    # ---- Scheduled wakes ride the delivery queue (busy deferral) and settle from it.
+
+    def wake_rows(self):
+        return self.daemon.conn.execute(
+            "SELECT * FROM deliveries WHERE item_id IS NULL AND decision_id LIKE 'wake:%' ORDER BY id").fetchall()
+
+    def owners(self):
+        return mock.patch.dict(desk_d.OWNERS, {"ops": ("O", "ops-orchestrator", ("ops",), "Ops")})
+
+    def drainer(self, statuses):
+        clock = [dt.datetime.fromtimestamp(SUNDAY, dt.timezone.utc)]
+        sent = []
+
+        class Fake:
+            def deliver(self, owner, target, prompt):
+                sent.append((owner, target, prompt))
+                status = statuses.pop(0)
+                return status, "agent state=working" if status == "busy" else ""
+        drain = desk_d.DeskDaemon(self.path, transport=Fake(), now_fn=lambda: clock[0])
+        self.addCleanup(drain.close)
+        return drain, clock, sent
+
+    def test_busy_agent_gets_its_run_once_idle_within_the_slot(self):
+        self.enable("evenings-back")
+        drain, clock, sent = self.drainer(["busy", "busy", "delivered"])
+        with self.owners(), mock.patch.object(runner, "preflight", return_value=0):
+            self.assertEqual(self.tick()["runs"][0]["status"], "busy")
+            drain.drain_deliveries()
+            run = self.tick(now=SUNDAY + 60)["runs"][0]
+            self.assertEqual((run["status"], run["last_result"]), ("busy", "busy-retrying"))
+            self.assertEqual(self.tick(now=SUNDAY + 120)["runs"], [])  # unchanged receipt, no new claim
+            clock[0] += dt.timedelta(minutes=1)
+            drain.drain_deliveries()
+            clock[0] += dt.timedelta(hours=2)
+            drain.drain_deliveries()
+            run = self.tick(now=SUNDAY + 2 * 3600 + 120)["runs"][0]
+        self.assertEqual((run["status"], run["last_result"]), ("woken", "woken"))
+        self.assertEqual(run["last_useful_at"], "2026-12-06T18:00:00Z")
+        self.assertEqual(run["missed_runs"], 0)
+        self.assertEqual([s[1] for s in sent], ["ops-orchestrator"] * 3)
+        self.assertEqual(self.wake_rows()[0]["status"], "delivered")
+
+    def test_confirmed_delivery_marks_the_slot_done_exactly_once(self):
+        self.enable("evenings-back")
+        drain, clock, sent = self.drainer(["delivered"])
+        with self.owners(), mock.patch.object(runner, "preflight", return_value=0) as probe:
+            result = self.tick()
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["runs"][0]["status"], "busy")
+            for _ in range(3):
+                drain.drain_deliveries()
+            self.assertEqual(self.tick(now=SUNDAY + 60)["runs"][0]["status"], "woken")
+            for minute in range(2, 6):
+                self.assertEqual(self.tick(now=SUNDAY + minute * 60)["runs"], [])
+                drain.drain_deliveries()
+            probe.assert_called_once()
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(self.wake_rows()), 1)
+        with self.daemon.conn:
+            again = desk_d.enqueue_scheduled_wake(self.daemon.conn, "ops", "ops-orchestrator", "Run it.",
+                                                  desk_d.scheduled_wake_key("preset", "evenings-back", "2026-12-06"), SUNDAY)
+        self.assertEqual(again, self.wake_rows()[0]["id"])
+        self.assertEqual(len(self.wake_rows()), 1)
+
+    def test_busy_all_day_is_withdrawn_and_counted_missed(self):
+        self.enable("evenings-back")
+        drain, clock, sent = self.drainer(["busy"] * 4)
+        with self.owners(), mock.patch.object(runner, "preflight", return_value=0):
+            self.tick()
+            drain.drain_deliveries()
+            monday = SUNDAY + 6 * 3600 + 60  # the scheduled local day (UTC here) has ended
+            result = self.tick(now=monday)
+            self.assertFalse(result["ok"])
+            run = result["runs"][0]
+            self.assertEqual((run["status"], run["last_result"], run["missed_runs"]), ("missed", "gave-up", 1))
+            self.assertEqual(self.wake_rows(), [])
+            clock[0] += dt.timedelta(days=1)
+            drain.drain_deliveries()
+            self.assertEqual(len(sent), 1)  # withdrawn: never sent late
+            run = self.tick(now=SUNDAY + 7 * 86400)["runs"][0]
+        self.assertEqual((run["status"], run["missed_runs"]), ("busy", 1))
+        doctor_row = runner.read_runs(self.daemon.conn)["evenings-back"]
+        self.assertEqual(doctor_row["slot"], "2026-12-13")
+
+    def test_uncertain_or_held_wake_is_recorded_and_never_resent(self):
+        self.enable("evenings-back")
+        drain, clock, sent = self.drainer(["uncertain"])
+        with self.owners(), mock.patch.object(runner, "preflight", return_value=0):
+            self.tick()
+            drain.drain_deliveries()
+            run = self.tick(now=SUNDAY + 60)["runs"][0]
+            self.assertEqual((run["status"], run["last_result"]), ("ambiguous", "uncertain"))
+            for minute in range(2, 5):
+                clock[0] += dt.timedelta(minutes=5)
+                drain.drain_deliveries()
+                self.assertEqual(self.tick(now=SUNDAY + minute * 60)["runs"], [])
+        self.assertEqual(len(sent), 1)
+        with self.daemon.conn:
+            self.daemon.conn.execute("UPDATE deliveries SET status = 'held'")
+        runs = runner.read_runs(self.daemon.conn)
+        runs["evenings-back"].update(status="busy", last_result="busy-retrying")
+        with self.daemon.conn:
+            runner.save_runs(self.daemon.conn, runs)
+        run = self.tick(now=SUNDAY + 600)["runs"][0]
+        self.assertEqual((run["status"], run["last_result"], run["missed_runs"]), ("missed", "gave-up", 1))
 
     def test_corrupt_run_state_fails_closed(self):
         self.enable("evenings-back")
@@ -228,6 +355,63 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(result, 1)
             self.assertEqual(json.loads(out.getvalue())["runs"][0]["status"], "ambiguous")
             self.assertEqual(json.loads(out.getvalue())["runs"][0]["last_result"], "uncertain")
+
+    def run_server_main(self, *flags):
+        """deck_pwa.main with its sweeper threads run inline for one pass, against a due actionable preset."""
+        import types
+        import deck_pwa
+        import steer_guards
+        import user_playbooks
+        started = []
+
+        class InlineThread:
+            def __init__(self, target, name, daemon):
+                self.target, self.name = target, name
+
+            def start(self):
+                started.append(self.name)
+                self.target()
+
+        class OnePassEvent:
+            def __init__(self):
+                self.waits = 0
+
+            def wait(self, _timeout):
+                self.waits += 1
+                return self.waits > 1
+
+            def set(self):
+                pass
+
+        srv = mock.Mock()
+        srv.deck_app.config = CONFIG
+        self.enable("evenings-back")
+        with mock.patch.object(deck_pwa, "run_server", return_value=srv), \
+                mock.patch.object(deck_pwa, "threading", types.SimpleNamespace(Thread=InlineThread, Event=OnePassEvent)), \
+                mock.patch.object(deck_pwa.webpush, "flush_due_fallbacks"), \
+                mock.patch.object(steer_guards, "check_quota"), \
+                mock.patch.object(user_playbooks, "tick", return_value={"ok": True, "runs": [], "warnings": []}), \
+                mock.patch.object(runner.time, "time", return_value=SUNDAY), \
+                mock.patch.object(runner, "preflight", return_value=0), \
+                mock.patch.object(steer_guards, "tick", wraps=steer_guards.tick) as tick, \
+                mock.patch.object(desk_d.HCTransport, "deliver") as deliver:
+            self.assertEqual(deck_pwa.main(["--db", str(self.path), "--token", "t" * 32, *flags]), 0)
+        srv.serve_forever.assert_called_once()
+        return started, tick, deliver
+
+    def test_dry_run_deliveries_server_starts_no_scheduler_tick(self):
+        started, tick, deliver = self.run_server_main("--dry-run-deliveries")
+        self.assertNotIn("steer-guards", started)
+        tick.assert_not_called()
+        deliver.assert_not_called()
+        self.assertEqual(self.wake_rows(), [])
+        self.assertEqual(runner.read_runs(self.daemon.conn), {})
+        # Control: the live server does start the guard tick, which queues the due wake.
+        started, tick, deliver = self.run_server_main()
+        self.assertIn("steer-guards", started)
+        tick.assert_called_once()
+        deliver.assert_not_called()
+        self.assertEqual(len(self.wake_rows()), 1)
 
     def test_unknown_preset_refused_before_db_open(self):
         with self.assertRaises(ValueError):

@@ -322,19 +322,87 @@ class PlaybooksTests(unittest.TestCase):
     def test_actionable_verified_local_target_prompt_never_contains_output(self):
         self.write(title="Do not put this title in a prompt", workspace="project",
                    preflight=[self.script('echo "INJECTED STDOUT"\necho "INJECTED STDERR" >&2\nexit 0')])
+        drain = desk_d.DeskDaemon(self.db, transport=desk_d.HCTransport(single_user=False, verify_local_proc=False),
+                                  now_fn=lambda: dt.datetime.fromtimestamp(NOW, dt.timezone.utc))
+        self.addCleanup(drain.close)
         with mock.patch.object(pb.os.path, "isdir", return_value=True), \
                 mock.patch.object(pb.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
-                mock.patch.object(desk_d, "HCTransport") as transport:
-            transport.return_value.deliver.return_value = ("delivered", "private transport detail")
-            self.assertEqual(self.tick()["runs"][0]["status"], "woken")
-            transport.assert_called_once_with(single_user=True, verify_local_proc=True)
-            owner, target, prompt = transport.return_value.deliver.call_args.args
-            self.assertEqual((owner, target), ("project", "project-orchestrator"))
+                self.owners(), \
+                mock.patch.object(desk_d.HCTransport, "_deliver_local_hc", autospec=True,
+                                  return_value=("delivered", "private transport detail")) as local, \
+                mock.patch.object(desk_d.HCTransport, "_deliver_business_gate") as gate:
+            self.assertEqual(self.tick()["runs"][0]["status"], "busy")
+            local.assert_not_called()  # the tick only queues; the delivery queue sends
+            drain.drain_deliveries()
+            self.assertEqual(self.tick(now=NOW + 60)["runs"][0]["status"], "woken")
+            gate.assert_not_called()
+            used, target, prompt, _env = local.call_args.args
+            self.assertTrue(used.single_user and used.verify_local_proc)
+            self.assertEqual(target, "project-orchestrator")
             self.assertIn("morning-brief", prompt)
             self.assertIn(str(pb.resolve_skill("catch-up")), prompt)
             for text in ("INJECTED", "this title", "private transport detail", "probe"):
                 self.assertNotIn(text, prompt)
-            self.assertEqual(self.tick()["runs"], [])
+                self.assertNotIn(text, json.dumps(self.read()))
+            self.assertEqual(self.tick(now=NOW + 120)["runs"], [])
+            self.assertEqual(local.call_count, 1)
+
+    def owners(self):
+        return mock.patch.dict(desk_d.OWNERS, {"ops": ("O", "ops-orchestrator", ("ops",), "Ops"),
+                                               "project": ("J", "project-orchestrator", ("project",), "Project")})
+
+    def drainer(self, statuses):
+        clock = [dt.datetime.fromtimestamp(NOW, dt.timezone.utc)]
+        sent = []
+
+        class Fake:
+            def deliver(self, owner, target, prompt):
+                sent.append(target)
+                status = statuses.pop(0)
+                return status, "agent state=working" if status == "busy" else ""
+        drain = desk_d.DeskDaemon(self.db, transport=Fake(), now_fn=lambda: clock[0])
+        self.addCleanup(drain.close)
+        return drain, clock, sent
+
+    def test_busy_agent_gets_its_run_once_idle_within_catchup(self):
+        self.write(catchup_minutes=30)
+        drain, clock, sent = self.drainer(["busy", "delivered"])
+        with self.owners():
+            self.assertEqual(self.tick()["runs"][0]["status"], "busy")
+            drain.drain_deliveries()
+            result = self.tick(now=NOW + 60)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["runs"][0]["last_result"], "busy-retrying")
+            clock[0] += dt.timedelta(minutes=10)
+            drain.drain_deliveries()
+            run = self.tick(now=NOW + 11 * 60)["runs"][0]
+            self.assertEqual((run["status"], run["last_result"], run["missed_runs"]), ("woken", "woken", 0))
+            self.assertEqual(self.read()["morning-brief"]["last_useful_at"], "2026-12-06T18:00:00Z")
+            for minute in (12, 20, 40):
+                self.assertEqual(self.tick(now=NOW + minute * 60)["runs"], [])
+                drain.drain_deliveries()
+        self.assertEqual(sent, ["ops-orchestrator", "ops-orchestrator"])
+
+    def test_busy_past_catchup_is_withdrawn_counted_and_next_slot_runs(self):
+        self.write(catchup_minutes=5)
+        drain, clock, sent = self.drainer(["busy", "delivered"])
+        with self.owners():
+            self.tick()
+            drain.drain_deliveries()
+            result = self.tick(now=NOW + 6 * 60)
+            self.assertFalse(result["ok"])
+            run = result["runs"][0]
+            self.assertEqual((run["status"], run["last_result"], run["missed_runs"]), ("missed", "gave-up", 1))
+            clock[0] += dt.timedelta(minutes=10)
+            self.assertEqual(drain.drain_deliveries()["delivered"], 0)
+            run = self.tick(now=NOW + 86400)["runs"][0]
+            self.assertEqual((run["status"], run["missed_runs"]), ("busy", 1))
+            clock[0] = dt.datetime.fromtimestamp(NOW + 86400, dt.timezone.utc)
+            drain.drain_deliveries()
+            self.assertEqual(self.tick(now=NOW + 86400 + 60)["runs"][0]["status"], "woken")
+        self.assertEqual(len(sent), 2)
+        listed = pb.inspect(CONFIG, self.db, now=NOW + 86400 + 60)["playbooks"][0]
+        self.assertEqual((listed["status"], listed["missed_runs"]), ("woken", 1))
 
     def test_preflight_error_and_missing_skill_never_wake(self):
         for changes, expected in (({"preflight": [self.script("exit 1")]}, "error"),

@@ -278,16 +278,17 @@ def preflight(spec):
 
 
 def wake(spec, skill, config):
-    import desk_d
+    """The wake request for tick() to queue with its claim. The delivery queue sends it over the same-UID,
+    foreground-process-verified local path (desk_d.DeskDaemon._scheduled_wake_transport)."""
     workspace = next(w for w in config["workspaces"] if w["id"] == spec["workspace"])
     prompt = (f"Run the Steer Playbook {spec['id']}. Read SKILL.md at {json.dumps(str(skill))}. "
               "Send at most one card. Propose changes only; obtain operator approval before mutations.")
-    transport = desk_d.HCTransport(single_user=True, verify_local_proc=True)
-    status, _detail = transport.deliver(workspace["id"], workspace["orchestrator"], prompt)
-    return "woken" if status == "delivered" else status
+    return {"owner": workspace["id"], "target": workspace["orchestrator"], "prompt": prompt}
 
 
 def tick(db_path, config, *, now=None, dry_run=False, only=None, path=None):
+    """Same claim, queue and settle rules as preset_runner.tick; a slot stays due for catchup_minutes."""
+    import desk_d
     now = time.time() if now is None else now
     try:
         specs = load(config, path)
@@ -311,14 +312,22 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None, path=None):
                 slot = due_slot(spec, presets.preset_timezone(conn), now)
                 state = read_runs(conn)
                 previous = state.get(spec["id"], {})
-                if slot is None or (isinstance(previous.get("slot"), str) and slot <= previous["slot"]):
+                settled = not dry_run and desk_d.settle_scheduled_wake(
+                    conn, previous, still_due=slot == previous.get("slot"))
+                if settled:
+                    save_runs(conn, state)
+                    runs.append(dict(previous))
+                if (slot is None or (isinstance(previous.get("slot"), str) and slot <= previous["slot"])
+                        or (not dry_run and previous.get("status") == "busy")):
+                    # Not due, already claimed, or a wake still mid-send: one wake per Playbook at a time.
                     if not dry_run:
-                        conn.rollback()
+                        conn.commit() if settled else conn.rollback()
                     continue
                 claim_id = secrets.token_hex(8)
                 row = {"id": spec["id"], "slot": slot, "claim_id": claim_id, "status": "running",
                        "last_run_at": presets._iso(dt.datetime.fromtimestamp(now, dt.timezone.utc)),
-                       "last_useful_at": previous.get("last_useful_at")}
+                       "last_useful_at": previous.get("last_useful_at"),
+                       "missed_runs": int(previous.get("missed_runs") or 0)}
                 if not dry_run:
                     state[spec["id"]] = row
                     save_runs(conn, state)
@@ -327,14 +336,18 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None, path=None):
                 if not dry_run:
                     conn.rollback()
                 raise
+            request = None
             try:
                 skill = resolve_skill(spec["skill"])
                 outcome = "missing-skill" if skill is None else preflight(spec)
                 if outcome == "actionable" and not dry_run:
                     outcome = wake(spec, skill, config)
+                    if isinstance(outcome, dict):
+                        request, outcome = outcome, "queued"
             except Exception:
                 outcome = "error"
-            row.update(last_result=outcome, status={"uncertain": "ambiguous", "busy": "error"}.get(outcome, outcome))
+            row.update(last_result=outcome, status={"uncertain": "ambiguous", "busy": "error",
+                                                    "queued": "busy"}.get(outcome, outcome))
             if outcome in ("quiet", "woken"):
                 row["last_useful_at"] = row["last_run_at"]
             if not dry_run:
@@ -343,6 +356,11 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None, path=None):
                     state = read_runs(conn)
                     current = state.get(spec["id"], {})
                     if current.get("claim_id") == claim_id and current.get("slot") == slot:
+                        if request is not None:
+                            # Queued with the claim it belongs to, so a superseded claim never leaves a wake behind.
+                            row["delivery_id"] = desk_d.enqueue_scheduled_wake(
+                                conn, request["owner"], request["target"], request["prompt"],
+                                desk_d.scheduled_wake_key("playbook", spec["id"], slot), now)
                         state[spec["id"]] = row
                         save_runs(conn, state)
                         conn.commit()
@@ -352,7 +370,7 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None, path=None):
                     conn.rollback()
                     raise
             runs.append(row)
-    return {"ok": all(r["status"] in ("quiet", "woken", "actionable") for r in runs),
+    return {"ok": all(r["status"] in ("quiet", "woken", "actionable", "busy") for r in runs),
             "runs": runs, "warnings": [], "dry_run": dry_run}
 
 
@@ -398,7 +416,9 @@ def inspect(config, db_path=None, *, path=None, now=None, only=None):
                      "schedule": spec["schedule"], "timezone": zone, "skill": spec["skill"],
                      "enabled": spec["enabled"], "has_preflight": "preflight" in spec, "status": status,
                      "last_run_at": receipt.get("last_run_at"), "last_result": receipt.get("last_result"),
-                     "last_useful_at": receipt.get("last_useful_at"), "mode": "routine", "kind": "cli_skill" if "preflight" in spec else "skill",
+                     "last_useful_at": receipt.get("last_useful_at"),
+                     "missed_runs": receipt["missed_runs"] if type(receipt.get("missed_runs")) is int else 0,
+                     "mode": "routine", "kind": "cli_skill" if "preflight" in spec else "skill",
                      "trigger": "schedule", "source": "user-playbook", "summary": "", "next_run_at": None,
                      "expires": None, "script_name": "", "template": "", "on_change": False,
                      "max_minutes": None, "trigger_label": "", "snapshot_stale": False})

@@ -3066,8 +3066,10 @@ def check_optional_readiness(env, cfg):
             outcome = row.get("last_result") or row.get("status") or "never run"
             interrupted = row.get("status") == "running" and (age is None or age > 900)
             good = useful_age is not None and -300 <= useful_age <= limit and outcome in ("quiet", "checked", "woken")
+            missed = row.get("missed_runs") if type(row.get("missed_runs")) is int else 0
             out.append(check(f"preset.{pid}", "pass" if good else "warn",
-                             f"{'interrupted running slot; ' if interrupted else ''}last outcome={outcome}; last useful age_seconds={int(useful_age) if useful_age is not None else 'unknown'}",
+                             f"{'interrupted running slot; ' if interrupted else ''}last outcome={outcome}; last useful age_seconds={int(useful_age) if useful_age is not None else 'unknown'}"
+                             + (f"; missed runs={missed}" if missed else ""),
                              "inspect the runner and verified System route; do not replay a possibly delivered slot"))
     except (sqlite3.Error, ValueError):
         out.append(check("presets.readiness", "warn", "preset receipts unreadable", "inspect the runner database"))

@@ -66,7 +66,8 @@ def preflight(pid, conn, db_path, now):
 
 
 def wake(spec, config):
-    import desk_d
+    """The wake request for tick() to queue with its claim. The delivery queue sends it over the same-UID,
+    foreground-process-verified local path (desk_d.DeskDaemon._scheduled_wake_transport)."""
     owner = config.get("system_owner") or config.get("local_owner")
     ws = next((w for w in config.get("workspaces", []) if w["id"] == owner), None)
     if ws is None:
@@ -77,10 +78,7 @@ def wake(spec, config):
     prompt = (f"Run the Steer {spec['id']} Playbook. Its read-only preflight found work. "
               f"Read {skill}. Send at most one approval card for this run. "
               "Propose changes only; do not mutate settings, files or close cards before operator approval.")
-    # Force the same-UID, foreground-process-verified local path, including on multi-user installs.
-    transport = desk_d.HCTransport(single_user=True, verify_local_proc=True)
-    status, _detail = transport.deliver(owner, ws["orchestrator"], prompt)
-    return "woken" if status == "delivered" else status
+    return {"owner": owner, "target": ws["orchestrator"], "prompt": prompt}
 
 
 def execute(spec, conn, db_path, config, now, dry_run):
@@ -122,12 +120,16 @@ def execute(spec, conn, db_path, config, now, dry_run):
 def tick(db_path, config, *, now=None, dry_run=False, only=None):
     """Claim before execution so overlapping ticks/crashes cannot repeat a wake in one slot.
 
-    Missed weekly runs catch up on their scheduled local day only. Failed and uncertain sends
-    remain recorded until the next slot; a timer retry cannot duplicate an approval request.
+    A wake is queued with its claim in one transaction (one queue row per slot) and the card delivery
+    queue sends it, deferring while the agent is busy. Later ticks settle the receipt from that row:
+    the slot is done once the wake is delivered; a wake still queued when the slot stops being due
+    (weekly: the end of its scheduled local day) is withdrawn and counted in missed_runs. Uncertain
+    and held sends stay recorded until the next slot; nothing re-sends a possibly delivered wake.
     Dry runs read preflights but never claim slots, sample guards, send or write state.
     """
     if only is not None and only not in presets.SPECS_BY_ID:
         raise ValueError("unknown preset")
+    import desk_d
     now = time.time() if now is None else now
     path = Path(db_path).resolve()
     runs = []
@@ -152,15 +154,23 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None):
                 stored = presets.read_stored_presets(conn)
                 slot = due_slot(spec, stored[spec["id"]], presets.preset_timezone(conn), now)
                 state = read_runs(conn)
-                prev_slot = state.get(spec["id"], {}).get("slot")
-                if slot is None or (isinstance(prev_slot, str) and slot <= prev_slot):
+                prev = state.get(spec["id"], {})
+                prev_slot = prev.get("slot")
+                settled = not dry_run and desk_d.settle_scheduled_wake(conn, prev, still_due=slot == prev_slot)
+                if settled:
+                    save_runs(conn, state)
+                    runs.append(dict(prev))
+                if (slot is None or (isinstance(prev_slot, str) and slot <= prev_slot)
+                        or (not dry_run and prev.get("status") == "busy")):
+                    # Not due, already claimed, or a wake still mid-send: one wake per Playbook at a time.
                     if not dry_run:
-                        conn.rollback()
+                        conn.commit() if settled else conn.rollback()
                     continue
                 claim_id = secrets.token_hex(8)
                 row = {"id": spec["id"], "skill": spec["skill"], "slot": slot, "claim_id": claim_id,
                        "last_run_at": presets._iso(dt.datetime.fromtimestamp(now, dt.timezone.utc)),
-                       "status": "running", "last_useful_at": state.get(spec["id"], {}).get("last_useful_at")}
+                       "status": "running", "last_useful_at": prev.get("last_useful_at"),
+                       "missed_runs": int(prev.get("missed_runs") or 0)}
                 if not dry_run:
                     state[spec["id"]] = row
                     save_runs(conn, state)
@@ -169,8 +179,11 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None):
                 if not dry_run:
                     conn.rollback()
                 raise
+            request = None
             try:
                 row["status"] = execute(spec, conn, path, config, now, dry_run)
+                if isinstance(row["status"], dict):
+                    request, row["status"] = row["status"], "queued"
                 if row["status"] in ("quiet", "checked", "woken"):
                     row["last_useful_at"] = row["last_run_at"]
             except Exception:
@@ -178,13 +191,18 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None):
                 row["status"] = "error"
             row["last_result"] = row["status"]
             # Use the existing UI care states while retaining the exact delivery outcome.
-            row["status"] = {"uncertain": "ambiguous", "busy": "error"}.get(row["status"], row["status"])
+            row["status"] = {"uncertain": "ambiguous", "busy": "error", "queued": "busy"}.get(row["status"], row["status"])
             if not dry_run:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
                     state = read_runs(conn)
                     cur = state.get(spec["id"])
                     if isinstance(cur, dict) and cur.get("claim_id") == claim_id and cur.get("slot") == slot:
+                        if request is not None:
+                            # Queued with the claim it belongs to, so a superseded claim never leaves a wake behind.
+                            row["delivery_id"] = desk_d.enqueue_scheduled_wake(
+                                conn, request["owner"], request["target"], request["prompt"],
+                                desk_d.scheduled_wake_key("preset", spec["id"], slot), now)
                         state[spec["id"]] = row
                         save_runs(conn, state)
                         conn.commit()
@@ -200,5 +218,5 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None):
             "ok": True, "runs": [], "warnings": []}
     except (OSError, ValueError, sqlite3.Error):
         custom = {"ok": False, "runs": [], "warnings": ["playbooks runner unavailable"]}
-    return {"ok": all(r["status"] not in ("error", "ambiguous") for r in runs) and custom["ok"] and not quota_warning,
+    return {"ok": all(r["status"] not in ("error", "ambiguous", "missed") for r in runs) and custom["ok"] and not quota_warning,
             "runs": runs + custom["runs"], "warnings": custom["warnings"] + quota_warning, "dry_run": dry_run}
