@@ -1084,6 +1084,9 @@ test("HS630 r8: a warm tab's B answer after another tab confirmed C counts for n
 // ---- D509: a replied card never comes back from a read sent before the server took the reply --------------
 
 const SD = "d509aaaaaaaaaaaa";
+// /api/decide's answer for a taken reply, exactly as desk_d.decide_item() shapes it (an ack, then a steer).
+const realAck = (code, over = {}) => ({ code, owner: "personal", status: "delivered", reply: "Acknowledged", decision_id: "1781bfdc52d10dc9", revision_count: 1, ...over });
+const realAnswered = (code, over = {}) => realAck(code, { status: "answered", reply: "A: Publish it", decision_id: "2419378c7917c362", ...over });
 // The clock moves on between a reply and a later read (past the harness boot clock, which reads 40 ms).
 const tick = () => new Promise(r => setTimeout(r, 60));
 
@@ -1100,7 +1103,7 @@ async function decidingTab(origin, codes, opts = {}) {
   tab.ctx.showLiveBanner = () => {};
   tab.decide = (code, decision) => { const p = tab.ctx.decide(code, decision); p.catch(() => {}); return p; };
   tab.post = () => tab.sent().filter(r => r.url === "/api/decide").at(-1);
-  tab.confirm = code => tab.post().answer({ data: { code, status: "delivered", decision_id: "d1" } });
+  tab.confirm = code => tab.post().answer({ data: realAck(code) });
   return tab;
 }
 const pollAnswered = async (tab, codes) => {
@@ -1273,11 +1276,17 @@ test("D509 Security r2-2: when the device copy cannot be written, this tab still
   assert.equal(tab.deck(), "A1,B1", "a read sent after the reply still reopens A1");
 });
 
+const withoutDecisionId = ({ decision_id, ...rest }) => rest;
 for (const [why, reply] of [
   ["a 200 sign-in page", { unparsable: true }],
-  ["JSON served as HTML", { data: { code: "A1", status: "delivered" }, type: "text/html" }],
-  ["another card's answer", { data: { code: "B1", status: "delivered" } }],
-  ["a JSON body without the card", { data: { status: "delivered" } }],
+  ["JSON served as HTML", { data: realAck("A1"), type: "text/html" }],
+  ["another card's answer", { data: realAck("B1") }],
+  ["a JSON body without the card", { data: withoutDecisionId({ ...realAck("A1"), code: undefined }) }],
+  // Security r3: the answer must say the reply was taken, in the server's own shape.
+  ["a card still open", { data: realAck("A1", { status: "open" }) }],
+  ["an array-valued code", { data: realAck("A1", { code: ["A1"] }) }],
+  ["a missing decision_id", { data: withoutDecisionId(realAck("A1")) }],
+  ["an empty decision_id", { data: realAck("A1", { decision_id: "" }) }],
 ]) {
   test(`D509 Security r2-3: ${why} marks nothing, sent directly or replayed from the offline queue`, async () => {
     // Direct send.
@@ -1298,7 +1307,7 @@ for (const [why, reply] of [
     await settle();
     assert.equal(tab.deck(), "A1,B1", "no confirmed reply, so nothing hides A1");
     // Replay of a queued reply.
-    for (const [answer, marked] of [[reply, false], [{ data: { code: "A1", status: "delivered" } }, true]]) {
+    for (const [answer, marked] of [[reply, false], [{ data: realAck("A1") }, true], [{ data: realAnswered("A1") }, true]]) {
       const dev = makeOrigin();
       const row = { ...MAIN_ROW, card_code: "A1", payload: { ...MAIN_ROW.payload, code: "A1" }, restore_draft: null };
       const page = openTab(dev, { outbox: [row] });
@@ -1316,5 +1325,25 @@ for (const [why, reply] of [
       const got = marks(dev) ? Object.keys(JSON.parse(marks(dev)).marks) : [];
       assert.deepEqual(got, marked ? ["A1"] : [], marked ? "Steer's JSON acknowledgement of A1 marks it" : "the replay marks nothing");
     }
+  });
+}
+
+for (const [shape, data] of [["an ack (delivered)", realAck("A1")], ["a steer (answered)", realAnswered("A1")]]) {
+  test(`D509 Security r3: the server's real answer for ${shape} marks the card on a direct send`, async () => {
+    const origin = makeOrigin();
+    const tab = await decidingTab(origin, ["A1", "B1"]);
+    const stale = tab.poll();
+    const sent = tab.decide("A1", "ack");
+    await settle();
+    const staleAsk = tab.asks().at(-1);
+    tab.post().answer({ data });
+    await settle();
+    assert.deepEqual(Object.keys(JSON.parse(marks(origin)).marks), ["A1"]);
+    staleAsk.answer({ session: SD, items: [card("A1"), card("B1")] });
+    await stale;
+    await settle();
+    assert.equal(tab.deck(), "B1", "the older read never paints A1 back");
+    tab.asks().at(-1).answer({ session: SD, items: [card("B1")] });
+    await sent;
   });
 }

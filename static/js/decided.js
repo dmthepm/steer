@@ -21,13 +21,18 @@ function decidedTicket() {
   return { session: typeof steerSession === "string" ? steerSession : "", gen: _decidedGen };
 }
 
-// Only Steer's JSON acknowledgement of this very card marks it: a 200 sign-in page, a body without the
-// card's code or another card's answer marks nothing, and neither does an answer that outlived a sign-out.
+// Only Steer's JSON acknowledgement of this very card marks it, in the shape desk_d.decide_item() returns
+// for a taken reply: the card's own code as a string, status answered or delivered, and a decision_id. A 200
+// sign-in page, another card's answer, an open card or a malformed body marks nothing, and neither does an
+// answer that outlived a sign-out.
+const DECIDED_STATUSES = ["answered", "delivered"];
 function ackDecided(ticket, code, res, data) {
   const type = res && res.headers && typeof res.headers.get === "function" ? String(res.headers.get("Content-Type") || "") : "";
-  const want = String(code || "").toUpperCase();
-  if (!ticket || !ticket.session || ticket.gen !== _decidedGen || !want) return false;
-  if (!res || !res.ok || !/^application\/json\b/i.test(type) || !data || String(data.code || "").toUpperCase() !== want) return false;
+  if (!ticket || !ticket.session || ticket.gen !== _decidedGen || typeof code !== "string" || !code) return false;
+  if (!res || !res.ok || !/^application\/json\b/i.test(type) || !data || typeof data !== "object") return false;
+  if (typeof data.code !== "string" || data.code !== code || !DECIDED_STATUSES.includes(data.status)) return false;
+  if (typeof data.decision_id !== "string" || !data.decision_id) return false;
+  const want = code.toUpperCase();
   const at = Date.now();
   _decidedMem.set(want, { at, session: ticket.session });
   // The device copy is written only while the device still belongs to this session.
