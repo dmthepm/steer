@@ -20,6 +20,9 @@ import steer_paths
 import steer_presets as presets
 
 RUNS_KEY = "user_playbook_runs"
+# The runner records, per Playbook, the settings that decide what it owes and since when those settings hold, so a
+# readiness check never mistakes a comment-only edit of the file for a new setting.
+DEFINITIONS_KEY = "user_playbook_definitions"
 MAX_BYTES = 64 * 1024
 ID_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 SKILL_RE = re.compile(r"[a-z][a-z0-9-]{0,63}")
@@ -257,6 +260,48 @@ def read_runs(conn):
     return raw
 
 
+def definition_key(*, schedule, enabled, skill, workspace):
+    """The settings that decide what a Playbook owes, hashed: its schedule, whether it is on, its skill and owner."""
+    import hashlib
+    body = json.dumps([str(schedule), bool(enabled), str(skill), str(workspace)], separators=(",", ":"))
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def read_definitions(conn):
+    """{playbook id: {"key": definition_key, "since": ISO UTC}}; anything malformed is dropped, never trusted."""
+    row = conn.execute("SELECT value FROM meta WHERE key=?", (DEFINITIONS_KEY,)).fetchone()
+    try:
+        raw = json.loads(row[0]) if row else {}
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {pid: entry for pid, entry in raw.items()
+            if isinstance(entry, dict) and isinstance(entry.get("key"), str) and isinstance(entry.get("since"), str)}
+
+
+def _record_definitions(conn, specs, now, path):
+    """Note each Playbook whose settings are new or changed, since the file's modification (never after now).
+    Returns True when the record changed. Called inside the runner's write transaction."""
+    try:
+        edited = min(float(now), config_path(path).stat().st_mtime)
+    except (OSError, AttributeError, TypeError, ValueError):
+        edited = float(now)
+    since = presets._iso(dt.datetime.fromtimestamp(edited, dt.timezone.utc))
+    current = read_definitions(conn)
+    updated = {}
+    for spec in specs:
+        key = definition_key(schedule=spec["schedule"], enabled=spec["enabled"], skill=spec["skill"],
+                             workspace=spec["workspace"])
+        kept = current.get(spec["id"])
+        updated[spec["id"]] = kept if kept is not None and kept["key"] == key else {"key": key, "since": since}
+    if updated == current:
+        return False
+    conn.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                 (DEFINITIONS_KEY, json.dumps(updated, sort_keys=True)))
+    return True
+
+
 def save_runs(conn, runs):
     conn.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                  (RUNS_KEY, json.dumps(runs, allow_nan=False)))
@@ -336,8 +381,9 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None, path=None):
                            if pid not in configured and desk_d.settle_scheduled_wake(conn, receipt, still_due=False)]
                 if removed:
                     save_runs(conn, state)
-                    conn.commit()
                     runs.extend(dict(receipt) for receipt in removed)
+                if _record_definitions(conn, specs, now, path) or removed:
+                    conn.commit()
                 else:
                     conn.rollback()
             except Exception:

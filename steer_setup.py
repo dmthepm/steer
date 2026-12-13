@@ -78,7 +78,7 @@ SHARED_RELEASE_CLI_FILES = (
     "steer", "steer_cli.py", "steer_config.py", "steer_paths.py", "steer_setup.py", "steer_validate.py", "steer_quota.py",
     "host_updates.py", "boxes_state.py", "focus_state.py", "sqlite_backup.py", "preset_runner.py", "user_playbooks.py", "steer_presets.py", "steer_guards.py",
     "agent_currency.py", "steer_manual.py", "workspace_retire.py", "steer_recovery.py", "release-notes.json", "herdr_recovery.py", "hc-osc7577",
-    "host_pressure.py", "steer_readiness.py",
+    "host_pressure.py", "steer_readiness.py", "hc_transport.py",
 )
 SHARED_RELEASE_SKILLS = (
     "steer-card", "steer-visual", "steer-setup", "steer-workspaces", "balance-deck-curate", "evenings-back", "stale-queue-sweep", "curate-reading-mix", "patch-check", "catch-up", "promise-check",
@@ -2239,13 +2239,13 @@ def phase_herdr(env: Env) -> List[Dict[str, str]]:
             rc, _ = env.run_quiet(["hc", "get", name])
             local = cfg["runtime"].get("single_user", False) or ws["id"] == cfg["local_owner"]
             if local:
-                import desk_d
+                import hc_transport
                 rt = cfg["runtime"]
                 versioned = {"claude": (env.paths.home / ".local/share/claude/versions",)}
                 roots = {app: (env.paths.home / ".local/share/mise/installs" / ("antigravity-cli" if app == "antigravity" else app), *versioned.get(app, ()), *(Path(p) for p in rt.get("local_app_roots", {}).get(app, []))) for app in steer_config.ALLOWED_LOCAL_APPS}
-                transport = desk_d.HCTransport(hc_bin=env.which("hc"), local_exe_prefixes=roots, local_apps=rt.get("local_apps"), trusted_root_prefix=rt.get("trusted_root_prefix", ""), versioned_exe_roots=versioned)
+                transport = hc_transport.HCTransport(hc_bin=env.which("hc"), local_exe_prefixes=roots, local_apps=rt.get("local_apps"), trusted_root_prefix=rt.get("trusted_root_prefix", ""), versioned_exe_roots=versioned)
                 try:
-                    proc = env.run([transport.hc_bin, "get", name, "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, env=desk_d._clean_hc_env())
+                    proc = env.run([transport.hc_bin, "get", name, "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, env=hc_transport._clean_hc_env())
                     term = json.loads(proc.stdout) if proc.returncode == 0 else None
                     binding, reason = transport._verify_local_term(name, term, oldest_age_sec=0) if term is not None else (None, ("error", "hc get failed or terminal not found"))
                 except (OSError, subprocess.SubprocessError, ValueError):
@@ -2741,11 +2741,19 @@ def phase_alerts(env: Env) -> List[Dict[str, str]]:
 
 
 def check_config_secrets(env: Env) -> Dict[str, str]:
-    """alerts.secrets: Steer stores no third-party credentials. Core runs it unconditionally; alerts repeats it."""
+    """alerts.secrets: Steer stores no third-party credentials. Core runs it unconditionally; alerts repeats it.
+
+    Passes only after the whole config was read and scanned; a scan that cannot finish fails as unverified."""
+    fix_read = f"make {env.paths.show(env.paths.config)} a UTF-8 file readable by you, then rerun steer doctor"
     try:
-        raw = env.paths.config.read_text(encoding="utf-8") if env.paths.config.is_file() else ""
-    except OSError:
-        raw = ""
+        raw = env.paths.config.read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        return check("alerts.secrets", "pass", "no Steer config, so no third-party credentials in it")
+    except UnicodeDecodeError:
+        return check("alerts.secrets", "fail", "the Steer config is not valid UTF-8; credential scan unverified", fix_read)
+    except OSError as exc:
+        return check("alerts.secrets", "fail",
+                     f"the Steer config could not be read ({type(exc).__name__}); credential scan unverified", fix_read)
     import steer_validate
 
     if raw and (steer_validate.credential_like_with_urls(raw) or re.search(r"(?i)sentry[_-]?(auth[_-]?)?token", raw)):
@@ -2760,6 +2768,8 @@ def token_path_in_use(env: Env) -> Optional[Path]:
 
 
 def run_doctor(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
+    if args.phase == AGENTS_PHASE and getattr(args, "expect", None):
+        raise SetupError(f"--expect checks optional readiness in --phase core (or all), not --phase {AGENTS_PHASE}")
     if args.phase == AGENTS_PHASE:
         import agent_currency
 
@@ -3106,13 +3116,14 @@ def check_optional_readiness(env, cfg, *, now=None, expect=None):
     for provider in ("claude", "codex"):
         cid = f"quota.{provider}"
         auth = "unknown"
+        missing = object()
         try:
             value = json.loads((root / f"{provider}.v1.json").read_bytes()[:1048577])
         except FileNotFoundError:
-            value = None
+            value = missing
         except (OSError, ValueError):
             value = "unreadable"
-        if value is None:
+        if value is missing:
             r = rd.assess_sample(present=False, taken_at=None, now=now, max_age=1800)
         elif not isinstance(value, dict):
             r = rd.Readiness("failed", "sample unreadable")
@@ -3145,13 +3156,25 @@ def check_optional_readiness(env, cfg, *, now=None, expect=None):
             detail=("local patch evidence fresh and complete" if r.verified
                     else "local patch evidence stale, missing or unknown") + f" ({r.state})",
             fix="schedule steer host-updates --write every 15 minutes"))
+    unreadable_fix = "restore read access to the Steer database (desk.db) and rerun steer doctor"
+    db_present = os.path.lexists(env.paths.db)
     conn = _db_ro(env.paths.db)
+    installed: Optional[float] = None
+    definitions: Dict[str, Dict[str, str]] = {}
+    if conn is None and db_present:
+        out.append(check("presets.readiness", "fail" if scoped else "warn",
+                         "enabled presets could not be read: the Steer database cannot be opened", unreadable_fix))
+    if conn is not None:
+        try:
+            installed_row = conn.execute("SELECT value FROM meta WHERE key=?", (rd.INSTALLED_SINCE_META_KEY,)).fetchone()
+            installed = rd.parse_time(installed_row[0]) if installed_row else None
+            definitions = user_playbooks.read_definitions(conn)
+        except sqlite3.Error:
+            installed, definitions = None, {}
     try:
         runs = preset_runner.read_runs(conn) if conn else {}
         stored = steer_presets.read_stored_presets(conn) if conn else {}
         zone = steer_presets.preset_timezone(conn) if conn else "UTC"
-        installed_row = conn.execute("SELECT value FROM meta WHERE key=?", (rd.INSTALLED_SINCE_META_KEY,)).fetchone() if conn else None
-        installed = rd.parse_time(installed_row[0]) if installed_row else None
         for pid, entry in stored.items():
             spec = steer_presets.SPECS_BY_ID[pid]
             if not entry["enabled"] or spec.get("read_only"):
@@ -3167,20 +3190,16 @@ def check_optional_readiness(env, cfg, *, now=None, expect=None):
                         f"{r.age_seconds if r.age_seconds is not None else 'unknown'}"
                         + (f"; due at {r.due_at}" if r.due_at else "") + (f"; missed runs={missed}" if missed else "")),
                 fix="inspect the runner and verified System route; do not replay a possibly delivered slot"))
-    except (sqlite3.Error, ValueError, KeyError):
-        out.append(check("presets.readiness", "fail" if scoped else "warn", "preset receipts unreadable",
-                         "inspect the runner database"))
+    except (sqlite3.Error, ValueError, KeyError, TypeError):
+        out.append(check("presets.readiness", "fail" if scoped else "warn",
+                         "enabled presets could not be read: preset settings or receipts are unreadable",
+                         "inspect the runner database; do not replay a possibly delivered slot"))
     finally:
         if conn:
             conn.close()
     custom = user_playbooks.inspect(cfg, env.paths.db, now=now)
     for warning in custom["warnings"]:
         out.append(check("playbooks.readiness", "fail" if scoped else "warn", warning, "run steer playbooks check --json"))
-    toml = user_playbooks.config_path()
-    try:
-        edited = toml.stat().st_mtime if toml is not None else None
-    except OSError:
-        edited = None
     for row in custom["playbooks"]:
         if not row["enabled"]:
             continue
@@ -3191,9 +3210,15 @@ def check_optional_readiness(env, cfg, *, now=None, expect=None):
             receipt = {"last_run_at": row["last_run_at"], "last_useful_at": row["last_useful_at"],
                        "last_result": row["last_result"],
                        "status": {"interrupted": "running", "pending": ""}.get(row["status"], row["status"])}
+            # The runner notes when these settings first held; a file edit alone (a comment) never resets them.
+            # Settings the runner has not recorded yet are judged from the install alone (fail closed).
+            key = user_playbooks.definition_key(schedule=row["schedule"], enabled=row["enabled"], skill=row["skill"],
+                                                workspace=row["owner"])
+            noted = definitions.get(row["id"])
+            since = rd.parse_time(noted["since"]) if noted and noted["key"] == key else None
             try:
                 r = rd.assess_job(schedule=row["schedule"], zone=row["timezone"], receipt=receipt, now=now,
-                                  changed_at=_not_after(now, edited, installed))
+                                  changed_at=_not_after(now, since, installed))
             except (ValueError, KeyError):
                 r = rd.Readiness("failed", "its schedule could not be read")
         out.append(_readiness_row(
@@ -3219,31 +3244,47 @@ def check_optional_readiness(env, cfg, *, now=None, expect=None):
     return out
 
 
-def check_routes(env, cfg):
-    import desk_d
+# A verified agent in one of these states can take a send now or once it settles (a blocked agent is reachable).
+ROUTE_LIVE_STATES = frozenset({"idle", "done", "working", "blocked", "error", "running"})
+
+
+def _route_transport(cfg):
+    """The delivery transport as the selected config sets it up: its local owner, user mode, apps and gate policy."""
+    import hc_transport
     from steer_quota import discover_agy
+
+    rt = cfg.get("runtime", {}) or {}
+    policy = Path(rt.get("gate_policy_path") or hc_transport.GATE_POLICY_PATH).expanduser()
+    return hc_transport.HCTransport(
+        hc_bin=discover_agy(rt.get("hc_bin", ""), tool="hc") or None,
+        single_user=bool(rt.get("single_user", False)), local_apps=rt.get("local_apps"),
+        trusted_root_prefix=rt.get("trusted_root_prefix") or None, local_owner=cfg.get("local_owner"),
+        gate_policy_path=policy, use_gate_socket=policy.is_file())
+
+
+def check_routes(env, cfg):
+    """route.<workspace>: the transport's read-only probe (nothing is sent). Pass only when the configured agent's
+    identity is verified on its route (the terminal's foreground process locally; the gate's own name, address and
+    app check for a business) and it is in a live state."""
     out = []
-    binary = discover_agy(cfg.get("runtime", {}).get("hc_bin", ""), tool="hc")
-    transport = desk_d.HCTransport(hc_bin=binary, single_user=cfg.get("runtime", {}).get("single_user", False))
+    transport = _route_transport(cfg)
     for workspace in cfg.get("workspaces", []):
-        available = False
-        local = transport.single_user or workspace["id"] == cfg.get("local_owner")
+        target = workspace["orchestrator"]
         try:
-            if local and binary:
-                term, _ = transport._lookup_local_term(workspace["orchestrator"], desk_d._clean_hc_env())
-                if term:
-                    binding, _ = transport._verify_local_term(workspace["orchestrator"], term, oldest_age_sec=0, require_ready=False)
-                    available = binding is not None
-            elif not local:
-                gate = desk_d._load_gate_business_cfg(workspace["id"], policy_path=Path(cfg.get("runtime", {}).get("gate_policy_path") or desk_d.GATE_POLICY_PATH).expanduser())
-                response = desk_d._call_platform_socket(gate, "agent.get", {"target": workspace["orchestrator"]}, timeout=5) if gate else None
-                info = (response or {}).get("result", {}).get("agent", {})
-                available = info.get("agent_status") in ("idle", "working", "done", "blocked", "error")
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
-        out.append(check(f"route.{workspace['id']}", "pass" if available else "warn",
-                         "configured route verified available" if available else "configured route unavailable or unverified",
-                         "check the configured terminal, native agent registration and gate; test sends remain explicit"))
+            probe = transport.probe(workspace["id"], target)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            probe, why = None, f"probe failed ({type(exc).__name__})"
+        if probe is not None:
+            why = probe.detail or probe.status
+        if probe is not None and probe.reachable and probe.identity is not None and probe.state in ROUTE_LIVE_STATES:
+            row = check(f"route.{workspace['id']}", "pass",
+                        f"{target} verified on the {probe.route} route (state={probe.state})")
+        else:
+            state = f"state={probe.state}; " if probe is not None and probe.state else ""
+            row = check(f"route.{workspace['id']}", "warn",
+                        f"configured route unavailable or unverified: {state}{why}"[:300],
+                        "check the configured terminal, native agent registration and gate; test sends remain explicit")
+        out.append(row)
     return out
 
 

@@ -800,14 +800,18 @@ class DoctorReadinessTests(PrivateFixture):
 
     def test_route_probe_is_readonly_and_verified(self):
         env = self.env()
-        with mock.patch.object(steer_quota, "discover_agy", return_value="/usr/bin/hc"), mock.patch.object(desk_d, "HCTransport") as transport:
-            transport.return_value.single_user = True
-            transport.return_value._lookup_local_term.return_value = ({"state": "live"}, ("ok", ""))
-            transport.return_value._verify_local_term.return_value = (("verified",), ("ok", ""))
+        import hc_transport
+        verified = hc_transport.ProbeResult("local", hc_transport.AgentIdentity("local", "w1:p1", "claude", 4242),
+                                            "idle", True, True, "ready", "")
+        refused = hc_transport.ProbeResult("local", None, None, False, False, "error", "unverified foreground=bash")
+        with mock.patch.object(steer_quota, "discover_agy", return_value="/usr/bin/hc"), \
+                mock.patch.object(hc_transport.HCTransport, "deliver", side_effect=AssertionError("sent")), \
+                mock.patch.object(hc_transport.HCTransport, "probe", return_value=verified) as probe:
             self.assertEqual(steer_setup.check_routes(env, CONFIG)[0]["status"], "pass")
-            transport.return_value.deliver.assert_not_called()
-            transport.return_value._verify_local_term.return_value = (None, ("error", ""))
-            self.assertEqual(steer_setup.check_routes(env, CONFIG)[0]["status"], "warn")
+            probe.return_value = refused
+            row = steer_setup.check_routes(env, CONFIG)[0]
+            self.assertEqual(row["status"], "warn")
+            self.assertIn("unverified foreground=bash", row["detail"])
 
 
 class MoreReadinessTests(PrivateFixture):

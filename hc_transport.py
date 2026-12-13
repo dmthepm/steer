@@ -391,8 +391,14 @@ class HCTransport:
         local_apps: Optional[List[str]] = None,
         trusted_root_prefix: Optional[str] = None,
         versioned_exe_roots: Optional[Dict[str, Tuple[Path, ...]]] = None,
+        local_owner: Optional[str] = None,
+        gate_policy_path: Optional[Path] = None,
     ) -> None:
+        """local_owner and gate_policy_path default to this process's Steer config; a caller judging another
+        config (steer doctor with --state-dir) passes that config's."""
         import shutil
+        self.local_owner = LOCAL_OWNER if local_owner is None else str(local_owner)
+        self.gate_policy_path = gate_policy_path
         self.single_user = SINGLE_USER_MODE if single_user is None else bool(single_user)
         if steer_paths.ISOLATE_AGENTS:
             # No PATH search, fallback or explicit override can reach an executable.
@@ -404,7 +410,7 @@ class HCTransport:
             self.hc_bin = hc_bin or shutil.which("hc") or str(Path.home() / ".local/bin/hc")
             self.gate_prompt_bin = gate_prompt_bin or shutil.which("gate-prompt") or "/usr/local/bin/gate-prompt"
             # Use the verified socket unless the caller supplied a custom gate.
-            self.use_gate_socket = (gate_prompt_bin is None and GATE_POLICY_PATH.is_file()) if use_gate_socket is None else use_gate_socket
+            self.use_gate_socket = (gate_prompt_bin is None and Path(gate_policy_path or GATE_POLICY_PATH).is_file()) if use_gate_socket is None else use_gate_socket
         self.verify_local_proc = verify_local_proc
         self.local_exe_prefixes = local_exe_prefixes
         self.trusted_root_prefix = trusted_root_prefix
@@ -427,7 +433,7 @@ class HCTransport:
         """
         env = _clean_hc_env()
         safe_prompt = sanitize_gate_prompt(prompt_text)
-        if routes_to_local_hc(owner, self.single_user):
+        if self._routes_local(owner):
             return Delivery(*self._deliver_local_hc(target_agent, safe_prompt, env, oldest_age_sec=oldest_age_sec))
         return Delivery(*self._deliver_business_gate(owner, target_agent, safe_prompt, env,
                                                      oldest_age_sec=oldest_age_sec))
@@ -439,7 +445,7 @@ class HCTransport:
         `ready` means a send now would be accepted (`status` is "ready"), else `status`/`detail` are what deliver()
         would answer before sending. deliver() repeats every check, so a probe never stands in for one.
         """
-        if routes_to_local_hc(owner, self.single_user):
+        if self._routes_local(owner):
             term, err = self._lookup_local_term(target_agent, _clean_hc_env())
             if term is None:
                 return ProbeResult(LOCAL_ROUTE, None, None, False, False, *err)
@@ -460,6 +466,10 @@ class HCTransport:
         if refusal is not None:
             return ProbeResult(identity.route, identity, state, True, False, *refusal)
         return ProbeResult(identity.route, identity, state, True, True, "ready", "")
+
+    def _routes_local(self, owner: str) -> bool:
+        """routes_to_local_hc for this transport's own local owner."""
+        return owner == self.local_owner or bool(self.single_user)
 
     def _verify_local_term(
         self,
@@ -782,7 +792,8 @@ class HCTransport:
         """
         if not self.use_gate_socket:
             return None, ("error", "business gate socket required; refusing private prompt on argv")
-        cfg = _load_gate_business_cfg(owner)
+        cfg = (_load_gate_business_cfg(owner) if self.gate_policy_path is None
+               else _load_gate_business_cfg(owner, self.gate_policy_path))
         if cfg is None:
             return None, ("busy", f"no gate config for {owner}")
         ping_resp = _call_platform_socket(cfg, "ping", {}, timeout=5.0)

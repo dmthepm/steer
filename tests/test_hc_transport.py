@@ -473,14 +473,12 @@ class CompatibilityTests(unittest.TestCase):
         self.assertEqual(json.dumps(hc_transport.Delivery("delivered", "t1")), '["delivered", "t1"]')
         self.assertEqual(set(hc_transport.DELIVERY_STATUSES), {"delivered", "busy", "uncertain", "error"})
 
-    def test_shared_cli_release_never_names_or_loads_the_transport(self):
-        # The transport is daemon-side. A shared CLI module that comes to import it must list it in the release.
+    def test_shared_cli_release_ships_the_transport_and_never_loads_the_daemon(self):
+        # steer doctor's route check probes through the transport, so the shared release ships it; the daemon
+        # (desk_d) stays out: no shared module imports it at the top level, and importing one never loads it.
         shared = [n for n in steer_setup.SHARED_RELEASE_CLI_FILES if n.endswith(".py")]
-        self.assertNotIn("hc_transport.py", steer_setup.SHARED_RELEASE_CLI_FILES)
-        for name in shared:
-            with self.subTest(module=name):
-                self.assertNotRegex((ROOT / name).read_text(encoding="utf-8"),
-                                    r"(?m)^\s*(import|from)\s+hc_transport\b")
+        self.assertIn("hc_transport.py", steer_setup.SHARED_RELEASE_CLI_FILES)
+        self.assertNotRegex((ROOT / "hc_transport.py").read_text(encoding="utf-8"), r"(?m)^\s*(import|from)\s+desk_d\b")
         with tempfile.TemporaryDirectory() as tmp:
             release = Path(tmp) / "release"
             release.mkdir()
@@ -499,7 +497,7 @@ class CompatibilityTests(unittest.TestCase):
                     self.assertEqual(proc.returncode, 0, proc.stderr)
                     missing, loaded = json.loads(proc.stdout)
                     self.assertNotIn(missing, ("desk_d", "hc_transport"))
-                    self.assertEqual(loaded, [])
+                    self.assertNotIn("desk_d", loaded)
 
 
 if __name__ == "__main__":

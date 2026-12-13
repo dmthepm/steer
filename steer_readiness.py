@@ -30,7 +30,9 @@ INTERRUPTED_AFTER_SECONDS = 900
 # How long after a due time its run may take before the due time must be proven: three periods, at most this.
 MAX_GRACE_SECONDS = 900
 CLOCK_SKEW_SECONDS = 300
-SCAN_DAYS = 400
+# How far back or ahead a due time is searched: 28 years (one Gregorian weekday cycle), so a valid sparse schedule
+# such as 29 February, or 29 February on a Monday, always finds its latest and next due times.
+MAX_SCAN_DAYS = 28 * 366
 # Written once when the Desk database is created (desk_d.OWED_SINCE_META_KEY): the floor for "since it was set".
 INSTALLED_SINCE_META_KEY = "owed_since"
 
@@ -88,13 +90,20 @@ def _day_candidates(parsed, tz: ZoneInfo, day: dt.date, reverse: bool) -> List[f
     return sorted(found, reverse=reverse)
 
 
-def occurrences_before(schedule: str, zone: str, before: float, count: int = 2) -> List[float]:
-    """The newest COUNT due times at or before BEFORE, newest first (cron in ZONE, as the runners read it)."""
+def occurrences_before(schedule: str, zone: str, before: float, count: int = 2, *,
+                       not_before: Optional[float] = None) -> List[float]:
+    """The newest COUNT due times at or before BEFORE, newest first (cron in ZONE, as the runners read it).
+
+    The search stops at NOT_BEFORE when given (earlier due times are not wanted), else after MAX_SCAN_DAYS."""
     parsed, tz = user_playbooks.cron_fields(schedule), ZoneInfo(zone)
     day = dt.datetime.fromtimestamp(before, tz).date()
+    stop = dt.datetime.fromtimestamp(not_before, tz).date() if not_before is not None else None
     out: List[float] = []
-    for _ in range(SCAN_DAYS):
-        out.extend(ts for ts in _day_candidates(parsed, tz, day, reverse=True) if ts <= before)
+    for _ in range(MAX_SCAN_DAYS):
+        if stop is not None and day < stop:
+            break
+        out.extend(ts for ts in _day_candidates(parsed, tz, day, reverse=True)
+                   if ts <= before and (not_before is None or ts >= not_before))
         if len(out) >= count:
             return out[:count]
         day -= dt.timedelta(days=1)
@@ -105,7 +114,7 @@ def next_occurrence(schedule: str, zone: str, after: float) -> Optional[float]:
     """The first due time strictly after AFTER."""
     parsed, tz = user_playbooks.cron_fields(schedule), ZoneInfo(zone)
     day = dt.datetime.fromtimestamp(after, tz).date()
-    for _ in range(SCAN_DAYS):
+    for _ in range(MAX_SCAN_DAYS):
         later = [ts for ts in _day_candidates(parsed, tz, day, reverse=False) if ts > after]
         if later:
             return later[0]
@@ -125,7 +134,9 @@ def assess_job(
 
     The job must prove its latest due time once that time is older than the grace (three periods, at most
     MAX_GRACE_SECONDS). A due time before changed_at (when its setting last changed, or the install) is not owed:
-    the job is awaiting its first due run since then.
+    the job is awaiting its first due run since then. The newest run decides: a run that ended without a useful
+    result after the last useful one is failed. A receipt dated in the future (past the clock skew) proves nothing
+    and fails.
     """
     if changed_at is not None and changed_at > now + CLOCK_SKEW_SECONDS:
         changed_at = None  # a change time after now (a clock step) proves nothing about which due times are owed
@@ -136,7 +147,7 @@ def assess_job(
     useful_age = _age(now, useful_at)
     latest = occurrences_before(schedule, zone, now, 2)
     grace = min(MAX_GRACE_SECONDS, 3 * (latest[0] - latest[1])) if len(latest) == 2 else MAX_GRACE_SECONDS
-    owed = occurrences_before(schedule, zone, now - grace, 1)
+    owed = occurrences_before(schedule, zone, now - grace, 1, not_before=changed_at)
     required = owed[0] if owed else None
     if changed_at is not None and required is not None and required < changed_at:
         required = None
@@ -145,10 +156,16 @@ def assess_job(
     def result(state: str, detail: str, due: Optional[float]) -> Readiness:
         return Readiness(state, detail, useful_age, outcome, iso(due))
 
+    future = [t for t in (run_at, useful_at) if t is not None and t > now + CLOCK_SKEW_SECONDS]
+    if future:
+        return result("failed", "a receipt is dated in the future (a clock step?); it proves nothing", required)
     if status == "running" and (run_at is None or now - run_at > INTERRUPTED_AFTER_SECONDS):
         return result("interrupted", "interrupted running slot; do not replay it", required)
+    in_flight = status == "running" or status in IN_FLIGHT_STATUSES
+    if run_at is not None and useful_at is not None and run_at > useful_at and not in_flight:
+        return result("failed", f"the newest run ended {outcome} after the last useful one", required)
     # Receipts, due times and change times all come from this host's clock: no skew is allowed below the floor.
-    if useful_at is not None and (floor is None or useful_at >= floor) and useful_at <= now + CLOCK_SKEW_SECONDS:
+    if useful_at is not None and (floor is None or useful_at >= floor):
         return result("verified", "a useful run covers the latest due time", required)
     if required is None:
         due = next_occurrence(schedule, zone, max(now - grace, changed_at or now - grace))

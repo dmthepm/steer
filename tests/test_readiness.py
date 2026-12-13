@@ -128,6 +128,50 @@ class AssessJobTests(unittest.TestCase):
     def test_change_time_after_now_is_ignored(self):
         self.assertEqual(self.job(changed_at=NOW + 86400).state, "overdue")
 
+    def test_a_failed_run_after_the_useful_one_is_never_verified(self):
+        # Minute job: useful 100 s ago, then a run 30 s ago that failed. The newest run decides.
+        receipt = {"status": "error", "last_result": "error", "last_run_at": iso(NOW - 30), "last_useful_at": iso(NOW - 100)}
+        r = self.job(receipt, schedule="* * * * *")
+        self.assertEqual((r.state, r.last_outcome), ("failed", "error"))
+        self.assertTrue(r.blocks())
+        ambiguous = {**receipt, "status": "ambiguous", "last_result": "uncertain"}
+        self.assertEqual(self.job(ambiguous, schedule="* * * * *").state, "failed")
+        # A run still in flight after a useful one keeps the useful proof.
+        running = {"status": "running", "last_result": None, "last_run_at": iso(NOW - 30), "last_useful_at": iso(NOW - 100)}
+        self.assertEqual(self.job(running, schedule="* * * * *").state, "verified")
+        # The useful run is the newest run: verified.
+        useful = {"status": "checked", "last_result": "checked", "last_run_at": iso(NOW - 30), "last_useful_at": iso(NOW - 30)}
+        self.assertEqual(self.job(useful, schedule="* * * * *").state, "verified")
+
+    def test_receipt_times_in_the_future_fail(self):
+        tomorrow = NOW + 86400
+        running = self.job({"status": "running", "last_result": None, "last_run_at": iso(tomorrow)})
+        self.assertEqual(running.state, "failed")
+        self.assertTrue(running.blocks(), "a run dated tomorrow is never a nonblocking pending run")
+        queued = self.job({"status": "busy", "last_result": "queued", "last_run_at": iso(tomorrow)})
+        self.assertEqual(queued.state, "failed")
+        useful = self.job({"status": "quiet", "last_result": "quiet", "last_run_at": iso(tomorrow),
+                           "last_useful_at": iso(tomorrow)})
+        self.assertEqual(useful.state, "failed")
+        self.assertIn("future", useful.detail)
+        # Inside the allowed clock skew it is still an ordinary receipt.
+        near = self.job({"status": "quiet", "last_result": "quiet", "last_run_at": iso(NOW + 60), "last_useful_at": iso(NOW + 60)})
+        self.assertEqual(near.state, "verified")
+
+    def test_a_sparse_schedule_owes_the_due_time_it_missed_years_ago(self):
+        leap = "0 12 29 2 *"
+        r = self.job(schedule=leap, changed_at=ts(2023, 1, 15), now=ts(2026, 12, 9))
+        self.assertEqual((r.state, r.due_at), ("overdue", "2024-02-29T12:00:00Z"))
+        self.assertTrue(r.blocks())
+        later = self.job(schedule=leap, changed_at=ts(2024, 3, 1), now=ts(2026, 12, 9))
+        self.assertEqual((later.state, later.due_at), ("awaiting", "2028-02-29T12:00:00Z"))
+        proved = self.job({"status": "quiet", "last_result": "quiet", "last_run_at": iso(ts(2024, 2, 29, 12, 1)),
+                           "last_useful_at": iso(ts(2024, 2, 29, 12, 1))}, schedule=leap, changed_at=ts(2023, 1, 15),
+                          now=ts(2026, 12, 9))
+        self.assertEqual(proved.state, "verified")
+        # No floor at all: the newest due time ever is owed.
+        self.assertEqual(self.job(schedule=leap, changed_at=None, now=ts(2026, 12, 9)).due_at, "2024-02-29T12:00:00Z")
+
 
 class AssessSampleTests(unittest.TestCase):
     def sample(self, **kw):
@@ -274,6 +318,63 @@ class DoctorReadinessTests(unittest.TestCase):
             with self.subTest(check=cid):
                 self.assertEqual((rows[cid]["status"], rows[cid]["state"], rows[cid]["required"]), ("fail", "absent", True))
 
+    def runner_tick(self, at):
+        """The Playbook runner's tick at a minute nothing is due: it only records what it sees."""
+        result = user_playbooks.tick(self.db, CONFIG, now=at)
+        self.assertEqual(result["runs"], [])
+
+    def test_a_comment_only_edit_never_resets_an_overdue_playbook(self):
+        self.write_playbook()
+        self.runner_tick(ts(2026, 11, 1, 0, 5))
+        self.assertEqual(self.readiness(expect=[])["playbook.weekly-review"]["state"], "overdue")
+        with self.toml.open("a") as fh:
+            fh.write("# a note, nothing else\n")
+        os.utime(self.toml, (NOW - 60, NOW - 60))
+        self.runner_tick(NOW - 30)
+        row = self.readiness(expect=[])["playbook.weekly-review"]
+        self.assertEqual((row["state"], row["status"]), ("overdue", "fail"))
+        # A real change to its schedule is a new setting: it awaits its first due run since then.
+        self.toml.write_text(self.toml.read_text().replace('"0 18 * * 0"', '"0 19 * * 0"'))
+        os.utime(self.toml, (NOW - 20, NOW - 20))
+        self.runner_tick(NOW - 10)
+        self.assertEqual(self.readiness(expect=[])["playbook.weekly-review"]["state"], "awaiting")
+
+    def test_a_playbook_the_runner_has_not_recorded_is_judged_from_the_install(self):
+        self.write_playbook()
+        os.utime(self.toml, (NOW - 60, NOW - 60))  # a fresh file time alone proves nothing
+        self.assertEqual(self.readiness(expect=[])["playbook.weekly-review"]["state"], "overdue")
+
+    def test_an_unreadable_preset_database_is_a_failing_row(self):
+        if os.getuid() == 0:
+            self.skipTest("root reads any file")
+        self.write_quota("codex", 60)
+        self.daemon.close()
+        self.db.chmod(0)
+        self.addCleanup(self.db.chmod, 0o600)
+        rows = {r["id"]: r for r in steer_setup.check_optional_readiness(self.env, CONFIG, now=NOW, expect=["quota.codex"])}
+        self.assertEqual(rows["quota.codex"]["status"], "pass", "independent checks still run")
+        self.assertEqual(rows["presets.readiness"]["status"], "fail")
+        self.assertIn("could not be read", rows["presets.readiness"]["detail"])
+
+    def test_an_invalid_preset_receipt_still_judges_playbooks(self):
+        self.write_playbook()
+        with self.daemon.conn:
+            self.daemon.conn.execute("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET "
+                                     "value=excluded.value", (preset_runner.RUNS_KEY, "[1, 2]"))
+        rows = self.readiness(expect=["quota.codex"])
+        self.assertEqual(rows["presets.readiness"]["status"], "fail")
+        self.assertEqual(rows["playbook.weekly-review"]["state"], "overdue")
+
+    def test_a_null_quota_sample_is_broken_evidence_not_absent(self):
+        (self.root / "quota").mkdir()
+        for body in ("null", "[]", "3"):
+            with self.subTest(body=body):
+                (self.root / "quota/codex.v1.json").write_text(body)
+                for expect in (None, [], ["quota.claude"]):
+                    row = self.readiness(expect=expect)["quota.codex"]
+                    self.assertEqual((row["status"], row["state"]), ("warn", "failed"))
+                self.assertEqual(self.readiness(expect=["quota.codex"])["quota.codex"]["status"], "fail")
+
     def test_expected_route_must_pass(self):
         route = {"id": "route.ops", "status": "warn", "detail": "configured route unavailable or unverified", "fix": "x"}
         with mock.patch.object(steer_setup, "check_routes", return_value=[dict(route)]):
@@ -329,6 +430,106 @@ class DoctorExpectCliTests(SetupTestBase):
         self.assertEqual(_by_id(steer_setup.phase_alerts(self.make_env()), "alerts.secrets")["status"], "fail")
 
 
+    def test_agents_phase_refuses_expect_before_dispatch(self):
+        self.init(workspace=["ops:Ops:ops-orchestrator"])
+        import agent_currency
+        with mock.patch.object(agent_currency, "run_doctor", side_effect=AssertionError("dispatched")), \
+                self.assertRaisesRegex(steer_setup.SetupError, "--expect"):
+            steer_setup.run_doctor(_doctor_args(phase="agents", expect=["quota.codex"]), self.make_env())
+
+    def test_secrets_scan_that_cannot_finish_never_passes(self):
+        self.init(workspace=["ops:Ops:ops-orchestrator"])
+        env = self.make_env()
+        good = self.paths.config.read_bytes()
+        self.paths.config.write_bytes(good[:-2] + b"\xff\xfe" + good[-2:])
+        row = steer_setup.check_config_secrets(env)
+        self.assertEqual(row["status"], "fail")
+        self.assertIn("UTF-8", row["detail"])
+        self.paths.config.write_bytes(good)
+        if os.getuid() != 0:
+            self.paths.config.chmod(0)
+            try:
+                row = steer_setup.check_config_secrets(env)
+            finally:
+                self.paths.config.chmod(0o600)
+            self.assertEqual(row["status"], "fail")
+            self.assertIn("could not be read", row["detail"])
+        self.paths.config.unlink()
+        self.paths.config.mkdir()
+        self.addCleanup(self.paths.config.rmdir)
+        self.assertEqual(steer_setup.check_config_secrets(env)["status"], "fail")
+
+
+class RouteCheckTests(unittest.TestCase):
+    """route.<workspace> through the delivery transport's read-only probe, with the selected config's gate policy."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        policy = root / "gate-policy.json"
+        policy.write_text(json.dumps({"businesses": {"shop": {"platform_socket": str(root / "shop.sock")}}}))
+        self.cfg = {"local_owner": "ops", "system_owner": "ops",
+                    "runtime": {"single_user": False, "gate_policy_path": str(policy)},
+                    "workspaces": [{"id": "ops", "label": "Ops", "orchestrator": "ops-orchestrator"},
+                                   {"id": "shop", "label": "Shop", "orchestrator": "shop-orchestrator"}]}
+        self.env = steer_setup.Env(steer_setup.Paths(home=root, state_dir=root, repo_dir=ROOT))
+        self.calls = []
+        real = steer_setup._route_transport
+
+        def socket_on(cfg):
+            transport = real(cfg)
+            transport.use_gate_socket = True  # test isolation turns the socket off at construction
+            return transport
+        patcher = mock.patch.object(steer_setup, "_route_transport", side_effect=socket_on)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def route(self, agent, cid="route.shop"):
+        import hc_transport
+
+        def gate(cfg, method, params, timeout=30.0):
+            self.calls.append((cfg.get("platform_socket"), method, params))
+            if method == "ping":
+                return {"result": {"type": "pong", "gate": "platform-gate"}}
+            return {"result": {"agent": agent}}
+        with mock.patch.object(hc_transport, "_call_platform_socket", side_effect=gate):
+            rows = {r["id"]: r for r in steer_setup.check_routes(self.env, self.cfg)}
+        return rows[cid]
+
+    def test_a_wrong_or_unverified_gate_row_never_passes(self):
+        cases = {
+            "wrong agent, idle, no address": {"name": "other-agent", "agent_status": "idle", "agent": "claude"},
+            "right name, no address": {"name": "shop-orchestrator", "agent_status": "idle", "agent": "claude"},
+            "no app": {"name": "shop-orchestrator", "agent_status": "idle", "pane_id": "w1:p1"},
+            "finished (offline)": {"name": "shop-orchestrator", "agent_status": "offline", "agent": "claude", "pane_id": "w1:p1"},
+            "unknown state": {"name": "shop-orchestrator", "agent_status": "exited", "agent": "claude", "pane_id": "w1:p1"},
+            "empty": {},
+        }
+        for label, agent in cases.items():
+            with self.subTest(label):
+                self.assertEqual(self.route(agent)["status"], "warn")
+        self.assertTrue(self.calls)
+        self.assertEqual({sock for sock, _m, _p in self.calls}, {str(Path(self.temp.name) / "shop.sock")},
+                         "the selected config's gate policy names the socket")
+
+    def test_a_verified_agent_is_reachable_in_any_live_state(self):
+        for state in ("idle", "done", "working", "blocked", "error"):
+            with self.subTest(state):
+                row = self.route({"name": "shop-orchestrator", "agent_status": state, "agent": "claude", "pane_id": "w1:p1"})
+                self.assertEqual(row["status"], "pass")
+                self.assertIn(state, row["detail"])
+
+    def test_the_local_route_needs_a_verified_agent_foreground(self):
+        import hc_transport
+        shell = {"state": "live", "name": "ops-orchestrator", "address": "w1:p1", "foreground": {"name": "bash", "pid": 4242},
+                 "status": {"state": "idle", "app": "claude"}}
+        for term, err in ((None, ("error", "terminal not found")), (shell, ("ok", ""))):
+            with self.subTest(term=bool(term)), mock.patch.object(hc_transport.HCTransport, "_lookup_local_term",
+                                                                  return_value=(term, err)):
+                self.assertEqual(self.route({}, cid="route.ops")["status"], "warn")
+
+
 class SharedReleaseClosureTests(unittest.TestCase):
     def test_every_shared_module_imports_with_only_the_shared_release(self):
         files = steer_setup.SHARED_RELEASE_CLI_FILES
@@ -357,6 +558,33 @@ class SharedReleaseClosureTests(unittest.TestCase):
                     self.assertEqual(Path(loaded["file"]).parent, release)
                     self.assertNotIn(str(ROOT), loaded["path"])
                     self.assertTrue(all(f"{m}.py" in files for m in loaded["local"]), loaded["local"])
+
+    def test_packaged_cli_runs_the_scoped_doctor_from_the_shared_release_alone(self):
+        files = steer_setup.SHARED_RELEASE_CLI_FILES
+        with tempfile.TemporaryDirectory() as tmp:
+            release, home = Path(tmp) / "release", Path(tmp) / "home"
+            release.mkdir()
+            home.mkdir(mode=0o700)
+            for name in files:
+                shutil.copy2(ROOT / name, release / name)
+            env = {"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8",
+                   "STEER_TEST_ISOLATION": "1"}
+
+            def steer(*argv):
+                return subprocess.run([sys.executable, "-I", str(release / "steer"), *argv], cwd=home, env=env,
+                                      capture_output=True, text=True, timeout=120)
+            init = steer("init", "--workspace", "ops:Ops:ops-orchestrator", "--json")
+            self.assertEqual(init.returncode, 0, init.stderr[-2000:])
+            doctor = steer("doctor", "--phase", "core", "--expect", "quota.codex", "--json")
+            self.assertNotIn("ModuleNotFoundError", doctor.stderr)
+            self.assertNotIn("Traceback", doctor.stderr, doctor.stderr[-2000:])
+            self.assertIn(doctor.returncode, (0, 1), doctor.stderr[-2000:])
+            report = json.loads(doctor.stdout)
+            self.assertEqual(report["expect"], ["quota.codex"])
+            self.assertIn(report["verdict"], ("pass", "warn", "fail", "human"))
+            rows = {row["id"]: row for row in report["phases"]["core"]}
+            self.assertEqual((rows["quota.codex"]["status"], rows["quota.codex"]["state"]), ("fail", "absent"))
+            self.assertIn("route.ops", rows)
 
 
 if __name__ == "__main__":
