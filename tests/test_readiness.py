@@ -486,6 +486,12 @@ class DoctorReadinessTests(unittest.TestCase):
                     self.assertIn("receipt is unreadable", rows[cid]["detail"])
                 self.assertEqual(rows["quota.codex"]["state"], "verified")  # independent rows remain
                 self.assertNotIn("playbooks.readiness", rows)
+        # Running receipt with explicit null last_run_at becomes interrupted without crashing doctor
+        self.write_playbook({"status": "running", "last_run_at": None, "last_useful_at": None})
+        rows = self.readiness(expect=["quota.codex"])
+        self.assertEqual((rows["playbook.weekly-review"]["status"], rows["playbook.weekly-review"]["state"]),
+                         ("fail", "interrupted"))
+        self.assertEqual(rows["quota.codex"]["state"], "verified")
 
     def test_preset_settings_are_judged_from_one_read(self):
         """A repair committed while doctor reads cannot hide both the settings failure and the preset's own row."""

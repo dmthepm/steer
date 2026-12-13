@@ -535,9 +535,13 @@ def inspect(config, db_path=None, *, path=None, now=None, only=None):
             receipt = {}
         status = "unreadable" if problem else receipt.get("status") or "pending"
         if status == "running":
-            try:
-                age = now - dt.datetime.fromisoformat(receipt["last_run_at"].replace("Z", "+00:00")).timestamp()
-            except (KeyError, ValueError, TypeError):
+            raw_run = receipt.get("last_run_at")
+            if isinstance(raw_run, str):
+                try:
+                    age = now - dt.datetime.fromisoformat(raw_run.replace("Z", "+00:00")).timestamp()
+                except (ValueError, TypeError):
+                    age = 901
+            else:
                 age = 901
             if age > 900:
                 status = "interrupted"
