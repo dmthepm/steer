@@ -1043,5 +1043,98 @@ class VisualThemeTests(unittest.TestCase):
             self.assertEqual(json.loads(out)["card"]["status"], good)
 
 
+class BuriedHumanActionTipTests(unittest.TestCase):
+    """Advisory pre-flight tip: a hands-on step for the operator belongs on an Action card."""
+
+    def tip(self, kind="question", subject="Next step on the integration", body="One thing left.", context=""):
+        return steer_validate.buried_human_action_tip({"kind": kind, "subject": subject, "body": body, "context": context})
+
+    def payload_warnings(self, **card):
+        card.setdefault("topic_key", "ops:integration")
+        card.setdefault("context", "## Facts\n- Sync: ready to verify events")
+        errors, warnings = steer_cli.validate_card_payload(card)
+        self.assertEqual(errors, [], card)
+        return [w for w in warnings if w.startswith("buried-human-step")]
+
+    BURIED = (
+        {"body": "Please save the new webhook secret in the password manager, then I will redeploy."},
+        {"body": "Once it deploys, you need to sign in to the billing dashboard and turn on invoicing."},
+        {"body": "Can you run sudo apt upgrade on the build box today?"},
+        {"context": "## On you\n1. Create an API token in the tracker dashboard\n2. Paste the token into the vault"},
+        {"subject": "Paste the webhook secret into the password manager"},
+        {"body": "I need you to authorize the OAuth sign-in before the sync can start."},
+        {"context": "## Steps\n- Rotate the API key in the provider dashboard"},
+    )
+
+    def test_ask_and_notice_with_a_buried_step_get_the_tip(self):
+        for kind in ("question", "notice", "approval"):
+            for fields in self.BURIED:
+                with self.subTest(kind=kind, fields=fields):
+                    tip = self.tip(kind=kind, **fields)
+                    self.assertIsNotNone(tip)
+                    self.assertTrue(tip.startswith("buried-human-step ("), tip)
+                    self.assertIn("steer action", tip)
+                    self.assertIn("My Actions", tip)
+
+    def test_an_action_card_never_gets_the_tip(self):
+        for fields in self.BURIED:
+            with self.subTest(fields=fields):
+                self.assertIsNone(self.tip(kind="action", **fields))
+
+    def test_cards_that_mention_tokens_or_webhooks_in_passing_get_no_tip(self):
+        clean = (
+            {"subject": "Rotate the API token now?", "body": "The old token expires Friday. Should I rotate it?"},
+            {"kind": "notice", "body": "Rotated the API token and updated the webhook; checks pass."},
+            {"body": "Approve and I will create the webhook myself.", "subject": "Create the billing webhook?"},
+            {"kind": "notice", "body": "The webhook token expires on Friday; I will rotate it."},
+            {"kind": "notice", "context": "## Shipped\n- Create webhook: done\n- Rotate the token after deploy"},
+            {"kind": "notice", "context": "## Next\n- Rotate the signing secret in the dashboard after launch"},
+            {"kind": "notice", "context": "## Rollout\n- Create webhook: done\n- DNS change: shipped"},
+            {"body": "Pick how to store secrets.", "context": "## Options\n- Vault keeps every token in one place"},
+            {"kind": "notice", "context": "## Ran\n```bash\nsudo systemctl restart app\n```"},
+            {"body": "Approve this draft.", "context": "> Please save the token in your password manager."},
+            {"body": "Please pick A or B so I can start.", "context": "We add a webhook either way."},
+        )
+        for fields in clean:
+            with self.subTest(fields=fields):
+                self.assertIsNone(self.tip(**fields))
+
+    def test_validate_card_payload_appends_it_as_a_warning_only(self):
+        self.assertEqual(len(self.payload_warnings(kind="question", subject="Billing sync",
+                                                   body="Please paste the webhook secret into the password manager.")), 1)
+        self.assertEqual(self.payload_warnings(kind="action", subject="Billing sync",
+                                               body="Please paste the webhook secret into the password manager."), [])
+        self.assertEqual(self.payload_warnings(kind="question", subject="Billing sync", body="Should I add the webhook?"), [])
+
+    def test_it_is_linear_on_long_hostile_text(self):
+        import time
+        hostile = ("please " * 20000) + ("token " * 20000) + ("- " * 20000)
+        started = time.monotonic()
+        self.tip(body=hostile[:3900], context=hostile)
+        self.assertLess(time.monotonic() - started, 2.0)
+
+
+class BuriedHumanActionSendTests(unittest.TestCase):
+    setUp = SteerCliPublicTests.setUp
+    _run_cli = SteerCliPublicTests._run_cli
+
+    def test_send_still_succeeds_with_the_advisory_warning(self):
+        args = ["ask", "--subject", "Billing sync is ready", "--body",
+                "Please save the new webhook secret in the password manager, then I will redeploy.",
+                "--context", "## Facts\n- Sync: ready to verify events", "--topic", "ops:billing-sync", "--db", str(self.db_path), "--send"]
+        with mock.patch("steer_cli.push_new_local_card", return_value={}), mock.patch("steer_cli._stamp_provider"):
+            rc, out, err = self._run_cli(args)
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(out.startswith("OK sent "), out)
+        self.assertIn("steer warning: buried-human-step (body)", err)
+        action = ["action", "--subject", "Save the billing webhook secret", "--unblocks", "Lets the sync verify events.",
+                  "--step", "Open the provider dashboard", "--step", "Save the webhook secret in the password manager",
+                  "--topic", "ops:billing-secret", "--db", str(self.db_path), "--send"]
+        with mock.patch("steer_cli.push_new_local_card", return_value={}), mock.patch("steer_cli._stamp_provider"):
+            rc, out, err = self._run_cli(action)
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("buried-human-step", err)
+
+
 if __name__ == "__main__":
     unittest.main()

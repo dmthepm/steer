@@ -78,6 +78,7 @@ from steer_validate import (
     ROUTINE_ID_RE,
     TOPIC_KEY_RE,
     ack_plain_language_problems,
+    buried_human_action_tip,
     card_kind,
     parse_wait_until,
     code_meta_key_sql,
@@ -655,6 +656,11 @@ def validate_card_payload(
     # so here it is advice, never a refusal.
     if isinstance(raw_links, list) and missing_linear_project_link(subject, body, context, raw_links):
         warnings.append(f"missing-project-link: {PREFLIGHT_FIXES['missing-project-link']} (the gate bounces it unless it can add the workspace project link)")
+
+    # A hands-on step for the operator belongs on an Action card (My Actions): advice, never a refusal.
+    buried = buried_human_action_tip(card)
+    if buried:
+        warnings.append(buried)
 
     return errors, warnings
 

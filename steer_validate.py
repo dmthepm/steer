@@ -517,6 +517,73 @@ def _is_action_as_notice(card: Dict[str, Any], subject: str) -> bool:
     return False
 
 
+# Advisory only: a non-action card that asks the operator to do a hands-on step by hand. One sentence must hold a
+# hands-on verb and a hands-on target, and either address the operator ("please", "you need to", "can you") or
+# open with the bare verb as an instruction. A bare instruction phrased as a question ("Rotate the token now?") is
+# a decision, and one under a status heading (Shipped, Next...) or ending "Key: done" is the agent's own record.
+# Every pattern is a bounded alternation, so a check is linear in the text.
+_HANDS_ON_VERB = (r"(?:save|paste|store|add|put|enter|create|generate|rotate|revoke|set[ \t]+up|enable|sign[ \t]+in|"
+                  r"log[ \t]+in|authori[sz]e|complete|run|install|configure|register|connect|grant|change|update|"
+                  r"turn[ \t]+on|copy|upload)")
+_HANDS_ON_TARGET_RE = re.compile(
+    r"\b(?:api[ \t-]?keys?|tokens?|secrets?|webhooks?|password[ \t]+manager|vault|oauth|"
+    r"sign[ \t-]?in|log[ \t-]?in|sudo|dns|billing|dashboard)\b", re.IGNORECASE)
+_ADDRESSED_STEP_RE = re.compile(
+    r"\b(?:please|you(?:'ll|[ \t]+will)?[ \t]+(?:need|have)[ \t]+to|you[ \t]+(?:must|should)|"
+    r"(?:can|could|would)[ \t]+you|need[ \t]+you[ \t]+to)[ \t]+(?:(?:first|then|also|now)[ \t]+)?" + _HANDS_ON_VERB + r"\b",
+    re.IGNORECASE)
+_BARE_STEP_RE = re.compile(
+    r"^(?:[-*•][ \t]+|\d{1,2}[.)][ \t]+|step[ \t]+\d{1,2}[ \t]*[:.\-–—]?[ \t]+)?(?:\*\*|__)?"
+    + _HANDS_ON_VERB + r"\b", re.IGNORECASE)
+_STATUS_HEADING_RE = re.compile(
+    r"\b(?:shipped|moving|next|watch|waiting|done|status|plan|changed|why|risks?|notes?|background|history)\b",
+    re.IGNORECASE)
+_STATUS_FACT_RE = re.compile(
+    r"^[^:]{1,60}:[ \t]*(?:done|shipped|merged|completed?|fixed|landed|ok|yes|no|pending|waiting|n/?a)\b",
+    re.IGNORECASE)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])[ \t]+")
+
+
+def _buried_step_sentence(sentence: str, *, status_section: bool) -> bool:
+    text = sentence.strip()
+    if not text or not _HANDS_ON_TARGET_RE.search(text):
+        return False
+    if _ADDRESSED_STEP_RE.search(text):
+        return True
+    if status_section or text.endswith("?") or _STATUS_FACT_RE.match(text.lstrip("-*• \t")):
+        return False
+    return bool(_BARE_STEP_RE.match(text))
+
+
+def buried_human_action_tip(card: Dict[str, Any]) -> Optional[str]:
+    """Advisory pre-flight tip: a non-action card whose text asks the operator to do a hands-on step (save a token
+    or webhook secret to a password manager, sign in, run sudo, change a dashboard setting). Returns the warning
+    text, or None. Never a refusal: the card still sends."""
+    if card_kind(card.get("kind")) == "action":
+        return None
+    for field in ("subject", "body", "context"):
+        raw = card.get("title") if field == "subject" and not card.get("subject") else card.get(field)
+        in_code, status_section = False, False
+        for line in str(raw or "").splitlines():
+            trimmed = line.strip()
+            if trimmed.startswith("```"):
+                in_code = not in_code
+                continue
+            if in_code or trimmed.startswith(">"):
+                continue  # code to copy and drafts to approve are not instructions to the operator
+            if trimmed.startswith("#"):
+                status_section = bool(_STATUS_HEADING_RE.search(trimmed))
+                continue
+            for sentence in _SENTENCE_SPLIT_RE.split(trimmed):
+                if _buried_step_sentence(sentence, status_section=status_section):
+                    snippet = sentence.strip()
+                    snippet = snippet if len(snippet) <= 80 else snippet[:77] + "..."
+                    return (f"buried-human-step ({field}): \"{snippet}\" asks the operator to do a hands-on step; "
+                            "send it as `steer action` with --unblocks and numbered --step items so it lands in "
+                            "My Actions (advisory)")
+    return None
+
+
 def _has_escaped_newlines(card: Dict[str, Any]) -> bool:
     for field in ("context", "body"):
         raw = card.get(field)
