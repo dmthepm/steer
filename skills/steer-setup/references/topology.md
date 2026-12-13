@@ -9,9 +9,11 @@ Use the 5-question interview in `SKILL.md` to choose **one** situation below, th
 | Solo Mac | The deck and optional Herdr Desktop. Explain the sleep limit, and that host pressure reads only load and disk on macOS. For phone replies or scheduled agent wakes, recommend a Linux agent host with the Mac as a client. Never waive the process check that delivery makes. |
 | Solo Linux, even with many workspaces | Rootless `steer init --service`, private state and local `hc` under one login. Verify each workspace's route with a real reply the operator approves. Offer continuous monitoring only on a box with suitable uptime. |
 | Separate Linux accounts | Run the administrator recipe below **before** `steer init`. Missing infrastructure blocks isolated delivery: never silently collapse the accounts into one. |
-| Remote client | Pair to the one server, run `steer doctor --phase remote` on the client, and never start a second server. Desktop is optional; delivery still goes through `hc` on the server. |
+| Remote client | Pair to the one server and never start a second server. Run `steer doctor --phase remote` only on a client that uses the Herdr remote profile; a browser-only client just opens the server's HTTPS URL. Desktop is optional; delivery still goes through `hc` on the server. |
 
-**Administrator recipe for separate accounts.** An administrator provides, before init: a map from each workspace to its OS account; a gate policy naming each workspace's account and platform socket; a Unix socket per workspace account whose peer UID Steer checks before delivering; private state for each account; and one verified read-only shared CLI and skills release that every agent account runs (see [operator-cli.md](operator-cli.md#shared-release-for-agent-accounts)). Then prove each workspace with its own route and a real reply, check the release with `steer doctor --phase core`, and run `steer doctor --phase agents` per account if the operator asks.
+**Administrator recipe for separate accounts.** An administrator provides, before init: a map from each workspace to its OS account; a gate policy naming each workspace's account and platform socket; a Unix socket per workspace account whose peer UID Steer checks before delivering; private state for each account; and one verified read-only shared CLI and skills release that every agent account runs (see [operator-cli.md](operator-cli.md#shared-release-for-agent-accounts)). The administrator also supplies the validated multi-user Steer configuration: `runtime.single_user` false, the intended `local_owner`, and `runtime.gate_policy_path` naming the active gate policy. Do not rely on `steer init` defaults here: with two workspaces it writes a single-user runtime with the gate policy off, which routes every workspace to local `hc`.
+
+Before enabling the service or sending any test card, read the effective `steer.config.json` and run `steer doctor --phase core --json`: its `config` row must report the multi-user runtime, not single-user. Then send a test card per workspace and confirm each non-local reply reached the agent under its intended account. The operator-side `shared.release` row from `steer doctor --phase core` (run from the operator's own checkout, not the shared release) must read `pass`. Run `steer doctor --phase agents` per account if the operator asks.
 
 **Scheduled wakes need local `hc`.** Built-in Playbooks and custom skill wakes always wake a verified `hc` terminal under the server's own account, even where card replies to a workspace go through a gate. A gate that delivers replies does not certify scheduled wakes: offer them only for a verified local target, usually the System terminal named in Q2.
 
@@ -24,14 +26,16 @@ Mark each item **already on / recommended / needs a prerequisite / skipped**, wi
 - Already on: Release updates Playbook (undo: System → Playbooks).
 - Recommended: Tailscale Serve for private HTTPS (undo: `tailscale serve reset` when Steer is its only route); Home Screen app and push (undo: remove the app).
 - Needs a prerequisite: phone replies and scheduled wakes need a Linux agent host; offered later.
-- Skipped: `remote` (no second machine), `alerts` (no monitor yet), watchdog (not chosen).
+- Skipped: `herdr` (no agent delivery on this Mac), `remote` (no second machine), `alerts` (no monitor yet), watchdog (not chosen).
+- Finish: the deck, private HTTPS and the push path are verified; the human confirms each test card in chat; agent delivery is recorded as awaiting a Linux host.
 
 **Solo Linux, two projects under one login** (always-on box):
 
 - Already on: both workspaces from `steer init --workspace` with local `hc` replies; the default Playbooks.
 - Recommended: Codex usage through `steer quota --write --json` on a timer you own (undo: remove the timer); a backup-age Watch on your existing backup's success marker, from [day-2.md](day-2.md#watch-templates-backup-age-and-timer-overdue) (undo: remove its timer); one idle rescuer with `steer recovery set NAME` (undo: `steer recovery clear`).
 - Needs a prerequisite: none.
-- Skipped: `remote` (no client yet), watchdog (not chosen).
+- Skipped: `remote` (no client with a Herdr remote profile yet), watchdog (not chosen).
+- Finish: `herdr` passes (hc server and both orchestrators), and a real reply reaches each workspace's agent through `hc`.
 
 **Separate Linux accounts** (one workspace per OS account):
 
@@ -45,15 +49,15 @@ Mark each item **already on / recommended / needs a prerequisite / skipped**, wi
 Best for Day 1 or trying Steer on one repo before dedicating an always-on host.
 
 - **Runs here:** `desk-deck`, `desk-drain`, your `hc` orchestrator(s), and optional Herdr Desktop.
-- **Phases to run:** `0 → 5`, `7 → 9`. **Skip Phase 6 (`remote`)** — there is no second machine.
+- **Phases to run:** `0 → 4` and `7 → 9`, plus `5` (`herdr`: hc server and orchestrators) when agents receive replies here; Desktop mods only if used. **Skip Phase 6 (`remote`)** — there is no second machine.
 - **Honest sleep limit:** when a laptop sleeps or closes its lid, Steer stops serving and delivering replies until the machine wakes. Push notifications queued while awake arrive on the phone, and replies wait until the laptop is back online. Move to Topology 2 once you want overnight routines or always-on phone triage.
 
 ## 2. Always-On Server / Mini-PC + Remote Laptop (Recommended)
 
 Best for continuous background work, overnight playbooks, and reliable phone notifications.
 
-- **Always-on box (Linux mini-PC or Mac Mini):** runs `desk-deck`, `desk-drain`, Tailscale Serve (or private TLS reverse proxy), and your workspace `hc` orchestrators. Run Phases **`0 → 5`, `7 → 9`** here.
-- **Remote laptop:** runs **Phase 6 (`remote`)** only — clone Steer (or install the Herdr mod), pair once to the always-on box's tailnet HTTPS URL, and verify with `steer doctor --phase remote`. Do **not** start a second `desk-deck` server on the laptop.
+- **Always-on box (Linux mini-PC or Mac Mini):** runs `desk-deck`, `desk-drain`, Tailscale Serve (or private TLS reverse proxy), and your workspace `hc` orchestrators. Run Phases **`0 → 5`, `7 → 9`** here; `herdr` checks this server's hc and orchestrators, and Desktop mods only if used.
+- **Remote laptop:** with the Herdr remote profile, runs **Phase 6 (`remote`)** only — clone Steer (or install the Herdr mod), pair once to the always-on box's tailnet HTTPS URL, and verify with `steer doctor --phase remote`. A browser-only laptop opens that URL and runs no gate. Do **not** start a second `desk-deck` server on the laptop.
 - **Why it works better:** closing the laptop never interrupts agents, phone pushes, or reply delivery.
 
 ## 3. Optional Add-On: Off-Host Outage Watchdog
@@ -81,3 +85,7 @@ IOWeight=500
 - `MemoryLow` and `CPUWeight` take effect immediately in unprivileged `systemd --user` when `memory` and `cpu` controllers are delegated to the user slice.
 - `IOWeight` is valid syntax in user drop-ins and takes effect once the system-level user slice delegates the cgroup v2 `io` controller (`IOAccounting=yes`).
 - Avoid negative `Nice` or negative `OOMScoreAdjust` in unprivileged user units — they require elevated capabilities and are clamped or ignored without them.
+
+## Workspace entries
+
+A config holds 1–20 workspaces, each with a unique A–Z letter. Init assigns unused letters, and a later `steer init --workspace` adds entries without replacing settings. Invalid or duplicate ids, letters or specs fail.

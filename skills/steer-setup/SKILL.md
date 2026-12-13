@@ -14,18 +14,18 @@ Steer puts an agent's judgment calls on the operator's phone as short cards. Thi
 Complete this journey with the operator, checking each result before moving on:
 
 1. Install Steer on the chosen host using the interview and doctor gates below.
-2. Pair the phone, then **Add to Home Screen**. The Home Screen PWA is the primary mobile loop: open it, enable notifications there, answer a test card, and verify the reply reaches the agent through `hc`. A browser tab alone does not finish phone setup.
-3. Install the Herdr Desktop Steer skin from the **same release tag as the server**, using `steer init --herdr-mods` in that checkout. On a second machine, check out the server's tag first. Follow [references/herdr.md](references/herdr.md) and verify the herdr gate.
-4. Give a two-minute tour in the Home Screen app: open Live, inspect Host vitals, open Settings, and point out notifications and appearance. Ask whether they have other machines; configure remote access only for machines they choose. Have the operator return to the deck and answer a card.
-5. Hand off to [steer-workspaces](../steer-workspaces/SKILL.md) with the chosen topology and live terminal names. Shape persistent orchestrators, project PMs and disposable lanes; finish with a green delivery check.
+2. Pair the phone, then **Add to Home Screen**. The Home Screen PWA is the primary mobile loop: open it, enable notifications there and answer a test card. With agent delivery, verify the reply reaches the agent through `hc`; deck-only plans confirm in chat. A browser tab alone does not finish phone setup.
+3. On a server that delivers to agents, pass the herdr gate (hc server, orchestrator names). Only with Herdr Desktop, install its Steer skin via `steer init --herdr-mods` from the **server's release tag** (check it out first on a second machine). See [references/herdr.md](references/herdr.md).
+4. Give a two-minute tour in the Home Screen app: open Live, inspect Host vitals, open Settings, and point out notifications and appearance. Have the operator return to the deck and answer a card.
+5. Hand off to [steer-workspaces](../steer-workspaces/SKILL.md) with the chosen topology and live terminal names. With agent delivery, finish with a green delivery check.
 
 ## Updating to a new Steer release
 
 1. After the operator chooses A on a release card, confirm `origin` matches the card's approved `Repository`, check for local changes, fetch tags from `origin`, verify `git rev-parse "refs/tags/<tag>^{commit}"` equals the exact approved 40-char `Commit` (abort on any mismatch), and check out that verified tag/commit; stop if local changes would be lost.
 2. Restart the installed user service using its existing Linux systemd or macOS launchctl command; confirm the server responds and `steer version` reports that tag.
-3. Run `steer doctor --all`; fix failures and explain warnings before declaring the server ready.
-4. From that same verified commit/tag run `steer init --herdr-mods`, refresh any remote Desktop checkout (re-verifying the same 40-char commit) and shared CLI/skills release, reload Herdr Desktop, then run `steer doctor --phase herdr` and verify a reply through `hc`.
-5. On the next server start after an upgrade, a quiet turn-on-and-verify card appears. A asks System to run doctor, sync installed Desktop mods, review new opt-in features and Playbooks with the operator, and verify the chosen features live. B closes it quietly. Fresh installs stay silent.
+3. Pass each applicable phase gate (Done when, below); fix failures and explain warnings before declaring the server ready.
+4. If Desktop is in use, from that same verified commit/tag run `steer init --herdr-mods`, refresh any remote Desktop checkout (re-verifying the 40-char commit) and reload it. Refresh any shared CLI/skills release. With agent delivery, pass `steer doctor --phase herdr` and a reply through `hc`.
+5. The next server start after an upgrade shows a quiet turn-on-and-verify card: A asks System to run doctor, sync Desktop mods, review new opt-in features and Playbooks with the operator and verify them; B closes it. Fresh installs stay silent.
 
 For Host pressure profiles, Playbooks guard toggles, and which guards wake System, follow [references/guards.md](references/guards.md).
 
@@ -77,15 +77,15 @@ Every phase ends on `steer doctor --phase <phase>`. Treat the gate as **red** un
 | 2 | service | run the enable lines `steer init` printed (and optional Linux load isolation from [references/topology.md](references/topology.md)) | `loginctl enable-linger` only if it asks for a password | `steer doctor --phase service` |
 | 3 | expose | `tailscale serve --bg 8787`, or a proxy from [references/expose.md](references/expose.md) | Tailscale login, tailnet HTTPS | `steer doctor --phase expose` |
 | 4 | phone | hand off the pairing steps in [references/phone.md](references/phone.md) | pair, Add to Home Screen, Enable notifications | `steer doctor --phase phone`, then one test `steer notice` the human confirms |
-| 5 | herdr | install Herdr's `herdr-core` agent skill and the mod or layout, see [references/herdr.md](references/herdr.md) | approve key merges, look at the screenshot | `steer doctor --phase herdr` |
-| 6 | remote (client only) | clone on the laptop, run its gate | paste the token once in Herdr Setup | `steer doctor --phase remote` |
+| 5 | herdr (agent delivery) | install Herdr's `herdr-core` agent skill; the mod or layout only with Desktop, see [references/herdr.md](references/herdr.md) | approve key merges, look at the screenshot | `steer doctor --phase herdr` |
+| 6 | remote (Herdr remote profile only) | on that client, run its gate | paste the token once in Herdr Setup | `steer doctor --phase remote` |
 | 7 | alerts | pick monitors with the human, schedule `steer alert`, see [references/alerts.md](references/alerts.md); watchdog only if chosen in Q5 | only for adapters that need an account token | `steer doctor --phase alerts` |
-| 8 | tour | send one Decision, Action, FYI and Alert about the setup itself, see [references/playbook.md](references/playbook.md) | answers each on the phone | every reply reaches you through `hc` |
+| 8 | tour | send one Decision, Action, FYI and Alert about the setup itself, see [references/playbook.md](references/playbook.md) | answers each on the phone | each reply reaches you through `hc` (deck-only: chat) |
 | 9 | verify | gate each applicable phase by name | — | Done when, below |
 
-Install `steer-card` and `steer-visual` for sending agents, `steer-setup` for setup, and `steer-workspaces` for the System agent. Use `~/.claude/skills` for Claude Code or `~/.agents/skills` for Codex and compatible agents. Finish with `steer doctor --test-push`.
+Install `steer-card` and `steer-visual` for sending agents, `steer-setup` for setup, and `steer-workspaces` for the System agent. Use `~/.claude/skills` (Claude Code) or `~/.agents/skills` (Codex and compatible agents). Finish with `steer doctor --test-push`.
 
-Workspace limit: 1–20 entries, each with a unique A–Z letter. Init assigns unused letters and later `--workspace` flags add entries without replacing settings. Invalid or duplicate ids, letters or specs fail. Workspace names: `id` is short lowercase (`ops`, `shop`, `studio`); the orchestrator name must equal the live `hc` terminal name exactly, or replies wait in the queue.
+Workspace limits and letters: [references/topology.md](references/topology.md#workspace-entries). Names: `id` is short lowercase (`ops`, `shop`, `studio`); the orchestrator name must equal the live `hc` terminal name exactly, or replies wait in the queue.
 
 ## Handoff protocol
 
@@ -98,7 +98,7 @@ Some steps belong to the human. For each one:
 5. Run the gate.
 6. If it is still red, show the `fix:` line and repeat.
 
-Before phase 4 the handoff is chat text. **From phase 4 on, once the gate shows push delivered, send every remaining handoff as a `steer action` card** (`--step` per step, `--hint`, `--unblocks`), and wait for Done to arrive through `hc`. The setup then runs on Steer itself.
+Before phase 4 the handoff is chat text. **From phase 4 on, once the gate shows push delivered, send every remaining handoff as a `steer action` card** (one `--step` each) and wait for Done to arrive through `hc` (deck-only plans: in chat). The setup then runs on Steer itself.
 
 ## Security invariants
 
@@ -111,10 +111,10 @@ Doctor enforces these; keep them true while you work.
 5. Doctor output is safe to paste: modes, owners, byte lengths and HTTP codes only.
 
 ## Done when
-- Each applicable phase passes its gate by name: always `preflight`, `core`, `service`, `expose`, `phone`; `herdr` with Desktop; `remote` per client; `alerts` once a monitor runs. Explain each `WARN`.
+- Each applicable phase passes its gate by name: always `preflight`, `core`, `service`, `expose`, `phone`; `herdr` on a server that delivers to agents; `remote` on clients with a Herdr remote profile; `alerts` once a monitor runs. Explain each `WARN`.
 - Token, binding and exposure checks always run; `alerts.secrets` must read `pass` in `steer doctor --phase alerts --json`, even with no monitors.
-- The human has answered one card of each kind from the phone and you received each reply through `hc`.
+- The human has answered one card of each kind from the phone; with agent delivery each reply reached you through `hc`. Deck-only plans confirm in chat and record agent delivery as awaiting a Linux host.
 - At least one real monitor runs `steer alert` on a schedule, or the human chose to skip alerts. `steer doctor --all` stays a broad audit, where skipped phases may read `HUMAN` or `FAIL`.
 
 Card syntax and writing rules live in the `steer-card` skill; charts and diagrams in `steer-visual`.
-Operator-only CLI (`steer done`, remote `--remote` / `--url` / `--token-file` lookups, the shared-release check, and the read-only `steer doctor --phase agents` version report) lives in [references/operator-cli.md](references/operator-cli.md).
+Operator-only CLI (`steer done`, remote `--remote` lookups, the shared-release check, the `steer doctor --phase agents` version report) lives in [references/operator-cli.md](references/operator-cli.md).
