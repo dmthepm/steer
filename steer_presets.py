@@ -119,7 +119,7 @@ def resolve_routine_presets(stored: Any) -> Dict[str, Dict[str, Any]]:
     if isinstance(stored, (str, bytes)):
         try:
             raw = json.loads(stored)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             raw = None
     if not isinstance(raw, dict):
         return {spec["id"]: {**_default_entry(spec), "enabled": False} for spec in PRESET_SPECS}
@@ -191,7 +191,7 @@ def stored_presets_problem(stored: Any) -> Optional[str]:
     if isinstance(stored, (str, bytes)):
         try:
             raw = json.loads(stored)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             return "preset settings are not valid JSON"
     if not isinstance(raw, dict):
         return "preset settings are not an object"

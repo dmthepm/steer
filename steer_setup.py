@@ -3159,7 +3159,7 @@ def check_optional_readiness(env, cfg, *, now=None, expect=None):
             value = json.loads((root / f"{provider}.v1.json").read_bytes()[:1048577])
         except FileNotFoundError:
             value = missing
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             value = "unreadable"
         if value is missing:
             r = rd.assess_sample(present=False, taken_at=None, now=now, max_age=1800)
@@ -3211,14 +3211,19 @@ def check_optional_readiness(env, cfg, *, now=None, expect=None):
             installed, definitions = None, {}
     try:
         runs = preset_runner.read_runs(conn) if conn else {}
-        stored = steer_presets.read_stored_presets(conn) if conn else {}
-        zone = steer_presets.preset_timezone(conn) if conn else "UTC"
+        stored, problem = {}, None
         if conn is not None:
-            # The scheduler reads corrupt settings as disabled and skips them; doctor cannot tell which presets
-            # the operator meant to run, so it says so. A genuinely absent row means the shipped defaults.
+            # One read, judged and normalized from the same value, so a repair committed meanwhile cannot hide both
+            # this row and the preset's own. The scheduler reads corrupt settings as disabled and skips them;
+            # doctor cannot tell which presets the operator meant to run, so it says so. An absent row means the
+            # shipped defaults.
             raw_settings = conn.execute("SELECT value FROM meta WHERE key=?",
                                         (steer_presets.ROUTINE_PRESETS_META_KEY,)).fetchone()
-            problem = steer_presets.stored_presets_problem(raw_settings[0] if raw_settings else None)
+            settings_value = raw_settings[0] if raw_settings else None
+            problem = steer_presets.stored_presets_problem(settings_value)
+            stored = steer_presets.resolve_routine_presets(settings_value)
+        zone = steer_presets.preset_timezone(conn) if conn else "UTC"
+        if conn is not None:
             if problem:
                 out.append(check("presets.readiness", "fail" if scoped else "warn",
                                  f"enabled presets could not be read: {problem}",
@@ -3238,7 +3243,7 @@ def check_optional_readiness(env, cfg, *, now=None, expect=None):
                         f"{r.age_seconds if r.age_seconds is not None else 'unknown'}"
                         + (f"; due at {r.due_at}" if r.due_at else "") + (f"; missed runs={missed}" if missed else "")),
                 fix="inspect the runner and verified System route; do not replay a possibly delivered slot"))
-    except (sqlite3.Error, ValueError, KeyError, TypeError):
+    except (sqlite3.Error, ValueError, KeyError, TypeError, RecursionError):
         out.append(check("presets.readiness", "fail" if scoped else "warn",
                          "enabled presets could not be read: preset settings or receipts are unreadable",
                          "inspect the runner database; do not replay a possibly delivered slot"))
@@ -3258,23 +3263,21 @@ def check_optional_readiness(env, cfg, *, now=None, expect=None):
             receipt = {"last_run_at": row["last_run_at"], "last_useful_at": row["last_useful_at"],
                        "last_result": row["last_result"],
                        "status": {"interrupted": "running", "pending": ""}.get(row["status"], row["status"])}
-            # The runner notes when these settings first held; a file edit alone (a comment) never resets them.
-            # Settings the runner has not recorded yet are judged from the install alone (fail closed).
-            key = user_playbooks.definition_key(schedule=row["schedule"], enabled=row["enabled"], skill=row["skill"],
-                                                workspace=row["owner"])
-            noted = definitions.get(row["id"])
-            current = bool(noted) and noted["key"] == key
-            since = rd.parse_time(noted["since"]) if current else None
-            if not current:
-                # Settings the runner has not recorded (changed since its last tick, or never seen): the stored
-                # receipt may belong to an earlier definition (another skill, schedule or owner), so it proves nothing.
+            # A receipt counts only for the definition that earned it: the runner stamps each claim and outcome with
+            # the digest of the whole definition (skill, schedule, owner, preflight command and arguments...).
+            # When this definition first held comes from the runner's record; a file edit alone (a comment) never
+            # resets it, and a definition it has not recorded is judged from the install (fail closed).
+            earned = row.get("receipt_definition") == row["definition"]
+            if not earned:
                 receipt = {}
+            noted = definitions.get(row["id"])
+            since = rd.parse_time(noted["since"]) if noted and noted["key"] == row["definition"] else None
             try:
                 r = rd.assess_job(schedule=row["schedule"], zone=row["timezone"], receipt=receipt, now=now,
                                   changed_at=_not_after(now, since, installed))
-                if not current:
-                    r = dataclasses.replace(r, detail=r.detail + "; the runner has not recorded these settings yet, "
-                                                      "so no earlier run counts")
+                if not earned and row["last_run_at"]:
+                    r = dataclasses.replace(r, detail=r.detail + "; its last run was of an earlier definition and "
+                                                      "does not count")
             except (ValueError, KeyError):
                 r = rd.Readiness("failed", "its schedule could not be read")
         out.append(_readiness_row(

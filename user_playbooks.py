@@ -20,9 +20,11 @@ import steer_paths
 import steer_presets as presets
 
 RUNS_KEY = "user_playbook_runs"
-# The runner records, per Playbook, the settings that decide what it owes and since when those settings hold, so a
-# readiness check never mistakes a comment-only edit of the file for a new setting.
+# The runner records, per Playbook, the digest of its definition and since when that definition holds, so a
+# readiness check never mistakes a comment-only edit of the file for a new setting. Each receipt also carries the
+# digest of the definition it ran (DEFINITION_FIELD), so a run is credited only to the definition that earned it.
 DEFINITIONS_KEY = "user_playbook_definitions"
+DEFINITION_FIELD = "definition"
 MAX_BYTES = 64 * 1024
 ID_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 SKILL_RE = re.compile(r"[a-z][a-z0-9-]{0,63}")
@@ -254,25 +256,30 @@ def load(config, path=None):
 
 def read_runs(conn):
     row = conn.execute("SELECT value FROM meta WHERE key=?", (RUNS_KEY,)).fetchone()
-    raw = json.loads(row[0]) if row else {}
+    try:
+        raw = json.loads(row[0]) if row else {}
+    except RecursionError:
+        raise PlaybookError("invalid playbook receipts") from None
     if not isinstance(raw, dict) or any(not isinstance(v, dict) for v in raw.values()):
         raise PlaybookError("invalid playbook receipts")
     return raw
 
 
-def definition_key(*, schedule, enabled, skill, workspace):
-    """The settings that decide what a Playbook owes, hashed: its schedule, whether it is on, its skill and owner."""
+def definition_digest(spec):
+    """SHA-256 of a Playbook's whole definition as load() normalizes it: every field (title, schedule, skill,
+    workspace, the preflight command and each of its arguments, enabled, catch-up) and nothing of the file's
+    comments or layout."""
     import hashlib
-    body = json.dumps([str(schedule), bool(enabled), str(skill), str(workspace)], separators=(",", ":"))
+    body = json.dumps(spec, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
 def read_definitions(conn):
-    """{playbook id: {"key": definition_key, "since": ISO UTC}}; anything malformed is dropped, never trusted."""
+    """{playbook id: {"key": definition_digest, "since": ISO UTC}}; anything malformed is dropped, never trusted."""
     row = conn.execute("SELECT value FROM meta WHERE key=?", (DEFINITIONS_KEY,)).fetchone()
     try:
         raw = json.loads(row[0]) if row else {}
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return {}
     if not isinstance(raw, dict):
         return {}
@@ -291,8 +298,7 @@ def _record_definitions(conn, specs, now, path):
     current = read_definitions(conn)
     updated = {}
     for spec in specs:
-        key = definition_key(schedule=spec["schedule"], enabled=spec["enabled"], skill=spec["skill"],
-                             workspace=spec["workspace"])
+        key = definition_digest(spec)
         kept = current.get(spec["id"])
         updated[spec["id"]] = kept if kept is not None and kept["key"] == key else {"key": key, "since": since}
     if updated == current:
@@ -410,9 +416,12 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None, path=None):
                         conn.commit() if settled else conn.rollback()
                     continue
                 claim_id = secrets.token_hex(8)
+                digest = definition_digest(spec)
+                same_definition = previous.get(DEFINITION_FIELD) == digest
                 row = {"id": spec["id"], "slot": slot, "claim_id": claim_id, "status": "running",
+                       DEFINITION_FIELD: digest,
                        "last_run_at": presets._iso(dt.datetime.fromtimestamp(now, dt.timezone.utc)),
-                       "last_useful_at": previous.get("last_useful_at"),
+                       "last_useful_at": previous.get("last_useful_at") if same_definition else None,
                        "missed_runs": int(previous.get("missed_runs") or 0)}
                 if not dry_run:
                     state[spec["id"]] = row
@@ -477,7 +486,7 @@ def inspect(config, db_path=None, *, path=None, now=None, only=None):
         try:
             with closing(sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
                 runs, zone = read_runs(conn), presets.preset_timezone(conn)
-        except (OSError, ValueError, sqlite3.Error):
+        except (OSError, ValueError, RecursionError, sqlite3.Error):
             if specs:
                 warnings.append("playbook receipts unreadable")
     for spec in specs:
@@ -499,6 +508,8 @@ def inspect(config, db_path=None, *, path=None, now=None, only=None):
         if not spec["enabled"]:
             status = "disabled"
         rows.append({"id": spec["id"], "title": spec["title"], "owner": spec["workspace"],
+                     "definition": definition_digest(spec),
+                     "receipt_definition": receipt.get(DEFINITION_FIELD) if isinstance(receipt.get(DEFINITION_FIELD), str) else None,
                      "schedule": spec["schedule"], "timezone": zone, "skill": spec["skill"],
                      "enabled": spec["enabled"], "has_preflight": "preflight" in spec, "status": status,
                      "last_run_at": receipt.get("last_run_at"), "last_result": receipt.get("last_result"),

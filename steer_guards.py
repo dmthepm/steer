@@ -417,10 +417,18 @@ def provider_availability(config, now):
     measured exhausted in its current window, "partial" when some are exhausted and others are usable or
     unmeasured, "ok" when a fresh, measured, unexpired window shows it usable and none is exhausted, and
     "unknown" otherwise. Stale accounts, unmeasured pools and expired sign-outs are no evidence either way.
-    The sign-out check reads the same cache file collect_pools selects, legacy names included."""
-    import system_status
+    The sign-out check reads the same cache file collect_pools selects, legacy names included.
 
+    The provider pools live in system_status, which only the server ships. From the shared CLI release (steer doctor
+    for a business account) every app is "unknown": no evidence either way, so no rescuer is ruled out by quota."""
     apps = {"anthropic": "claude", "openai": "codex", "google": "antigravity"}
+    try:
+        import system_status
+    except ModuleNotFoundError as exc:
+        if exc.name != "system_status":
+            raise
+        return {app: "unknown" for app in apps.values()}
+
     root = quota_root(config)
     status = {app: "out" for app in apps.values() if auth_evidence(root, app) == "signed_out"}
     accounts = {app: [] for app in apps.values()}

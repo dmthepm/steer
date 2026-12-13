@@ -19,7 +19,10 @@ def read_runs(conn):
     row = conn.execute("SELECT value FROM meta WHERE key=?", (RUNS_KEY,)).fetchone()
     if row is None:
         return {}
-    raw = json.loads(row[0])
+    try:
+        raw = json.loads(row[0])
+    except RecursionError:
+        raise ValueError("invalid preset run state") from None
     if not isinstance(raw, dict) or any(not isinstance(v, dict) for v in raw.values()):
         raise ValueError("invalid preset run state")
     return raw

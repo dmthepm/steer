@@ -227,14 +227,20 @@ class DoctorReadinessTests(unittest.TestCase):
         self.toml.chmod(0o600)
         os.utime(self.toml, (ts(2026, 11, 1), ts(2026, 11, 1)))
         if receipt is not None:
-            with self.daemon.conn:
-                user_playbooks.save_runs(self.daemon.conn, {"weekly-review": receipt})
+            self.save_playbook_receipt(receipt)
+
+    def save_playbook_receipt(self, receipt):
+        """A receipt as the runner writes it: bound to the definition in the file now."""
+        spec, = user_playbooks.load(CONFIG)
+        with self.daemon.conn:
+            user_playbooks.save_runs(self.daemon.conn, {"weekly-review": {
+                "definition": user_playbooks.definition_digest(spec), **receipt}})
 
     def write_quota(self, provider, age, auth="ok"):
         (self.root / "quota").mkdir(exist_ok=True)
         (self.root / f"quota/{provider}.v1.json").write_text(json.dumps({"taken_at": iso(NOW - age), "auth_state": auth}))
 
-    def readiness(self, expect=None):
+    def readiness(self, expect=None, now=NOW):
         # The database and its write-ahead log; a reader may touch the shared-memory index, never these.
         before = {p.name: p.read_bytes() for p in self.root.glob("desk.db*") if not p.name.endswith("-shm")}
         boom = AssertionError("doctor claimed, ran or queued a job")
@@ -244,7 +250,7 @@ class DoctorReadinessTests(unittest.TestCase):
                 mock.patch.object(desk_d, "enqueue_scheduled_wake", side_effect=boom), \
                 mock.patch.object(preset_runner, "save_runs", side_effect=boom), \
                 mock.patch.object(user_playbooks, "save_runs", side_effect=boom):
-            rows = steer_setup.check_optional_readiness(self.env, CONFIG, now=NOW, expect=expect)
+            rows = steer_setup.check_optional_readiness(self.env, CONFIG, now=now, expect=expect)
         after = {p.name: p.read_bytes() for p in self.root.glob("desk.db*") if not p.name.endswith("-shm")}
         self.assertEqual(after, before, "doctor wrote to the database")
         return {row["id"]: row for row in rows}
@@ -364,6 +370,120 @@ class DoctorReadinessTests(unittest.TestCase):
         self.runner_tick(NOW - 10)
         row = self.readiness(expect=[])["playbook.weekly-review"]
         self.assertEqual((row["state"], row["status"]), ("awaiting", "warn"))
+
+    def preflight_playbook(self, *, skill="catch-up", args=("a",), mtime=ts(2026, 11, 1)):
+        script = self.root / "probe"
+        if not script.exists():
+            script.write_text("#!/bin/sh\nexit 10\n")  # 10: quiet, nothing to do
+            script.chmod(0o700)
+        argv = ", ".join(json.dumps(a) for a in (str(script), *args))
+        self.toml.write_text('[playbooks.weekly-review]\ntitle = "Weekly review"\nschedule = "0 18 * * 0"\n'
+                             f'skill = "{skill}"\npreflight = [{argv}]\n')
+        self.toml.chmod(0o600)
+        os.utime(self.toml, (mtime, mtime))
+
+    def other_skill(self):
+        other = steer_presets.BUNDLED_SKILLS_DIR / "other-review"
+        other.mkdir(mode=0o700)
+        (other / "SKILL.md").write_text("# other-review\n")
+        (other / "SKILL.md").chmod(0o600)
+
+    @unittest.skipUnless(Path("/proc/self/fd").is_dir(), "preflight execution needs /proc/self/fd")
+    def test_a_receipt_counts_only_for_the_definition_that_earned_it(self):
+        self.other_skill()
+        self.preflight_playbook()
+        run = user_playbooks.tick(self.db, CONFIG, now=SUNDAY + 60)
+        self.assertEqual([r["last_result"] for r in run["runs"]], ["quiet"])
+        self.assertEqual(self.readiness(expect=[])["playbook.weekly-review"]["status"], "pass")
+        # (d) Control: a comment-only edit is the same definition.
+        with self.toml.open("a") as fh:
+            fh.write("# a note\n")
+        os.utime(self.toml, (ts(2026, 11, 1), ts(2026, 11, 1)))
+        self.assertEqual(self.readiness(expect=[])["playbook.weekly-review"]["status"], "pass")
+        # (a) Another installed skill, file time preserved: the old skill's run never counts, before or after a
+        # tick that runs nothing.
+        self.preflight_playbook(skill="other-review")
+        self.assertNotEqual(self.readiness(expect=[])["playbook.weekly-review"]["state"], "verified")
+        self.runner_tick(NOW - 30)
+        row = self.readiness(expect=[])["playbook.weekly-review"]
+        self.assertEqual((row["state"], row["status"]), ("overdue", "fail"))
+        # (e) The replacement passes after its own useful run at its next due time.
+        next_due = ts(2026, 12, 13, 18)
+        run = user_playbooks.tick(self.db, CONFIG, now=next_due + 60)
+        self.assertEqual([r["last_result"] for r in run["runs"]], ["quiet"])
+        self.assertEqual(self.readiness(expect=[], now=next_due + 120)["playbook.weekly-review"]["status"], "pass")
+
+    @unittest.skipUnless(Path("/proc/self/fd").is_dir(), "preflight execution needs /proc/self/fd")
+    def test_a_changed_preflight_argument_drops_the_old_runs_credit(self):
+        self.preflight_playbook(args=("a",))
+        user_playbooks.tick(self.db, CONFIG, now=SUNDAY + 60)
+        self.assertEqual(self.readiness(expect=[])["playbook.weekly-review"]["status"], "pass")
+        self.preflight_playbook(args=("b",))  # (b) same command, another argument, file time preserved
+        self.assertNotEqual(self.readiness(expect=[])["playbook.weekly-review"]["state"], "verified")
+        self.runner_tick(NOW - 30)
+        self.assertNotEqual(self.readiness(expect=[])["playbook.weekly-review"]["state"], "verified")
+
+    @unittest.skipUnless(Path("/proc/self/fd").is_dir(), "preflight execution needs /proc/self/fd")
+    def test_a_targeted_tick_is_credited_at_once(self):
+        self.preflight_playbook()
+        run = user_playbooks.tick(self.db, CONFIG, now=SUNDAY + 60, only="weekly-review")  # (c)
+        self.assertEqual([r["last_result"] for r in run["runs"]], ["quiet"])
+        row = self.readiness(expect=[])["playbook.weekly-review"]
+        self.assertEqual((row["state"], row["status"]), ("verified", "pass"))
+
+    def test_preset_settings_are_judged_from_one_read(self):
+        """A repair committed while doctor reads cannot hide both the settings failure and the preset's own row."""
+        with self.daemon.conn:
+            self.daemon.conn.execute("UPDATE meta SET value=? WHERE key=?", ("[]", steer_presets.ROUTINE_PRESETS_META_KEY))
+        good = json.dumps({"patch-check": {"enabled": True, "slot": "mon_0800"}})
+        daemon, reads = self.daemon, []
+        real_ro = steer_setup._db_ro
+
+        class Rows:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def fetchone(self):
+                return self.rows[0] if self.rows else None
+
+            def fetchall(self):
+                return list(self.rows)
+
+        class RepairAfterRead:
+            def __init__(self, conn):
+                self.conn = conn
+
+            def execute(self, sql, params=()):
+                rows = self.conn.execute(sql, params).fetchall()
+                if steer_presets.ROUTINE_PRESETS_META_KEY in params:
+                    reads.append(sql)
+                    with daemon.conn:  # the operator's repair lands right after this read
+                        daemon.conn.execute("UPDATE meta SET value=? WHERE key=?", (good, steer_presets.ROUTINE_PRESETS_META_KEY))
+                return Rows(rows)
+
+            def __getattr__(self, name):
+                return getattr(self.conn, name)
+
+        with mock.patch.object(steer_setup, "_db_ro", side_effect=lambda path: RepairAfterRead(real_ro(path))):
+            rows = {r["id"]: r for r in steer_setup.check_optional_readiness(self.env, CONFIG, now=NOW, expect=["quota.codex"])}
+        self.assertEqual(len(reads), 1, "preset settings were read more than once")
+        self.assertTrue(rows.get("presets.readiness", {}).get("status") == "fail"
+                        or rows.get("preset.patch-check", {}).get("status") == "fail", sorted(rows))
+
+    def test_deeply_nested_json_is_malformed_input(self):
+        deep = "[" * 200000
+        with self.daemon.conn:
+            for key in (steer_presets.ROUTINE_PRESETS_META_KEY, preset_runner.RUNS_KEY, user_playbooks.RUNS_KEY):
+                self.daemon.conn.execute("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET "
+                                         "value=excluded.value", (key, deep))
+        self.write_playbook()
+        (self.root / "quota").mkdir()
+        (self.root / "quota/codex.v1.json").write_text(deep)
+        rows = self.readiness(expect=["quota.codex"])
+        self.assertEqual(rows["presets.readiness"]["status"], "fail")
+        self.assertEqual((rows["quota.codex"]["status"], rows["quota.codex"]["state"]), ("fail", "failed"))
+        self.assertEqual(rows["playbooks.readiness"]["status"], "fail")
+        self.assertFalse(steer_presets.resolve_routine_presets(deep)["patch-check"]["enabled"], "the scheduler still skips")
 
     def test_malformed_preset_settings_are_a_failing_row(self):
         self.write_quota("codex", 60)
@@ -712,6 +832,8 @@ class SharedReleaseClosureTests(unittest.TestCase):
             self.assertEqual((rows["quota.codex"]["status"], rows["quota.codex"]["state"]), ("fail", "absent"))
             self.assertIn("route.ops", rows)
             # With a configured rescuer the doctor diagnoses it from the release alone too (hc unavailable here).
+            # A stub hc that lists successfully: (a) no terminals, (b) the rescuer listed. Real isolation is off
+            # for these runs, so PATH holds no hc and the config names the stub.
             rescuer = steer("recovery", "set", "ops-recovery", "--json")
             self.assertEqual(rescuer.returncode, 0, rescuer.stderr[-2000:])
             doctor = steer("doctor", "--phase", "core", "--expect", "quota.codex", "--json")
@@ -720,6 +842,35 @@ class SharedReleaseClosureTests(unittest.TestCase):
             rows = {row["id"]: row for row in json.loads(doctor.stdout)["phases"]["core"]}
             self.assertEqual(rows["agents.recovery"]["status"], "warn")
             self.assertIn("route.ops", rows)
+
+            stub = Path(tmp) / "stub-bin" / "hc"
+            stub.parent.mkdir(mode=0o700)
+            config = home / ".local/state/desk/steer.config.json"
+            raw = json.loads(config.read_text())
+            raw["runtime"]["hc_bin"] = str(stub)
+            config.write_text(json.dumps(raw))
+            config.chmod(0o600)
+            listed = {"name": "ops-recovery", "state": "live", "address": "w1:p2",
+                      "status": {"state": "idle", "app": "claude"}, "foreground": {"name": "claude", "pid": 4242}}
+            live_env = {k: v for k, v in env.items() if k != "STEER_TEST_ISOLATION"}
+            live_env["PATH"] = "/usr/bin:/bin"
+            for label, terminals in (("empty listing", []), ("listed rescuer", [listed])):
+                with self.subTest(label):
+                    by_name = {t["name"]: t for t in terminals}
+                    stub.write_text("#!/bin/sh\n"
+                                    f"case \"$1\" in\n  ls) echo '{json.dumps({'terminals': terminals})}';;\n"
+                                    + "".join(f"  get) [ \"$2\" = {n} ] && echo '{json.dumps(t)}' && exit 0;"
+                                              " echo not_found >&2; exit 1;;\n" for n, t in by_name.items())
+                                    + "  *) echo not_found >&2; exit 1;;\nesac\n")
+                    stub.chmod(0o700)
+                    doctor = subprocess.run([sys.executable, "-I", str(release / "steer"), "doctor", "--phase", "core",
+                                             "--expect", "quota.codex", "--json"], cwd=home, env=live_env,
+                                            capture_output=True, text=True, timeout=120)
+                    self.assertNotIn("Traceback", doctor.stderr, doctor.stderr[-2000:])
+                    self.assertIn(doctor.returncode, (0, 1))
+                    rows = {row["id"]: row for row in json.loads(doctor.stdout)["phases"]["core"]}
+                    self.assertEqual(rows["agents.recovery"]["status"], "warn")
+                    self.assertIn("agents.recovery.ops-recovery", rows, "the rescuer gets its own diagnostic row")
 
 
 if __name__ == "__main__":
