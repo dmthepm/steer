@@ -745,7 +745,9 @@ class HCTransport:
             if err_code in ("gate_unreachable", "gate_upstream", "gate_uncertain"):
                 return None, ("busy", err_msg[:200])
             return None, ("error", err_msg[:200])
-        ping_res = ping_resp.get("result") or {}
+        ping_res = ping_resp.get("result")
+        if not isinstance(ping_res, dict):
+            return None, ("error", "malformed platform gate ping response")
         is_hc_gate = (ping_res.get("backend") == "hc") or (ping_res.get("gate") == "hc-platform-gate")
         info_resp = _call_platform_socket(cfg, "agent.get", {"target": target_agent}, timeout=15.0)
         if info_resp is None:
@@ -756,22 +758,42 @@ class HCTransport:
             if err_code in ("gate_unreachable", "gate_upstream", "gate_uncertain"):
                 return None, ("busy", err_msg[:200])
             return None, ("error", err_msg[:200])
-        info = (info_resp.get("result") or {}).get("agent") or {}
-        app = str(info.get("agent") or info.get("agent_app") or "").lower()
+        info_res = info_resp.get("result")
+        if not isinstance(info_res, dict):
+            return None, ("error", "malformed platform gate get response")
+        info = info_res.get("agent")
+        if not isinstance(info, dict) or not info:
+            return None, ("error", "missing or malformed gate agent record")
+        returned_name = info.get("name")
+        if not isinstance(returned_name, str) or returned_name != target_agent:
+            return None, ("error", "gate agent name mismatch")
+        raw_addr = info.get("pane_id")
+        if not isinstance(raw_addr, str) or not raw_addr.strip():
+            return None, ("error", "missing gate agent address")
+        raw_app = info.get("agent") if info.get("agent") is not None else info.get("agent_app")
+        if not isinstance(raw_app, str) or not raw_app.strip():
+            return None, ("error", "missing gate agent app")
+        raw_state = info.get("agent_status")
+        if not isinstance(raw_state, str) or not raw_state.strip():
+            return None, ("error", "missing gate agent state")
+        app = raw_app.strip().lower()
+        state = raw_state.strip().lower()
+        if state not in ("idle", "done", "working", "blocked", "error", "offline", "running"):
+            return None, ("error", f"gate agent not live (state={state[:32]})")
         return {
             "cfg": cfg,
             "is_hc_gate": is_hc_gate,
-            "state": str(info.get("agent_status") or "").lower(),
+            "state": state,
             "app": app,
-            "address": str(info.get("pane_id") or "").strip(),
+            "address": raw_addr.strip(),
             "allow_working": (app == "antigravity") or (oldest_age_sec >= WORKING_MAX_DEFER_SECONDS),
         }, ("ok", "")
 
     @staticmethod
     def _gate_readiness_refusal(state: str, allow_working: bool) -> Optional[Tuple[str, str]]:
         """Why a gate agent cannot take a send now, as (status, detail); None when it can."""
-        if state in ("blocked", "error", "offline"):
-            return "busy", f"business agent state={state}"
-        if state == "working" and not allow_working:
-            return "busy", f"business agent state={state}"
-        return None
+        if state in ("idle", "done"):
+            return None
+        if state == "working" and allow_working:
+            return None
+        return "busy", f"business agent state={state}"

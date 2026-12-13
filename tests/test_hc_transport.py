@@ -215,7 +215,9 @@ class GateRouteTests(unittest.TestCase):
         if method == "ping":
             return {"result": {"backend": "hc"}}
         if method == "agent.get":
-            return {"result": {"agent": {"agent_status": self.state, "agent": "claude", "pane_id": "p7"}}}
+            if hasattr(self, "get_reply"):
+                return self.get_reply
+            return {"result": {"agent": {"name": "worker", "agent_status": self.state, "agent": "claude", "pane_id": "p7"}}}
         return self.prompt_reply
 
     def test_gate_probe_separates_reachable_from_ready(self):
@@ -227,6 +229,31 @@ class GateRouteTests(unittest.TestCase):
         blocked = self.transport.probe(REMOTE, "worker")
         self.assertEqual((blocked.reachable, blocked.ready, blocked.status), (True, False, "busy"))
         self.assertNotIn("agent.prompt", self.calls, "a probe never sends")
+
+    def test_gate_probe_refuses_incomplete_mismatched_finished_or_malformed_records(self):
+        base = {"name": "worker", "agent_status": "idle", "agent": "claude", "pane_id": "p7"}
+        bad_replies = {
+            "empty agent": {"result": {"agent": {}}},
+            "list agent": {"result": {"agent": ["bad"]}},
+            "non-dict result": {"result": ["bad"]},
+            "wrong name": {"result": {"agent": {**base, "name": "other-worker"}}},
+            "missing name": {"result": {"agent": {k: v for k, v in base.items() if k != "name"}}},
+            "finished": {"result": {"agent": {**base, "agent_status": "finished"}}},
+            "missing state": {"result": {"agent": {k: v for k, v in base.items() if k != "agent_status"}}},
+            "missing address": {"result": {"agent": {**base, "pane_id": ""}}},
+            "missing app": {"result": {"agent": {**base, "agent": ""}}},
+        }
+        for label, reply in bad_replies.items():
+            with self.subTest(case=label):
+                self.get_reply = reply
+                res = self.transport.probe(REMOTE, "worker")
+                self.assertEqual((res.route, res.reachable, res.ready, res.status, res.identity),
+                                 ("gate", False, False, "error", None))
+        # Running (unclassified live shell) is reachable but not ready
+        self.get_reply = {"result": {"agent": {**base, "agent_status": "running"}}}
+        running = self.transport.probe(REMOTE, "worker")
+        self.assertEqual((running.reachable, running.ready, running.status), (True, False, "busy"))
+        self.assertNotIn("agent.prompt", self.calls)
 
     def test_gate_send_is_pinned_to_the_checked_pane_and_states(self):
         self.assertEqual(self.transport.deliver(REMOTE, "worker", "hello"), ("delivered", "worker"))
@@ -244,6 +271,7 @@ class GateRouteTests(unittest.TestCase):
                 self.assertEqual(self.transport.deliver(REMOTE, "worker", "hello").status, status)
 
 
+@unittest.skipUnless(hasattr(socket, "SO_PEERCRED"), "requires Linux SO_PEERCRED")
 class PeerCredentialTests(unittest.TestCase):
     """A real Unix socket: the gate's peer UID is checked before a single request byte is written."""
 
