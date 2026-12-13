@@ -1,9 +1,13 @@
+const dumpRoute = r => r?.action === "route" && typeof r.code === "string" && /^D[1-9][0-9]*$/.test(r.code)
+  && typeof r.owner === "string" && Boolean(r.owner.trim());
+
 // Home and the offline outbox both need evidence that submit_pwa_dump committed.
+// Any cancellation flag contradicts delivery, so that answer is ambiguous.
 function dumpReceipt(data, payload) {
   if (!Number.isSafeInteger(data?.rowid) || data.rowid >= 0 || !Array.isArray(data.routes)) return false;
+  if (data.undone != null && data.undone !== false) return false;
   const code = value => typeof value === "string" && /^[A-Z]{1,3}[1-9][0-9]*$/.test(value);
-  if (!data.routes.every(r => r?.action === "route" && typeof r.code === "string" && /^D[1-9][0-9]*$/.test(r.code) && typeof r.owner === "string"
-      && r.owner.trim() && (!payload.owner || r.owner === payload.owner))) return false;
+  if (!data.routes.every(r => dumpRoute(r) && (!payload.owner || r.owner === payload.owner))) return false;
   if (payload.context_ref && (!payload.owner || !sameDumpContext(data, payload))) return false;
   if (data.status === "routed") return data.routes.length > 0;
   // Auto routing may instead save a question asking which team to use.
@@ -349,10 +353,18 @@ async function postReviewedContext(review, payload, files) {
   return data;
 }
 
+// The desk's own evidence that a message was routed, before checking its team or context.
+function dumpRoutes(data) {
+  return data?.status === "routed" && (data.undone == null || data.undone === false) && Number.isSafeInteger(data.rowid)
+    && data.rowid < 0 && Array.isArray(data.routes) && data.routes.length > 0 && data.routes.every(dumpRoute);
+}
+
 function dumpReviewMessage(data, payload) {
   if (data?.status === "held") return "Held for possible sensitive content. Message not sent.";
   if (dumpCancelled(data)) return CONTEXT_UNDONE;
-  if (payload.context_ref && data?.status === "routed") return "Context not confirmed. Check History before resending.";
+  // Only real routes that miss this team or context are a conflict. A bare or
+  // contradictory "routed" stays queued with its key and first dispatch time.
+  if (payload.context_ref && dumpRoutes(data)) return "Context not confirmed. Check History before resending.";
   // Earlier servers cached a coalesced Auto answer without its question code.
   // Replaying that same key will keep returning it. Retain the row and let later work run.
   if (data?.status === "needs_clarify" && !payload.owner && data.route_method === "clarify" &&

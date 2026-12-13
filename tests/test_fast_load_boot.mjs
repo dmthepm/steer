@@ -1143,6 +1143,56 @@ test("Home: a genuine cancellation of a withheld send keeps the draft, and only 
   assert.equal(fresh.draft, "");
 });
 
+test("Replay keeps a contextual note queued under its key and deadline through ambiguous answers, then the desk settles it once", {skip, timeout:120000}, async t => {
+  const b = await launch(t);
+  await b.openSignedIn();
+  const result = await b.evaluate(`(async () => {
+    const owner = WORKSPACE_LIST[0].id, send = fetch, ref = {kind:"tile",id:"swap"};
+    const key = makeIdempotencyKey(), first = Date.now() - 60000;
+    const real = [];
+    let shape = null;
+    // The desk always really answers; the page sees each ambiguous body instead, then the genuine one.
+    window.fetch = async (...args) => {
+      if (args[0] !== "/api/dump") return send(...args);
+      const receipt = await (await send(...args)).json();
+      real.push([args[1].headers["X-Idempotency-Key"], receipt.rowid]);
+      return new Response(JSON.stringify(shape ? shape(receipt) : receipt));
+    };
+    const settled = async () => { for (let i = 0; i < 100 && offlineDraining; i++) await new Promise(r => setTimeout(r, 30)); };
+    await settled();
+    const added = await idbAddOutbox({ status:"queued", endpoint:"/api/dump", created_at:first - 1000, first_dispatch_at:first,
+      dispatch_session:confirmedSession(), idempotency_key:key, label:"Note",
+      payload:{ text:"Review the chart", owner, context_ref:ref, delay_seconds:6 } });
+    const seen = [];
+    for (const make of [() => ({status:"routed"}), r => ({status:"routed",undone:true,rowid:r.rowid,routes:[]}),
+        r => ({...r, undone:true}), () => ({status:"undone"})]) {
+      shape = make;
+      await settled();
+      await drainOfflineOutbox();
+      await settled();
+      const row = (await idbListOutbox()).find(x => x.id === added.id);
+      seen.push([row?.status, row?.idempotency_key === key, row?.first_dispatch_at === first, row?.conflict_message || ""]);
+    }
+    shape = null;
+    await settled();
+    const out = await drainOfflineOutbox();
+    await settled();
+    window.fetch = send;
+    return {seen, out, left: (await idbListOutbox()).length, real};
+  })()`);
+  for (const [status, sameKey, sameFirst, message] of result.seen) {
+    assert.deepEqual([status, sameKey, sameFirst, message], ["queued", true, true, ""], "an ambiguous answer keeps the row queued under its key and deadline");
+  }
+  assert.equal(result.seen.length, 4);
+  assert.equal(result.out.sent, 1, "the genuine answer settles it");
+  assert.equal(result.left, 0);
+  assert.equal(result.real.length, 5);
+  assert.equal(new Set(result.real.map(([key]) => key)).size, 1, "one key throughout");
+  assert.equal(new Set(result.real.map(([, rowid]) => rowid)).size, 1, "one inbound row: a single delivery");
+  assert.ok(result.real[0][1] < 0);
+  assert.equal(b.posts().filter(([p]) => p === "/api/dump").length, 5);
+});
+
 test("A reviewed context belongs to the sign-in at Restore through the file wait and response", {skip, timeout:120000}, async t => {
   const b = await openReviewedContext(t);
   const result = await b.evaluate(`(async () => {
