@@ -45,9 +45,11 @@ if _running_python_suite():
     import atexit
     import tempfile
 
-    _test_state = tempfile.TemporaryDirectory(prefix="steer-tests-", dir=Path.home())
-    atexit.register(_test_state.cleanup)
-    os.environ[STATE_DIR_ENV] = _test_state.name
+    _test_home = tempfile.TemporaryDirectory(prefix="steer-tests-", dir=Path.home())
+    atexit.register(_test_home.cleanup)
+    os.environ["HOME"] = _test_home.name
+    os.environ[STATE_DIR_ENV] = str(Path(_test_home.name) / "state")
+    os.mkdir(os.environ[STATE_DIR_ENV], mode=0o700)
     os.environ.pop("STEER_CONFIG", None)
     os.environ["STEER_TEST_ISOLATION"] = "1"
 
@@ -57,6 +59,7 @@ ISOLATE_AGENTS = os.environ.get("STEER_TEST_ISOLATION") == "1" or bool(os.enviro
 if ISOLATE_AGENTS:
     os.environ["STEER_TEST_ISOLATION"] = "1"
     os.environ.pop("DESK_ROUTER_CMD", None)
+    os.environ.pop("STEER_PLAYBOOKS_PATH", None)
     sys.addaudithook(_deny_agent_exec)
 
 

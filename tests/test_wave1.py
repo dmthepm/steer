@@ -292,14 +292,17 @@ class AgentGuardTests(PrivateFixture):
             alert.assert_not_called()
 
     def test_validated_hc_path_clean_env_and_unknown_failure(self):
-        with mock.patch.object(steer_quota, "discover_agy", return_value="") as discover, mock.patch.object(subprocess, "run") as run:
-            self.assertIsNone(steer_guards.agent_states(CONFIG))
+        run = mock.Mock()
+        with mock.patch.object(steer_quota, "discover_agy", return_value="") as discover:
+            self.assertIsNone(steer_guards.agent_states(CONFIG, runner=run))
             run.assert_not_called()
             discover.assert_called_once_with("", tool="hc")
         term = {"name": "worker", "state": "live", "status": {"state": "blocked"}}
-        with mock.patch.object(steer_quota, "discover_agy", return_value="/usr/bin/hc"), mock.patch.dict(os.environ, {"HC_SOCKET": "discard"}), \
-             mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, json.dumps({"terminals": [term]}), "")) as run:
-            self.assertEqual(steer_guards.agent_states(CONFIG), {"worker": "blocked"})
+        run.return_value = subprocess.CompletedProcess([], 0, json.dumps({"terminals": [term]}), "")
+        with mock.patch.object(steer_quota, "discover_agy", return_value="/usr/bin/hc"), \
+             mock.patch.dict(os.environ, {"HC_SOCKET": "discard"}):
+            self.assertEqual(steer_guards.agent_states(CONFIG, runner=run), {"worker": "blocked"})
+            self.assertEqual(run.call_args.args[0], ["/usr/bin/hc", "ls", "--json"])
             self.assertNotIn("HC_SOCKET", run.call_args.kwargs["env"])
             self.assertEqual(run.call_args.kwargs["timeout"], 5)
         self.assertIsNone(steer_guards.parse_agent_states([term, term]))

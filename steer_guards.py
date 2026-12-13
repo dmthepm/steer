@@ -235,16 +235,21 @@ def local_hc(config):
     return discover_agy(config.get("runtime", {}).get("hc_bin", ""), tool="hc")
 
 
-def agent_states(config, *, details=False):
+def agent_states(config, *, details=False, runner=None):
     """Read bounded HC metadata from an owner-validated executable, without routed HC env."""
     import desk_d
 
+    # Discovery can resolve hc to an arbitrary basename, beyond the audit hook.
+    if steer_paths.ISOLATE_AGENTS and (runner is None or runner is subprocess.run):
+        return None
+    if runner is None:
+        runner = subprocess.run
     binary = local_hc(config)
     if not binary:
         return None
     try:
-        proc = subprocess.run([binary, "ls", "--json"], stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=5, env=desk_d._clean_hc_env())
+        proc = runner([binary, "ls", "--json"], stdin=subprocess.DEVNULL,
+                      capture_output=True, text=True, timeout=5, env=desk_d._clean_hc_env())
         if proc.returncode or len(proc.stdout) > 1024 * 1024:
             return None
         raw = json.loads(proc.stdout)

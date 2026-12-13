@@ -16,6 +16,7 @@ import tomllib
 from zoneinfo import ZoneInfo
 
 from boxes_state import open_state_dir
+import steer_paths
 import steer_presets as presets
 
 RUNS_KEY = "user_playbook_runs"
@@ -168,8 +169,13 @@ def resolve_skill(skill):
 
 def load(config, path=None):
     """Absent config is healthy; any present invalid file fails the entire document closed."""
-    path = Path(path if path is not None else os.environ.get("STEER_PLAYBOOKS_PATH")
-                or Path.home() / ".config/steer/playbooks.toml").expanduser().absolute()
+    if path is None:
+        path = os.environ.get("STEER_PLAYBOOKS_PATH")
+        # Only explicit fixtures may supply executable preflights in tests.
+        if not path and steer_paths.ISOLATE_AGENTS:
+            return []
+        path = path or Path.home() / ".config/steer/playbooks.toml"
+    path = Path(path).expanduser().absolute()
     try:
         path.lstat()
     except FileNotFoundError:

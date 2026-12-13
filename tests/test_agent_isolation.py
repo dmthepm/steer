@@ -1,4 +1,5 @@
 """Steer tests must never wake an operator's terminals, even on an installed host."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -14,14 +15,59 @@ if str(ROOT) not in sys.path:
 import desk_d
 import preset_runner
 import steer_cli
+import steer_guards
 import steer_paths
 import steer_presets
 import user_playbooks
 
 
+class PlaybookIsolationTests(unittest.TestCase):
+    def test_preset_tick_ignores_account_playbooks_and_inherited_override(self):
+        tmp = tempfile.TemporaryDirectory(dir=Path.home())
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        for directory in (".config", ".config/steer", ".agents", ".agents/skills", ".agents/skills/probe"):
+            (home / directory).mkdir(mode=0o700)
+        skill = home / ".agents/skills/probe/SKILL.md"
+        skill.write_text("# Probe\n")
+        skill.chmod(0o600)
+        marker = home / "called"
+        probe = home / "probe"
+        probe.write_text('#!/bin/sh\necho called > "$1"\nexit 10\n')
+        probe.chmod(0o700)
+        account = home / ".config/steer/playbooks.toml"
+        override = home / "override.toml"
+        for path in (account, override):
+            path.write_text('[playbooks.probe]\ntitle = "Probe"\nschedule = "* * * * *"\nskill = "probe"\n'
+                            f'preflight = {json.dumps([str(probe), str(marker)])}\n')
+            path.chmod(0o600)
+        # Start before test discovery so the bootstrap sees the inherited inputs.
+        child = """
+import os, sys
+account_home = os.environ["HOME"]
+sys.path[:0] = [sys.argv[1], sys.argv[2]]
+from test_preset_runner import CONFIG, RunnerTests
+import user_playbooks
+assert user_playbooks.load(CONFIG, path=sys.argv[3])[0]["id"] == "probe"
+RunnerTests("test_zero_token_quiet_preflight_claims_once_and_updates_live_view").debug()
+assert os.environ["HOME"] != account_home
+assert "STEER_PLAYBOOKS_PATH" not in os.environ
+assert user_playbooks.load(CONFIG) == []
+"""
+        env = {**os.environ, "HOME": str(home)}
+        env.pop("STEER_TEST_ISOLATION", None)
+        for path in (account, override):
+            if path == override:
+                env["STEER_PLAYBOOKS_PATH"] = str(path)
+            with self.subTest(path=path.name):
+                subprocess.run([sys.executable, "-I", "-c", child, ROOT, ROOT / "tests", path],
+                               env=env, check=True, timeout=30)
+                self.assertFalse(marker.exists())
+
+
 class AgentIsolationTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        tmp = tempfile.TemporaryDirectory(dir=Path.home())
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         for name in ("hc", "custom-launcher", "gate-prompt", "prompt-platform"):
@@ -35,6 +81,20 @@ class AgentIsolationTests(unittest.TestCase):
 
     def assert_no_exec(self):
         self.assertEqual(list(self.root.glob("*.called")), [])
+
+    def test_fleet_probe_never_runs_configured_or_resolved_executable(self):
+        binary = self.root / "launcher-1.2.3"
+        binary.write_text('#!/bin/sh\necho called > "$0".called\necho \'{"terminals":[]}\'\n')
+        binary.chmod(0o700)
+        link = self.root / "hc"
+        link.unlink()
+        link.symlink_to(binary)
+        for configured in (str(binary), str(link), ""):
+            with self.subTest(configured=configured):
+                config = {"runtime": {"hc_bin": configured}}
+                self.assertEqual(steer_guards.local_hc(config), str(binary.resolve()))
+                self.assertIsNone(steer_guards.agent_states(config))
+                self.assertIsNone(steer_guards.agent_states(config, runner=subprocess.run))
 
     def test_local_delivery_and_both_playbook_wakes_never_execute_hc(self):
         self.assertTrue(steer_paths.ISOLATE_AGENTS)

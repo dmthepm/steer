@@ -260,14 +260,43 @@ const ui = await import(path.join(MOD_DIR, "ui.js"));
 const cards = await import(path.join(MOD_DIR, "cards.js"));
 const { default: SteerMod } = await import(path.join(MOD_DIR, "main.js"));
 
-function runRealExec(cmd, args, extraEnv = null) {
-  // The desktop harness records agent commands. Only its Python file helpers run.
+const fileHelpers = new Map([
+  [auth.PY_READ_TOKEN_FILE, 3],
+  [auth.PY_MAKE_STAGE_DIR, 3],
+  [auth.PY_CLEANUP_STAGE_DIR, 4],
+  [auth.PY_INSTALL_PRIVATE_TOKEN, 6],
+  [auth.PY_DELETE_PRIVATE_TOKEN, 4],
+]);
+
+function clipboardFixturePath() {
+  // Never let shutil.which fall through to an installed clipboard command.
+  assert.equal(harness.realFs, true);
+  const bin = fs.mkdtempSync(path.join(harness.homeDir, "bin-"));
+  const python = execFileSync("python3", ["-I", "-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).trim();
+  fs.symlinkSync(python, path.join(bin, "python3"));
+  const capture = path.join(harness.homeDir, "captured-clip.txt");
+  fs.writeFileSync(path.join(bin, "wl-copy"),
+    `#!/usr/bin/env python3\nimport sys\nopen(${JSON.stringify(capture)}, "wb").write(sys.stdin.buffer.read())\n`,
+    { mode: 0o700 });
+  return bin;
+}
+
+function runRealExec(cmd, args) {
   assert.equal(cmd, "python3");
+  assert.equal(args[0], "-c");
+  assert.ok(args.every((arg) => typeof arg === "string"));
+  const env = { PATH: process.env.PATH, HOME: harness.homeDir, STEER_TEST_ISOLATION: "1" };
+  if (args[1] === auth.PY_FEED_STDIN_FROM_STAGE) {
+    assert.deepEqual(args.slice(3), ["payload", "1048576", "linux-clip"], "only the fixture clipboard may run");
+    env.PATH = clipboardFixturePath();
+  } else {
+    assert.equal(args.length, fileHelpers.get(args[1]), "unexpected Python helper or arguments");
+  }
   return new Promise((resolve) => {
     execFile(
       cmd,
-      args,
-      { env: { ...process.env, ...extraEnv, STEER_TEST_ISOLATION: "1" } },
+      ["-I", ...args],
+      { env },
       (err, stdout, stderr) => {
         resolve({
           code: err ? (typeof err.code === "number" ? err.code : 1) : 0,
@@ -280,9 +309,16 @@ function runRealExec(cmd, args, extraEnv = null) {
 }
 
 test("the desktop test harness cannot forward terminal commands to the real executor", () => {
-  const env = { PATH: "" };
-  assert.throws(() => runRealExec("hc", ["connect"], env), assert.AssertionError);
-  assert.throws(() => runRealExec("env", ["-u", "HC_SCOPE", "hc", "send"], env), assert.AssertionError);
+  assert.throws(() => runRealExec("hc", ["connect"]), assert.AssertionError);
+  assert.throws(() => runRealExec("env", ["-u", "HC_SCOPE", "hc", "send"]), assert.AssertionError);
+  assert.throws(() => runRealExec("python3", ["-c", "print(1)", "fixture"]), /unexpected Python helper/);
+});
+
+test("the desktop test harness rejects nested commands in the staging helper", () => {
+  const stage = ["-c", auth.PY_FEED_STDIN_FROM_STAGE, "fixture", "payload", "1048576"];
+  for (const mode of ["exec", "linux-clip"]) {
+    assert.throws(() => runRealExec("python3", [...stage, mode, "fixture-command"]), /only the fixture clipboard/);
+  }
 });
 
 async function waitFor(pred, timeoutMs = 3000) {
@@ -1415,18 +1451,7 @@ test("10. Regression (e): Clipboard fallback stages descriptor-safely via python
     fs.mkdirSync(harness.appHomeDir, { recursive: true, mode: 0o700 });
     fs.chmodSync(harness.appHomeDir, 0o700);
 
-    // Create a mock `wl-copy` binary on PATH that verifies the staged file is already unlinked
-    // and records exact stdin bytes to a capture file.
-    const binDir = path.join(tmpRoot, "bin");
-    fs.mkdirSync(binDir, { mode: 0o700 });
     const capturePath = path.join(tmpRoot, "captured-clip.txt");
-    const wlCopyPath = path.join(binDir, "wl-copy");
-    fs.writeFileSync(
-      wlCopyPath,
-      `#!/usr/bin/env python3\nimport sys\nopen(${JSON.stringify(capturePath)}, "wb").write(sys.stdin.buffer.read())\n`,
-      { mode: 0o700 },
-    );
-    fs.chmodSync(wlCopyPath, 0o700);
 
     harness.windowState = { visible: true, platform: "linux" };
     harness.execHandler = async (cmd, args) => {
@@ -1434,7 +1459,7 @@ test("10. Regression (e): Clipboard fallback stages descriptor-safely via python
       for (const a of args) {
         assert.equal(String(a).includes("steer-ctl rotate --secret-test"), false, "Clipboard text must never appear in argv");
       }
-      return runRealExec("python3", args, { PATH: `${binDir}:${process.env.PATH || ""}` });
+      return runRealExec(cmd, args);
     };
 
     // Call copyToClipboard with cx=null to exercise the OS clipboard fallback path.
