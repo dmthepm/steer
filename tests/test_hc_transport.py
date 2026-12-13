@@ -342,6 +342,9 @@ class GateRouteTests(unittest.TestCase):
             ("legacy agent_prompt_unknown", {"result": {"type": "agent_prompt_unknown", "agent": {}}}, "uncertain", 1),
             ("null result", {"result": None}, "uncertain", 1),
             ("contradictory result+error", {"result": {"type": "agent_prompted"}, "error": {"code": "gate_denied"}}, "uncertain", 1),
+            ("HC wrong pane_id", {"result": {"type": "agent_prompted", "agent": {"name": remote_target, "pane_id": "p8", "agent": "claude", "agent_status": "working"}}}, "uncertain", 1),
+            ("HC missing pane_id", {"result": {"type": "agent_prompted", "agent": {"name": remote_target, "agent": "claude", "agent_status": "working"}}}, "uncertain", 1),
+            ("HC missing agent", {"result": {"type": "agent_prompted"}}, "uncertain", 1),
             ("confirmed success", good_ack, "delivered", 1),
             ("definite refusal retries", {"error": {"code": "gate_denied", "message": "nope"}}, "queued", 2),
         )

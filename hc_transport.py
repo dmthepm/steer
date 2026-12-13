@@ -718,7 +718,15 @@ class HCTransport:
                 detail = f"platform gate prompt unconfirmed ({res_type})" if isinstance(res_type, str) and res_type else "unconfirmed platform gate prompt acknowledgement"
                 return "uncertain", f"{detail[:160]}; hold for reconciliation"
             res_agent = res_obj.get("agent")
-            if res_agent is not None:
+            if is_hc_gate:
+                if not isinstance(res_agent, dict):
+                    return "uncertain", "missing or malformed HC gate prompt agent; hold for reconciliation"
+                if res_agent.get("name") != target_agent:
+                    return "uncertain", "mismatched HC gate prompt target; hold for reconciliation"
+                ack_addr = res_agent.get("pane_id")
+                if not isinstance(ack_addr, str) or ack_addr.strip() != checked_addr:
+                    return "uncertain", "mismatched HC gate prompt pane_id; hold for reconciliation"
+            elif res_agent is not None:
                 if not isinstance(res_agent, dict):
                     return "uncertain", "malformed platform gate prompt agent; hold for reconciliation"
                 res_name = res_agent.get("name")
