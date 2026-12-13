@@ -205,7 +205,7 @@ class GateRouteTests(unittest.TestCase):
         self.prompt_params = []
         self.state = "idle"
         self.ping_reply = {"result": {"type": "pong", "gate": "hc-platform-gate", "backend": "hc"}}
-        self.prompt_reply = {"result": {"ok": True}}
+        self.prompt_reply = {"result": {"type": "agent_prompted", "agent": {"name": "worker", "pane_id": "p7", "agent": "claude", "agent_status": "working"}}}
         for name, value in (("_load_gate_business_cfg", lambda owner: dict(self.CFG)),
                             ("_call_platform_socket", self.gate)):
             patch = mock.patch.object(hc_transport, name, value)
@@ -219,7 +219,8 @@ class GateRouteTests(unittest.TestCase):
         if method == "agent.get":
             if hasattr(self, "get_reply"):
                 return self.get_reply
-            return {"result": {"agent": {"name": "worker", "agent_status": self.state, "agent": "claude", "pane_id": "p7"}}}
+            name = getattr(self, "agent_name", "worker")
+            return {"result": {"agent": {"name": name, "agent_status": self.state, "agent": "claude", "pane_id": "p7"}}}
         self.prompt_params.append(dict(params))
         return self.prompt_reply
 
@@ -311,15 +312,60 @@ class GateRouteTests(unittest.TestCase):
         self.assertEqual(self.calls, ["ping", "agent.get", "agent.prompt"])
 
     def test_ambiguous_gate_send_stays_uncertain_and_refusals_are_busy(self):
-        for reply, status in ((None, "uncertain"),
-                              ({"error": {"code": "gate_uncertain", "message": "lost"}}, "uncertain"),
-                              ({"error": {"code": "gate_timeout", "message": "slow"}}, "uncertain"),
-                              ({"error": {"code": "gate_upstream", "message": "bad"}}, "uncertain"),
-                              ({"error": {"code": "not_idle", "message": "agent busy"}}, "busy"),
-                              ({"error": {"code": "gate_denied", "message": "nope"}}, "error")):
+        for reply, status in (
+            (None, "uncertain"),
+            (["bad"], "uncertain"),
+            ({}, "uncertain"),
+            ({"result": None}, "uncertain"),
+            ({"result": {"type": "agent_prompt_unknown", "agent": {}}}, "uncertain"),
+            ({"result": {"type": "agent_prompted"}, "error": {"code": "gate_denied"}}, "uncertain"),
+            ({"error": "string error"}, "uncertain"),
+            ({"error": {"message": "missing code"}}, "uncertain"),
+            ({"error": {"code": "unknown_post_dispatch", "message": "weird"}}, "uncertain"),
+            ({"error": {"code": "gate_uncertain", "message": "lost"}}, "uncertain"),
+            ({"error": {"code": "gate_timeout", "message": "slow"}}, "uncertain"),
+            ({"error": {"code": "gate_upstream", "message": "bad"}}, "uncertain"),
+            ({"error": {"code": "not_idle", "message": "agent busy"}}, "busy"),
+            ({"error": {"code": "gate_denied", "message": "nope"}}, "error"),
+        ):
             with self.subTest(reply=reply):
                 self.prompt_reply = reply
                 self.assertEqual(self.transport.deliver(REMOTE, "worker", "hello").status, status)
+
+    def test_queue_holds_ambiguous_gate_prompt_replies_across_two_drains(self):
+        remote_owner = next(k for k in desk_d.OWNERS if k != LOCAL)
+        remote_target = desk_d.OWNERS[remote_owner][1]
+        self.agent_name = remote_target
+        good_ack = {"result": {"type": "agent_prompted", "agent": {"name": remote_target, "pane_id": "p7", "agent": "claude", "agent_status": "working"}}}
+        cases = (
+            ("string error", {"error": "string error"}, "uncertain", 1),
+            ("legacy agent_prompt_unknown", {"result": {"type": "agent_prompt_unknown", "agent": {}}}, "uncertain", 1),
+            ("null result", {"result": None}, "uncertain", 1),
+            ("contradictory result+error", {"result": {"type": "agent_prompted"}, "error": {"code": "gate_denied"}}, "uncertain", 1),
+            ("confirmed success", good_ack, "delivered", 1),
+            ("definite refusal retries", {"error": {"code": "gate_denied", "message": "nope"}}, "queued", 2),
+        )
+        for label, prompt_reply, expected_status, expected_prompts in cases:
+            with self.subTest(case=label):
+                tmp = tempfile.TemporaryDirectory()
+                self.addCleanup(tmp.cleanup)
+                now = [desk_d.utc_now()]
+                self.calls.clear()
+                self.prompt_params.clear()
+                self.prompt_reply = prompt_reply
+                daemon = desk_d.DeskDaemon(Path(tmp.name) / "desk.db", transport=self.transport, now_fn=lambda: now[0])
+                self.addCleanup(daemon.close)
+                with daemon.conn:
+                    daemon.conn.execute(
+                        "INSERT INTO deliveries(owner,target_agent,prompt_text,status,created_at) VALUES (?,?,?,'queued',?)",
+                        (remote_owner, remote_target, "One prompt only", desk_d.iso_utc(now[0])),
+                    )
+                daemon.drain_deliveries()
+                now[0] += dt.timedelta(seconds=desk_d.RETRY_BACKOFF_SECONDS + 5)
+                daemon.drain_deliveries()
+                row = daemon.conn.execute("SELECT status FROM deliveries").fetchone()
+                self.assertEqual(row[0], expected_status)
+                self.assertEqual(len(self.prompt_params), expected_prompts)
 
 
 @unittest.skipUnless(hasattr(socket, "SO_PEERCRED"), "requires Linux SO_PEERCRED")

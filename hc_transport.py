@@ -707,15 +707,34 @@ class HCTransport:
             return "uncertain", "platform gate prompt timed out; hold for reconciliation"
         if not isinstance(send_resp, dict):
             return "uncertain", "malformed platform gate prompt response; hold for reconciliation"
-        if "result" in send_resp:
+        has_result = "result" in send_resp
+        has_error = "error" in send_resp
+        if has_result and has_error:
+            return "uncertain", "contradictory platform gate prompt response; hold for reconciliation"
+        if has_result:
+            res_obj = send_resp.get("result")
+            if not isinstance(res_obj, dict) or res_obj.get("type") != "agent_prompted":
+                res_type = res_obj.get("type") if isinstance(res_obj, dict) else None
+                detail = f"platform gate prompt unconfirmed ({res_type})" if isinstance(res_type, str) and res_type else "unconfirmed platform gate prompt acknowledgement"
+                return "uncertain", f"{detail[:160]}; hold for reconciliation"
+            res_agent = res_obj.get("agent")
+            if res_agent is not None:
+                if not isinstance(res_agent, dict):
+                    return "uncertain", "malformed platform gate prompt agent; hold for reconciliation"
+                res_name = res_agent.get("name")
+                if res_name is not None and res_name != target_agent:
+                    return "uncertain", "mismatched platform gate prompt target; hold for reconciliation"
             return "delivered", target_agent
+        if not has_error:
+            return "uncertain", "empty platform gate prompt response; hold for reconciliation"
         err_obj = send_resp.get("error")
-        if isinstance(err_obj, dict):
-            err_code = str(err_obj.get("code") or "")
-            err_msg = str(err_obj.get("message") or err_code)[:200]
-        else:
-            err_code = ""
-            err_msg = str(err_obj or "malformed platform gate prompt error")[:200]
+        if not isinstance(err_obj, dict):
+            return "uncertain", "malformed platform gate prompt error; hold for reconciliation"
+        raw_code = err_obj.get("code")
+        if not isinstance(raw_code, str) or not raw_code.strip():
+            return "uncertain", "missing platform gate prompt error code; hold for reconciliation"
+        err_code = raw_code.strip()
+        err_msg = str(err_obj.get("message") or err_code)[:200]
         # Post-dispatch ambiguous/invalid/timeout errors MUST be held as uncertain, NEVER retried as busy
         if err_code in ("gate_uncertain", "gate_timeout", "gate_upstream"):
             return "uncertain", err_msg
@@ -723,7 +742,10 @@ class HCTransport:
             err_code == "gate_denied" and any(w in err_msg.lower() for w in ("busy", "blocked", "changed", "state="))
         ):
             return "busy", err_msg
-        return "error", err_msg
+        if err_code in ("gate_denied", "bad_params", "bad_request", "unknown_method",
+                        "gate_foreign_server", "gate_bad_socket", "gate_config"):
+            return "error", err_msg
+        return "uncertain", f"unrecognized platform gate error ({err_code[:40]}); hold for reconciliation"
 
     @staticmethod
     def _gate_error_result(resp: Dict[str, Any], default_msg: str) -> Tuple[str, str]:
