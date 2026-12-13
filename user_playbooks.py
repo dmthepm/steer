@@ -167,15 +167,22 @@ def resolve_skill(skill):
     return None
 
 
-def load(config, path=None):
-    """Absent config is healthy; any present invalid file fails the entire document closed."""
+def config_path(path=None):
+    """The Playbooks file load() reads, or None when there is none to read (tests without a fixture)."""
     if path is None:
         path = os.environ.get("STEER_PLAYBOOKS_PATH")
         # Only explicit fixtures may supply executable preflights in tests.
         if not path and steer_paths.ISOLATE_AGENTS:
-            return []
+            return None
         path = path or Path.home() / ".config/steer/playbooks.toml"
-    path = Path(path).expanduser().absolute()
+    return Path(path).expanduser().absolute()
+
+
+def load(config, path=None):
+    """Absent config is healthy; any present invalid file fails the entire document closed."""
+    path = config_path(path)
+    if path is None:
+        return []
     try:
         path.lstat()
     except FileNotFoundError:

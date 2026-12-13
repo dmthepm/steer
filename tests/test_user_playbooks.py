@@ -727,7 +727,7 @@ class PlaybooksTests(unittest.TestCase):
     def doctor(self):
         env = steer_setup.Env(steer_setup.Paths(home=self.root, state_dir=self.root, repo_dir=Path(__file__).resolve().parents[1]))
         with mock.patch.object(steer_setup, "check_routes", return_value=[]):
-            return steer_setup.check_optional_readiness(env, CONFIG)
+            return steer_setup.check_optional_readiness(env, CONFIG, now=NOW)  # the clock the tick ran on
 
     def test_status_and_doctor_surface_runs_missing_skills_and_invalid_toml(self):
         self.write()

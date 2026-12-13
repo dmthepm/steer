@@ -45,6 +45,20 @@ def due_slot(spec, entry, zone, now):
     return local.strftime("%Y-%m-%d")
 
 
+def schedule(spec, entry, zone):
+    """When due_slot first makes this preset due, as (cron, timezone); None for a read-only preset.
+
+    Doctor reads it to judge a receipt against the latest due time. Kept beside due_slot, which stays the
+    runner's own rule (a test holds the two together)."""
+    if spec.get("read_only"):
+        return None
+    if spec["id"] in ("host-pressure", "agent-blocked"):
+        return "* * * * *", "UTC"
+    if spec["id"] in ("release-updates", "agent-currency"):
+        return "0 9 * * *", "UTC"
+    return presets.SLOTS_BY_ID[entry["slot"]]["cron"], zone
+
+
 def wake_slot_still_due(conn, preset_id, slot, now, config_fn, *, owner, target):
     """For the delivery drain at dispatch: is this preset's queued wake slot still the due one, and does the
     wake still go to the configured system workspace and target? A reassigned wake is withdrawn; the new

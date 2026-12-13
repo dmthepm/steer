@@ -78,6 +78,7 @@ SHARED_RELEASE_CLI_FILES = (
     "steer", "steer_cli.py", "steer_config.py", "steer_paths.py", "steer_setup.py", "steer_validate.py", "steer_quota.py",
     "host_updates.py", "boxes_state.py", "focus_state.py", "sqlite_backup.py", "preset_runner.py", "user_playbooks.py", "steer_presets.py", "steer_guards.py",
     "agent_currency.py", "steer_manual.py", "workspace_retire.py", "steer_recovery.py", "release-notes.json", "herdr_recovery.py", "hc-osc7577",
+    "host_pressure.py", "steer_readiness.py",
 )
 SHARED_RELEASE_SKILLS = (
     "steer-card", "steer-visual", "steer-setup", "steer-workspaces", "balance-deck-curate", "evenings-back", "stale-queue-sweep", "curate-reading-mix", "patch-check", "catch-up", "promise-check",
@@ -1612,7 +1613,7 @@ def check_recovery(cfg: Optional[Dict[str, Any]]) -> List[Dict[str, str]]:
     return [check("agents.recovery", "pass", detail), *rows]
 
 
-def phase_core(env: Env) -> List[Dict[str, str]]:
+def phase_core(env: Env, *, expect: Optional[Sequence[str]] = None) -> List[Dict[str, str]]:
     out: List[Dict[str, str]] = []
     paths = env.paths
     c, _ = _mode_owner_check("state.dir", paths.state_dir, env, want_dir=True, fix="steer init")
@@ -1651,6 +1652,7 @@ def phase_core(env: Env) -> List[Dict[str, str]]:
         else:
             tc = check("token", "pass", f"0600, owned by you, {size} bytes, outside any git worktree")
     out.append(tc)
+    out.append(check_config_secrets(env))
 
     found = shutil.which("steer", path=env.path_env) if env.path_env is not None else env.which("steer")
     if found:
@@ -1676,7 +1678,7 @@ def phase_core(env: Env) -> List[Dict[str, str]]:
     release = check_shared_release(env)
     if release is not None:
         out.append(release)
-    out.extend(check_optional_readiness(env, cfg or {}))
+    out.extend(check_optional_readiness(env, cfg or {}, expect=expect))
     return out
 
 
@@ -2734,7 +2736,12 @@ def phase_alerts(env: Env) -> List[Dict[str, str]]:
     else:
         out.append(check("alerts.schedule", "warn", "no timer or cron entry runs steer alert yet",
                          "schedule your monitor checks (references/alerts.md), or skip if alerts come from another agent"))
-    # Steer stores no third-party credentials
+    out.append(check_config_secrets(env))
+    return out
+
+
+def check_config_secrets(env: Env) -> Dict[str, str]:
+    """alerts.secrets: Steer stores no third-party credentials. Core runs it unconditionally; alerts repeats it."""
     try:
         raw = env.paths.config.read_text(encoding="utf-8") if env.paths.config.is_file() else ""
     except OSError:
@@ -2742,11 +2749,9 @@ def phase_alerts(env: Env) -> List[Dict[str, str]]:
     import steer_validate
 
     if raw and (steer_validate.credential_like_with_urls(raw) or re.search(r"(?i)sentry[_-]?(auth[_-]?)?token", raw)):
-        out.append(check("alerts.secrets", "fail", "the Steer config holds credential-like text",
-                         "remove it; monitor credentials live with the monitoring agent (SOPS+age or a password-manager service account)"))
-    else:
-        out.append(check("alerts.secrets", "pass", "no third-party credentials in the Steer config"))
-    return out
+        return check("alerts.secrets", "fail", "the Steer config holds credential-like text",
+                     "remove it; monitor credentials live with the monitoring agent (SOPS+age or a password-manager service account)")
+    return check("alerts.secrets", "pass", "no third-party credentials in the Steer config")
 
 
 def token_path_in_use(env: Env) -> Optional[Path]:
@@ -2760,6 +2765,11 @@ def run_doctor(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
 
         return agent_currency.run_doctor(args, env)
     phases = list(PHASES) if (args.all or args.phase in (None, "all")) else [args.phase]
+    expect = list(getattr(args, "expect", None) or [])
+    if expect:
+        if "core" not in phases:
+            raise SetupError("--expect checks optional readiness, which runs in --phase core (or all)")
+        validate_expect(env, expect)
     if getattr(args, "test_push", False) and "phone" not in phases:
         phases.append("phone")
     if env.paths.token_override is None and not env.paths.token.exists():
@@ -2771,7 +2781,7 @@ def run_doctor(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
         if ph == "preflight":
             results[ph] = phase_preflight(env)
         elif ph == "core":
-            results[ph] = phase_core(env)
+            results[ph] = phase_core(env, expect=expect or None)
         elif ph == "service":
             results[ph] = phase_service(env, port, target)
         elif ph == "expose":
@@ -2792,7 +2802,10 @@ def run_doctor(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
         for c in checks:
             counts[c["status"]] += 1
     verdict = "fail" if counts["fail"] else ("human" if counts["human"] else "pass")
-    return {"ok": verdict == "pass", "verdict": verdict, "port": port, "phases": results, "counts": counts}
+    res = {"ok": verdict == "pass", "verdict": verdict, "port": port, "phases": results, "counts": counts}
+    if expect:
+        res["expect"] = sorted(set(expect))
+    return res
 
 
 def doctor_exit_code(res: Dict[str, Any]) -> int:
@@ -2949,6 +2962,10 @@ def add_subparsers(sub: Any, *, owner_action: Any = "store") -> None:
     p_doc.add_argument("--all", action="store_true", help=f"Same as --phase all; with --phase {AGENTS_PHASE}, every workspace account too, read only where every account can read")
     p_doc.add_argument("--port", type=int, default=None, help=f"Server port (default: from the service file, else {DEFAULT_PORT})")
     p_doc.add_argument("--url", default=None, help="Public HTTPS URL to check when not using Tailscale Serve")
+    p_doc.add_argument("--expect", action="append", default=[], type=expect_check_id, metavar="CHECK_ID",
+                       help="Require this optional capability in core (repeatable): quota.claude, quota.codex, "
+                            "host-updates.freshness, preset.<id>, playbook.<id> or route.<workspace>. Any --expect "
+                            "also requires every enabled preset and Playbook, and skips collectors not expected and absent")
     p_doc.add_argument("--state-dir", default=None, help="State dir (default ~/.local/state/desk)")
     p_doc.add_argument("--json", action="store_true")
 
@@ -3011,23 +3028,74 @@ def print_human(cmd: str, res: Dict[str, Any]) -> None:
         print(f"OK alert {a['alert_key']} {verb} as {r['code']} ({a['severity']})")
 
 
-def _evidence_age(value, now):
-    try:
-        stamp = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
-        return now - stamp.timestamp() if stamp.tzinfo else None
-    except (ValueError, TypeError, AttributeError, OverflowError):
-        return None
+EXPECT_COLLECTORS = ("quota.claude", "quota.codex", "host-updates.freshness")
+EXPECT_ID_RE = re.compile(r"^(?:preset\.(?P<preset>[a-z0-9-]{1,64})|playbook\.(?P<playbook>[a-z][a-z0-9-]{0,31})"
+                          r"|route\.(?P<route>[a-z][a-z0-9-]{0,23}))$")
 
 
-def check_optional_readiness(env, cfg):
-    """Read-only capability receipts. Never collect, send, retry a claim or repair state."""
+def expect_check_id(value: str) -> str:
+    """argparse type for --expect: an existing readiness check ID, else a usage error (nothing is checked)."""
+    import steer_presets
+
+    match = EXPECT_ID_RE.fullmatch(value or "")
+    if value in EXPECT_COLLECTORS or (match and not match.group("preset")):
+        return value
+    if match and match.group("preset") in steer_presets.SPECS_BY_ID and not steer_presets.SPECS_BY_ID[match.group("preset")].get("read_only"):
+        return value
+    raise argparse.ArgumentTypeError(
+        f"unknown check {value[:80]!r}: use quota.claude, quota.codex, host-updates.freshness, preset.<id> "
+        "(a scheduled built-in preset), playbook.<id> or route.<workspace>")
+
+
+def validate_expect(env: Env, expect: Sequence[str]) -> None:
+    """Refuse an expectation doctor cannot judge: a route to a workspace the config does not name."""
+    for cid in expect:
+        try:
+            expect_check_id(cid if isinstance(cid, str) else "")
+        except argparse.ArgumentTypeError as exc:
+            raise SetupError(str(exc)) from None
+        match = EXPECT_ID_RE.fullmatch(cid)
+        if match and match.group("route"):
+            cfg, err = load_config_for_doctor(env)
+            if cfg is None:
+                raise SetupError(f"--expect {cid} needs a readable config ({err})")
+            if match.group("route") not in {w["id"] for w in cfg["workspaces"]}:
+                raise SetupError(f"--expect {cid}: no workspace {match.group('route')!r} in the config")
+
+
+def _readiness_row(cid: str, r: Any, *, required: bool, setting: str, detail: str, fix: str) -> Dict[str, Any]:
+    status = "pass" if r.verified else ("fail" if required and r.blocks() else "warn")
+    row: Dict[str, Any] = check(cid, status, detail, fix)
+    row.update(state=r.state, required=required, setting=setting, age_seconds=r.age_seconds,
+               last_outcome=r.last_outcome, due_at=r.due_at)
+    return row
+
+
+def _not_after(now: float, *stamps: Optional[float]) -> Optional[float]:
+    """The latest of these times that is not after now (a change time from a stepped clock is no evidence)."""
+    return max((t for t in stamps if t is not None and t <= now), default=None)
+
+
+def check_optional_readiness(env, cfg, *, now=None, expect=None):
+    """Read-only capability receipts. Never collect, send, retry a claim or repair state.
+
+    With expect None every capability is reported and only verified evidence passes; the rest warn. With expect a
+    collection of check IDs (steer doctor --expect) the result is scoped: every expected ID and every enabled preset
+    (SQLite) and Playbook (TOML) is required, and a required capability fails unless verified, awaiting its first
+    due run or still in flight. A collector that is neither expected nor present is skipped; a present broken one
+    still warns.
+    """
     import boxes_state
     import host_updates
     import preset_runner
     import steer_presets
+    import steer_readiness as rd
+    import user_playbooks
 
-    now = dt.datetime.now(dt.timezone.utc).timestamp()
-    out = []
+    now = dt.datetime.now(dt.timezone.utc).timestamp() if now is None else float(now)
+    scoped = expect is not None
+    expect = frozenset(expect or ())
+    out: List[Dict[str, Any]] = []
     repo = env.paths.repo_dir
     if inside_git_worktree(repo) is None:
         present = bool(_read_version(repo / "VERSION"))
@@ -3036,59 +3104,118 @@ def check_optional_readiness(env, cfg):
                          "install a VERSION marker from the verified source revision"))
     root = Path(cfg.get("runtime", {}).get("quota_dir") or env.paths.state_dir / "quota").expanduser()
     for provider in ("claude", "codex"):
+        cid = f"quota.{provider}"
+        auth = "unknown"
         try:
             value = json.loads((root / f"{provider}.v1.json").read_bytes()[:1048577])
-            age = _evidence_age(value.get("taken_at"), now)
+        except FileNotFoundError:
+            value = None
+        except (OSError, ValueError):
+            value = "unreadable"
+        if value is None:
+            r = rd.assess_sample(present=False, taken_at=None, now=now, max_age=1800)
+        elif not isinstance(value, dict):
+            r = rd.Readiness("failed", "sample unreadable")
+        else:
             auth = value.get("auth_state", "unknown")
             if auth not in ("ok", "signed_out", "unknown"):
                 auth = "unknown"
-            fresh = age is not None and -300 <= age <= 1800 and value.get("stale") is not True
-        except (OSError, ValueError, AttributeError):
-            age, auth, fresh = None, "unknown", False
-        out.append(check(f"quota.{provider}", "pass" if fresh and auth == "ok" else "warn",
-                         f"auth_state={auth}; {'fresh' if fresh else 'stale or missing'}; age_seconds={int(age) if age is not None else 'unknown'}",
-                         "configure native quota capture and its timer; sign in if signed out"))
+            r = rd.assess_sample(present=True, taken_at=value.get("taken_at"), now=now, max_age=1800, ok=auth == "ok",
+                                 stale_flag=value.get("stale") is True, problem=f"auth_state={auth}")
+        if scoped and cid not in expect and r.state == "absent":
+            continue
+        fresh = r.state in ("verified", "failed") and r.age_seconds is not None
+        out.append(_readiness_row(
+            cid, r, required=cid in expect, setting=f"quota sample in {provider}.v1.json",
+            detail=f"auth_state={auth}; {'fresh' if fresh else 'stale or missing'}; age_seconds={r.age_seconds if r.age_seconds is not None else 'unknown'}",
+            fix="configure native quota capture and its timer; sign in if signed out"))
     evidence = host_updates.local_evidence(boxes_state.load_boxes_state(env.paths.state_dir), now)
-    out.append(check("host-updates.freshness", "pass" if evidence["fresh"] and evidence["complete"] else "warn",
-                     "local patch evidence fresh and complete" if evidence["fresh"] and evidence["complete"] else "local patch evidence stale, missing or unknown",
-                     "schedule steer host-updates --write every 15 minutes"))
+    age = int(evidence["age_seconds"]) if evidence["age_seconds"] is not None else None
+    if age is None:
+        r = rd.Readiness("absent", "no dated local patch sample")
+    elif not evidence["fresh"]:
+        r = rd.Readiness("stale", "local patch evidence stale", age)
+    elif not evidence["complete"]:
+        r = rd.Readiness("failed", "local patch evidence incomplete", age)
+    else:
+        r = rd.Readiness("verified", "local patch evidence fresh and complete", age)
+    if not (scoped and "host-updates.freshness" not in expect and r.state == "absent"):
+        out.append(_readiness_row(
+            "host-updates.freshness", r, required="host-updates.freshness" in expect, setting="local patch sample",
+            detail=("local patch evidence fresh and complete" if r.verified
+                    else "local patch evidence stale, missing or unknown") + f" ({r.state})",
+            fix="schedule steer host-updates --write every 15 minutes"))
     conn = _db_ro(env.paths.db)
     try:
         runs = preset_runner.read_runs(conn) if conn else {}
         stored = steer_presets.read_stored_presets(conn) if conn else {}
+        zone = steer_presets.preset_timezone(conn) if conn else "UTC"
+        installed_row = conn.execute("SELECT value FROM meta WHERE key=?", (rd.INSTALLED_SINCE_META_KEY,)).fetchone() if conn else None
+        installed = rd.parse_time(installed_row[0]) if installed_row else None
         for pid, entry in stored.items():
-            if not entry["enabled"] or steer_presets.SPECS_BY_ID[pid].get("read_only"):
+            spec = steer_presets.SPECS_BY_ID[pid]
+            if not entry["enabled"] or spec.get("read_only"):
                 continue
+            cron, cron_zone = preset_runner.schedule(spec, entry, zone)
             row = runs.get(pid, {})
-            age = _evidence_age(row.get("last_run_at"), now)
-            useful_age = _evidence_age(row.get("last_useful_at"), now)
-            limit = 180 if pid in ("host-pressure", "agent-blocked") else 172800 if pid in ("release-updates", "agent-currency") else 8 * 86400
-            outcome = row.get("last_result") or row.get("status") or "never run"
-            interrupted = row.get("status") == "running" and (age is None or age > 900)
-            good = useful_age is not None and -300 <= useful_age <= limit and outcome in ("quiet", "checked", "woken")
+            r = rd.assess_job(schedule=cron, zone=cron_zone, receipt=row, now=now,
+                              changed_at=_not_after(now, rd.parse_time(entry.get("updated_at")), installed))
             missed = row.get("missed_runs") if type(row.get("missed_runs")) is int else 0
-            out.append(check(f"preset.{pid}", "pass" if good else "warn",
-                             f"{'interrupted running slot; ' if interrupted else ''}last outcome={outcome}; last useful age_seconds={int(useful_age) if useful_age is not None else 'unknown'}"
-                             + (f"; missed runs={missed}" if missed else ""),
-                             "inspect the runner and verified System route; do not replay a possibly delivered slot"))
-    except (sqlite3.Error, ValueError):
-        out.append(check("presets.readiness", "warn", "preset receipts unreadable", "inspect the runner database"))
+            out.append(_readiness_row(
+                f"preset.{pid}", r, required=scoped, setting=f"enabled; due {cron} ({cron_zone})",
+                detail=(f"{r.state}: {r.detail}; last outcome={r.last_outcome}; last useful age_seconds="
+                        f"{r.age_seconds if r.age_seconds is not None else 'unknown'}"
+                        + (f"; due at {r.due_at}" if r.due_at else "") + (f"; missed runs={missed}" if missed else "")),
+                fix="inspect the runner and verified System route; do not replay a possibly delivered slot"))
+    except (sqlite3.Error, ValueError, KeyError):
+        out.append(check("presets.readiness", "fail" if scoped else "warn", "preset receipts unreadable",
+                         "inspect the runner database"))
     finally:
         if conn:
             conn.close()
-    import user_playbooks
     custom = user_playbooks.inspect(cfg, env.paths.db, now=now)
     for warning in custom["warnings"]:
-        out.append(check("playbooks.readiness", "warn", warning, "run steer playbooks check --json"))
+        out.append(check("playbooks.readiness", "fail" if scoped else "warn", warning, "run steer playbooks check --json"))
+    toml = user_playbooks.config_path()
+    try:
+        edited = toml.stat().st_mtime if toml is not None else None
+    except OSError:
+        edited = None
     for row in custom["playbooks"]:
         if not row["enabled"]:
             continue
-        outcome = row["status"]
-        good = outcome in ("quiet", "woken")
-        out.append(check(f"playbook.{row['id']}", "pass" if good else "warn",
-                         f"last outcome={outcome}",
-                         "inspect Playbook receipts and the verified workspace route; do not replay a possibly delivered slot"))
-    out.extend(check_routes(env, cfg))
+        if row["status"] == "missing-skill":
+            r = rd.Readiness("failed", "its skill is not installed", last_outcome="missing-skill")
+        else:
+            # inspect() reports a long-running slot as "interrupted" and no receipt as "pending"; judge the receipt.
+            receipt = {"last_run_at": row["last_run_at"], "last_useful_at": row["last_useful_at"],
+                       "last_result": row["last_result"],
+                       "status": {"interrupted": "running", "pending": ""}.get(row["status"], row["status"])}
+            try:
+                r = rd.assess_job(schedule=row["schedule"], zone=row["timezone"], receipt=receipt, now=now,
+                                  changed_at=_not_after(now, edited, installed))
+            except (ValueError, KeyError):
+                r = rd.Readiness("failed", "its schedule could not be read")
+        out.append(_readiness_row(
+            f"playbook.{row['id']}", r, required=scoped, setting=f"enabled; due {row['schedule']} ({row['timezone']})",
+            detail=f"{r.state}: {r.detail}; last outcome={r.last_outcome}" + (f"; due at {r.due_at}" if r.due_at else ""),
+            fix="inspect Playbook receipts and the verified workspace route; do not replay a possibly delivered slot"))
+    routes = check_routes(env, cfg)
+    for row in routes:
+        if row["id"] in expect and row["status"] != "pass":
+            row.update(check(row["id"], "fail", row["detail"], row.get("fix", "")))
+    out.extend(routes)
+    reported = {row["id"] for row in out}
+    for cid in sorted(expect - reported):
+        kind = cid.split(".", 1)[0]
+        detail = {"preset": "expected preset is disabled, or its settings are unreadable",
+                  "playbook": "expected Playbook is not configured or is disabled",
+                  "route": "expected workspace route was not checked"}.get(kind, "expected check did not run")
+        fix = {"preset": "enable it in Steer's System view (or run doctor without this --expect)",
+               "playbook": "add or enable it in playbooks.toml and run steer playbooks check --json"}.get(
+                   kind, "check the config and rerun steer doctor")
+        out.append(_readiness_row(cid, rd.Readiness("absent", detail), required=True, setting="not enabled",
+                                  detail=detail, fix=fix))
     return out
 
 
