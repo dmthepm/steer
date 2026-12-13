@@ -1064,6 +1064,8 @@ class BuriedHumanActionTipTests(unittest.TestCase):
         {"subject": "Paste the webhook secret into the password manager"},
         {"body": "I need you to authorize the OAuth sign-in before the sync can start."},
         {"context": "## Steps\n- Rotate the API key in the provider dashboard"},
+        {"context": "## Next steps for you\n1. Sign in to the billing dashboard with the admin account"},
+        {"context": "## Next for you\n- Paste the webhook secret into the password manager"},
     )
 
     def test_ask_and_notice_with_a_buried_step_get_the_tip(self):
@@ -1074,7 +1076,16 @@ class BuriedHumanActionTipTests(unittest.TestCase):
                     self.assertIsNotNone(tip)
                     self.assertTrue(tip.startswith("buried-human-step ("), tip)
                     self.assertIn("steer action", tip)
-                    self.assertIn("My Actions", tip)
+                    self.assertIn("appears on the deck", tip)
+                    self.assertIn("Save for later parks it in My Actions", tip)
+
+    def test_the_tip_names_the_field_and_line_and_quotes_no_card_text(self):
+        tip = self.tip(body="Status is fine.", context="## Facts\n- Sync: ready\n\nPlease save the Quiet Orchard token in the vault.")
+        self.assertTrue(tip.startswith("buried-human-step (context, line 4): "), tip)
+        for fragment in ("Quiet", "Orchard", "Please save", "vault", "\""):
+            self.assertNotIn(fragment, tip)
+        fixed = {self.tip(kind=kind, **fields).split("): ", 1)[1] for kind in ("question", "notice") for fields in self.BURIED}
+        self.assertEqual(len(fixed), 1, fixed)  # the guidance is fixed text, whatever the card says
 
     def test_an_action_card_never_gets_the_tip(self):
         for fields in self.BURIED:
@@ -1094,6 +1105,14 @@ class BuriedHumanActionTipTests(unittest.TestCase):
             {"kind": "notice", "context": "## Ran\n```bash\nsudo systemctl restart app\n```"},
             {"body": "Approve this draft.", "context": "> Please save the token in your password manager."},
             {"body": "Please pick A or B so I can start.", "context": "We add a webhook either way."},
+            {"body": "Would you authorize me to rotate the API token?"},
+            {"body": "Can you approve me to create the webhook in the billing dashboard?"},
+            {"body": "Should I rotate the API token tonight, or wait for the release?"},
+            {"body": "Please let us add the webhook to the dashboard before Friday."},
+            {"kind": "notice", "context": "## Shipped\n1. Sign in to the billing dashboard with the admin account"},
+            {"kind": "notice", "context": "## Done\n1. Rotate the API key in the provider dashboard"},
+            {"kind": "notice", "context": "## Completed\n- Paste the webhook secret into the password manager"},
+            {"kind": "notice", "context": "## Moving\n- Create the API token in the tracker dashboard"},
         )
         for fields in clean:
             with self.subTest(fields=fields):
@@ -1126,7 +1145,7 @@ class BuriedHumanActionSendTests(unittest.TestCase):
             rc, out, err = self._run_cli(args)
         self.assertEqual(rc, 0, err)
         self.assertTrue(out.startswith("OK sent "), out)
-        self.assertIn("steer warning: buried-human-step (body)", err)
+        self.assertIn("steer warning: buried-human-step (body, line 1)", err)
         action = ["action", "--subject", "Save the billing webhook secret", "--unblocks", "Lets the sync verify events.",
                   "--step", "Open the provider dashboard", "--step", "Save the webhook secret in the password manager",
                   "--topic", "ops:billing-secret", "--db", str(self.db_path), "--send"]
@@ -1134,6 +1153,28 @@ class BuriedHumanActionSendTests(unittest.TestCase):
             rc, out, err = self._run_cli(action)
         self.assertEqual(rc, 0, err)
         self.assertNotIn("buried-human-step", err)
+
+    def test_send_keeps_card_text_out_of_the_warning(self):
+        marker_body, marker_context = "Zephyrmarker4471", "Quillmarker9038"
+        args = ["notice", "--subject", "Billing sync is ready", "--body",
+                f"Please save the {marker_body} webhook secret in the password manager.",
+                "--context", f"## Next steps for you\n1. Sign in to the {marker_context} billing dashboard",
+                "--topic", "ops:billing-sync-marker", "--db", str(self.db_path), "--send"]
+        with mock.patch("steer_cli.push_new_local_card", return_value={}), mock.patch("steer_cli._stamp_provider"):
+            rc, out, err = self._run_cli(args)
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(out.startswith("OK sent "), out)
+        self.assertIn("steer warning: buried-human-step (body, line 1): ", err)
+        for marker in (marker_body, marker_context, "Please save", "Sign in to"):
+            self.assertNotIn(marker, err)
+        card = {"kind": "notice", "subject": "Billing sync is ready", "body": f"Please save the {marker_body} token.",
+                "context": f"## Next steps for you\n1. Sign in to the {marker_context} billing dashboard",
+                "topic_key": "ops:billing-sync-marker"}
+        _, warnings = steer_cli.validate_card_payload(card)
+        self.assertTrue(any(w.startswith("buried-human-step") for w in warnings), warnings)
+        for warning in warnings:
+            self.assertNotIn(marker_body, warning)
+            self.assertNotIn(marker_context, warning)
 
 
 if __name__ == "__main__":

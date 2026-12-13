@@ -520,8 +520,10 @@ def _is_action_as_notice(card: Dict[str, Any], subject: str) -> bool:
 # Advisory only: a non-action card that asks the operator to do a hands-on step by hand. One sentence must hold a
 # hands-on verb and a hands-on target, and either address the operator ("please", "you need to", "can you") or
 # open with the bare verb as an instruction. A bare instruction phrased as a question ("Rotate the token now?") is
-# a decision, and one under a status heading (Shipped, Next...) or ending "Key: done" is the agent's own record.
-# Every pattern is a bounded alternation, so a check is linear in the text.
+# a decision, a request for leave to do the work ("Would you authorize me to rotate the token?") is the agent's own
+# step, and one under a status heading (Shipped, Next...) or ending "Key: done" is the agent's own record. A heading
+# that names the operator ("Next steps for you") is never a status heading. The warning names the field and line
+# only: card text never reaches diagnostics. Every pattern is a bounded alternation, so a check is linear in the text.
 _HANDS_ON_VERB = (r"(?:save|paste|store|add|put|enter|create|generate|rotate|revoke|set[ \t]+up|enable|sign[ \t]+in|"
                   r"log[ \t]+in|authori[sz]e|complete|run|install|configure|register|connect|grant|change|update|"
                   r"turn[ \t]+on|copy|upload)")
@@ -536,8 +538,14 @@ _BARE_STEP_RE = re.compile(
     r"^(?:[-*•][ \t]+|\d{1,2}[.)][ \t]+|step[ \t]+\d{1,2}[ \t]*[:.\-–—]?[ \t]+)?(?:\*\*|__)?"
     + _HANDS_ON_VERB + r"\b", re.IGNORECASE)
 _STATUS_HEADING_RE = re.compile(
-    r"\b(?:shipped|moving|next|watch|waiting|done|status|plan|changed|why|risks?|notes?|background|history)\b",
+    r"\b(?:shipped|moving|next|watch|waiting|done|completed?|finished|landed|merged|fixed|resolved|applied|status|plan|"
+    r"changed|why|risks?|notes?|background|history)\b",
     re.IGNORECASE)
+_OPERATOR_HEADING_RE = re.compile(
+    r"\b(?:you|your|yours|operator|on[ \t]+you|to[ \t-]?do|hands[ \t-]?on|human)\b", re.IGNORECASE)
+_AGENT_PERMISSION_RE = re.compile(
+    r"\b(?:(?:authori[sz]e|allow|let|permit|approve|want|okay|ok)[ \t]+(?:me|us)|"
+    r"(?:shall|should|may|can|could)[ \t]+(?:i|we))\b", re.IGNORECASE)
 _STATUS_FACT_RE = re.compile(
     r"^[^:]{1,60}:[ \t]*(?:done|shipped|merged|completed?|fixed|landed|ok|yes|no|pending|waiting|n/?a)\b",
     re.IGNORECASE)
@@ -546,7 +554,7 @@ _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])[ \t]+")
 
 def _buried_step_sentence(sentence: str, *, status_section: bool) -> bool:
     text = sentence.strip()
-    if not text or not _HANDS_ON_TARGET_RE.search(text):
+    if not text or not _HANDS_ON_TARGET_RE.search(text) or _AGENT_PERMISSION_RE.search(text):
         return False
     if _ADDRESSED_STEP_RE.search(text):
         return True
@@ -558,13 +566,14 @@ def _buried_step_sentence(sentence: str, *, status_section: bool) -> bool:
 def buried_human_action_tip(card: Dict[str, Any]) -> Optional[str]:
     """Advisory pre-flight tip: a non-action card whose text asks the operator to do a hands-on step (save a token
     or webhook secret to a password manager, sign in, run sudo, change a dashboard setting). Returns the warning
-    text, or None. Never a refusal: the card still sends."""
+    text, which names the field and line but quotes nothing from the card, or None. Never a refusal: the card
+    still sends."""
     if card_kind(card.get("kind")) == "action":
         return None
     for field in ("subject", "body", "context"):
         raw = card.get("title") if field == "subject" and not card.get("subject") else card.get(field)
         in_code, status_section = False, False
-        for line in str(raw or "").splitlines():
+        for line_no, line in enumerate(str(raw or "").splitlines(), start=1):
             trimmed = line.strip()
             if trimmed.startswith("```"):
                 in_code = not in_code
@@ -572,15 +581,14 @@ def buried_human_action_tip(card: Dict[str, Any]) -> Optional[str]:
             if in_code or trimmed.startswith(">"):
                 continue  # code to copy and drafts to approve are not instructions to the operator
             if trimmed.startswith("#"):
-                status_section = bool(_STATUS_HEADING_RE.search(trimmed))
+                status_section = bool(_STATUS_HEADING_RE.search(trimmed)) and not _OPERATOR_HEADING_RE.search(trimmed)
                 continue
             for sentence in _SENTENCE_SPLIT_RE.split(trimmed):
                 if _buried_step_sentence(sentence, status_section=status_section):
-                    snippet = sentence.strip()
-                    snippet = snippet if len(snippet) <= 80 else snippet[:77] + "..."
-                    return (f"buried-human-step ({field}): \"{snippet}\" asks the operator to do a hands-on step; "
-                            "send it as `steer action` with --unblocks and numbered --step items so it lands in "
-                            "My Actions (advisory)")
+                    return (f"buried-human-step ({field}, line {line_no}): a sentence asks the operator to do a "
+                            "hands-on step; send it as `steer action` with --unblocks and numbered --step items. It "
+                            "appears on the deck with Done and Save for later; Save for later parks it in My Actions "
+                            "(advisory)")
     return None
 
 

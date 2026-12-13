@@ -30,7 +30,7 @@ For inbound replies, catch-up, nudges, Fix & resend, batches or rejections, read
 | `steer actions`, `steer open`, `steer show` | Read open cards, parked My Actions, or one card with its reply and delivery state. |
 
 - Nothing sends without `--send`; a bare run prints `NOT SENT` first. `steer reply` and `steer done` are the exceptions and send at once.
-- Never fake A/B/C choices with `steer ask`. Never bury a required hands-on step in an ask or notice body or context: send a `steer action` with `--unblocks` and numbered `--step` items, so it lands in My Actions.
+- Never fake A/B/C choices with `steer ask`. Never bury a required hands-on step in an ask or notice body or context: send a `steer action` with `--unblocks` and numbered `--step` items. It appears on the deck; its Save for later parks it in My Actions.
 - Never send a status update as `steer ask` unless something in it needs the operator.
 - One topic shows one card: a follow-up `steer ask` or `steer action` with `--parent` (or the same `--topic`) takes the thread over. Fold what a new card supersedes.
 - Print `steer owed` at every checkpoint instead of hand-writing "Waiting on" lists.

@@ -56,7 +56,7 @@ The `steer-card` skill holds the judgment calls (which card, how to write it). T
 | Verb | Sends |
 |---|---|
 | `steer ask` | A decision: 2-4 options (`A/B/C`) or a real Yes/No. |
-| `steer action` | Steps only human hands can do, with Done and Save for later; it lands in My Actions. |
+| `steer action` | Steps only human hands can do: it appears on the deck with Done and Save for later, and Save for later parks it in My Actions. |
 | `steer notice` | An FYI with one `Got it` tap. Never a question. |
 | `steer reply` | A threaded "Waiting on <agent>, not you" status on an open card. |
 | `steer ack` | A progress line on a Working row. No new card. |
@@ -97,7 +97,7 @@ steer action \
   --topic "ops:tracker-mcp-token" \
   --send
 ```
-Hands-on human steps (a token or secret saved to a password manager, a webhook, a sign-in, a dashboard setting, `sudo`) always go in `steer action` so they land in My Actions: never bury them in a `steer ask` or `steer notice`; pre-flight warns when it sees one. `--hint` is a short effort tag such as `~60s` or `sudo`. Done notifies the sender; Save for later parks the card in My Actions.
+Hands-on human steps (a token or secret saved to a password manager, a webhook, a sign-in, a dashboard setting, `sudo`) always go in `steer action`, which appears on the deck: never bury them in a `steer ask` or `steer notice`; pre-flight warns when it sees one. `--hint` is a short effort tag such as `~60s` or `sudo`. Done notifies the sender; Save for later parks the card in My Actions.
 
 ### FYI (`steer notice`)
 ```bash
