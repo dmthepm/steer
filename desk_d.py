@@ -148,6 +148,16 @@ _EXTRA_APP_ROOTS: Dict[str, List[str]] = dict(_RUNTIME_CFG.get("local_app_roots"
 # workspace go through local `hc` with the same-UID process checks. Multi-UID installs leave this off and keep
 # non-local workspaces behind the platform gate.
 SINGLE_USER_MODE: bool = bool(_RUNTIME_CFG.get("single_user", False))
+
+
+def routes_to_local_hc(owner: str, single_user: bool) -> bool:
+    """The one route rule for reaching a workspace's agents: this login's verified local hc.
+
+    True for the local workspace, and for every workspace when the install is single-user (all agents under one
+    OS account). Otherwise the workspace runs under its own account and only its business gate reaches it: an
+    isolated account is never collapsed onto local hc.
+    """
+    return owner == LOCAL_OWNER or bool(single_user)
 # Fix & resend: operator flags a malformed card to its team and to platform tools.
 FIX_RESEND_TOOLS = (LOCAL_OWNER, TOOLS_ROLE)
 FIX_RESEND_REPLY = "Fix & resend"
@@ -2419,7 +2429,7 @@ class HCTransport:
         """Return (status, detail) where status is 'delivered' | 'busy' | 'uncertain' | 'error'."""
         env = _clean_hc_env()
         safe_prompt = sanitize_gate_prompt(prompt_text)
-        if owner == LOCAL_OWNER or self.single_user:
+        if routes_to_local_hc(owner, self.single_user):
             return self._deliver_local_hc(target_agent, safe_prompt, env, oldest_age_sec=oldest_age_sec)
         return self._deliver_business_gate(owner, target_agent, safe_prompt, env, oldest_age_sec=oldest_age_sec)
 

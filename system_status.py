@@ -48,7 +48,7 @@ HOST_LABEL = str(_STEER_CFG["host_label"])
 LOCAL_OWNER = str(_STEER_CFG["local_owner"])
 _WORKSPACES_BY_ID: Dict[str, Dict[str, Any]] = {ws["id"]: ws for ws in _STEER_CFG["workspaces"]}
 
-from desk_d import SENDING_STALE_SEC, STALE_DELIVERY_ERROR, DeskDaemon, credential_like
+from desk_d import SENDING_STALE_SEC, STALE_DELIVERY_ERROR, DeskDaemon, credential_like, routes_to_local_hc
 
 _RT_CFG: Dict[str, Any] = dict(_STEER_CFG.get("runtime") or {})
 QUOTA_DIR = Path(str(_RT_CFG.get("quota_dir") or "~/.local/state/steer/quota")).expanduser()
@@ -2441,6 +2441,11 @@ def _hc_probe_priority(name: str, *, standing: bool = False) -> tuple[int, str]:
     return rank, name
 
 
+def _routes_local(owner: str) -> bool:
+    """Whether this host's local hc reaches owner's agents (desk_d's delivery rule, this module's runtime config)."""
+    return routes_to_local_hc(owner, bool(_RT_CFG.get("single_user")))
+
+
 def _local_fleet_owner(name: str) -> str:
     if _RT_CFG.get("single_user"):
         for ws in _WORKSPACES_BY_ID.values():
@@ -2818,7 +2823,7 @@ def collect_verified_waiting_meta(
     local_name_by_addr: Dict[str, Optional[str]] = {}
     local_ls_parent_by_addr: Dict[str, str] = {}
     local_children_by_parent: Dict[str, List[tuple[str, str, bool]]] = {}
-    has_local_targets = any(o == LOCAL_OWNER for o, _ in unique_targets)
+    has_local_targets = any(_routes_local(o) for o, _ in unique_targets)
     if has_local_targets and Path(hc_bin).is_file():
         rem_ls = _remaining()
         if rem_ls <= 0.0:
@@ -2994,7 +2999,7 @@ def collect_verified_waiting_meta(
             if _remaining() <= 0.0:
                 timed_out_ev.set()
                 return None
-            if owner == LOCAL_OWNER:
+            if _routes_local(owner):
                 if not Path(hc_bin).is_file():
                     return None
                 addr = local_addr_by_name.get(name)
