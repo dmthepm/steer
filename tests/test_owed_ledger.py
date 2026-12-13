@@ -867,6 +867,18 @@ class ClarifyCardTests(OwedFixture):
         self.assertEqual(self.d.conn.execute("SELECT COUNT(*) FROM items WHERE kind = 'dump'").fetchone()[0], 0)
         self.assertEqual(self.d.conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0], 0)
 
+    def test_a_replayed_key_after_undo_reports_the_cancellation(self) -> None:
+        kw = {"text": "ops: Check the swap tile", "delay_seconds": 6,
+              "idempotency_key": "review-key-0001", "idempotency_hash": "h" * 64}
+        first = self.d.submit_pwa_dump(**kw)
+        self.assertEqual(first["status"], "routed")
+        self.assertEqual(self.d.submit_pwa_dump(**kw)["rowid"], first["rowid"], "an unchanged retry is the same message")
+        self.d.undo_dumps(first["undo_codes"], undo_token=first["undo_token"])
+        replay = self.d.submit_pwa_dump(**kw)
+        self.assertEqual((replay["status"], replay["routes"], replay["rowid"]), ("undone", [], first["rowid"]))
+        self.assertNotIn("undo_token", replay)
+        self.assertEqual(self.d.conn.execute("SELECT COUNT(*) FROM items WHERE kind = 'dump'").fetchone()[0], 0)
+
     def test_undo_is_refused_once_the_message_was_sent_on(self) -> None:
         self.d.submit_pwa_dump(text=self.TEXT)
         card = self.card()

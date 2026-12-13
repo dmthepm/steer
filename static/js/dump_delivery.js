@@ -228,27 +228,67 @@ async function saveContextAttempt(review, payload, digest, copy, replaceKey = ""
           !["conflict", "failed"].includes(row.status) || row.payload.owner !== payload.owner ||
           !sameDumpContext(row.payload, payload)) return;
       const saved = row.review_attempt;
-      if (saved && saved.digest !== digest && saved.key !== replaceKey) { result = { changed: saved }; return; }
-      const attempt = saved?.digest === digest ? saved : { digest, key: makeIdempotencyKey(), first: Date.now(), ...copy };
+      // An attempt without a key was undone: it keeps its copy but proves nothing.
+      if (saved?.key && saved.digest !== digest && saved.key !== replaceKey) { result = { changed: saved }; return; }
+      const attempt = saved?.key && saved.digest === digest ? saved : { digest, key: makeIdempotencyKey(), first: Date.now(), ...copy };
       store.put({ ...row, dispatch_session: review.session, review_attempt: attempt, conflict_message: CONTEXT_UNCONFIRMED });
       result = { attempt };
     };
   });
 }
 
+// Change the review row only while it still belongs to this sign-in and still
+// holds the key that was sent. Resolves true only once the change is committed.
+async function changeContextReview(review, key, change) {
+  const db = await openOfflineDb().catch(() => null);
+  if (!db || !contextReviewLive(review)) return false;
+  return new Promise(resolve => {
+    let acted = false;
+    try {
+      const tx = db.transaction(OFFLINE_STORE_OUTBOX, "readwrite");
+      const store = tx.objectStore(OFFLINE_STORE_OUTBOX);
+      const get = store.get(review.id);
+      tx.oncomplete = () => resolve(acted);
+      tx.onabort = tx.onerror = () => resolve(false);
+      get.onsuccess = () => {
+        const row = get.result;
+        if (!contextReviewLive(review) || !dumpInSession(row) || row?.review_attempt?.key !== key) return;
+        const next = change(row);
+        if (next) store.put(next);
+        else store.delete(review.id);
+        acted = true;
+      };
+    } catch (_) { resolve(false); }
+  });
+}
+
 // A matching receipt resolves the review: the row leaves the outbox, so the
 // strip lists only attempts that are still unconfirmed. The dock then drops
-// its review, and edits kept there are a new message.
+// its review, and edits kept there are a new message. If that cleanup fails,
+// the row says it was delivered; its key then replays this same receipt.
 async function settleContextReview(review, key) {
-  const db = await openOfflineDb();
-  if (!db || !contextReviewLive(review)) return;
-  await new Promise(resolve => {
-    const tx = db.transaction(OFFLINE_STORE_OUTBOX, "readwrite");
-    const store = tx.objectStore(OFFLINE_STORE_OUTBOX);
-    const get = store.get(review.id);
-    tx.oncomplete = tx.onabort = tx.onerror = () => resolve();
-    get.onsuccess = () => { if (get.result?.review_attempt?.key === key) store.delete(review.id); };
+  if (await changeContextReview(review, key, () => null)) return true;
+  await changeContextReview(review, key, row => ({ ...row, conflict_message: "Delivered. Discard this copy." }));
+  return false;
+}
+
+// After Undo the old key is no evidence of delivery. Keep the copy for Restore
+// and drop the key, so a deliberate Send is a new message.
+function releaseContextAttempt(review, key, message) {
+  return changeContextReview(review, key, row => {
+    const { text, links, files } = row.review_attempt;
+    return { ...row, review_attempt: { text, links, files }, conflict_message: message };
   });
+}
+
+const CONTEXT_UNDONE = "Undone. Nothing was delivered.";
+const contextUndos = new Map(); // undo token -> { review, key }
+async function forgetUndoneAttempt(token) {
+  const sent = contextUndos.get(String(token || ""));
+  if (!sent) return;
+  contextUndos.delete(String(token));
+  await releaseContextAttempt(sent.review, sent.key, CONTEXT_UNDONE);
+  await refreshContextReviewStrip();
 }
 
 async function refreshContextReviewStrip() {
@@ -279,7 +319,14 @@ async function postReviewedContext(review, payload, files) {
   if (!dumpRetrySafe(attempt.key, attempt.first)) throw new Error("Retry expired. Check History.");
   if (isDeviceOffline()) throw new Error("Reconnect to send this draft.");
   const data = await postDump(payload, files, attempt.key);
-  if (contextReviewLive(review) && dumpReceipt(data, payload)) {
+  if (!contextReviewLive(review)) return data;
+  if (data?.status === "undone") {
+    await releaseContextAttempt(review, attempt.key, CONTEXT_UNDONE);
+    await refreshContextReviewStrip();
+    throw new Error("That message was undone. Draft kept; Send again to deliver it as new.");
+  }
+  if (dumpReceipt(data, payload)) {
+    if (data.undo_token) contextUndos.set(String(data.undo_token), { review, key: attempt.key });
     await settleContextReview(review, attempt.key);
     await refreshContextReviewStrip();
   }
@@ -288,6 +335,7 @@ async function postReviewedContext(review, payload, files) {
 
 function dumpReviewMessage(data, payload) {
   if (data?.status === "held") return "Held for possible sensitive content. Message not sent.";
+  if (data?.status === "undone") return CONTEXT_UNDONE;
   if (payload.context_ref && data?.status === "routed") return "Context not confirmed. Check History before resending.";
   // Earlier servers cached a coalesced Auto answer without its question code.
   // Replaying that same key will keep returning it. Retain the row and let later work run.

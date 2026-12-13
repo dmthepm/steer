@@ -948,6 +948,109 @@ test("A changed copy after an ambiguous reviewed send asks first: Cancel sends n
   assert.equal(sent.open, false);
 });
 
+// A genuine receipt whose local cleanup aborts, then Undo. `keepKey` also stops the page from releasing the
+// key, so only the desk's own answer can say the earlier message was cancelled.
+async function undoAfterAbortedCleanup(t, { keepKey = false } = {}) {
+  const b = await openReviewedContext(t);
+  const sent = await b.evaluate(`(async () => {
+    const del = IDBObjectStore.prototype.delete;
+    IDBObjectStore.prototype.delete = function () { IDBObjectStore.prototype.delete = del; this.transaction.abort(); };
+    const send = fetch;
+    let receipt, key;
+    window.fetch = async (...args) => {
+      if (args[0] !== "/api/dump") return send(...args);
+      key = args[1].headers["X-Idempotency-Key"];
+      const response = await send(...args);
+      receipt = await response.clone().json();
+      return response;
+    };
+    await submitContextComposer();
+    window.fetch = send;
+    const row = (await idbListOutbox())[0];
+    return {receipt, key, open: Boolean(ctxComposer), attempt: row?.review_attempt, message: row?.conflict_message};
+  })()`);
+  assert.equal(sent.receipt.status, "routed");
+  assert.equal(sent.open, false, "the genuine receipt closes the dock");
+  assert.equal(sent.attempt.key, sent.key, "the aborted cleanup left the row and its key");
+  assert.match(sent.message, /^Delivered/, "the row no longer claims the send is unconfirmed");
+  if (keepKey) await b.evaluate("window.forgetUndoneAttempt = async () => {}");
+  await b.tap("#toast .toast-undo");
+  await b.until(`document.getElementById("toast").textContent.includes("cancelled")`, "the desk's Undo");
+  const undone = await b.evaluate(`(async () => (await idbListOutbox())[0])()`);
+  assert.equal(b.posts().filter(([p]) => p === "/api/dump/undo").length, 1);
+  if (keepKey) assert.equal(undone.review_attempt.key, sent.key);
+  else {
+    assert.deepEqual(undone.review_attempt, { text: "Review the chart", links: ["https://example.org/plan"], files: 0 }, "Undo drops the key, keeps the copy");
+    assert.equal(undone.conflict_message, "Undone. Nothing was delivered.");
+  }
+  const doc = await b.docNumber();
+  await b.cdp("Page.reload");
+  await b.until(`Number(sessionStorage.getItem("d441_doc")) > ${doc} && steerOpenConfirmed && document.querySelector(".offline-conflict-btn.is-inspect")`, "review row on reopen");
+  await b.tap(".offline-conflict-btn.is-inspect");
+  await b.until('ctxComposer?.dock.querySelector("textarea").value === "Review the chart"', "restored context");
+  return { b, sent };
+}
+
+test("After an aborted cleanup and Undo, a reviewed resend is a real new delivery", {skip, timeout:120000}, async t => {
+  const { b, sent } = await undoAfterAbortedCleanup(t);
+  const again = await b.evaluate(REVIEW_SEND);
+  const dumps = b.posts().filter(([p]) => p === "/api/dump");
+  assert.equal(again.asked, 0);
+  assert.equal(dumps.length, 2);
+  assert.notEqual(again.key, sent.key, "the undone key is never reused");
+  assert.equal(again.receipt.status, "routed");
+  assert.notEqual(again.receipt.rowid, sent.receipt.rowid, "a new inbound row");
+  assert.deepEqual([again.rows, again.open], [[], false]);
+});
+
+test("If the page kept the undone key, the desk reports the cancellation and the draft stays until a new Send", {skip, timeout:120000}, async t => {
+  const { b, sent } = await undoAfterAbortedCleanup(t, { keepKey: true });
+  const replay = await b.evaluate(REVIEW_SEND);
+  assert.equal(replay.key, sent.key);
+  assert.deepEqual([replay.receipt.status, replay.receipt.rowid], ["undone", sent.receipt.rowid]);
+  assert.deepEqual([replay.open, replay.text, replay.links], [true, "Review the chart", ["https://example.org/plan"]], "draft kept");
+  assert.match(await b.evaluate(`document.getElementById("toast").textContent`), /undone/i);
+  assert.equal(replay.rows[0].review_attempt.key, undefined, "the cancellation releases the key");
+  const fresh = await b.evaluate(REVIEW_SEND);
+  const dumps = b.posts().filter(([p]) => p === "/api/dump");
+  assert.equal(dumps.length, 3);
+  assert.notEqual(fresh.key, sent.key);
+  assert.equal(fresh.receipt.status, "routed");
+  assert.notEqual(fresh.receipt.rowid, sent.receipt.rowid);
+  assert.deepEqual([fresh.rows, fresh.open], [[], false]);
+});
+
+test("Settling a reviewed send keeps the row when the sign-in changes inside its transaction", {skip, timeout:120000}, async t => {
+  const b = await openReviewedContext(t);
+  const result = await b.evaluate(`(async () => {
+    const get = IDBObjectStore.prototype.get, send = fetch;
+    let armed = false, original = confirmedSession();
+    IDBObjectStore.prototype.get = function (...args) {
+      const request = get.apply(this, args);
+      if (armed) { armed = false; IDBObjectStore.prototype.get = get; localStorage.setItem(STEER_SESSION_KEY, "abcdef0123456789"); }
+      return request;
+    };
+    window.fetch = async (...args) => {
+      if (args[0] !== "/api/dump") return send(...args);
+      const response = await send(...args);
+      armed = true;
+      return response;
+    };
+    await submitContextComposer();
+    window.fetch = send;
+    IDBObjectStore.prototype.get = get;
+    const row = (await idbListOutbox())[0];
+    const kept = {id: row?.id, key: row?.review_attempt?.key, session: row?.dispatch_session, original,
+      open: Boolean(ctxComposer), review: Boolean(ctxComposer?.files.review)};
+    localStorage.setItem(STEER_SESSION_KEY, original);
+    return kept;
+  })()`);
+  assert.ok(result.id, "the original sign-in's row survives");
+  assert.ok(result.key);
+  assert.equal(result.session, result.original);
+  assert.deepEqual([result.open, result.review], [true, true], "the dock keeps its review");
+});
+
 test("A reviewed context belongs to the sign-in at Restore through the file wait and response", {skip, timeout:120000}, async t => {
   const b = await openReviewedContext(t);
   const result = await b.evaluate(`(async () => {

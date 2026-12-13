@@ -220,6 +220,7 @@ async function undoServerDump(codes, undoToken, restoreDraft = null) {
       || new Set(got).size !== got.length || !got.every(c => typeof c === "string" && want.has(c))) {
       throw new Error("not confirmed");
     }
+    await globalThis.forgetUndoneAttempt?.(undoToken);
     let restored = true;
     if (typeof restoreDraft === "function") restoreDraft();
     else if (restoreDraft) restored = restoreHomeDraft(restoreDraft);

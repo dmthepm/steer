@@ -1692,7 +1692,7 @@ class DeckApp:
                 try:
                     cached_dump = d_chk.lookup_idempotency("/api/dump", idemp_key, idemp_hash)
                     if cached_dump is not None:
-                        return cached_dump[1]
+                        return d_chk.dump_replay_response(cached_dump[1])
                 finally:
                     d_chk.close()
         prefix_owner = self._resolve_explicit_attachment_owner(raw_text)

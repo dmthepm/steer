@@ -7683,6 +7683,15 @@ class DeskDaemon:
             )
         return code
 
+    def dump_replay_response(self, cached: Dict[str, Any]) -> Dict[str, Any]:
+        """The answer for a replayed dump key. Once Undo cancelled that message, its stored receipt is no evidence of delivery."""
+        rowid = cached.get("rowid") if isinstance(cached, dict) else None
+        if isinstance(rowid, int) and not isinstance(rowid, bool):
+            row = self.conn.execute("SELECT route_method FROM inbound WHERE rowid = ?", (rowid,)).fetchone()
+            if row is not None and row[0] == "undone":
+                return {"status": "undone", "undone": True, "rowid": rowid, "routes": []}
+        return dict(cached)
+
     def submit_pwa_dump(
         self,
         *,
@@ -7719,7 +7728,7 @@ class DeskDaemon:
         if idemp_key:
             cached_pre = self.lookup_idempotency("/api/dump", idemp_key, idempotency_hash)
             if cached_pre is not None:
-                return {**cached_pre[1], "_idempotent_replay": True}
+                return {**self.dump_replay_response(cached_pre[1]), "_idempotent_replay": True}
 
         cred_reason = force_credential_reason or credential_like_with_urls(text)
         parent = self.resolve_dump_parent(parent_code, owner, text=text) if (not cred_reason and parent_code is not None) else None
@@ -7751,8 +7760,9 @@ class DeskDaemon:
         try:
             cached = self._lookup_idempotency_in_tx("/api/dump", idemp_key, idempotency_hash, now=now)
             if cached is not None:
+                replay = {**self.dump_replay_response(cached[1]), "_idempotent_replay": True}
                 self.conn.execute("COMMIT")
-                return {**cached[1], "_idempotent_replay": True}
+                return replay
 
             min_row = self.conn.execute("SELECT MIN(rowid) FROM inbound").fetchone()[0]
             rowid = min(0, min_row or 0) - 1
