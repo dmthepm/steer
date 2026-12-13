@@ -357,8 +357,14 @@ test("Replay names a cancellation only from the desk's whole undone receipt; an 
   const whole = {status:"undone",undone:true,rowid:-2,routes:[]};
   const ambiguous = [{status:"undone"},{...whole,undone:"true"},{...whole,rowid:2},{...whole,rowid:-2.5},{...whole,routes:undefined},
     {...whole,routes:[route]},{...whole,status:"routed"},{status:"routed"},{...genuine,undone:true},{...genuine,undone:"yes"},
-    {...genuine,routes:[]},{...genuine,routes:[{action:"route",owner:"ops"}]}];
+    {...genuine,routes:[]},{...genuine,routes:[{action:"route",owner:"ops"}]},
+    // Only an absent field or literal false lets a receipt count; null, 0 and "false" are present.
+    {...genuine,undone:null},{...genuine,undone:0},{...genuine,undone:"false"},
+    {...genuine,context_ref:{...ref,id:"disk"},undone:null},{...genuine,context_ref:{...ref,id:"disk"},undone:true},
+    {status:"held",undone:true},{status:"held",undone:null}];
   const outcomes = [[whole, "Undone. Nothing was delivered."], [{...genuine,context_ref:{...ref,id:"disk"}}, "Context not confirmed. Check History before resending."],
+    [{...genuine,context_ref:{...ref,id:"disk"},undone:false}, "Context not confirmed. Check History before resending."],
+    [{status:"held"}, "Held for possible sensitive content. Message not sent."],
     ...ambiguous.map(d => [d, null])];
   for (const [data, conflict] of outcomes) {
     const what = JSON.stringify(data), keys = [];
@@ -383,5 +389,42 @@ test("Replay names a cancellation only from the desk's whole undone receipt; an 
     assert.equal((await sandbox.drainOfflineOutbox()).sent, 1, what);
     assert.equal((await sandbox.idbListOutbox()).length, 0, what);
     assert.deepEqual(keys, ["example-review-key", "example-review-key"], what);
+  }
+});
+
+test("Auto replay: held and legacy clarification answers carrying any cancellation flag stay queued", async () => {
+  const legacy = {status:"needs_clarify",route_method:"clarify",rowid:-2,routes:[],confirm_required:[]};
+  const genuine = {...legacy,clarify_code:"C5"};
+  const outcomes = [
+    [legacy, "This may already have a workspace question. Check before resending."],
+    [{...legacy,undone:false}, "This may already have a workspace question. Check before resending."],
+    [{status:"held"}, "Held for possible sensitive content. Message not sent."],
+    [{status:"undone",undone:true,rowid:-2,routes:[]}, "Undone. Nothing was delivered."],
+    ...[{...legacy,undone:true},{...legacy,undone:null},{...legacy,undone:0},{status:"held",undone:true},{status:"held",undone:null},
+      {...genuine,undone:true},{...genuine,undone:null}].map(d => [d, null]),
+  ];
+  for (const [data, conflict] of outcomes) {
+    const what = JSON.stringify(data), keys = [];
+    let answer = data;
+    const {sandbox} = createSandbox({fetch:async (url, init) => {
+      keys.push(init?.headers?.["X-Idempotency-Key"]);
+      return {ok:true,status:200,text:async()=>JSON.stringify(answer)};
+    }});
+    const first = Date.now() - 60000;
+    await sandbox.idbPutOutbox({id:1,created_at:first - 1000,endpoint:"/api/dump",status:"queued",first_dispatch_at:first,
+      dispatch_session:"",payload:{text:"Which team should take the swap?"},idempotency_key:"example-auto-key"});
+    assert.equal((await sandbox.drainOfflineOutbox()).sent, 0, what);
+    const [row] = await sandbox.idbListOutbox();
+    assert.deepEqual([row.idempotency_key, row.first_dispatch_at], ["example-auto-key", first], what);
+    if (conflict) {
+      assert.deepEqual([row.status, row.conflict_message], ["conflict", conflict], what);
+      continue;
+    }
+    assert.equal(row.status, "queued", what);
+    assert.ok(!row.conflict_message, what);
+    answer = genuine;
+    assert.equal((await sandbox.drainOfflineOutbox()).sent, 1, what);
+    assert.equal((await sandbox.idbListOutbox()).length, 0, what);
+    assert.deepEqual(keys, ["example-auto-key", "example-auto-key"], what);
   }
 });

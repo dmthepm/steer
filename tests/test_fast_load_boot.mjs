@@ -1165,7 +1165,8 @@ test("Replay keeps a contextual note queued under its key and deadline through a
       payload:{ text:"Review the chart", owner, context_ref:ref, delay_seconds:6 } });
     const seen = [];
     for (const make of [() => ({status:"routed"}), r => ({status:"routed",undone:true,rowid:r.rowid,routes:[]}),
-        r => ({...r, undone:true}), () => ({status:"undone"})]) {
+        r => ({...r, undone:true}), () => ({status:"undone"}), r => ({...r, undone:null}),
+        r => ({...r, undone:null, context_ref:{kind:"tile",id:"disk"}}), () => ({status:"held",undone:true}), () => ({status:"held",undone:null})]) {
       shape = make;
       await settled();
       await drainOfflineOutbox();
@@ -1183,14 +1184,112 @@ test("Replay keeps a contextual note queued under its key and deadline through a
   for (const [status, sameKey, sameFirst, message] of result.seen) {
     assert.deepEqual([status, sameKey, sameFirst, message], ["queued", true, true, ""], "an ambiguous answer keeps the row queued under its key and deadline");
   }
-  assert.equal(result.seen.length, 4);
+  assert.equal(result.seen.length, 8);
   assert.equal(result.out.sent, 1, "the genuine answer settles it");
   assert.equal(result.left, 0);
-  assert.equal(result.real.length, 5);
+  assert.equal(result.real.length, 9);
   assert.equal(new Set(result.real.map(([key]) => key)).size, 1, "one key throughout");
   assert.equal(new Set(result.real.map(([, rowid]) => rowid)).size, 1, "one inbound row: a single delivery");
   assert.ok(result.real[0][1] < 0);
-  assert.equal(b.posts().filter(([p]) => p === "/api/dump").length, 5);
+  assert.equal(b.posts().filter(([p]) => p === "/api/dump").length, 9);
+});
+
+test("Auto replay keeps held and legacy clarification answers with a cancellation flag queued, then the desk settles it once", {skip, timeout:120000}, async t => {
+  const b = await launch(t);
+  await b.openSignedIn();
+  const result = await b.evaluate(`(async () => {
+    const send = fetch, key = makeIdempotencyKey(), first = Date.now() - 60000, real = [];
+    let shape = null;
+    window.fetch = async (...args) => {
+      if (args[0] !== "/api/dump") return send(...args);
+      const receipt = await (await send(...args)).json();
+      real.push([args[1].headers["X-Idempotency-Key"], receipt.rowid, receipt.status]);
+      return new Response(JSON.stringify(shape ? shape(receipt) : receipt));
+    };
+    const settled = async () => { for (let i = 0; i < 100 && offlineDraining; i++) await new Promise(r => setTimeout(r, 30)); };
+    await settled();
+    const added = await idbAddOutbox({ status:"queued", endpoint:"/api/dump", created_at:first - 1000, first_dispatch_at:first,
+      dispatch_session:confirmedSession(), idempotency_key:key, label:"Thought", payload:{ text:"Which team should take the swap?", delay_seconds:6 } });
+    const legacy = r => ({status:"needs_clarify",route_method:"clarify",rowid:r.rowid,routes:[],confirm_required:[]});
+    const seen = [];
+    for (const make of [r => ({...legacy(r), undone:true}), r => ({...legacy(r), undone:null}), r => ({...r, undone:true}),
+        r => ({...r, undone:null}), () => ({status:"held",undone:true}), () => ({status:"held",undone:null})]) {
+      shape = make;
+      await settled();
+      await drainOfflineOutbox();
+      await settled();
+      const row = (await idbListOutbox()).find(x => x.id === added.id);
+      seen.push([row?.status, row?.idempotency_key === key, row?.first_dispatch_at === first, row?.conflict_message || ""]);
+    }
+    shape = null;
+    await settled();
+    const out = await drainOfflineOutbox();
+    await settled();
+    window.fetch = send;
+    return {seen, out, left: (await idbListOutbox()).length, real};
+  })()`);
+  assert.equal(result.seen.length, 6);
+  for (const s of result.seen) assert.deepEqual(s, ["queued", true, true, ""], "a flagged answer keeps the row queued under its key and deadline");
+  assert.equal(result.out.sent, 1);
+  assert.equal(result.left, 0);
+  assert.equal(result.real.length, 7);
+  assert.equal(result.real[0][2], "needs_clarify");
+  assert.equal(new Set(result.real.map(([key]) => key)).size, 1);
+  assert.equal(new Set(result.real.map(([, rowid]) => rowid)).size, 1, "one inbound row");
+});
+
+test("Home and review keep the draft and key when held or routed answers carry a cancellation flag", {skip, timeout:120000}, async t => {
+  const { b, first, dumps } = await sendEditedReviewAmbiguously(t);
+  const review = await b.evaluate(`(async () => {
+    const send = fetch, out = [];
+    for (const shape of [r => ({...r, undone:null}), () => ({status:"held",undone:null}), () => ({status:"held",undone:true})]) {
+      window.fetch = async (...args) => {
+        if (args[0] !== "/api/dump") return send(...args);
+        return new Response(JSON.stringify(shape(await (await send(...args)).json())));
+      };
+      await submitContextComposer();
+      const row = (await idbListOutbox())[0];
+      out.push([Boolean(ctxComposer), ctxComposer?.files.links.length, row?.review_attempt?.key, document.getElementById("toast").textContent]);
+    }
+    window.fetch = send;
+    return out;
+  })()`);
+  for (const [open, links, key, toast] of review) {
+    assert.deepEqual([open, links, key], [true, 2, first.key], "the reviewed draft and its key survive");
+    assert.doesNotMatch(toast, /held|sent to|undone/i);
+  }
+  const retry = await b.evaluate(REVIEW_SEND);
+  assert.equal(retry.key, first.key);
+  assert.equal(retry.receipt.rowid, first.receipt.rowid, "still one inbound row");
+  assert.deepEqual(retry.rows, []);
+  assert.equal(new Set(dumps().map(([, key]) => key)).size, 1);
+
+  const owner = await b.evaluate("WORKSPACE_LIST.find(w => w.id !== selectedDumpOwner).id");
+  const home = await b.evaluate(`(async () => {
+    selectedDumpOwner = ${JSON.stringify(owner)}; dumpOwnerUserSet = true;
+    dumpInput.value = "Please review the launch plan"; syncComposer();
+    const send = fetch, out = [];
+    for (const shape of [r => ({...r, undone:null}), r => ({...r, undone:true}), () => ({status:"held",undone:null}), () => ({status:"held",undone:true})]) {
+      let key, rowid;
+      window.fetch = async (...args) => {
+        if (args[0] !== "/api/dump") return send(...args);
+        key = args[1].headers["X-Idempotency-Key"];
+        const receipt = await (await send(...args)).json();
+        rowid = receipt.rowid;
+        return new Response(JSON.stringify(shape(receipt)));
+      };
+      await submitDump();
+      out.push([key, rowid, dumpInput.value, JSON.parse(localStorage.getItem(HOME_RETRY) || "{}").key, document.getElementById("toast").textContent]);
+    }
+    window.fetch = send;
+    return out;
+  })()`);
+  assert.equal(new Set(home.map(([key]) => key)).size, 1, "Home keeps one key");
+  assert.equal(new Set(home.map(([, rowid]) => rowid)).size, 1, "one inbound row");
+  for (const [key, , draft, saved, toast] of home) {
+    assert.deepEqual([draft, saved], ["Please review the launch plan", key]);
+    assert.match(toast, /not confirmed/i);
+  }
 });
 
 test("A reviewed context belongs to the sign-in at Restore through the file wait and response", {skip, timeout:120000}, async t => {

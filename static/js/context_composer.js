@@ -375,7 +375,7 @@ async function _ctxSend(text, { fromStarter, raw }) {
   if (failure && review) return toast(failure.message || "Send not confirmed. Draft kept.");
   if (failure) return failure.message === "offline" || (typeof isFetchNetworkError === "function" && isFetchNetworkError(failure))
     ? queue() : toast("Error: " + (failure.message || "send failed"), null, 4500);
-  if (data?.status === "held") return toast(typeof formatDumpToast === "function" ? formatDumpToast(data) : "Held", null, 6000);
+  if (dumpHeld(data)) return toast(typeof formatDumpToast === "function" ? formatDumpToast(data) : "Held", null, 6000);
   if (review ? !dumpReceipt(data, payload) : !["routed", "needs_clarify"].includes(data?.status)) return toast("Not confirmed; your note is kept", null, 4500);
   if (review && files.review === review) delete files.review;
   clearIfSame();

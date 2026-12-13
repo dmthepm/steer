@@ -782,7 +782,7 @@ async function submitDump() {
     attempt.first ??= Date.now();
     const data = await postDump(payload, draftSnapshot.attachments, attempt.key);
     if (!live()) return;
-    if (data?.status === "held") {
+    if (dumpHeld(data)) {
       toast(formatDumpToast(data), null, 6000);
       return;
     }

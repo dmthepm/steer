@@ -1,11 +1,20 @@
 const dumpRoute = r => r?.action === "route" && typeof r.code === "string" && /^D[1-9][0-9]*$/.test(r.code)
   && typeof r.owner === "string" && Boolean(r.owner.trim());
 
+// The one rule for a cancellation field: only an absent field or literal false
+// lets an answer count as delivered, held or a reason for review. Any other
+// present value (null, true, 0, "false") contradicts it, so it is ambiguous.
+function noCancelFlag(data) {
+  return data != null && typeof data === "object" && (!Object.hasOwn(data, "undone") || data.undone === false);
+}
+
+// Held, with nothing contradicting it.
+const dumpHeld = data => data?.status === "held" && noCancelFlag(data);
+
 // Home and the offline outbox both need evidence that submit_pwa_dump committed.
-// Any cancellation flag contradicts delivery, so that answer is ambiguous.
 function dumpReceipt(data, payload) {
-  if (!Number.isSafeInteger(data?.rowid) || data.rowid >= 0 || !Array.isArray(data.routes)) return false;
-  if (data.undone != null && data.undone !== false) return false;
+  if (!noCancelFlag(data)) return false;
+  if (!Number.isSafeInteger(data.rowid) || data.rowid >= 0 || !Array.isArray(data.routes)) return false;
   const code = value => typeof value === "string" && /^[A-Z]{1,3}[1-9][0-9]*$/.test(value);
   if (!data.routes.every(r => dumpRoute(r) && (!payload.owner || r.owner === payload.owner))) return false;
   if (payload.context_ref && (!payload.owner || !sameDumpContext(data, payload))) return false;
@@ -355,13 +364,15 @@ async function postReviewedContext(review, payload, files) {
 
 // The desk's own evidence that a message was routed, before checking its team or context.
 function dumpRoutes(data) {
-  return data?.status === "routed" && (data.undone == null || data.undone === false) && Number.isSafeInteger(data.rowid)
+  return data?.status === "routed" && noCancelFlag(data) && Number.isSafeInteger(data.rowid)
     && data.rowid < 0 && Array.isArray(data.routes) && data.routes.length > 0 && data.routes.every(dumpRoute);
 }
 
 function dumpReviewMessage(data, payload) {
-  if (data?.status === "held") return "Held for possible sensitive content. Message not sent.";
+  // The complete cancellation first; any other flagged answer gets no reason and stays queued.
   if (dumpCancelled(data)) return CONTEXT_UNDONE;
+  if (!noCancelFlag(data)) return "";
+  if (dumpHeld(data)) return "Held for possible sensitive content. Message not sent.";
   // Only real routes that miss this team or context are a conflict. A bare or
   // contradictory "routed" stays queued with its key and first dispatch time.
   if (payload.context_ref && dumpRoutes(data)) return "Context not confirmed. Check History before resending.";
