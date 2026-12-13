@@ -13,6 +13,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import desk_d
+import hc_transport
 import preset_runner
 import steer_cli
 import steer_guards
@@ -120,7 +121,7 @@ class AgentIsolationTests(unittest.TestCase):
 
     def test_business_gate_socket_files_and_notifications_are_inert(self):
         transport = desk_d.HCTransport(single_user=False, use_gate_socket=True)
-        with mock.patch.object(desk_d.socket, "socket") as socket:
+        with mock.patch.object(hc_transport.socket, "socket") as socket:
             self.assertEqual(transport.deliver("other", "fixture-worker", "test")[0], "error")
             reply = desk_d._call_platform_socket({"platform_socket": "fixture", "agent_uid": 1}, "agent.prompt", {})
             self.assertIn("error", reply)
