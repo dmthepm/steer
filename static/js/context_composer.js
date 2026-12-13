@@ -345,7 +345,6 @@ async function _ctxSend(text, { fromStarter, raw }) {
     const saved = own ? ctxRecovered.get(fileKey)?.text || "" : _ctxDraft(at);
     if ((input ? input.value : saved) !== rawText || !same(files.attachments, attachments) || !same(files.links, links)) return;
     files.attachments.length = files.links.length = 0;
-    if (review) delete files.review;
     if (own) ctxRecovered.delete(fileKey);
     else _ctxDropDraft(at);
     if (input) { setComposerText(input, ""); live.renderFiles(); }
@@ -378,6 +377,7 @@ async function _ctxSend(text, { fromStarter, raw }) {
     ? queue() : toast("Error: " + (failure.message || "send failed"), null, 4500);
   if (data?.status === "held") return toast(typeof formatDumpToast === "function" ? formatDumpToast(data) : "Held", null, 6000);
   if (review ? !dumpReceipt(data, payload) : !["routed", "needs_clarify"].includes(data?.status)) return toast("Not confirmed; your note is kept", null, 4500);
+  if (review && files.review === review) delete files.review;
   clearIfSame();
   const shut = ctxComposer === st && st.owner === payload.owner && ta && !ta.value.trim() && !files.attachments.length && !files.links.length && !files.reading;
   if (shut) closeContextComposer();

@@ -860,6 +860,94 @@ test("A reviewed context persists the key before dispatch and reuses it after a 
   assert.deepEqual(retry.attempt, original.attempt);
 });
 
+// The reviewed copy gains a second link, the desk commits it, and its answer is lost before a reload.
+async function sendEditedReviewAmbiguously(t) {
+  const b = await openReviewedContext(t);
+  const first = await b.evaluate(`(async () => {
+    ctxComposer.files.links.push("https://example.org/notes");
+    ctxComposer.renderFiles();
+    const send = fetch;
+    let receipt, key;
+    window.fetch = async (...args) => {
+      if (args[0] !== "/api/dump") return send(...args);
+      key = args[1].headers["X-Idempotency-Key"];
+      receipt = await (await send(...args)).json();
+      return new Response('{"status":"routed"}');
+    };
+    await submitContextComposer();
+    window.fetch = send;
+    const row = (await idbListOutbox())[0];
+    return {receipt, key, attempt: row.review_attempt, message: row.conflict_message};
+  })()`);
+  assert.ok(first.receipt.rowid < 0, "the desk committed the edited copy");
+  assert.equal(first.attempt.key, first.key);
+  assert.deepEqual([first.attempt.text, first.attempt.links, first.attempt.files],
+    ["Review the chart", ["https://example.org/plan", "https://example.org/notes"], 0]);
+  assert.match(first.message, /not confirmed/i);
+  const doc = await b.docNumber();
+  await b.cdp("Page.reload");
+  await b.until(`Number(sessionStorage.getItem("d441_doc")) > ${doc} && steerOpenConfirmed && document.querySelector(".offline-conflict-btn.is-inspect")`, "review row on reopen");
+  assert.match(await b.evaluate(`document.getElementById("offlineStrip").textContent`), /not confirmed/i, "an unresolved attempt says so");
+  await b.tap(".offline-conflict-btn.is-inspect");
+  await b.until('ctxComposer?.dock.querySelector("textarea").value === "Review the chart"', "restored context");
+  const dumps = () => b.posts().filter(([p]) => p === "/api/dump");
+  assert.equal(dumps().length, 1);
+  return { b, first, dumps };
+}
+
+const REVIEW_SEND = `(async () => {
+  const send = fetch;
+  let receipt = null, key = null, asked = 0;
+  window.confirm = () => { asked += 1; return window.__answer; };
+  window.fetch = async (...args) => {
+    if (args[0] !== "/api/dump") return send(...args);
+    key = args[1].headers["X-Idempotency-Key"];
+    const response = await send(...args);
+    receipt = await response.clone().json();
+    return response;
+  };
+  await submitContextComposer();
+  window.fetch = send;
+  const rows = await idbListOutbox();
+  return {receipt, key, asked, rows, open: Boolean(ctxComposer),
+    text: ctxComposer?.dock.querySelector("textarea").value, links: ctxComposer?.files.links.slice()};
+})()`;
+
+test("Restore brings back the attempted copy, and an unchanged Send reuses its key and settles the row", {skip, timeout:120000}, async t => {
+  const { b, first, dumps } = await sendEditedReviewAmbiguously(t);
+  assert.deepEqual(await b.evaluate("ctxComposer.files.links"), ["https://example.org/plan", "https://example.org/notes"]);
+  const retry = await b.evaluate(REVIEW_SEND);
+  assert.equal(retry.asked, 0, "an exact copy needs no confirmation");
+  assert.equal(dumps().length, 2);
+  assert.equal(retry.key, first.key);
+  assert.equal(retry.receipt.rowid, first.receipt.rowid, "one delivery");
+  assert.deepEqual(retry.rows, [], "a confirmed send leaves no review row");
+  assert.equal(retry.open, false);
+  assert.equal(await b.evaluate(`document.querySelector(".offline-conflict-btn.is-inspect")`), null);
+});
+
+test("A changed copy after an ambiguous reviewed send asks first: Cancel sends nothing, Send as new posts once", {skip, timeout:120000}, async t => {
+  const { b, first, dumps } = await sendEditedReviewAmbiguously(t);
+  // The operator goes back to the one-link original the conflict row holds.
+  await b.evaluate(`ctxComposer.files.links.splice(1); ctxComposer.renderFiles(); window.__answer = false;`);
+  const cancelled = await b.evaluate(REVIEW_SEND);
+  assert.equal(cancelled.asked, 1);
+  assert.equal(cancelled.key, null);
+  assert.equal(dumps().length, 1, "Cancel posts nothing");
+  assert.equal(cancelled.rows.length, 1);
+  assert.deepEqual(cancelled.rows[0].review_attempt, first.attempt, "the attempt is intact");
+  assert.deepEqual([cancelled.open, cancelled.text, cancelled.links], [true, "Review the chart", ["https://example.org/plan"]]);
+  await b.evaluate("window.__answer = true");
+  const sent = await b.evaluate(REVIEW_SEND);
+  assert.equal(sent.asked, 1);
+  assert.equal(dumps().length, 2, "one deliberate new message");
+  assert.notEqual(sent.key, first.key);
+  assert.notEqual(sent.receipt.rowid, first.receipt.rowid);
+  assert.deepEqual(JSON.parse(dumps()[1][2]).links, ["https://example.org/plan"]);
+  assert.deepEqual(sent.rows, []);
+  assert.equal(sent.open, false);
+});
+
 test("A reviewed context belongs to the sign-in at Restore through the file wait and response", {skip, timeout:120000}, async t => {
   const b = await openReviewedContext(t);
   const result = await b.evaluate(`(async () => {
@@ -886,7 +974,7 @@ test("A reviewed context belongs to the sign-in at Restore through the file wait
   assert.deepEqual(result, [0, 1, "Review the chart", ["https://example.org/plan"]]);
 });
 
-test("A photo selected after a reviewed Send protects text, links and review before encoding finishes", {skip, timeout:120000}, async t => {
+test("A photo selected after a reviewed Send keeps text and links, and the confirmed receipt settles the review", {skip, timeout:120000}, async t => {
   const b = await openReviewedContext(t);
   const result = await b.evaluate(`(async () => {
     const send = fetch, files = ctxComposer.files;
@@ -910,9 +998,10 @@ test("A photo selected after a reviewed Send protects text, links and review bef
     const kept = [ctxComposer?.dock.querySelector("textarea").value, files.links.slice(), !!files.review];
     encode({size:1,mime:"image/png",data_b64:"eA==",previewUrl:""});
     await files.pending;
-    return [...kept,files.attachments.length];
+    return [...kept,files.attachments.length,(await idbListOutbox()).length];
   })()`);
-  assert.deepEqual(result, ["Review the chart", ["https://example.org/plan"], true, 1]);
+  // The edits stay in the dock as a new message; the confirmed review row is gone.
+  assert.deepEqual(result, ["Review the chart", ["https://example.org/plan"], false, 1, 0]);
 });
 
 test("A reviewed context stays local offline and on a failed review transaction", {skip, timeout:120000}, async t => {

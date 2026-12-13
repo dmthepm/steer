@@ -168,8 +168,12 @@ function prepareDumpReplay(row) {
 
 // Use the original team-bound dock so the context stays visible through review
 // and the ordinary contextual Send carries the same reference.
+// A row with an unconfirmed attempt restores that attempt's text and links,
+// because that copy may already have arrived. File bytes are never stored.
 function restoreContextDump(row) {
-  const { owner, context_ref, text, links = [] } = row.payload;
+  const { owner, context_ref } = row.payload, tried = row.review_attempt;
+  const copy = typeof tried?.text === "string" && Array.isArray(tried.links);
+  const text = copy ? tried.text : row.payload.text, links = (copy ? tried.links : row.payload.links) || [];
   const review = { id: row.id, session: confirmedSession(), generation: _ctxGen(), epoch: steerAuthEpoch() };
   if (!contextReviewLive(review)) return toast("Reopen Steer to confirm this sign-in.");
   const ref = _ctxClean(context_ref);
@@ -186,7 +190,9 @@ function restoreContextDump(row) {
   setComposerText(restored.dock.querySelector("textarea"), text);
   _ctxSaveDraft(restored);
   restored.renderFiles();
-  toast("Draft restored for review. Nothing sent.");
+  const missing = copy && tried.files > 0 ? tried.files : 0;
+  toast(missing ? `Draft restored. Reattach the ${missing === 1 ? "file" : `${missing} files`} sent last time. Nothing sent.`
+    : "Draft restored for review. Nothing sent.");
 }
 
 function sameDumpContext(a, b) {
@@ -200,28 +206,53 @@ function contextReviewLive(review) {
     review.generation === _ctxGen() && review.epoch === steerAuthEpoch();
 }
 
+const CONTEXT_UNCONFIRMED = "Send not confirmed. Check History before resending.";
+
 // Read and update the review row in one transaction. Two tabs retrying the
 // same payload get the same key. A discarded row must never be recreated.
-async function saveContextAttempt(review, payload, digest) {
+// A different payload never silently replaces a saved attempt: the result is
+// { changed } until the operator agrees to replace that exact key.
+async function saveContextAttempt(review, payload, digest, copy, replaceKey = "") {
   const db = await openOfflineDb();
   if (!db || !contextReviewLive(review)) return null;
   return new Promise((resolve, reject) => {
     const tx = db.transaction(OFFLINE_STORE_OUTBOX, "readwrite");
     const store = tx.objectStore(OFFLINE_STORE_OUTBOX);
     const get = store.get(review.id);
-    let attempt = null;
+    let result = null;
     tx.onabort = () => reject(new Error("Could not save the retry. Draft kept."));
-    tx.oncomplete = () => resolve(attempt);
+    tx.oncomplete = () => resolve(result);
     get.onsuccess = () => {
       const row = get.result;
       if (!contextReviewLive(review) || !dumpInSession(row) || row?.endpoint !== "/api/dump" ||
           !["conflict", "failed"].includes(row.status) || row.payload.owner !== payload.owner ||
           !sameDumpContext(row.payload, payload)) return;
       const saved = row.review_attempt;
-      attempt = saved?.digest === digest ? saved : { digest, key: makeIdempotencyKey(), first: Date.now() };
-      store.put({ ...row, dispatch_session: review.session, review_attempt: attempt });
+      if (saved && saved.digest !== digest && saved.key !== replaceKey) { result = { changed: saved }; return; }
+      const attempt = saved?.digest === digest ? saved : { digest, key: makeIdempotencyKey(), first: Date.now(), ...copy };
+      store.put({ ...row, dispatch_session: review.session, review_attempt: attempt, conflict_message: CONTEXT_UNCONFIRMED });
+      result = { attempt };
     };
   });
+}
+
+// A matching receipt resolves the review: the row leaves the outbox, so the
+// strip lists only attempts that are still unconfirmed. The dock then drops
+// its review, and edits kept there are a new message.
+async function settleContextReview(review, key) {
+  const db = await openOfflineDb();
+  if (!db || !contextReviewLive(review)) return;
+  await new Promise(resolve => {
+    const tx = db.transaction(OFFLINE_STORE_OUTBOX, "readwrite");
+    const store = tx.objectStore(OFFLINE_STORE_OUTBOX);
+    const get = store.get(review.id);
+    tx.oncomplete = tx.onabort = tx.onerror = () => resolve();
+    get.onsuccess = () => { if (get.result?.review_attempt?.key === key) store.delete(review.id); };
+  });
+}
+
+async function refreshContextReviewStrip() {
+  try { if (typeof refreshOfflineOutboxCache === "function") await refreshOfflineOutboxCache(); } catch (_) {}
 }
 
 async function postReviewedContext(review, payload, files) {
@@ -229,12 +260,30 @@ async function postReviewedContext(review, payload, files) {
   if (isDeviceOffline()) throw new Error("Reconnect to send this draft.");
   if (!globalThis.crypto?.subtle) throw new Error("Secure retry unavailable. Draft kept.");
   const digest = await homeFingerprint({ body: JSON.stringify(payload), files });
-  const attempt = await saveContextAttempt(review, payload, digest);
+  const copy = { text: payload.text, links: (payload.links || []).slice(), files: files.length };
+  let saved = await saveContextAttempt(review, payload, digest, copy);
+  if (!contextReviewLive(review)) return;
+  if (saved?.changed) {
+    const warning = "Text, links or files differ from the copy sent last time. It may have arrived. " +
+      "Cancel to check History, or Restore draft again for that copy. Send this version as a new message?";
+    if (!window.confirm?.(warning)) throw new Error("Draft kept. Check History before resending.");
+    if (!contextReviewLive(review)) return;
+    saved = await saveContextAttempt(review, payload, digest, copy, saved.changed.key);
+    if (!contextReviewLive(review)) return;
+    if (saved?.changed) throw new Error("The review changed in another tab. Draft kept.");
+  }
+  const attempt = saved?.attempt;
+  await refreshContextReviewStrip();
   if (!contextReviewLive(review)) return;
   if (!attempt) throw new Error("Review unavailable. Draft kept.");
   if (!dumpRetrySafe(attempt.key, attempt.first)) throw new Error("Retry expired. Check History.");
   if (isDeviceOffline()) throw new Error("Reconnect to send this draft.");
-  return postDump(payload, files, attempt.key);
+  const data = await postDump(payload, files, attempt.key);
+  if (contextReviewLive(review) && dumpReceipt(data, payload)) {
+    await settleContextReview(review, attempt.key);
+    await refreshContextReviewStrip();
+  }
+  return data;
 }
 
 function dumpReviewMessage(data, payload) {
