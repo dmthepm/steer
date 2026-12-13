@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import errno
 import hashlib
 import datetime as dt
 import importlib.util
@@ -2234,16 +2235,11 @@ def phase_herdr(env: Env) -> List[Dict[str, str]]:
     if cfg is None:
         out.append(check("hc.orchestrators", "fail", f"no readable config ({err})", "steer init"))
     else:
+        import hc_transport
+        transport = _doctor_transport(env, cfg, hc_bin=env.which("hc"))
         for ws in cfg["workspaces"]:
             name = ws["orchestrator"]
-            rc, _ = env.run_quiet(["hc", "get", name])
-            local = cfg["runtime"].get("single_user", False) or ws["id"] == cfg["local_owner"]
-            if local:
-                import hc_transport
-                rt = cfg["runtime"]
-                versioned = {"claude": (env.paths.home / ".local/share/claude/versions",)}
-                roots = {app: (env.paths.home / ".local/share/mise/installs" / ("antigravity-cli" if app == "antigravity" else app), *versioned.get(app, ()), *(Path(p) for p in rt.get("local_app_roots", {}).get(app, []))) for app in steer_config.ALLOWED_LOCAL_APPS}
-                transport = hc_transport.HCTransport(hc_bin=env.which("hc"), local_exe_prefixes=roots, local_apps=rt.get("local_apps"), trusted_root_prefix=rt.get("trusted_root_prefix", ""), versioned_exe_roots=versioned)
+            if transport._routes_local(ws["id"]):
                 try:
                     proc = env.run([transport.hc_bin, "get", name, "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, env=hc_transport._clean_hc_env())
                     term = json.loads(proc.stdout) if proc.returncode == 0 else None
@@ -2253,11 +2249,21 @@ def phase_herdr(env: Env) -> List[Dict[str, str]]:
                 out.append(check(f"hc.{ws['id']}", "pass" if binding is not None else "fail",
                                  "local agent verified" if binding is not None else reason[1],
                                  "check runtime.local_apps, runtime.local_app_roots and the terminal foreground agent"))
-            elif rc == 0:
-                out.append(check(f"hc.{ws['id']}", "pass", f"terminal {name} is live"))
             else:
-                out.append(check(f"hc.{ws['id']}", "warn", f"no live hc terminal named {name}",
-                                 f"start that workspace's orchestrator with exactly this hc name: {name} (replies queue until it exists)"))
+                # An isolated workspace is reached only through its business gate: a local terminal that merely
+                # shares the name proves nothing about it.
+                try:
+                    probe = transport.probe(ws["id"], name)
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    probe = None
+                    why = f"gate probe failed ({type(exc).__name__})"
+                if probe is not None and probe.reachable and probe.identity is not None and probe.state in ROUTE_LIVE_STATES:
+                    out.append(check(f"hc.{ws['id']}", "pass", f"{name} verified through its business gate (state={probe.state})"))
+                else:
+                    if probe is not None:
+                        why = (f"state={probe.state}; " if probe.state else "") + (probe.detail or probe.status)
+                    out.append(check(f"hc.{ws['id']}", "warn", f"{name} not verified through its business gate: {why}"[:300],
+                                     f"start that workspace's orchestrator with exactly this hc name in its own account: {name}, and check its gate (replies queue until it exists)"))
     out.append(check_herdr_core_skill(env, cfg))
     import herdr_recovery
     out.extend(herdr_recovery.doctor_checks(env))
@@ -2740,20 +2746,52 @@ def phase_alerts(env: Env) -> List[Dict[str, str]]:
     return out
 
 
+MAX_CONFIG_SCAN_BYTES = 4 * 1024 * 1024
+
+
 def check_config_secrets(env: Env) -> Dict[str, str]:
     """alerts.secrets: Steer stores no third-party credentials. Core runs it unconditionally; alerts repeats it.
 
     Passes only after the whole config was read and scanned; a scan that cannot finish fails as unverified."""
-    fix_read = f"make {env.paths.show(env.paths.config)} a UTF-8 file readable by you, then rerun steer doctor"
+    path = env.paths.config
+    fix_read = f"make {env.paths.show(path)} a regular UTF-8 file readable by you, then rerun steer doctor"
+
+    def unverified(why: str) -> Dict[str, str]:
+        return check("alerts.secrets", "fail", f"the Steer config {why}; credential scan unverified", fix_read)
     try:
-        raw = env.paths.config.read_bytes().decode("utf-8")
+        os.lstat(path)
     except FileNotFoundError:
         return check("alerts.secrets", "pass", "no Steer config, so no third-party credentials in it")
-    except UnicodeDecodeError:
-        return check("alerts.secrets", "fail", "the Steer config is not valid UTF-8; credential scan unverified", fix_read)
     except OSError as exc:
-        return check("alerts.secrets", "fail",
-                     f"the Steer config could not be read ({type(exc).__name__}); credential scan unverified", fix_read)
+        return unverified(f"could not be read ({type(exc).__name__})")
+    # The entry exists: open it without following a link or blocking on a FIFO, and read it only if it is a
+    # regular file. A dangling link, a FIFO, a socket or a folder is a config that cannot be scanned, not an absent one.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+    except OSError as exc:
+        return unverified("is a link" if exc.errno == errno.ELOOP else f"could not be read ({type(exc).__name__})")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return unverified("is not a regular file")
+        if st.st_size > MAX_CONFIG_SCAN_BYTES:
+            return unverified("is too large to scan")
+        chunks, size = [], 0
+        while size <= MAX_CONFIG_SCAN_BYTES:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        if size > MAX_CONFIG_SCAN_BYTES:
+            return unverified("is too large to scan")
+        raw = b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError:
+        return unverified("is not valid UTF-8")
+    except OSError as exc:
+        return unverified(f"could not be read ({type(exc).__name__})")
+    finally:
+        os.close(fd)
     import steer_validate
 
     if raw and (steer_validate.credential_like_with_urls(raw) or re.search(r"(?i)sentry[_-]?(auth[_-]?)?token", raw)):
@@ -3175,6 +3213,16 @@ def check_optional_readiness(env, cfg, *, now=None, expect=None):
         runs = preset_runner.read_runs(conn) if conn else {}
         stored = steer_presets.read_stored_presets(conn) if conn else {}
         zone = steer_presets.preset_timezone(conn) if conn else "UTC"
+        if conn is not None:
+            # The scheduler reads corrupt settings as disabled and skips them; doctor cannot tell which presets
+            # the operator meant to run, so it says so. A genuinely absent row means the shipped defaults.
+            raw_settings = conn.execute("SELECT value FROM meta WHERE key=?",
+                                        (steer_presets.ROUTINE_PRESETS_META_KEY,)).fetchone()
+            problem = steer_presets.stored_presets_problem(raw_settings[0] if raw_settings else None)
+            if problem:
+                out.append(check("presets.readiness", "fail" if scoped else "warn",
+                                 f"enabled presets could not be read: {problem}",
+                                 "re-save the presets in Steer's System view; do not replay a possibly delivered slot"))
         for pid, entry in stored.items():
             spec = steer_presets.SPECS_BY_ID[pid]
             if not entry["enabled"] or spec.get("read_only"):
@@ -3215,10 +3263,18 @@ def check_optional_readiness(env, cfg, *, now=None, expect=None):
             key = user_playbooks.definition_key(schedule=row["schedule"], enabled=row["enabled"], skill=row["skill"],
                                                 workspace=row["owner"])
             noted = definitions.get(row["id"])
-            since = rd.parse_time(noted["since"]) if noted and noted["key"] == key else None
+            current = bool(noted) and noted["key"] == key
+            since = rd.parse_time(noted["since"]) if current else None
+            if not current:
+                # Settings the runner has not recorded (changed since its last tick, or never seen): the stored
+                # receipt may belong to an earlier definition (another skill, schedule or owner), so it proves nothing.
+                receipt = {}
             try:
                 r = rd.assess_job(schedule=row["schedule"], zone=row["timezone"], receipt=receipt, now=now,
                                   changed_at=_not_after(now, since, installed))
+                if not current:
+                    r = dataclasses.replace(r, detail=r.detail + "; the runner has not recorded these settings yet, "
+                                                      "so no earlier run counts")
             except (ValueError, KeyError):
                 r = rd.Readiness("failed", "its schedule could not be read")
         out.append(_readiness_row(
@@ -3248,17 +3304,25 @@ def check_optional_readiness(env, cfg, *, now=None, expect=None):
 ROUTE_LIVE_STATES = frozenset({"idle", "done", "working", "blocked", "error", "running"})
 
 
-def _route_transport(cfg):
-    """The delivery transport as the selected config sets it up: its local owner, user mode, apps and gate policy."""
+def _doctor_transport(env, cfg, hc_bin=None):
+    """The delivery transport as the selected config sets it up: its local owner, user mode, apps, install roots
+    (the standard ones under env's home plus runtime.local_app_roots) and gate policy."""
     import hc_transport
     from steer_quota import discover_agy
 
     rt = cfg.get("runtime", {}) or {}
+    home = env.paths.home
+    versioned = {"claude": (home / ".local/share/claude/versions",)}
+    extra = rt.get("local_app_roots") or {}
+    roots = {app: (home / ".local/share/mise/installs" / ("antigravity-cli" if app == "antigravity" else app),
+                   *versioned.get(app, ()), *(Path(p).expanduser() for p in extra.get(app, [])))
+             for app in steer_config.ALLOWED_LOCAL_APPS}
     policy = Path(rt.get("gate_policy_path") or hc_transport.GATE_POLICY_PATH).expanduser()
     return hc_transport.HCTransport(
-        hc_bin=discover_agy(rt.get("hc_bin", ""), tool="hc") or None,
+        hc_bin=hc_bin or discover_agy(rt.get("hc_bin", ""), tool="hc") or None,
         single_user=bool(rt.get("single_user", False)), local_apps=rt.get("local_apps"),
-        trusted_root_prefix=rt.get("trusted_root_prefix") or None, local_owner=cfg.get("local_owner"),
+        local_exe_prefixes=roots, versioned_exe_roots=versioned,
+        trusted_root_prefix=rt.get("trusted_root_prefix") or "", local_owner=cfg.get("local_owner"),
         gate_policy_path=policy, use_gate_socket=policy.is_file())
 
 
@@ -3267,7 +3331,7 @@ def check_routes(env, cfg):
     identity is verified on its route (the terminal's foreground process locally; the gate's own name, address and
     app check for a business) and it is in a live state."""
     out = []
-    transport = _route_transport(cfg)
+    transport = _doctor_transport(env, cfg)
     for workspace in cfg.get("workspaces", []):
         target = workspace["orchestrator"]
         try:

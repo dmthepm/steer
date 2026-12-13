@@ -237,7 +237,7 @@ def local_hc(config):
 
 def agent_states(config, *, details=False, runner=None):
     """Read bounded HC metadata from an owner-validated executable, without routed HC env."""
-    import desk_d
+    import hc_transport
 
     # Discovery can resolve hc to an arbitrary basename, beyond the audit hook.
     if steer_paths.ISOLATE_AGENTS and (runner is None or runner is subprocess.run):
@@ -249,7 +249,7 @@ def agent_states(config, *, details=False, runner=None):
         return None
     try:
         proc = runner([binary, "ls", "--json"], stdin=subprocess.DEVNULL,
-                      capture_output=True, text=True, timeout=5, env=desk_d._clean_hc_env())
+                      capture_output=True, text=True, timeout=5, env=hc_transport._clean_hc_env())
         if proc.returncode or len(proc.stdout) > 1024 * 1024:
             return None
         raw = json.loads(proc.stdout)
@@ -283,7 +283,7 @@ def parse_agent_states(terms, *, details=False):
 
 
 def recovery_transport(config):
-    import desk_d
+    import hc_transport
 
     binary = local_hc(config)
     if not binary:
@@ -291,8 +291,8 @@ def recovery_transport(config):
     runtime = config.get("runtime", {})
     extra = runtime.get("local_app_roots", {})
     roots = {app: (*defaults, *(Path(root) for root in extra.get(app, [])))
-             for app, defaults in desk_d.BUILTIN_LOCAL_AGENT_EXE_PREFIXES.items()}
-    return desk_d.HCTransport(hc_bin=binary, single_user=True, verify_local_proc=True,
+             for app, defaults in hc_transport.BUILTIN_LOCAL_AGENT_EXE_PREFIXES.items()}
+    return hc_transport.HCTransport(hc_bin=binary, single_user=True, verify_local_proc=True,
                               local_apps=runtime.get("local_apps"), local_exe_prefixes=roots,
                               trusted_root_prefix=runtime.get("trusted_root_prefix"))
 
@@ -300,9 +300,9 @@ def recovery_transport(config):
 def _verified_term(transport, lookup, name, app, states, why=None):
     """Return (binding, term) for a live local terminal of this name, app and state, or None. A list passed as
     why receives the reason it was refused."""
-    import desk_d
+    import hc_transport
 
-    term, err = transport._lookup_local_term(lookup, desk_d._clean_hc_env(), timeout=2)
+    term, err = transport._lookup_local_term(lookup, hc_transport._clean_hc_env(), timeout=2)
     if term is not None:
         binding, err = transport._verify_local_term(name, term, oldest_age_sec=0, require_ready=False)
         if binding is not None and binding[5] != app:
@@ -470,12 +470,12 @@ def rescuer_problem(transport, availability, name, agent):
     why = []
     if verified_local(transport, name, agent, why):
         return None
-    import desk_d
+    import hc_transport
 
     reason = why[-1] if why else "unverified"
     # Only a proven install-folder mismatch may suggest widening runtime.local_app_roots; every other refusal
     # (name, owner, mode, unreadable) is a diagnostic, never a reason to extend trust.
-    return ("root" if reason.endswith(f": {desk_d.EXE_OUTSIDE_ROOTS}") else "verify"), reason
+    return ("root" if reason.endswith(f": {hc_transport.EXE_OUTSIDE_ROOTS}") else "verify"), reason
 
 
 def rescuer_report(config):

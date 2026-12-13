@@ -23,7 +23,7 @@ import steer_presets
 import steer_readiness as rd
 import steer_setup
 import user_playbooks
-from test_steer_setup import SetupTestBase, _by_id, _doctor_args
+from test_steer_setup import SetupTestBase, _by_id, _doctor_args, _proc
 
 UTC = dt.timezone.utc
 
@@ -282,6 +282,7 @@ class DoctorReadinessTests(unittest.TestCase):
 
     def test_playbooks_from_toml_are_judged_by_their_schedule(self):
         self.write_playbook()
+        self.runner_tick(ts(2026, 11, 1, 0, 5))  # the runner has seen these settings, so their receipts count
         self.assertEqual(self.readiness(expect=[])["playbook.weekly-review"]["state"], "overdue")
         self.write_playbook({"status": "woken", "last_result": "woken", "last_run_at": iso(SUNDAY - 7 * 86400),
                              "last_useful_at": iso(SUNDAY - 7 * 86400)})
@@ -338,6 +339,49 @@ class DoctorReadinessTests(unittest.TestCase):
         os.utime(self.toml, (NOW - 20, NOW - 20))
         self.runner_tick(NOW - 10)
         self.assertEqual(self.readiness(expect=[])["playbook.weekly-review"]["state"], "awaiting")
+
+    def test_a_changed_playbook_never_inherits_the_old_definitions_run(self):
+        other = steer_presets.BUNDLED_SKILLS_DIR / "other-review"
+        other.mkdir(mode=0o700)
+        (other / "SKILL.md").write_text("# other-review\n")
+        (other / "SKILL.md").chmod(0o600)
+        useful = {"status": "woken", "last_result": "woken", "last_run_at": iso(SUNDAY + 60), "last_useful_at": iso(SUNDAY + 60)}
+        self.write_playbook(useful)
+        self.runner_tick(ts(2026, 11, 1, 0, 5))
+        self.assertEqual(self.readiness(expect=[])["playbook.weekly-review"]["status"], "pass")
+        # Control: a comment-only edit keeps the same settings, so the run still counts.
+        with self.toml.open("a") as fh:
+            fh.write("# note\n")
+        os.utime(self.toml, (NOW - 60, NOW - 60))
+        self.assertEqual(self.readiness(expect=[])["playbook.weekly-review"]["status"], "pass")
+        # Its skill changes before the runner's next tick: the old skill's run proves nothing about the new one.
+        self.toml.write_text(self.toml.read_text().replace('skill = "catch-up"', 'skill = "other-review"'))
+        os.utime(self.toml, (NOW - 30, NOW - 30))
+        row = self.readiness(expect=[])["playbook.weekly-review"]
+        self.assertNotEqual(row["state"], "verified")
+        self.assertEqual(row["status"], "fail")
+        # Once the runner notes the new settings, it awaits their first due run; the old run still never verifies.
+        self.runner_tick(NOW - 10)
+        row = self.readiness(expect=[])["playbook.weekly-review"]
+        self.assertEqual((row["state"], row["status"]), ("awaiting", "warn"))
+
+    def test_malformed_preset_settings_are_a_failing_row(self):
+        self.write_quota("codex", 60)
+        self.assertNotIn("presets.readiness", self.readiness(expect=["quota.codex"]))
+        for raw in ("[]", "not json", '{"patch-check": []}', '{"patch-check": {"enabled": "yes"}}',
+                    '{"patch-check": {"enabled": true, "slot": "someday"}}'):
+            with self.subTest(raw=raw):
+                with self.daemon.conn:
+                    self.daemon.conn.execute("UPDATE meta SET value=? WHERE key=?", (raw, steer_presets.ROUTINE_PRESETS_META_KEY))
+                rows = self.readiness(expect=["quota.codex"])
+                self.assertEqual(rows["presets.readiness"]["status"], "fail")
+                self.assertEqual(rows["quota.codex"]["status"], "pass")
+                self.assertEqual(self.readiness()["presets.readiness"]["status"], "warn")
+                # The scheduler's reading is unchanged: corrupt settings stay disabled.
+                self.assertFalse(steer_presets.resolve_routine_presets(raw)["patch-check"]["enabled"])
+        with self.daemon.conn:
+            self.daemon.conn.execute("DELETE FROM meta WHERE key=?", (steer_presets.ROUTINE_PRESETS_META_KEY,))
+        self.assertNotIn("presets.readiness", self.readiness(expect=["quota.codex"]), "an absent row uses the defaults")
 
     def test_a_playbook_the_runner_has_not_recorded_is_judged_from_the_install(self):
         self.write_playbook()
@@ -455,9 +499,29 @@ class DoctorExpectCliTests(SetupTestBase):
             self.assertEqual(row["status"], "fail")
             self.assertIn("could not be read", row["detail"])
         self.paths.config.unlink()
+        self.paths.config.symlink_to(self.paths.config.parent / "nowhere.json")
+        row = steer_setup.check_config_secrets(env)
+        self.assertEqual(row["status"], "fail", "a dangling link is not an absent config")
+        self.assertIn("unverified", row["detail"])
+        self.paths.config.unlink()
+        os.mkfifo(self.paths.config, 0o600)
+        import threading
+        result = {}
+        worker = threading.Thread(target=lambda: result.update(row=steer_setup.check_config_secrets(env)), daemon=True)
+        worker.start()
+        worker.join(10)
+        if worker.is_alive():
+            with open(self.paths.config, "wb"):  # release the blocked reader before failing
+                pass
+            self.fail("the secrets scan blocked on a FIFO")
+        self.assertEqual(result["row"]["status"], "fail")
+        self.paths.config.unlink()
         self.paths.config.mkdir()
         self.addCleanup(self.paths.config.rmdir)
         self.assertEqual(steer_setup.check_config_secrets(env)["status"], "fail")
+        self.paths.config.rmdir()
+        self.assertEqual(steer_setup.check_config_secrets(env)["status"], "pass", "a truly absent config holds nothing")
+        self.paths.config.mkdir()
 
 
 class RouteCheckTests(unittest.TestCase):
@@ -475,13 +539,13 @@ class RouteCheckTests(unittest.TestCase):
                                    {"id": "shop", "label": "Shop", "orchestrator": "shop-orchestrator"}]}
         self.env = steer_setup.Env(steer_setup.Paths(home=root, state_dir=root, repo_dir=ROOT))
         self.calls = []
-        real = steer_setup._route_transport
+        real = steer_setup._doctor_transport
 
-        def socket_on(cfg):
-            transport = real(cfg)
+        def socket_on(*args, **kwargs):
+            transport = real(*args, **kwargs)
             transport.use_gate_socket = True  # test isolation turns the socket off at construction
             return transport
-        patcher = mock.patch.object(steer_setup, "_route_transport", side_effect=socket_on)
+        patcher = mock.patch.object(steer_setup, "_doctor_transport", side_effect=socket_on)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -528,6 +592,68 @@ class RouteCheckTests(unittest.TestCase):
             with self.subTest(term=bool(term)), mock.patch.object(hc_transport.HCTransport, "_lookup_local_term",
                                                                   return_value=(term, err)):
                 self.assertEqual(self.route({}, cid="route.ops")["status"], "warn")
+
+
+class HerdrRouteTests(SetupTestBase):
+    """hc.<workspace> in the Herdr phase follows the configured route: a remote workspace is never passed by a local
+    terminal of the same name."""
+
+    def test_a_remote_workspace_never_passes_from_a_local_namesake(self):
+        self.init(workspace=["ops:Ops:ops-orchestrator", "shop:Shop:shop-orchestrator"])
+        raw = json.loads(self.paths.config.read_text())
+        raw["runtime"]["single_user"] = False
+        raw["runtime"]["gate_policy_path"] = str(self.paths.state_dir / "gate-policy.json")
+        self.paths.config.write_text(json.dumps(raw))
+        (self.paths.state_dir / "gate-policy.json").write_text(
+            json.dumps({"businesses": {"shop": {"platform_socket": str(self.paths.state_dir / "shop.sock")}}}))
+        term = {"state": "live", "name": "shop-orchestrator", "address": "w9:p9",
+                "foreground": {"name": "claude", "pid": 4242}, "status": {"state": "idle", "app": "claude"}}
+
+        def run(argv, **_k):
+            if argv[:2] == ["hc", "get"] or (len(argv) > 2 and argv[1] == "get"):
+                return _proc(0, json.dumps(term))  # a local terminal that merely shares the remote's name
+            return _proc(0)
+        import hc_transport
+        probes = []
+        real_probe = hc_transport.HCTransport.probe
+
+        def probe(transport, owner, target, **kw):
+            probes.append((owner, target))
+            return real_probe(transport, owner, target, **kw)
+        with mock.patch.object(hc_transport.HCTransport, "probe", probe), \
+                mock.patch.object(hc_transport.HCTransport, "_lookup_local_term", return_value=(term, ("ok", ""))):
+            checks = steer_setup.phase_herdr(self.make_env(run=run))
+        self.assertNotEqual(_by_id(checks, "hc.shop")["status"], "pass")
+        self.assertIn(("shop", "shop-orchestrator"), probes, "the configured gate route was not consulted")
+
+        def gate(cfg, method, params, timeout=30.0):
+            if method == "ping":
+                return {"result": {"type": "pong", "gate": "platform-gate"}}
+            return {"result": {"agent": {"name": "shop-orchestrator", "agent_status": "blocked", "agent": "claude",
+                                         "pane_id": "w1:p1"}}}
+        real = steer_setup._doctor_transport
+
+        def socket_on(*a, **k):
+            transport = real(*a, **k)
+            transport.use_gate_socket = True
+            return transport
+        with mock.patch.object(steer_setup, "_doctor_transport", side_effect=socket_on), \
+                mock.patch.object(hc_transport, "_call_platform_socket", side_effect=gate):
+            checks = steer_setup.phase_herdr(self.make_env(run=run))
+        self.assertEqual(_by_id(checks, "hc.shop")["status"], "pass")
+        self.assertIn("gate", _by_id(checks, "hc.shop")["detail"])
+
+    def test_the_selected_configs_install_roots_reach_the_transport(self):
+        root = Path(self.tmp.name) / "opt-claude"
+        cfg = {"local_owner": "ops", "runtime": {"single_user": True, "local_app_roots": {"claude": [str(root)]}},
+               "workspaces": [{"id": "ops", "label": "Ops", "orchestrator": "ops-orchestrator"}]}
+        env = self.make_env()
+        transport = steer_setup._doctor_transport(env, cfg)
+        self.assertIn(root, transport.local_exe_prefixes["claude"])
+        self.assertIn(env.paths.home / ".local/share/mise/installs/claude", transport.local_exe_prefixes["claude"])
+        self.assertNotIn(root, transport.local_exe_prefixes["codex"])
+        bare = steer_setup._doctor_transport(env, {**cfg, "runtime": {"single_user": True}})
+        self.assertNotIn(root, bare.local_exe_prefixes["claude"])
 
 
 class SharedReleaseClosureTests(unittest.TestCase):
@@ -584,6 +710,15 @@ class SharedReleaseClosureTests(unittest.TestCase):
             self.assertIn(report["verdict"], ("pass", "warn", "fail", "human"))
             rows = {row["id"]: row for row in report["phases"]["core"]}
             self.assertEqual((rows["quota.codex"]["status"], rows["quota.codex"]["state"]), ("fail", "absent"))
+            self.assertIn("route.ops", rows)
+            # With a configured rescuer the doctor diagnoses it from the release alone too (hc unavailable here).
+            rescuer = steer("recovery", "set", "ops-recovery", "--json")
+            self.assertEqual(rescuer.returncode, 0, rescuer.stderr[-2000:])
+            doctor = steer("doctor", "--phase", "core", "--expect", "quota.codex", "--json")
+            self.assertNotIn("Traceback", doctor.stderr, doctor.stderr[-2000:])
+            self.assertIn(doctor.returncode, (0, 1))
+            rows = {row["id"]: row for row in json.loads(doctor.stdout)["phases"]["core"]}
+            self.assertEqual(rows["agents.recovery"]["status"], "warn")
             self.assertIn("route.ops", rows)
 
 

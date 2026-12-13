@@ -181,6 +181,31 @@ def validate_preset_patch(preset_id: Any, patch: Any) -> Dict[str, Any]:
     return clean
 
 
+def stored_presets_problem(stored: Any) -> Optional[str]:
+    """Why a stored routine_presets value is not well formed, else None. An absent row (None) is well formed: it
+    means the shipped defaults. resolve_routine_presets still reads a malformed value as disabled (the scheduler's
+    fail-closed skip); this lets a readiness check say the enabled set could not be determined instead."""
+    if stored is None:
+        return None
+    raw: Any = stored
+    if isinstance(stored, (str, bytes)):
+        try:
+            raw = json.loads(stored)
+        except (TypeError, ValueError):
+            return "preset settings are not valid JSON"
+    if not isinstance(raw, dict):
+        return "preset settings are not an object"
+    for pid in sorted(set(raw) & set(SPECS_BY_ID)):
+        got = raw[pid]
+        if not isinstance(got, dict):
+            return f"settings for {pid} are not an object"
+        if "enabled" in got and type(got["enabled"]) is not bool:
+            return f"settings for {pid} have a malformed enabled flag"
+        if "slot" in got and not (isinstance(got["slot"], str) and got["slot"] in SLOTS_BY_ID):
+            return f"settings for {pid} name an unknown slot"
+    return None
+
+
 def read_stored_presets(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any]]:
     try:
         row = conn.execute("SELECT value FROM meta WHERE key = ?", (ROUTINE_PRESETS_META_KEY,)).fetchone()
