@@ -803,6 +803,24 @@ test("Restore opens the original context for review and only explicit Send posts
   assert.deepEqual([body.context_ref, body.owner, body.text, body.links], [ref, owner, "Review the chart", ["https://example.org/plan"]]);
 });
 
+// Tap Restore draft until the review dock holds the copy. A reload reopens the last view, System › Live, over
+// the Home strip, so the tap would land on a Live tile: go back Home first, as the operator would.
+async function restoreReview(b) {
+  const restored = 'ctxComposer?.dock.querySelector("textarea").value === "Review the chart"';
+  for (let i = 0; i < 4 && !(await b.evaluate(restored)); i++) {
+    // The last view can reopen while the page hydrates, so every poll closes what is open.
+    await b.until(`(() => {
+      if (ctxComposer) closeContextComposer();
+      if (document.querySelector("#sysPage.open")) closeSystemPage();
+      else if (document.querySelector(".detail-page.open")) closeDetail();
+      return Boolean(document.querySelector(".offline-conflict-btn.is-inspect")) && !document.querySelector(".detail-page.open");
+    })()`, "Restore draft on Home");
+    await b.tap(".offline-conflict-btn.is-inspect");
+    for (let end = Date.now() + 3000; Date.now() < end && !(await b.evaluate(restored));) await sleep(50);
+  }
+  await b.until(restored, "restored context");
+}
+
 async function openReviewedContext(t) {
   const b = await launch(t);
   await b.openSignedIn();
@@ -812,8 +830,7 @@ async function openReviewedContext(t) {
       payload:{text:"Review the chart",owner,context_ref:{kind:"tile",id:"swap"},links:["https://example.org/plan"]} });
     await refreshOfflineOutboxCache();
   })()`);
-  await b.tap(".offline-conflict-btn.is-inspect");
-  await b.until('ctxComposer?.dock.querySelector("textarea").value === "Review the chart"', "restored context");
+  await restoreReview(b);
   return b;
 }
 
@@ -888,8 +905,7 @@ async function sendEditedReviewAmbiguously(t) {
   await b.cdp("Page.reload");
   await b.until(`Number(sessionStorage.getItem("d441_doc")) > ${doc} && steerOpenConfirmed && document.querySelector(".offline-conflict-btn.is-inspect")`, "review row on reopen");
   assert.match(await b.evaluate(`document.getElementById("offlineStrip").textContent`), /not confirmed/i, "an unresolved attempt says so");
-  await b.tap(".offline-conflict-btn.is-inspect");
-  await b.until('ctxComposer?.dock.querySelector("textarea").value === "Review the chart"', "restored context");
+  await restoreReview(b);
   const dumps = () => b.posts().filter(([p]) => p === "/api/dump");
   assert.equal(dumps().length, 1);
   return { b, first, dumps };
@@ -986,8 +1002,7 @@ async function undoAfterAbortedCleanup(t, { keepKey = false } = {}) {
   const doc = await b.docNumber();
   await b.cdp("Page.reload");
   await b.until(`Number(sessionStorage.getItem("d441_doc")) > ${doc} && steerOpenConfirmed && document.querySelector(".offline-conflict-btn.is-inspect")`, "review row on reopen");
-  await b.tap(".offline-conflict-btn.is-inspect");
-  await b.until('ctxComposer?.dock.querySelector("textarea").value === "Review the chart"', "restored context");
+  await restoreReview(b);
   return { b, sent };
 }
 
@@ -1049,6 +1064,83 @@ test("Settling a reviewed send keeps the row when the sign-in changes inside its
   assert.ok(result.key);
   assert.equal(result.session, result.original);
   assert.deepEqual([result.open, result.review], [true, true], "the dock keeps its review");
+});
+
+test("A status-only undone answer keeps the reviewed key, copy and draft, and the next Send is the same message", {skip, timeout:120000}, async t => {
+  const { b, first, dumps } = await sendEditedReviewAmbiguously(t);
+  const links = ["https://example.org/plan", "https://example.org/notes"];
+  const partial = await b.evaluate(`(async () => {
+    const send = fetch;
+    let key;
+    window.fetch = async (...args) => {
+      if (args[0] !== "/api/dump") return send(...args);
+      key = args[1].headers["X-Idempotency-Key"];
+      await send(...args);
+      return new Response('{"status":"undone"}');
+    };
+    await submitContextComposer();
+    window.fetch = send;
+    const row = (await idbListOutbox())[0];
+    return {key, attempt: row.review_attempt, message: row.conflict_message, open: Boolean(ctxComposer),
+      text: ctxComposer?.dock.querySelector("textarea").value, links: ctxComposer?.files.links.slice(),
+      toast: document.getElementById("toast").textContent};
+  })()`);
+  assert.equal(partial.key, first.key);
+  assert.deepEqual(partial.attempt, first.attempt, "the key and deadline survive an incomplete cancellation");
+  assert.match(partial.message, /not confirmed/i);
+  assert.doesNotMatch(partial.toast, /undone/i);
+  assert.deepEqual([partial.open, partial.text, partial.links], [true, "Review the chart", links]);
+  const retry = await b.evaluate(REVIEW_SEND);
+  assert.equal(retry.asked, 0);
+  assert.equal(retry.key, first.key);
+  assert.equal(retry.receipt.rowid, first.receipt.rowid, "no second inbound row");
+  assert.deepEqual(dumps().map(([, key]) => key), [first.key, first.key, first.key]);
+  assert.deepEqual([retry.rows, retry.open], [[], false]);
+});
+
+test("Home: a genuine cancellation of a withheld send keeps the draft, and only the next explicit Send delivers anew", {skip, timeout:120000}, async t => {
+  const b = await launch(t);
+  await b.openSignedIn();
+  const owner = await b.evaluate("WORKSPACE_LIST.find(w => w.id !== selectedDumpOwner).id");
+  const DRAFT = "Please review the launch plan";
+  const SEND = `(async () => {
+    const send = fetch;
+    let receipt = null, key = null;
+    window.fetch = async (...args) => {
+      const res = await send(...args);
+      if (args[0] !== "/api/dump") return res;
+      key = args[1].headers["X-Idempotency-Key"];
+      receipt = await res.clone().json();
+      return window.__withhold ? new Response('{"status":"routed"}') : res;
+    };
+    await submitDump();
+    window.fetch = send;
+    return {receipt, key, draft: dumpInput.value, saved: localStorage.getItem(HOME_RETRY), toast: document.getElementById("toast").textContent};
+  })()`;
+  const sent = await b.evaluate(`selectedDumpOwner = ${JSON.stringify(owner)}; dumpOwnerUserSet = true;
+    dumpInput.value = ${JSON.stringify(DRAFT)}; syncComposer(); window.__withhold = true; ${SEND}`);
+  assert.equal(sent.receipt.status, "routed");
+  assert.equal(sent.draft, DRAFT, "a withheld receipt keeps the draft");
+  assert.equal(JSON.parse(sent.saved).key, sent.key);
+  const undo = await b.evaluate(`(async () => (await fetch("/api/dump/undo", {method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({codes: ${JSON.stringify(sent.receipt.undo_codes)}, undo_token: ${JSON.stringify(sent.receipt.undo_token)}})})).json())()`);
+  assert.equal(undo.undone, true, "the real Undo endpoint cancelled it");
+  const dumps = () => b.posts().filter(([p]) => p === "/api/dump");
+  const cancelled = await b.evaluate(`window.__withhold = false; ${SEND}`);
+  assert.equal(cancelled.key, sent.key);
+  assert.deepEqual([cancelled.receipt.status, cancelled.receipt.undone, cancelled.receipt.rowid, cancelled.receipt.routes],
+    ["undone", true, sent.receipt.rowid, []]);
+  assert.equal(cancelled.draft, DRAFT, "the draft stays open");
+  assert.equal(cancelled.saved, null, "the cancelled key is released");
+  assert.match(cancelled.toast, /undone/i);
+  await sleep(800);
+  assert.equal(dumps().length, 2, "a cancellation never sends by itself");
+  const fresh = await b.evaluate(SEND);
+  assert.equal(dumps().length, 3);
+  assert.notEqual(fresh.key, sent.key);
+  assert.equal(fresh.receipt.status, "routed");
+  assert.notEqual(fresh.receipt.rowid, sent.receipt.rowid, "one real new delivery");
+  assert.equal(fresh.draft, "");
 });
 
 test("A reviewed context belongs to the sign-in at Restore through the file wait and response", {skip, timeout:120000}, async t => {

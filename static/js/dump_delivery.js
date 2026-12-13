@@ -12,6 +12,22 @@ function dumpReceipt(data, payload) {
         data.confirm_required.some(r => r?.action === "confirm_reply" && code(r.code))));
 }
 
+// The desk's whole answer for a replayed key whose message Undo cancelled.
+// Anything less, or contradictory, keeps the attempt and its key.
+function dumpCancelled(data) {
+  return data?.status === "undone" && data.undone === true && Number.isSafeInteger(data.rowid) && data.rowid < 0
+    && Array.isArray(data.routes) && data.routes.length === 0;
+}
+
+// Home: a cancelled earlier send releases only this attempt's key. The draft
+// stays; nothing is sent until the next explicit Send, which is a new message.
+function homeUndone(attempt, data) {
+  if (!dumpCancelled(data)) return false;
+  forgetHomeAttempt(attempt);
+  toast("That message was undone. Draft kept; Send again to deliver it as new.", null, 4500);
+  return true;
+}
+
 const DUMP_RETRY_MS = 7 * 86400000; // desk_d.IDEMPOTENCY_RETENTION_DAYS
 function dumpRetrySafe(key, first) {
   const age = Date.now() - first;
@@ -320,7 +336,7 @@ async function postReviewedContext(review, payload, files) {
   if (isDeviceOffline()) throw new Error("Reconnect to send this draft.");
   const data = await postDump(payload, files, attempt.key);
   if (!contextReviewLive(review)) return data;
-  if (data?.status === "undone") {
+  if (dumpCancelled(data)) {
     await releaseContextAttempt(review, attempt.key, CONTEXT_UNDONE);
     await refreshContextReviewStrip();
     throw new Error("That message was undone. Draft kept; Send again to deliver it as new.");
@@ -335,7 +351,7 @@ async function postReviewedContext(review, payload, files) {
 
 function dumpReviewMessage(data, payload) {
   if (data?.status === "held") return "Held for possible sensitive content. Message not sent.";
-  if (data?.status === "undone") return CONTEXT_UNDONE;
+  if (dumpCancelled(data)) return CONTEXT_UNDONE;
   if (payload.context_ref && data?.status === "routed") return "Context not confirmed. Check History before resending.";
   // Earlier servers cached a coalesced Auto answer without its question code.
   // Replaying that same key will keep returning it. Retain the row and let later work run.

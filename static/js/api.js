@@ -786,6 +786,7 @@ async function submitDump() {
       toast(formatDumpToast(data), null, 6000);
       return;
     }
+    if (homeUndone(attempt, data)) return;
     if (!dumpReceipt(data, payload)) {
       toast("Send not confirmed. Draft kept.", null, 4500);
       return;

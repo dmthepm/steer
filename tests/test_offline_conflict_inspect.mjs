@@ -350,3 +350,18 @@ test("Replay requires the original team and exact context before dropping a queu
     assert.equal((await sandbox.idbListOutbox()).length, 1-sent);
   }
 });
+
+test("Replay names a cancellation only from the desk's whole undone receipt", async () => {
+  const whole = {status:"undone",undone:true,rowid:-2,routes:[]};
+  const partial = [{status:"undone"},{...whole,undone:"true"},{...whole,rowid:2},{...whole,rowid:-2.5},{...whole,routes:undefined},
+    {...whole,routes:[{action:"route",owner:"ops",code:"D5"}]},{...whole,status:"routed"}];
+  for (const [data, conflict] of [[whole, true], ...partial.map(d => [d, false])]) {
+    const {sandbox} = createSandbox({fetch:async()=>({ok:true,status:200,text:async()=>JSON.stringify(data)})});
+    await sandbox.idbPutOutbox({id:1,created_at:Date.now(),endpoint:"/api/dump",status:"queued",
+      payload:{owner:"ops",text:"Review the chart",context_ref:{kind:"tile",id:"swap"}},idempotency_key:"example-review-key"});
+    assert.equal((await sandbox.drainOfflineOutbox()).sent, 0, JSON.stringify(data));
+    const [row] = await sandbox.idbListOutbox();
+    assert.equal(row.idempotency_key, "example-review-key");
+    assert.equal(row.status === "conflict" && row.conflict_message === "Undone. Nothing was delivered.", conflict, JSON.stringify(data));
+  }
+});
