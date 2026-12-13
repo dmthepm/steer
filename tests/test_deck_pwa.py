@@ -9,7 +9,9 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -21,6 +23,7 @@ if str(ROOT) not in sys.path:
 
 import deck_pwa
 import desk_d
+import steer_cli
 import steer_config
 
 TOKEN = "tok_prefs_test_123456789abcdef"
@@ -137,6 +140,146 @@ class PreferencesApiTests(unittest.TestCase):
         self.assertEqual(self._req("PUT", "/api/appearance", {"theme": "kyoto"})[0], 404)
         self.assertEqual(self._req("GET", "/api/preferences")[1]["theme"]["resolved"], "kyoto")
 
+    def _visual_theme(self) -> str:
+        return steer_cli.resolve_active_visual_theme(
+            db_path=self.db_path, snapshot_dir=self.snap_base, override_user=steer_cli.OPERATOR_USERNAME
+        )["resolved"]
+
+    def _snap_theme(self) -> str:
+        return json.loads((self.snap_base / self.biz / "steer-cards.json").read_text(encoding="utf-8"))["operator_theme"]["resolved"]
+
+    def test_surface_light_desktop_never_overrides_dark_phone(self) -> None:
+        status, body = self._req("PUT", "/api/preferences", {"theme": "dither", "scheme": "dark", "surface": "phone"})
+        self.assertEqual((status, body["theme"]["resolved"]), (200, "dither-dark"))
+        for _ in range(2):  # the desktop app re-reports on every foreground
+            status, body = self._req("PUT", "/api/preferences", {"theme": "dither", "scheme": "light", "surface": "desktop"})
+            self.assertEqual((status, body["theme"]["resolved"]), (200, "dither-dark"), body)
+        # Stale cached clients send no surface; they count as desktop and cannot flip the phone either.
+        self.assertEqual(self._req("PUT", "/api/preferences", {"theme": "paper", "scheme": "light"})[1]["theme"]["resolved"], "dither-dark")
+        self.assertEqual(self._req("GET", "/api/preferences")[1]["theme"]["resolved"], "dither-dark")
+        self.assertEqual(self._visual_theme(), "dither-dark")
+        self.assertEqual(self._snap_theme(), "dither-dark")
+        d = desk_d.DeskDaemon(self.db_path)
+        try:
+            stored = json.loads(d.conn.execute("SELECT value FROM meta WHERE key = 'operator_theme'").fetchone()[0])
+        finally:
+            d.close()
+        # Backward-compatible top level (what steer_cli and older readers use) mirrors the phone's report.
+        self.assertEqual((stored["theme"], stored["scheme"]), ("dither", "dark"))
+        self.assertTrue(stored["updated_at"])
+        self.assertEqual(stored["surfaces"]["phone"]["scheme"], "dark")
+        self.assertEqual((stored["surfaces"]["desktop"]["theme"], stored["surfaces"]["desktop"]["scheme"]), ("paper", "light"))
+
+    def test_surface_phone_switching_scheme_or_theme_still_lands(self) -> None:
+        self._req("PUT", "/api/preferences", {"theme": "dither", "scheme": "dark", "surface": "phone"})
+        self._req("PUT", "/api/preferences", {"theme": "dither", "scheme": "light", "surface": "desktop"})
+        status, body = self._req("PUT", "/api/preferences", {"theme": "dither", "scheme": "light", "surface": "phone"})
+        self.assertEqual((status, body["theme"]["resolved"]), (200, "dither-light"))
+        self.assertEqual((self._visual_theme(), self._snap_theme()), ("dither-light", "dither-light"))
+        # A manual Settings pick on the phone takes effect at once.
+        self.assertEqual(self._req("PUT", "/api/preferences", {"theme": "kyoto", "surface": "phone"})[1]["theme"]["resolved"], "kyoto")
+        self.assertEqual((self._visual_theme(), self._snap_theme()), ("kyoto", "kyoto"))
+
+    def test_surface_desktop_only_operator_uses_the_desktop_theme(self) -> None:
+        for theme, scheme, want in (("dither", "light", "dither-light"), ("paper", "dark", "paper-dark"), ("kyoto", "light", "kyoto")):
+            status, body = self._req("PUT", "/api/preferences", {"theme": theme, "scheme": scheme, "surface": "desktop"})
+            self.assertEqual((status, body["theme"]["resolved"]), (200, want))
+            self.assertEqual((self._visual_theme(), self._snap_theme()), (want, want))
+
+    def test_surface_legacy_row_and_bad_surface(self) -> None:
+        d = desk_d.DeskDaemon(self.db_path)
+        try:  # an untagged legacy row still reads, and the first tagged report replaces it cleanly
+            d.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('operator_theme', ?)",
+                           (json.dumps({"theme": "paper", "scheme": "light", "updated_at": "x"}),))
+            if d.conn.in_transaction:
+                d.conn.commit()
+            self.assertEqual(d.get_operator_theme()["resolved"], "paper-light")
+            self.assertEqual(d.set_operator_theme("dither", "light", "desktop")["resolved"], "dither-light")
+            self.assertEqual(d.set_operator_theme("dither", "dark", "phone")["resolved"], "dither-dark")
+            with self.assertRaises(ValueError):
+                d.set_operator_theme("dither", "light", "tablet")
+            self.assertEqual(d.get_operator_theme()["resolved"], "dither-dark")
+        finally:
+            d.close()
+        for bad in ({"theme": "dither", "surface": "tablet"}, {"theme": "dither", "surface": 1}, {"surface": "phone"},
+                    {"fyi_quiet_hours": {"enabled": True}, "surface": "phone"}):
+            self.assertEqual(self._req("PUT", "/api/preferences", bad)[0], 400, bad)
+        self.assertEqual(self._req("GET", "/api/preferences")[1]["theme"]["resolved"], "dither-dark")
+
+    def _stored_prefs(self):
+        d = desk_d.DeskDaemon(self.db_path)
+        try:
+            return {k: d.conn.execute("SELECT value FROM meta WHERE key = ?", (k,)).fetchone()
+                    for k in ("operator_theme", "fyi_quiet_hours")}
+        finally:
+            d.close()
+
+    def test_surface_explicit_null_is_rejected_without_mutation(self) -> None:
+        self.assertEqual(self._req("PUT", "/api/preferences", {"theme": "paper", "scheme": "dark"})[0], 200)
+        before = (self._stored_prefs(), self._snap_theme())
+        quiet = {"enabled": False, "start_hour": 20, "end_hour": 6, "timezone": "UTC"}
+        for bad in ({"theme": "dither", "scheme": "light", "surface": None},
+                    {"theme": "dither", "scheme": "light", "surface": None, "fyi_quiet_hours": quiet}):
+            status, body = self._req("PUT", "/api/preferences", bad)
+            self.assertEqual(status, 400, (bad, body))
+            self.assertEqual((self._stored_prefs(), self._snap_theme()), before, bad)
+        with self.assertRaises(ValueError):  # the app method validates a bad surface before either write too
+            self.app.set_preferences("dither", "light", surface="tablet", fyi_quiet_hours=quiet)
+        self.assertEqual((self._stored_prefs(), self._snap_theme()), before)
+        self.assertEqual(self._visual_theme(), "paper-dark")
+        # Old clients that omit the field still land as desktop.
+        status, body = self._req("PUT", "/api/preferences", {"theme": "dither", "scheme": "light"})
+        self.assertEqual((status, body["theme"]["resolved"]), (200, "dither-light"))
+        self.assertEqual((self._visual_theme(), self._snap_theme()), ("dither-light", "dither-light"))
+
+    def test_older_put_export_never_overwrites_newer_put_snapshot(self) -> None:
+        # The desktop PUT's export pauses right after reading the theme; the phone PUT commits meanwhile, then the
+        # desktop export resumes. The workspace snapshot must end on the phone's theme, matching the DB and CLI.
+        import inbox_sync
+
+        real_export = inbox_sync.export_business_card_snapshots
+        paused, release = threading.Event(), threading.Event()
+        calls = []
+
+        def export(daemon, base_dir):
+            calls.append(base_dir)
+            if len(calls) == 1:
+                real_get = daemon.get_operator_theme
+
+                def get_then_pause():
+                    theme = real_get()
+                    paused.set()
+                    self.assertTrue(release.wait(5))
+                    return theme
+
+                daemon.get_operator_theme = get_then_pause
+            return real_export(daemon, base_dir)
+
+        results = {}
+
+        def put(name, surface, scheme):
+            results[name] = self._req("PUT", "/api/preferences", {"theme": "dither", "scheme": scheme, "surface": surface})
+
+        with mock.patch.object(inbox_sync, "export_business_card_snapshots", export):
+            desk = threading.Thread(target=put, args=("desktop", "desktop", "light"), name="desktop")
+            desk.start()
+            self.assertTrue(paused.wait(5))
+            phone = threading.Thread(target=put, args=("phone", "phone", "dark"), name="phone")
+            phone.start()
+            for _ in range(500):  # wait until the phone PUT has committed its theme
+                if self._visual_theme() == "dither-dark":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(self._visual_theme(), "dither-dark")
+            release.set()
+            desk.join(5)
+            phone.join(5)
+        self.assertEqual((results["desktop"][0], results["phone"][0]), (200, 200))
+        self.assertEqual(results["phone"][1]["theme"]["resolved"], "dither-dark")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self._req("GET", "/api/preferences")[1]["theme"]["resolved"], "dither-dark")
+        self.assertEqual((self._visual_theme(), self._snap_theme()), ("dither-dark", "dither-dark"))
+
     def test_demo_mode_never_exports_snapshots(self) -> None:
         demo = deck_pwa.DeckApp(db_path=self.root / "demo.db", demo_mode=True, snapshot_base_dir=self.snap_base)
         self.assertIsNone(demo._preferences_snapshot_dir())
@@ -157,6 +300,8 @@ class PwaThemeSyncContractTests(unittest.TestCase):
         self.assertIn('syncThemePreference(savedTheme || "dither")', app)
         # HS658b: hidden pages, browser tabs and automated browsers never report; the foreground app re-reports.
         self.assertIn("if (!canReportRenderedTheme()) return;", settings.split("function syncThemePreference", 1)[1])
+        # Every report names its surface so the server can prefer the phone's theme.
+        self.assertIn("surface: themeReportSurface()", settings.split("function syncThemePreference", 1)[1])
         visible = settings.split('document.addEventListener("visibilitychange"', 1)[1].split("});", 1)[0]
         self.assertIn('visible") syncThemePreference(activeThemeKey(), false)', visible)
         # The Show visual note itself lives in the shared core; the PWA passes its active theme at tap time.

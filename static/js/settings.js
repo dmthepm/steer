@@ -169,6 +169,17 @@ function canReportRenderedTheme() {
   }
 }
 
+// Which installed client is reporting. The server keeps one report per surface and lets the phone's win,
+// so a light-mode desktop app never flips the dark phone's agent visuals. iOS Home Screen apps set
+// navigator.standalone; any other installed app counts as the phone only on a coarse (touch-first) pointer.
+function themeReportSurface() {
+  try {
+    if (typeof navigator !== "undefined" && navigator && navigator.standalone === true) return "phone";
+    if (typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches) return "phone";
+  } catch (_) {}
+  return "desktop";
+}
+
 // The report sent or accepted in this foreground interval. Going hidden clears it, so every return to the
 // foreground reports again (another installed client may have written meanwhile); a failed PUT clears it too.
 let themeForegroundReport = "";
@@ -180,7 +191,7 @@ function syncThemePreference(key, force = true) {
   if (typeof fetch !== "function") return;
   if (!canReportRenderedTheme()) return;
   const theme = themeChoiceKey(key);
-  const body = JSON.stringify({ theme, scheme: resolvedThemeScheme(theme) });
+  const body = JSON.stringify({ theme, scheme: resolvedThemeScheme(theme), surface: themeReportSurface() });
   if (!force && body === themeForegroundReport) return;
   themeForegroundReport = body;
   const failed = () => { if (themeForegroundReport === body) themeForegroundReport = ""; };

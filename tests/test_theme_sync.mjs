@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 function load({ theme = null, dark = true, demo = false, saved = undefined, boot = false, standalone = true, visibility = "visible",
-  navigator = {}, respond = () => Promise.reject(new Error("offline")) } = {}) {
+  coarse = true, navigator = {}, respond = () => Promise.reject(new Error("offline")) } = {}) {
   const calls = [];
   const listeners = {};
   const attrs = { "data-theme": theme };
@@ -23,7 +23,9 @@ function load({ theme = null, dark = true, demo = false, saved = undefined, boot
     setTimeout,
     clearTimeout,
     STEER_CONFIG: { demo_mode: demo },
-    matchMedia: q => ({ matches: q.includes("display-mode") ? standalone : dark, addEventListener() {} }),
+    matchMedia: q => ({
+      matches: q.includes("display-mode") ? standalone : q.includes("pointer") ? coarse : dark, addEventListener() {},
+    }),
     navigator,
     fetch: (url, opts) => { calls.push({ url, opts }); return respond(opts); },
     localStorage: {
@@ -62,8 +64,8 @@ test("syncThemePreference PUTs the theme with the OS scheme and swallows network
   assert.equal(calls[0].url, "/api/preferences");
   assert.equal(calls[0].opts.method, "PUT");
   assert.equal(calls[0].opts.headers["Content-Type"], "application/json");
-  assert.deepEqual(JSON.parse(calls[0].opts.body), { theme: "paper", scheme: "light" });
-  assert.deepEqual(JSON.parse(calls[1].opts.body), { theme: "dither", scheme: "light" });
+  assert.deepEqual(JSON.parse(calls[0].opts.body), { theme: "paper", scheme: "light", surface: "phone" });
+  assert.deepEqual(JSON.parse(calls[1].opts.body), { theme: "dither", scheme: "light", surface: "phone" });
 });
 
 test("Dither follows the OS scheme and syncs Carbon (dark) or Riso paper (light) via PUT /api/preferences", async () => {
@@ -76,7 +78,7 @@ test("Dither follows the OS scheme and syncs Carbon (dark) or Riso paper (light)
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, "/api/preferences");
     assert.equal(calls[0].opts.method, "PUT");
-    assert.deepEqual(JSON.parse(calls[0].opts.body), { theme: "dither", scheme });
+    assert.deepEqual(JSON.parse(calls[0].opts.body), { theme: "dither", scheme, surface: "phone" });
   }
 });
 
@@ -124,7 +126,7 @@ function foreground(ctx, listeners, state) {
 }
 
 test("HS658b: a flip seen while hidden is dropped and the foreground app reports what it renders, once per foreground", async () => {
-  const server = fakeServer({ theme: "dither", scheme: "light" });
+  const server = fakeServer({ theme: "dither", scheme: "light", surface: "phone" });
   const { ctx, calls, listeners } = load({ theme: "dither", visibility: "hidden", respond: server.respond });
   ctx.syncThemePreference("dither");
   assert.equal(calls.length, 0);
@@ -133,37 +135,37 @@ test("HS658b: a flip seen while hidden is dropped and the foreground app reports
   foreground(ctx, listeners, "visible");
   await settle();
   assert.equal(calls.length, 1);
-  assert.deepEqual(server.stored, { theme: "dither", scheme: "dark" });
+  assert.deepEqual(server.stored, { theme: "dither", scheme: "dark", surface: "phone" });
 });
 
 test("HS658b: a failed foreground report stays eligible and the next return corrects the server", async () => {
   for (const failure of [false, "offline"]) {
-    const server = fakeServer({ theme: "dither", scheme: "light" });
+    const server = fakeServer({ theme: "dither", scheme: "light", surface: "phone" });
     server.up = failure;
     const { ctx, listeners } = load({ theme: "dither", respond: server.respond });
     ctx.syncThemePreference("dither");
     await settle();
-    assert.deepEqual(server.stored, { theme: "dither", scheme: "light" }, String(failure));
+    assert.deepEqual(server.stored, { theme: "dither", scheme: "light", surface: "phone" }, String(failure));
     server.up = true;
     foreground(ctx, listeners, "hidden");
     foreground(ctx, listeners, "visible");
     await settle();
-    assert.deepEqual(server.stored, { theme: "dither", scheme: "dark" }, String(failure));
+    assert.deepEqual(server.stored, { theme: "dither", scheme: "dark", surface: "phone" }, String(failure));
   }
 });
 
 test("HS658b: a write by another installed client while hidden is corrected on the next return", async () => {
-  const server = fakeServer({ theme: "dither", scheme: "light" });
+  const server = fakeServer({ theme: "dither", scheme: "light", surface: "phone" });
   const { ctx, calls, listeners } = load({ theme: "dither", respond: server.respond });
   ctx.syncThemePreference("dither");
   await settle();
-  assert.deepEqual(server.stored, { theme: "dither", scheme: "dark" });
+  assert.deepEqual(server.stored, { theme: "dither", scheme: "dark", surface: "phone" });
   foreground(ctx, listeners, "hidden");
-  server.stored = { theme: "dither", scheme: "light" };
+  server.stored = { theme: "dither", scheme: "light", surface: "phone" };
   foreground(ctx, listeners, "visible");
   await settle();
   assert.equal(calls.length, 2);
-  assert.deepEqual(server.stored, { theme: "dither", scheme: "dark" });
+  assert.deepEqual(server.stored, { theme: "dither", scheme: "dark", surface: "phone" });
 });
 
 test("HS658b: scheme reports send the resolved palette and skip repeats unless forced", async () => {
@@ -171,12 +173,12 @@ test("HS658b: scheme reports send the resolved palette and skip repeats unless f
   const { ctx, calls } = load({ dark: false, respond: server.respond });
   ctx.syncThemePreference("kyoto");
   await settle();
-  assert.deepEqual(server.stored, { theme: "kyoto", scheme: "dark" });
+  assert.deepEqual(server.stored, { theme: "kyoto", scheme: "dark", surface: "phone" });
   ctx.syncThemePreference("kyoto", false);
   assert.equal(calls.length, 1);
   ctx.syncThemePreference("dither", false);
   await settle();
-  assert.deepEqual(server.stored, { theme: "dither", scheme: "light" });
+  assert.deepEqual(server.stored, { theme: "dither", scheme: "light", surface: "phone" });
   ctx.syncThemePreference("dither");
   assert.equal(calls.length, 3);
 });
@@ -201,7 +203,7 @@ test("Paper syncs paper-dark at night and paper-light by day", async () => {
     assert.equal(ctx.activeThemeKey(), "paper");
     ctx.syncThemePreference("paper");
     await new Promise(r => setTimeout(r, 0));
-    assert.deepEqual(JSON.parse(calls[0].opts.body), { theme: "paper", scheme });
+    assert.deepEqual(JSON.parse(calls[0].opts.body), { theme: "paper", scheme, surface: "phone" });
   }
 });
 
@@ -275,5 +277,77 @@ test("Show visual sends the steer-visual note with the active resolved theme", a
       note,
       `Show visual: use skill steer-visual to send a real visual, UI screenshot, or native 390px diagram for this so I can see it clearly (active theme: ${want}; use var(--steer-*) tokens)`,
     );
+  }
+});
+
+// A fake /api/preferences that keeps one report per surface and resolves the phone's first (desk_d rule).
+function surfaceServer() {
+  const server = { surfaces: {} };
+  server.respond = opts => {
+    const body = JSON.parse(opts.body);
+    server.surfaces[body.surface || "desktop"] = { theme: body.theme, scheme: body.scheme };
+    return Promise.resolve({ ok: true, status: 200 });
+  };
+  server.effective = () => {
+    const e = server.surfaces.phone || server.surfaces.desktop;
+    return e ? `${e.theme}-${e.scheme}` : "dither-dark";
+  };
+  return server;
+}
+
+test("surface tagging: reports are tagged phone (iOS Home Screen or touch-first app) or desktop (fine-pointer app)", async () => {
+  const cases = [
+    [{ standalone: false, coarse: false, navigator: { standalone: true } }, "phone"],
+    [{ standalone: true, coarse: true }, "phone"],
+    [{ standalone: true, coarse: false }, "desktop"],
+  ];
+  for (const [opts, want] of cases) {
+    const { ctx, calls } = load(opts);
+    assert.equal(ctx.themeReportSurface(), want, JSON.stringify(opts));
+    ctx.syncThemePreference("dither");
+    assert.equal(JSON.parse(calls[0].opts.body).surface, want, JSON.stringify(opts));
+  }
+});
+
+test("surface tagging: a light desktop app never flips the dark phone; the phone's own scheme flip still lands", async () => {
+  const server = surfaceServer();
+  const phone = load({ theme: "dither", dark: true, coarse: true, navigator: { standalone: true }, respond: server.respond });
+  const desk = load({ theme: "dither", dark: false, coarse: false, respond: server.respond });
+  phone.ctx.syncThemePreference("dither");
+  desk.ctx.syncThemePreference("dither");
+  foreground(desk.ctx, desk.listeners, "hidden");
+  foreground(desk.ctx, desk.listeners, "visible");
+  await settle();
+  assert.deepEqual(server.surfaces, { phone: { theme: "dither", scheme: "dark" }, desktop: { theme: "dither", scheme: "light" } });
+  assert.equal(server.effective(), "dither-dark");
+  // Daytime on the phone: its own report flips the effective theme to light.
+  const day = load({ theme: "dither", dark: false, coarse: true, navigator: { standalone: true }, respond: server.respond });
+  day.ctx.syncThemePreference("dither");
+  await settle();
+  assert.equal(server.effective(), "dither-light");
+});
+
+test("surface tagging: a desktop-only operator gets the desktop's theme, and Settings picks report from either surface", async () => {
+  const server = surfaceServer();
+  const desk = load({ theme: "dither", dark: false, coarse: false, boot: true, respond: server.respond });
+  desk.ctx.triggerHaptic = () => {};
+  desk.ctx.syncThemePreference("dither");
+  await settle();
+  assert.equal(server.effective(), "dither-light");
+  desk.ctx.setTheme("kyoto");
+  await settle();
+  assert.equal(server.effective(), "kyoto-dark");
+  const phone = load({ theme: "dither", dark: false, coarse: true, boot: true, navigator: { standalone: true }, respond: server.respond });
+  phone.ctx.triggerHaptic = () => {};
+  phone.ctx.setTheme("paper");
+  await settle();
+  assert.equal(server.effective(), "paper-light");
+});
+
+test("surface tagging: a non-standalone browser tab still never reports, from any surface", () => {
+  for (const coarse of [true, false]) {
+    const { ctx, calls } = load({ standalone: false, coarse });
+    ctx.syncThemePreference("dither");
+    assert.equal(calls.length, 0, String(coarse));
   }
 });

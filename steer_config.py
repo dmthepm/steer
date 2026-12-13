@@ -877,6 +877,10 @@ def canonical_resolved_theme_key(value: Any) -> Optional[str]:
 
 
 OPERATOR_THEME_META_KEY = "operator_theme"
+# Installed clients tag each rendered-theme report with the surface they run on. The phone's report wins
+# whenever one exists, so a light-mode desktop app never flips the dark phone's agent visuals; a desktop-only
+# operator still gets the desktop's theme. Untagged reports (stale cached clients) count as desktop.
+OPERATOR_THEME_SURFACES: Tuple[str, ...] = ("phone", "desktop")
 
 
 # HS327: FYI quiet hours. Plain FYI notices (kind 'notice', no options, no alert, not urgent) created inside the

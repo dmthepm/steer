@@ -273,6 +273,7 @@ class DeckApp:
         self.legacy_recent = Path(legacy_recent) if legacy_recent else None
         self.vapid_path = None if self.demo_mode else (Path(vapid_path) if vapid_path else webpush.DEFAULT_VAPID_PATH)
         self.lock = threading.Lock()
+        self._preferences_export_lock = threading.Lock()
         self._closed = False
         self._bg_lock = threading.Lock()
         self._bg_running: set = set()
@@ -368,13 +369,19 @@ class DeckApp:
             return Path(inbox_sync.DEFAULT_SNAPSHOT_BASE_DIR)
         return None
 
-    def set_preferences(self, theme: Any = None, scheme: Any = None, *, fyi_quiet_hours: Any = None) -> Dict[str, Any]:
+    def set_preferences(
+        self, theme: Any = None, scheme: Any = None, *, surface: Any = None, fyi_quiet_hours: Any = None
+    ) -> Dict[str, Any]:
         """Persist the operator's active PWA theme and/or FYI quiet hours.
 
-        A theme change best-effort refreshes per-workspace card snapshots; quiet hours stay operator-only.
+        `surface` ('phone' or 'desktop'; omitted means desktop) tags the reporting client. The response carries the
+        effective theme, which stays the phone's whenever a phone has reported. A theme change best-effort refreshes
+        per-workspace card snapshots; quiet hours stay operator-only.
         """
         if theme is None and fyi_quiet_hours is None:
             raise ValueError("expected theme or fyi_quiet_hours")
+        if surface is not None and surface not in steer_config.OPERATOR_THEME_SURFACES:
+            raise ValueError(f"surface must be one of {', '.join(steer_config.OPERATOR_THEME_SURFACES)}")
         snap_dir = self._preferences_snapshot_dir()
         with self.lock:
             d = self._open()
@@ -383,7 +390,7 @@ class DeckApp:
                     steer_config.resolve_fyi_quiet_hours(fyi_quiet_hours, d.get_fyi_quiet_hours())
                 out: Dict[str, Any] = {"ok": True}
                 if theme is not None:
-                    out["theme"] = d.set_operator_theme(theme, scheme)
+                    out["theme"] = d.set_operator_theme(theme, scheme, surface)
                 else:
                     out["theme"] = d.get_operator_theme()
                 out["fyi_quiet_hours"] = (
@@ -391,16 +398,19 @@ class DeckApp:
                 )
             finally:
                 d.close()
-        # Snapshot export writes files per workspace, so it runs after the lock is released.
+        # Snapshot export writes files per workspace, so it runs after the lock is released. Exports are serialized
+        # and each reads the theme only once it holds the export lock, so the last one to publish always carries
+        # the newest saved theme: a slow export from an older PUT can never overwrite a newer PUT's snapshot.
         if theme is not None and snap_dir is not None and snap_dir.is_dir():
             try:
                 import inbox_sync
 
-                d = self._open(read_only=True)
-                try:
-                    inbox_sync.export_business_card_snapshots(d, snap_dir)
-                finally:
-                    d.close()
+                with self._preferences_export_lock:
+                    d = self._open(read_only=True)
+                    try:
+                        inbox_sync.export_business_card_snapshots(d, snap_dir)
+                    finally:
+                        d.close()
             except Exception:  # best-effort: the preference is already saved
                 pass
         return out
@@ -2474,14 +2484,19 @@ def make_handler(app: DeckApp):
                 return
             if (
                 not isinstance(payload, dict)
-                or set(payload) - {"theme", "scheme", "fyi_quiet_hours"}
+                or set(payload) - {"theme", "scheme", "surface", "fyi_quiet_hours"}
                 or not ({"theme", "fyi_quiet_hours"} & set(payload))
-                or ("scheme" in payload and "theme" not in payload)
+                or (({"scheme", "surface"} & set(payload)) and "theme" not in payload)
             ):
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "expected {theme, scheme?} and/or {fyi_quiet_hours}"})
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST, {"error": "expected {theme, scheme?, surface?} and/or {fyi_quiet_hours}"}
+                )
                 return
             if "theme" in payload and payload["theme"] is None:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "theme must be a string"})
+                return
+            if "surface" in payload and payload["surface"] not in steer_config.OPERATOR_THEME_SURFACES:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "surface must be 'phone' or 'desktop'"})
                 return
             if "fyi_quiet_hours" in payload and not isinstance(payload["fyi_quiet_hours"], dict):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "fyi_quiet_hours must be an object"})
@@ -2490,7 +2505,8 @@ def make_handler(app: DeckApp):
                 self._send_json(
                     HTTPStatus.OK,
                     app.set_preferences(
-                        payload.get("theme"), payload.get("scheme"), fyi_quiet_hours=payload.get("fyi_quiet_hours"),
+                        payload.get("theme"), payload.get("scheme"), surface=payload.get("surface"),
+                        fyi_quiet_hours=payload.get("fyi_quiet_hours"),
                     ),
                 )
             except ValueError as exc:

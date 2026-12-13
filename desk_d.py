@@ -43,7 +43,13 @@ from steer_config import ALLOWED_LOCAL_APPS, ALLOWED_LOCAL_COMMS_BY_APP, normali
 import steer_paths
 import steer_presets
 from steer_presets import PREFLIGHT_EXIT_QUIET
-from steer_config import DEFAULT_OPERATOR_THEME, FYI_QUIET_META_KEY, OPERATOR_THEME_META_KEY, resolve_operator_theme
+from steer_config import (
+    DEFAULT_OPERATOR_THEME,
+    FYI_QUIET_META_KEY,
+    OPERATOR_THEME_META_KEY,
+    OPERATOR_THEME_SURFACES,
+    resolve_operator_theme,
+)
 from steer_validate import (
     CARD_CODE_RE,
     delivery_reason,
@@ -2984,15 +2990,23 @@ class DeskDaemon:
                 pass
         return resolve_operator_theme(*DEFAULT_OPERATOR_THEME)
 
-    def set_operator_theme(self, theme_key: Any, scheme: Any = None) -> Dict[str, Any]:
-        """Strictly validate, persist {theme, scheme} to meta, and return the resolved palette dict."""
+    def set_operator_theme(self, theme_key: Any, scheme: Any = None, surface: Any = None) -> Dict[str, Any]:
+        """Strictly validate and persist one surface's rendered theme; return the effective resolved palette.
+
+        The row keeps each surface's last report under `surfaces` and mirrors the effective one (phone if it
+        has reported, else desktop) into the top-level {theme, scheme, updated_at} that steer_cli and workspace
+        snapshots read. A missing surface counts as desktop.
+        """
         resolved = resolve_operator_theme(theme_key, scheme)
-        record = json.dumps(
-            {"theme": resolved["theme"], "scheme": resolved["scheme"], "updated_at": iso_utc(self.now_fn())},
-            sort_keys=True,
-        )
+        surf = "desktop" if surface is None else surface
+        if surf not in OPERATOR_THEME_SURFACES:
+            raise ValueError(f"surface must be one of {', '.join(OPERATOR_THEME_SURFACES)}")
         self.conn.execute("BEGIN IMMEDIATE")
         try:
+            surfaces = self._operator_theme_surfaces()
+            surfaces[surf] = {"theme": resolved["theme"], "scheme": resolved["scheme"], "updated_at": iso_utc(self.now_fn())}
+            effective = next(surfaces[k] for k in OPERATOR_THEME_SURFACES if k in surfaces)
+            record = json.dumps(dict(effective, surfaces=surfaces), sort_keys=True)
             self.conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (OPERATOR_THEME_META_KEY, record)
             )
@@ -3001,7 +3015,27 @@ class DeskDaemon:
             if self.conn.in_transaction:
                 self.conn.execute("ROLLBACK")
             raise
-        return resolved
+        return resolve_operator_theme(effective["theme"], effective["scheme"])
+
+    def _operator_theme_surfaces(self) -> Dict[str, Dict[str, Any]]:
+        """Valid per-surface reports from the stored row; untagged legacy rows and corrupt entries contribute nothing."""
+        row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (OPERATOR_THEME_META_KEY,)).fetchone()
+        try:
+            stored = json.loads(str(row["value"])) if row is not None else None
+        except (TypeError, ValueError):
+            stored = None
+        raw = stored.get("surfaces") if isinstance(stored, dict) else None
+        out: Dict[str, Dict[str, Any]] = {}
+        for surf in OPERATOR_THEME_SURFACES:
+            entry = raw.get(surf) if isinstance(raw, dict) else None
+            if not isinstance(entry, dict):
+                continue
+            try:
+                res = resolve_operator_theme(entry.get("theme"), entry.get("scheme"))
+            except ValueError:
+                continue
+            out[surf] = {"theme": res["theme"], "scheme": res["scheme"], "updated_at": str(entry.get("updated_at") or "")}
+        return out
 
     # ---- HS327 FYI quiet hours (operator preference; webpush.fyi_quiet_hold reads the same meta row)
 
