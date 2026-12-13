@@ -3258,6 +3258,8 @@ def check_optional_readiness(env, cfg, *, now=None, expect=None):
             continue
         if row["status"] == "missing-skill":
             r = rd.Readiness("failed", "its skill is not installed", last_outcome="missing-skill")
+        elif row["status"] == "unreadable":
+            r = rd.Readiness("failed", f"its receipt is unreadable ({row['receipt_problem']})", last_outcome="unreadable")
         else:
             # inspect() reports a long-running slot as "interrupted" and no receipt as "pending"; judge the receipt.
             receipt = {"last_run_at": row["last_run_at"], "last_useful_at": row["last_useful_at"],

@@ -371,10 +371,10 @@ class DoctorReadinessTests(unittest.TestCase):
         row = self.readiness(expect=[])["playbook.weekly-review"]
         self.assertEqual((row["state"], row["status"]), ("awaiting", "warn"))
 
-    def preflight_playbook(self, *, skill="catch-up", args=("a",), mtime=ts(2026, 11, 1)):
-        script = self.root / "probe"
+    def preflight_playbook(self, *, skill="catch-up", args=("a",), mtime=ts(2026, 11, 1), code=10):
+        script = self.root / f"probe-{code}"  # 10: quiet, nothing to do; 1: error
         if not script.exists():
-            script.write_text("#!/bin/sh\nexit 10\n")  # 10: quiet, nothing to do
+            script.write_text(f"#!/bin/sh\nexit {code}\n")
             script.chmod(0o700)
         argv = ", ".join(json.dumps(a) for a in (str(script), *args))
         self.toml.write_text('[playbooks.weekly-review]\ntitle = "Weekly review"\nschedule = "0 18 * * 0"\n'
@@ -430,6 +430,62 @@ class DoctorReadinessTests(unittest.TestCase):
         self.assertEqual([r["last_result"] for r in run["runs"]], ["quiet"])
         row = self.readiness(expect=[])["playbook.weekly-review"]
         self.assertEqual((row["state"], row["status"]), ("verified", "pass"))
+
+    @unittest.skipUnless(Path("/proc/self/fd").is_dir(), "preflight execution needs /proc/self/fd")
+    def test_a_targeted_tick_keeps_when_the_definition_was_active(self):
+        """A missed run stays overdue after a comment and an ordinary tick that runs nothing."""
+        self.preflight_playbook()
+        run = user_playbooks.tick(self.db, CONFIG, now=ts(2026, 11, 29, 18, 1), only="weekly-review")
+        self.assertEqual([r["last_result"] for r in run["runs"]], ["quiet"])
+        row = self.readiness(expect=[])["playbook.weekly-review"]
+        self.assertEqual((row["state"], row["status"]), ("overdue", "fail"))
+        with self.toml.open("a") as fh:
+            fh.write("# a note\n")
+        os.utime(self.toml, (NOW - 60, NOW - 60))
+        self.runner_tick(NOW - 30)
+        row = self.readiness(expect=[])["playbook.weekly-review"]
+        self.assertEqual((row["state"], row["status"]), ("overdue", "fail"))
+
+    @unittest.skipUnless(Path("/proc/self/fd").is_dir(), "preflight execution needs /proc/self/fd")
+    def test_a_first_run_that_failed_is_not_awaiting(self):
+        self.preflight_playbook(mtime=SUNDAY - 120, code=1)  # enabled two minutes before its first due time
+        self.runner_tick(SUNDAY - 100)
+        row = self.readiness(expect=[], now=SUNDAY - 60)["playbook.weekly-review"]
+        self.assertEqual((row["state"], row["status"]), ("awaiting", "warn"), "control: not run yet")
+        run = user_playbooks.tick(self.db, CONFIG, now=SUNDAY + 60)
+        self.assertEqual([r["last_result"] for r in run["runs"]], ["error"])
+        row = self.readiness(expect=[], now=SUNDAY + 120)["playbook.weekly-review"]
+        self.assertEqual((row["state"], row["status"]), ("failed", "fail"))
+
+    def test_a_disabled_playbooks_missing_skill_fails_only_its_own_expectation(self):
+        self.toml.write_text('[playbooks.weekly-review]\ntitle = "Weekly review"\nschedule = "0 18 * * 0"\n'
+                             'skill = "not-installed"\nenabled = false\n')
+        self.toml.chmod(0o600)
+        self.write_quota("codex", 60)
+        rows = self.readiness(expect=["quota.codex"])
+        self.assertEqual(rows["quota.codex"]["status"], "pass")
+        self.assertNotEqual(rows.get("playbooks.readiness", {}).get("status"), "fail", rows.get("playbooks.readiness"))
+        rows = self.readiness(expect=["playbook.weekly-review"])
+        self.assertEqual(rows["playbook.weekly-review"]["status"], "fail")
+        # An invalid file still fails whatever is expected.
+        self.toml.write_text("[playbooks.weekly-review\n")
+        self.assertEqual(self.readiness(expect=["quota.codex"])["playbooks.readiness"]["status"], "fail")
+
+    def test_a_malformed_receipt_fails_its_row_and_keeps_the_rest(self):
+        self.write_quota("codex", 60)
+        for bad in ({"status": ["running"]}, {"status": {"a": 1}}, {"last_run_at": ["x"]},
+                    {"last_useful_at": 5}, {"last_result": ["quiet"]}):
+            with self.subTest(bad=bad):
+                self.write_playbook({"status": "quiet", "last_run_at": iso(SUNDAY + 60),
+                                     "last_useful_at": iso(SUNDAY + 60), "last_result": "quiet", **bad})
+                self.save_preset_run({"slot": "2026-12-07T08:00", "status": "checked", "last_run_at": iso(NOW - 60),
+                                      "last_useful_at": iso(NOW - 60), **bad})
+                rows = self.readiness(expect=["quota.codex"])
+                for cid in ("playbook.weekly-review", "preset.patch-check"):
+                    self.assertEqual((rows[cid]["status"], rows[cid]["state"]), ("fail", "failed"), cid)
+                    self.assertIn("receipt is unreadable", rows[cid]["detail"])
+                self.assertEqual(rows["quota.codex"]["state"], "verified")  # independent rows remain
+                self.assertNotIn("playbooks.readiness", rows)
 
     def test_preset_settings_are_judged_from_one_read(self):
         """A repair committed while doctor reads cannot hide both the settings failure and the preset's own row."""
@@ -832,8 +888,6 @@ class SharedReleaseClosureTests(unittest.TestCase):
             self.assertEqual((rows["quota.codex"]["status"], rows["quota.codex"]["state"]), ("fail", "absent"))
             self.assertIn("route.ops", rows)
             # With a configured rescuer the doctor diagnoses it from the release alone too (hc unavailable here).
-            # A stub hc that lists successfully: (a) no terminals, (b) the rescuer listed. Real isolation is off
-            # for these runs, so PATH holds no hc and the config names the stub.
             rescuer = steer("recovery", "set", "ops-recovery", "--json")
             self.assertEqual(rescuer.returncode, 0, rescuer.stderr[-2000:])
             doctor = steer("doctor", "--phase", "core", "--expect", "quota.codex", "--json")
@@ -843,35 +897,27 @@ class SharedReleaseClosureTests(unittest.TestCase):
             self.assertEqual(rows["agents.recovery"]["status"], "warn")
             self.assertIn("route.ops", rows)
 
-            stub = Path(tmp) / "stub-bin" / "hc"
-            stub.parent.mkdir(mode=0o700)
-            config = home / ".local/state/desk/steer.config.json"
-            raw = json.loads(config.read_text())
-            raw["runtime"]["hc_bin"] = str(stub)
-            config.write_text(json.dumps(raw))
-            config.chmod(0o600)
+            # A successful hc listing, injected at the runner boundary: the child stays isolated, so no hc runs
+            # and no transport can be built to verify a listed terminal. (a) no terminals; (b) the rescuer listed,
+            # which passes the state and quota checks (provider availability runs without system_status).
             listed = {"name": "ops-recovery", "state": "live", "address": "w1:p2",
                       "status": {"state": "idle", "app": "claude"}, "foreground": {"name": "claude", "pid": 4242}}
-            live_env = {k: v for k, v in env.items() if k != "STEER_TEST_ISOLATION"}
-            live_env["PATH"] = "/usr/bin:/bin"
-            for label, terminals in (("empty listing", []), ("listed rescuer", [listed])):
+            listing = Path(tmp) / "hc-listing.json"
+            for label, terminals, reason in (("empty listing", [], "no hc terminal with this name"),
+                                             ("listed rescuer", [listed], "hc not found")):
                 with self.subTest(label):
-                    by_name = {t["name"]: t for t in terminals}
-                    stub.write_text("#!/bin/sh\n"
-                                    f"case \"$1\" in\n  ls) echo '{json.dumps({'terminals': terminals})}';;\n"
-                                    + "".join(f"  get) [ \"$2\" = {n} ] && echo '{json.dumps(t)}' && exit 0;"
-                                              " echo not_found >&2; exit 1;;\n" for n, t in by_name.items())
-                                    + "  *) echo not_found >&2; exit 1;;\nesac\n")
-                    stub.chmod(0o700)
+                    listing.write_text(json.dumps({"terminals": terminals}))
+                    child = dict(env, STEER_TEST_HC_LISTING=str(listing))
+                    self.assertEqual(child["STEER_TEST_ISOLATION"], "1")
                     doctor = subprocess.run([sys.executable, "-I", str(release / "steer"), "doctor", "--phase", "core",
-                                             "--expect", "quota.codex", "--json"], cwd=home, env=live_env,
+                                             "--expect", "quota.codex", "--json"], cwd=home, env=child,
                                             capture_output=True, text=True, timeout=120)
                     self.assertNotIn("Traceback", doctor.stderr, doctor.stderr[-2000:])
                     self.assertIn(doctor.returncode, (0, 1))
                     rows = {row["id"]: row for row in json.loads(doctor.stdout)["phases"]["core"]}
                     self.assertEqual(rows["agents.recovery"]["status"], "warn")
-                    self.assertIn("agents.recovery.ops-recovery", rows, "the rescuer gets its own diagnostic row")
-
+                    self.assertIn(reason, rows["agents.recovery.ops-recovery"]["detail"],
+                                  "the rescuer gets its own diagnostic row from the listing")
 
 if __name__ == "__main__":
     unittest.main()

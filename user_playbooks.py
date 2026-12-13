@@ -265,6 +265,25 @@ def read_runs(conn):
     return raw
 
 
+RECEIPT_TEXT_FIELDS = ("status", "last_run_at", "last_useful_at", "last_result", "slot", DEFINITION_FIELD)
+
+
+def receipt_problem(receipt):
+    """None when the fields readiness reads from a run receipt have their types (text or absent), else why not."""
+    if not isinstance(receipt, dict):
+        return "not an object"
+    bad = [f for f in RECEIPT_TEXT_FIELDS if receipt.get(f) is not None and not isinstance(receipt.get(f), str)]
+    return f"{', '.join(bad)} not text" if bad else None
+
+
+def _receipt_time(value):
+    try:
+        stamp = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return stamp.timestamp() if stamp.tzinfo else None
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+
+
 def definition_digest(spec):
     """SHA-256 of a Playbook's whole definition as load() normalizes it: every field (title, schedule, skill,
     workspace, the preflight command and each of its arguments, enabled, catch-up) and nothing of the file's
@@ -287,20 +306,35 @@ def read_definitions(conn):
             if isinstance(entry, dict) and isinstance(entry.get("key"), str) and isinstance(entry.get("since"), str)}
 
 
-def _record_definitions(conn, specs, now, path):
-    """Note each Playbook whose settings are new or changed, since the file's modification (never after now).
-    Returns True when the record changed. Called inside the runner's write transaction."""
+def _record_definitions(conn, specs, now, path, *, only=None):
+    """Note each Playbook whose definition is new or changed, and since when it was active: the earliest of the
+    file's modification, a run this same definition already made (a targeted run before any ordinary tick), and
+    now. A targeted tick (ONLY) notes its own Playbook and keeps every other record as it is. Returns True when
+    the record changed. Called inside the runner's write transaction."""
     try:
         edited = min(float(now), config_path(path).stat().st_mtime)
     except (OSError, AttributeError, TypeError, ValueError):
         edited = float(now)
-    since = presets._iso(dt.datetime.fromtimestamp(edited, dt.timezone.utc))
+    try:
+        runs = read_runs(conn)
+    except PlaybookError:
+        runs = {}
     current = read_definitions(conn)
-    updated = {}
+    updated = dict(current) if only is not None else {}
     for spec in specs:
+        if only is not None and spec["id"] != only:
+            continue
         key = definition_digest(spec)
         kept = current.get(spec["id"])
-        updated[spec["id"]] = kept if kept is not None and kept["key"] == key else {"key": key, "since": since}
+        if kept is not None and kept["key"] == key:
+            updated[spec["id"]] = kept
+            continue
+        first = edited
+        receipt = runs.get(spec["id"], {})
+        if receipt.get(DEFINITION_FIELD) == key:
+            ran = _receipt_time(receipt.get("last_run_at"))
+            first = min(first, ran) if ran is not None else first
+        updated[spec["id"]] = {"key": key, "since": presets._iso(dt.datetime.fromtimestamp(first, dt.timezone.utc))}
     if updated == current:
         return False
     conn.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -377,18 +411,21 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None, path=None):
         return {"ok": True, "runs": [], "warnings": [], "dry_run": dry_run}
     uri = Path(db_path).resolve().as_uri() + ("?mode=ro" if dry_run else "?mode=rw")
     with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
-        if only is None and not dry_run:
-            # A Playbook removed from the file never comes due again: settle a wake it still waits on.
+        if not dry_run:
+            # Every tick notes the definitions it sees (a targeted one, its own). An ordinary tick also settles a
+            # wake a Playbook removed from the file still waits on: it never comes due again.
             conn.execute("BEGIN IMMEDIATE")
             try:
-                state = read_runs(conn)
-                configured = {s["id"] for s in specs}
-                removed = [receipt for pid, receipt in state.items()
-                           if pid not in configured and desk_d.settle_scheduled_wake(conn, receipt, still_due=False)]
-                if removed:
-                    save_runs(conn, state)
-                    runs.extend(dict(receipt) for receipt in removed)
-                if _record_definitions(conn, specs, now, path) or removed:
+                removed = []
+                if only is None:
+                    state = read_runs(conn)
+                    configured = {s["id"] for s in specs}
+                    removed = [receipt for pid, receipt in state.items()
+                               if pid not in configured and desk_d.settle_scheduled_wake(conn, receipt, still_due=False)]
+                    if removed:
+                        save_runs(conn, state)
+                        runs.extend(dict(receipt) for receipt in removed)
+                if _record_definitions(conn, specs, now, path, only=only) or removed:
                     conn.commit()
                 else:
                     conn.rollback()
@@ -493,7 +530,10 @@ def inspect(config, db_path=None, *, path=None, now=None, only=None):
         if only and spec["id"] != only:
             continue
         receipt = runs.get(spec["id"], {})
-        status = receipt.get("status") or "pending"
+        problem = receipt_problem(receipt)
+        if problem:
+            receipt = {}
+        status = "unreadable" if problem else receipt.get("status") or "pending"
         if status == "running":
             try:
                 age = now - dt.datetime.fromisoformat(receipt["last_run_at"].replace("Z", "+00:00")).timestamp()
@@ -502,7 +542,8 @@ def inspect(config, db_path=None, *, path=None, now=None, only=None):
             if age > 900:
                 status = "interrupted"
         missing = resolve_skill(spec["skill"]) is None
-        if missing:
+        if missing and spec["enabled"]:
+            # A disabled entry's missing skill is shown on its row (skill_missing) and never fails the file.
             warnings.append(f"{spec['id']}: missing skill")
             status = "missing-skill"
         if not spec["enabled"]:
@@ -512,6 +553,7 @@ def inspect(config, db_path=None, *, path=None, now=None, only=None):
                      "receipt_definition": receipt.get(DEFINITION_FIELD) if isinstance(receipt.get(DEFINITION_FIELD), str) else None,
                      "schedule": spec["schedule"], "timezone": zone, "skill": spec["skill"],
                      "enabled": spec["enabled"], "has_preflight": "preflight" in spec, "status": status,
+                     "skill_missing": missing, "receipt_problem": problem,
                      "last_run_at": receipt.get("last_run_at"), "last_result": receipt.get("last_result"),
                      "last_useful_at": receipt.get("last_useful_at"),
                      "missed_runs": receipt["missed_runs"] if type(receipt.get("missed_runs")) is int else 0,

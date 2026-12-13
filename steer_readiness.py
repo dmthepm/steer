@@ -135,9 +135,12 @@ def assess_job(
     The job must prove its latest due time once that time is older than the grace (three periods, at most
     MAX_GRACE_SECONDS). A due time before changed_at (when its setting last changed, or the install) is not owed:
     the job is awaiting its first due run since then. The newest run decides: a run that ended without a useful
-    result after the last useful one is failed. A receipt dated in the future (past the clock skew) proves nothing
-    and fails.
+    result after the last useful one is failed, and so is a first run since changed_at that ended without one. A
+    receipt whose fields are not text, or one dated in the future (past the clock skew), proves nothing and fails.
     """
+    problem = user_playbooks.receipt_problem(receipt)
+    if problem:
+        return Readiness("failed", f"its receipt is unreadable ({problem})", last_outcome="unreadable")
     if changed_at is not None and changed_at > now + CLOCK_SKEW_SECONDS:
         changed_at = None  # a change time after now (a clock step) proves nothing about which due times are owed
     run_at = parse_time(receipt.get("last_run_at"))
@@ -167,6 +170,10 @@ def assess_job(
     # Receipts, due times and change times all come from this host's clock: no skew is allowed below the floor.
     if useful_at is not None and (floor is None or useful_at >= floor):
         return result("verified", "a useful run covers the latest due time", required)
+    if (required is None and run_at is not None and useful_at is None and not in_flight
+            and (changed_at is None or run_at >= changed_at)):
+        # Its first run since it was set already ended without a useful result: that is known now, not awaited.
+        return result("failed", f"its first run since it was set ended {outcome}", None)
     if required is None:
         due = next_occurrence(schedule, zone, max(now - grace, changed_at or now - grace))
         return result("awaiting", "awaiting its first due run since it was set", due)

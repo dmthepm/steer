@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import json
 import math
+import os
 import re
 import shlex
 import sqlite3
@@ -235,16 +236,40 @@ def local_hc(config):
     return discover_agy(config.get("runtime", {}).get("hc_bin", ""), tool="hc")
 
 
+# Test isolation only: a JSON file standing in for `hc ls --json`, so a child process (the packaged CLI) can be
+# given a listing while it stays isolated. Never read outside isolation; nothing is executed.
+TEST_HC_LISTING_ENV = "STEER_TEST_HC_LISTING"
+
+
+def _isolated_listing_runner():
+    path = os.environ.get(TEST_HC_LISTING_ENV)
+    if not steer_paths.ISOLATE_AGENTS or not path:
+        return None
+
+    def runner(argv, **_kwargs):
+        if list(argv[1:]) != ["ls", "--json"]:
+            return subprocess.CompletedProcess(argv, 1, "", "not_found")
+        try:
+            with open(path, "rb") as fh:
+                return subprocess.CompletedProcess(argv, 0, fh.read(1024 * 1024 + 1).decode("utf-8"), "")
+        except (OSError, UnicodeDecodeError):
+            return subprocess.CompletedProcess(argv, 1, "", "unreadable listing")
+    return runner
+
+
 def agent_states(config, *, details=False, runner=None):
     """Read bounded HC metadata from an owner-validated executable, without routed HC env."""
     import hc_transport
 
     # Discovery can resolve hc to an arbitrary basename, beyond the audit hook.
     if steer_paths.ISOLATE_AGENTS and (runner is None or runner is subprocess.run):
-        return None
-    if runner is None:
-        runner = subprocess.run
-    binary = local_hc(config)
+        runner = _isolated_listing_runner()
+        if runner is None:
+            return None
+        binary = f"{os.devnull}/hc"
+    else:
+        runner = runner or subprocess.run
+        binary = local_hc(config)
     if not binary:
         return None
     try:
