@@ -2340,8 +2340,9 @@ def scheduled_wake_waiting_receipt(conn: sqlite3.Connection, row: Any) -> Option
 def dispatch_scheduled_wake(conn: sqlite3.Connection, row: Any, now_ts: float,
                             config_fn: Callable[[], Dict[str, Any]]) -> Optional[bool]:
     """Re-check a queued wake at drain dispatch, inside the drain's write transaction. True: its receipt still
-    waits on it and its slot is still due under the current schedule, so send it. False: it was withdrawn (the
-    slot closed, the schedule was turned off or removed, or no receipt waits on this row any more); a receipt
+    waits on it, its slot is still due under the current schedule and it still goes to the configured workspace
+    and target, so send it. False: it was withdrawn (the slot closed, the schedule was turned off, removed or
+    reassigned to another workspace or target, or no receipt waits on this row any more); a receipt
     that was waiting is counted missed. None: it can't be told now (unreadable receipts or Playbooks file), so
     it stays queued unsent."""
     try:
@@ -2351,7 +2352,8 @@ def dispatch_scheduled_wake(conn: sqlite3.Connection, row: Any, now_ts: float,
                          (int(row["id"]),))
             return False
         module, run_id, slot, state, receipt = waiting
-        still_due = module.wake_slot_still_due(conn, run_id, slot, now_ts, config_fn)
+        still_due = module.wake_slot_still_due(conn, run_id, slot, now_ts, config_fn,
+                                               owner=row["owner"], target=row["target_agent"])
     except Exception:
         return None
     if still_due is None:
@@ -8190,6 +8192,41 @@ class DeskDaemon:
         except Exception:
             return 0.0
 
+    def _claim_scheduled_wake_turn(self, delivery_id: int, now: dt.datetime, counts: Dict[str, int]
+                                   ) -> Optional[Tuple[List[sqlite3.Row], float, Dict[int, str]]]:
+        """Check and claim one queued wake at its own turn to send, in one write transaction with the given
+        fresh clock. Returns (chunk, age, claim tokens), or None when it was withdrawn, can't be told now
+        (left queued; counted deferred) or is no longer queued."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.conn.execute(
+                "SELECT *, NULL AS code FROM deliveries WHERE id = ? AND status = 'queued' AND item_id IS NULL",
+                (delivery_id,),
+            ).fetchone()
+            verdict = None
+            if row is not None and is_scheduled_wake_row(row):
+                verdict = dispatch_scheduled_wake(self.conn, row, now.timestamp(), self.scheduled_wake_config_fn)
+                if verdict is None:
+                    counts["deferred"] += 1
+            claim_tokens = {}
+            if verdict:
+                claim_tokens = {int(row["id"]): secrets.token_hex(12)}
+                cur = self.conn.execute(
+                    "UPDATE deliveries SET status = 'sending', claimed_at = ?, claim_token = ? "
+                    "WHERE id = ? AND status = 'queued'",
+                    (iso_utc(now), claim_tokens[int(row["id"])], int(row["id"])),
+                )
+                if cur.rowcount != 1:
+                    raise RuntimeError("scheduled wake changed while claiming")
+            self.conn.execute("COMMIT")
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+        if not verdict:
+            return None
+        return [row], self._delivery_age_sec(row, now), claim_tokens
+
     def drain_deliveries(self, *, on_failure: Optional[Callable[[Dict[str, Any]], None]] = None) -> Dict[str, int]:
         counts = {"delivered": 0, "deferred": 0, "held": 0, "uncertain": 0}
         # Up to 5 bounded passes so ordered multi-part continuations unlock and send back-to-back
@@ -8199,7 +8236,8 @@ class DeskDaemon:
             now_str = iso_utc(now)
             delivered_ids: List[int] = []
 
-            claimed_groups: List[Tuple[str, str, List[sqlite3.Row], float, Dict[int, str]]] = []
+            # claim_tokens None marks a scheduled wake still to be checked and claimed at its own turn.
+            claimed_groups: List[Tuple[str, str, List[sqlite3.Row], float, Optional[Dict[int, str]]]] = []
             self.conn.execute("BEGIN IMMEDIATE")
             try:
                 if _pass == 0:
@@ -8265,20 +8303,11 @@ class DeskDaemon:
                             counts["deferred"] += len(group)
                             continue
 
-                    # A scheduled wake is never batched into a reply bundle: it goes alone, after the replies,
-                    # and only while its run receipt waits on it and its slot is still due.
-                    wakes = []
-                    for row in group:
-                        if not is_scheduled_wake_row(row):
-                            continue
-                        verdict = dispatch_scheduled_wake(self.conn, row, now.timestamp(),
-                                                          self.scheduled_wake_config_fn)
-                        if verdict:
-                            wakes.append(row)
-                        elif verdict is None:
-                            counts["deferred"] += 1
+                    # A scheduled wake is never batched into a reply bundle: it goes alone, after the replies.
+                    # It is not claimed here: it is checked and claimed with a fresh clock at its own turn to send.
                     replies = [row for row in group if not is_scheduled_wake_row(row)]
-                    for chunk in self._chunk_delivery_group(replies) + [[row] for row in wakes]:
+                    wake_turns = [(owner, target_agent, [row], 0.0, None) for row in group if is_scheduled_wake_row(row)]
+                    for chunk in self._chunk_delivery_group(replies):
                         claim_tokens = {row["id"]: secrets.token_hex(12) for row in chunk}
                         cur = self.conn.executemany(
                             "UPDATE deliveries SET status = 'sending', claimed_at = ?, claim_token = ? "
@@ -8290,6 +8319,7 @@ class DeskDaemon:
                         # The working-agent rule reads the age of what this prompt carries, never a peer's.
                         chunk_age_sec = max(self._delivery_age_sec(row, now) for row in chunk)
                         claimed_groups.append((owner, target_agent, chunk, chunk_age_sec, claim_tokens))
+                    claimed_groups.extend(wake_turns)
                 self.conn.execute("COMMIT")
             except Exception:
                 if self.conn.in_transaction:
@@ -8302,8 +8332,17 @@ class DeskDaemon:
             if not claimed_groups:
                 break
 
-            next_try = iso_utc(now + dt.timedelta(seconds=RETRY_BACKOFF_SECONDS))
             for owner, target_agent, chunk, oldest_age_sec, claim_tokens in claimed_groups:
+                if claim_tokens is None:
+                    # A wake's turn comes after earlier transports finished: re-read the clock, then check and
+                    # claim it so a slot that closed (or a Playbook removed or reassigned) meanwhile never sends.
+                    now = self.now_fn()
+                    claimed = self._claim_scheduled_wake_turn(int(chunk[0]["id"]), now, counts)
+                    if claimed is None:
+                        continue
+                    chunk, oldest_age_sec, claim_tokens = claimed
+                    now_str = iso_utc(now)
+                next_try = iso_utc(now + dt.timedelta(seconds=RETRY_BACKOFF_SECONDS))
                 if len(chunk) == 1:
                     prompt_text = sanitize_gate_prompt(chunk[0]["prompt_text"])
                 else:

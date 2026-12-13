@@ -255,15 +255,20 @@ def save_runs(conn, runs):
                  (RUNS_KEY, json.dumps(runs, allow_nan=False)))
 
 
-def wake_slot_still_due(conn, playbook_id, slot, now, config_fn):
-    """For the delivery drain at dispatch: is this Playbook still configured and enabled, and its queued wake
-    slot still the due one? False when it was removed; None when the Playbooks file can't be read now."""
+def wake_slot_still_due(conn, playbook_id, slot, now, config_fn, *, owner, target):
+    """For the delivery drain at dispatch: is this Playbook still configured, enabled and assigned to the queued
+    wake's workspace and target, and its slot still the due one? False when it was removed or reassigned (a new
+    assignment is woken only by a claim of its own); None when the Playbooks file can't be read now."""
+    config = config_fn()
     try:
-        specs = load(config_fn())
+        specs = load(config)
     except (PlaybookError, OSError):
         return None
     spec = next((s for s in specs if s["id"] == playbook_id), None)
-    return spec is not None and due_slot(spec, presets.preset_timezone(conn), now) == slot
+    if spec is None or due_slot(spec, presets.preset_timezone(conn), now) != slot:
+        return False
+    workspace = next((w for w in config["workspaces"] if w["id"] == spec["workspace"]), None)
+    return workspace is not None and (workspace["id"], workspace["orchestrator"]) == (owner, target)
 
 
 def preflight(spec):

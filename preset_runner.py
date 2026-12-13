@@ -45,13 +45,18 @@ def due_slot(spec, entry, zone, now):
     return local.strftime("%Y-%m-%d")
 
 
-def wake_slot_still_due(conn, preset_id, slot, now, config_fn):
-    """For the delivery drain at dispatch: is this preset's queued wake slot still the due one?"""
+def wake_slot_still_due(conn, preset_id, slot, now, config_fn, *, owner, target):
+    """For the delivery drain at dispatch: is this preset's queued wake slot still the due one, and does the
+    wake still go to the configured system workspace and target? A reassigned wake is withdrawn; the new
+    assignment is woken only by a claim of its own."""
     spec = presets.SPECS_BY_ID.get(preset_id)
     if spec is None:
         return False
     entry = presets.read_stored_presets(conn).get(preset_id)
-    return entry is not None and due_slot(spec, entry, presets.preset_timezone(conn), now) == slot
+    if entry is None or due_slot(spec, entry, presets.preset_timezone(conn), now) != slot:
+        return False
+    request = wake(spec, config_fn())
+    return isinstance(request, dict) and (request["owner"], request["target"]) == (owner, target)
 
 
 def preflight(pid, conn, db_path, now):

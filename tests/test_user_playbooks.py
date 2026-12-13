@@ -435,6 +435,77 @@ class PlaybooksTests(unittest.TestCase):
         self.assertEqual(sent, ["ops-orchestrator"])
         self.assertEqual(self.daemon.conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0], 0)
 
+    def reply_drainer(self, during_reply):
+        """A recording transport whose reply delivery runs during_reply(clock) before it returns."""
+        clock = [dt.datetime.fromtimestamp(NOW, dt.timezone.utc)]
+        sent = []
+
+        class Recording:
+            def deliver(self, owner, target, prompt):
+                kind = "wake" if "Playbook morning-brief" in prompt else "reply"
+                sent.append((kind, target))
+                if kind == "reply":
+                    during_reply(clock)
+                return "delivered", ""
+        drain = desk_d.DeskDaemon(self.db, transport=Recording(), now_fn=lambda: clock[0])
+        self.addCleanup(drain.close)
+        return drain, clock, sent
+
+    def queue_reply(self, at):
+        with self.daemon.conn:
+            self.daemon.conn.execute(
+                "INSERT INTO deliveries(item_id, owner, target_agent, prompt_text, status, created_at) "
+                "VALUES (NULL, 'ops', 'ops-orchestrator', 'A reply for the agent.', 'queued', ?)",
+                (desk_d.iso_utc(dt.datetime.fromtimestamp(at, dt.timezone.utc)),))
+
+    def test_a_reply_that_outlasts_the_window_or_a_removal_carries_no_wake(self):
+        def slow_reply(clock):
+            clock[0] += dt.timedelta(seconds=4)  # claimed at +299 s, finishes at +303 s: the window closed
+
+        def removed_during_reply(clock):
+            self.write(id="evening-review", schedule="0 6 * * *")
+
+        for catchup, during_reply in ((5, slow_reply), (30, removed_during_reply)):
+            with self.subTest(during_reply.__name__):
+                self.write(catchup_minutes=catchup)
+                with self.daemon.conn:
+                    self.daemon.conn.execute("DELETE FROM deliveries")
+                    self.daemon.conn.execute("DELETE FROM meta WHERE key = ?", (pb.RUNS_KEY,))
+                drain, clock, sent = self.reply_drainer(during_reply)
+                with self.owners():
+                    self.assertEqual(self.tick()["runs"][0]["status"], "busy")
+                    clock[0] += dt.timedelta(seconds=299)
+                    self.queue_reply(NOW + 299)
+                    self.assertEqual(drain.drain_deliveries()["delivered"], 1)
+                    self.assertEqual(sent, [("reply", "ops-orchestrator")])
+                    receipt = self.read()["morning-brief"]
+                    self.assertEqual((receipt["status"], receipt["last_result"], receipt["missed_runs"]),
+                                     ("missed", "gave-up", 1))
+                    clock[0] += dt.timedelta(minutes=1)
+                    self.assertEqual(drain.drain_deliveries(), {"delivered": 0, "deferred": 0, "held": 0, "uncertain": 0})
+                    self.assertEqual(self.tick(now=NOW + 6 * 60)["runs"], [])
+                self.assertEqual(sent, [("reply", "ops-orchestrator")])
+                self.assertEqual(self.read()["morning-brief"]["missed_runs"], 1)
+
+    def test_reassigned_playbook_withdraws_the_old_wake_and_wakes_the_new_target_only_by_its_own_claim(self):
+        self.write()
+        drain, clock, sent = self.drainer(["delivered"])
+        with self.owners():
+            self.assertEqual(self.tick()["runs"][0]["status"], "busy")
+            self.write(workspace="project")  # same id and schedule, now assigned to another workspace
+            clock[0] += dt.timedelta(minutes=1)
+            self.assertEqual(drain.drain_deliveries()["delivered"], 0)
+            self.assertEqual(sent, [])  # nothing reaches the old target
+            receipt = self.read()["morning-brief"]
+            self.assertEqual((receipt["status"], receipt["missed_runs"]), ("missed", 1))
+            self.assertEqual(self.tick(now=NOW + 120)["runs"], [])  # the slot's claim is spent; no hand-over
+            clock[0] = dt.datetime.fromtimestamp(NOW + 86400, dt.timezone.utc)
+            self.assertEqual(self.tick(now=NOW + 86400)["runs"][0]["status"], "busy")
+            drain.drain_deliveries()
+            run = self.tick(now=NOW + 86400 + 60)["runs"][0]
+        self.assertEqual(sent, ["project-orchestrator"])
+        self.assertEqual((run["status"], run["missed_runs"]), ("woken", 1))
+
     def test_tick_settles_a_removed_playbooks_held_wake_even_with_no_file(self):
         self.write()
         with self.owners():

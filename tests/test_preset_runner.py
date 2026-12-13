@@ -31,6 +31,10 @@ class RunnerTests(unittest.TestCase):
         self.zone = mock.patch.object(steer_presets, "preset_timezone", return_value="UTC")
         self.zone.start()
         self.addCleanup(self.zone.stop)
+        # The drain re-checks a wake's assignment against the Steer config it would be queued under.
+        self.config = mock.patch.object(desk_d.DeskDaemon, "scheduled_wake_config_fn", staticmethod(lambda: CONFIG))
+        self.config.start()
+        self.addCleanup(self.config.stop)
 
     def enable(self, pid, slot="sun_1800"):
         patch = {"enabled": True}
@@ -317,6 +321,20 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(len(sent), 1)  # only the first, busy, attempt
         receipt = runner.read_runs(self.daemon.conn)["evenings-back"]
         self.assertEqual((receipt["status"], receipt["missed_runs"]), ("missed", 2))
+        self.assertEqual(self.wake_rows(), [])
+
+    def test_wake_for_a_reassigned_target_is_withdrawn_unsent(self):
+        self.enable("evenings-back")
+        drain, clock, sent = self.drainer(["delivered"])
+        moved = {**CONFIG, "workspaces": [{"id": "ops", "orchestrator": "ops-lead"}]}
+        with self.owners(), mock.patch.object(runner, "preflight", return_value=0):
+            self.tick()
+            with mock.patch.object(desk_d.DeskDaemon, "scheduled_wake_config_fn", staticmethod(lambda: moved)):
+                clock[0] += dt.timedelta(minutes=1)
+                self.assertEqual(drain.drain_deliveries()["delivered"], 0)
+        self.assertEqual(sent, [])
+        receipt = runner.read_runs(self.daemon.conn)["evenings-back"]
+        self.assertEqual((receipt["status"], receipt["missed_runs"]), ("missed", 1))
         self.assertEqual(self.wake_rows(), [])
 
     def exhaust_attempts(self, drain):
