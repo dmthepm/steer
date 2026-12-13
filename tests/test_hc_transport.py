@@ -202,7 +202,9 @@ class GateRouteTests(unittest.TestCase):
         self.transport = hc_transport.HCTransport(single_user=False)
         self.transport.use_gate_socket = True  # test isolation turns it off; every gate call here is faked
         self.calls = []
+        self.prompt_params = []
         self.state = "idle"
+        self.ping_reply = {"result": {"type": "pong", "gate": "hc-platform-gate", "backend": "hc"}}
         self.prompt_reply = {"result": {"ok": True}}
         for name, value in (("_load_gate_business_cfg", lambda owner: dict(self.CFG)),
                             ("_call_platform_socket", self.gate)):
@@ -213,11 +215,12 @@ class GateRouteTests(unittest.TestCase):
     def gate(self, cfg, method, params, timeout=30.0):
         self.calls.append(method)
         if method == "ping":
-            return {"result": {"backend": "hc"}}
+            return self.ping_reply
         if method == "agent.get":
             if hasattr(self, "get_reply"):
                 return self.get_reply
             return {"result": {"agent": {"name": "worker", "agent_status": self.state, "agent": "claude", "pane_id": "p7"}}}
+        self.prompt_params.append(dict(params))
         return self.prompt_reply
 
     def test_gate_probe_separates_reachable_from_ready(self):
@@ -229,6 +232,54 @@ class GateRouteTests(unittest.TestCase):
         blocked = self.transport.probe(REMOTE, "worker")
         self.assertEqual((blocked.reachable, blocked.ready, blocked.status), (True, False, "busy"))
         self.assertNotIn("agent.prompt", self.calls, "a probe never sends")
+
+    def test_gate_probe_and_deliver_refuse_malformed_envelopes_and_empty_ping(self):
+        # Malformed ping envelopes and unrecognized/empty ping results
+        for label, ping in (
+            ("list ping", ["bad"]),
+            ("string ping error", {"error": "ping failed"}),
+            ("empty ping result", {"result": {}}),
+            ("bare pong without backend", {"result": {"type": "pong"}}),
+            ("unknown gate", {"result": {"type": "pong", "gate": "other"}}),
+        ):
+            with self.subTest(case=label):
+                self.calls.clear()
+                self.ping_reply = ping
+                res = self.transport.probe(REMOTE, "worker")
+                self.assertEqual((res.route, res.reachable, res.ready, res.status, res.identity),
+                                 ("gate", False, False, "error", None))
+                deliv = self.transport.deliver(REMOTE, "worker", "hello")
+                self.assertEqual(deliv.status, "error")
+                self.assertNotIn("agent.prompt", self.calls)
+
+        # Restore genuine HC ping and test malformed agent.get envelopes
+        self.ping_reply = {"result": {"type": "pong", "gate": "hc-platform-gate", "backend": "hc"}}
+        for label, get_reply in (
+            ("list get", ["bad"]),
+            ("string get error", {"error": "get failed"}),
+        ):
+            with self.subTest(case=label):
+                self.calls.clear()
+                self.get_reply = get_reply
+                res = self.transport.probe(REMOTE, "worker")
+                self.assertEqual((res.route, res.reachable, res.ready, res.status, res.identity),
+                                 ("gate", False, False, "error", None))
+                deliv = self.transport.deliver(REMOTE, "worker", "hello")
+                self.assertEqual(deliv.status, "error")
+                self.assertNotIn("agent.prompt", self.calls)
+
+    def test_gate_accepts_both_hc_and_legacy_pong_shapes(self):
+        # HC gate pins expected_addr + allowed_states
+        self.ping_reply = {"result": {"type": "pong", "gate": "hc-platform-gate", "backend": "hc"}}
+        self.assertEqual(self.transport.probe(REMOTE, "worker").ready, True)
+        self.assertEqual(self.transport.deliver(REMOTE, "worker", "hello").status, "delivered")
+        self.assertEqual(self.prompt_params[-1]["expected_addr"], "p7")
+        self.assertEqual(self.prompt_params[-1]["allowed_states"], ["idle", "done"])
+        # Legacy platform-gate uses strict {target, text}
+        self.ping_reply = {"result": {"type": "pong", "gate": "platform-gate"}}
+        self.assertEqual(self.transport.probe(REMOTE, "worker").ready, True)
+        self.assertEqual(self.transport.deliver(REMOTE, "worker", "hello").status, "delivered")
+        self.assertEqual(self.prompt_params[-1], {"target": "worker", "text": "hello"})
 
     def test_gate_probe_refuses_incomplete_mismatched_finished_or_malformed_records(self):
         base = {"name": "worker", "agent_status": "idle", "agent": "claude", "pane_id": "p7"}

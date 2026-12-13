@@ -705,11 +705,17 @@ class HCTransport:
         send_resp = _call_platform_socket(cfg, "agent.prompt", prompt_params, timeout=25.0)
         if send_resp is None:
             return "uncertain", "platform gate prompt timed out; hold for reconciliation"
+        if not isinstance(send_resp, dict):
+            return "uncertain", "malformed platform gate prompt response; hold for reconciliation"
         if "result" in send_resp:
             return "delivered", target_agent
-        err_obj = send_resp.get("error") or {}
-        err_code = str(err_obj.get("code") or "")
-        err_msg = str(err_obj.get("message") or err_code)[:200]
+        err_obj = send_resp.get("error")
+        if isinstance(err_obj, dict):
+            err_code = str(err_obj.get("code") or "")
+            err_msg = str(err_obj.get("message") or err_code)[:200]
+        else:
+            err_code = ""
+            err_msg = str(err_obj or "malformed platform gate prompt error")[:200]
         # Post-dispatch ambiguous/invalid/timeout errors MUST be held as uncertain, NEVER retried as busy
         if err_code in ("gate_uncertain", "gate_timeout", "gate_upstream"):
             return "uncertain", err_msg
@@ -718,6 +724,19 @@ class HCTransport:
         ):
             return "busy", err_msg
         return "error", err_msg
+
+    @staticmethod
+    def _gate_error_result(resp: Dict[str, Any], default_msg: str) -> Tuple[str, str]:
+        err_obj = resp.get("error")
+        if isinstance(err_obj, dict):
+            err_code = str(err_obj.get("code") or "")
+            err_msg = str(err_obj.get("message") or err_code or default_msg)
+        else:
+            err_code = ""
+            err_msg = str(err_obj or default_msg)
+        if err_code in ("gate_unreachable", "gate_upstream", "gate_uncertain"):
+            return "busy", err_msg[:200]
+        return "error", err_msg[:200]
 
     def _gate_agent(
         self,
@@ -739,25 +758,29 @@ class HCTransport:
         ping_resp = _call_platform_socket(cfg, "ping", {}, timeout=5.0)
         if ping_resp is None:
             return None, ("busy", "platform gate ping timed out")
+        if not isinstance(ping_resp, dict):
+            return None, ("error", "malformed platform gate ping response")
         if "error" in ping_resp:
-            err_code = str((ping_resp.get("error") or {}).get("code") or "")
-            err_msg = str((ping_resp.get("error") or {}).get("message") or err_code)
-            if err_code in ("gate_unreachable", "gate_upstream", "gate_uncertain"):
-                return None, ("busy", err_msg[:200])
-            return None, ("error", err_msg[:200])
+            return None, self._gate_error_result(ping_resp, "platform gate ping failed")
         ping_res = ping_resp.get("result")
         if not isinstance(ping_res, dict):
             return None, ("error", "malformed platform gate ping response")
-        is_hc_gate = (ping_res.get("backend") == "hc") or (ping_res.get("gate") == "hc-platform-gate")
+        ping_type = ping_res.get("type")
+        if ping_type is not None and ping_type != "pong":
+            return None, ("error", "unexpected platform gate ping type")
+        if ping_res.get("backend") == "hc" or ping_res.get("gate") == "hc-platform-gate":
+            is_hc_gate = True
+        elif ping_res.get("gate") == "platform-gate" and ping_type == "pong":
+            is_hc_gate = False
+        else:
+            return None, ("error", "unrecognized platform gate backend")
         info_resp = _call_platform_socket(cfg, "agent.get", {"target": target_agent}, timeout=15.0)
         if info_resp is None:
             return None, ("busy", "platform gate get timed out")
+        if not isinstance(info_resp, dict):
+            return None, ("error", "malformed platform gate get response")
         if "error" in info_resp:
-            err_code = str((info_resp.get("error") or {}).get("code") or "")
-            err_msg = str((info_resp.get("error") or {}).get("message") or err_code)
-            if err_code in ("gate_unreachable", "gate_upstream", "gate_uncertain"):
-                return None, ("busy", err_msg[:200])
-            return None, ("error", err_msg[:200])
+            return None, self._gate_error_result(info_resp, "platform gate get failed")
         info_res = info_resp.get("result")
         if not isinstance(info_res, dict):
             return None, ("error", "malformed platform gate get response")
