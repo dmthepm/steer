@@ -255,6 +255,17 @@ def save_runs(conn, runs):
                  (RUNS_KEY, json.dumps(runs, allow_nan=False)))
 
 
+def wake_slot_still_due(conn, playbook_id, slot, now, config_fn):
+    """For the delivery drain at dispatch: is this Playbook still configured and enabled, and its queued wake
+    slot still the due one? False when it was removed; None when the Playbooks file can't be read now."""
+    try:
+        specs = load(config_fn())
+    except (PlaybookError, OSError):
+        return None
+    spec = next((s for s in specs if s["id"] == playbook_id), None)
+    return spec is not None and due_slot(spec, presets.preset_timezone(conn), now) == slot
+
+
 def preflight(spec):
     argv = spec.get("preflight")
     if argv is None:
@@ -299,10 +310,27 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None, path=None):
     if only is not None and only not in {s["id"] for s in specs}:
         raise PlaybookError("unknown user playbook")
     runs = []
-    if not specs:
+    if not specs and (dry_run or not Path(db_path).exists()):
         return {"ok": True, "runs": [], "warnings": [], "dry_run": dry_run}
     uri = Path(db_path).resolve().as_uri() + ("?mode=ro" if dry_run else "?mode=rw")
     with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+        if only is None and not dry_run:
+            # A Playbook removed from the file never comes due again: settle a wake it still waits on.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                state = read_runs(conn)
+                configured = {s["id"] for s in specs}
+                removed = [receipt for pid, receipt in state.items()
+                           if pid not in configured and desk_d.settle_scheduled_wake(conn, receipt, still_due=False)]
+                if removed:
+                    save_runs(conn, state)
+                    conn.commit()
+                    runs.extend(dict(receipt) for receipt in removed)
+                else:
+                    conn.rollback()
+            except Exception:
+                conn.rollback()
+                raise
         for spec in specs:
             if only and spec["id"] != only:
                 continue

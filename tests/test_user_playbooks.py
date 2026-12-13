@@ -60,6 +60,7 @@ class PlaybooksTests(unittest.TestCase):
         for patcher in (mock.patch.object(Path, "home", return_value=self.root),
                         mock.patch.object(steer_presets, "BUNDLED_SKILLS_DIR", self.bundled),
                         mock.patch.dict(os.environ, STEER_PLAYBOOKS_PATH=str(self.path)),
+                        mock.patch.object(desk_d.DeskDaemon, "scheduled_wake_config_fn", staticmethod(lambda: CONFIG)),
                         mock.patch.object(steer_presets, "preset_timezone", return_value="UTC")):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -403,6 +404,50 @@ class PlaybooksTests(unittest.TestCase):
         self.assertEqual(len(sent), 2)
         listed = pb.inspect(CONFIG, self.db, now=NOW + 86400 + 60)["playbooks"][0]
         self.assertEqual((listed["status"], listed["missed_runs"]), ("woken", 1))
+
+    def test_drain_after_catchup_before_the_tick_sends_nothing_and_counts_missed(self):
+        self.write(catchup_minutes=5)
+        drain, clock, sent = self.drainer(["busy"])
+        with self.owners():
+            self.tick()
+            drain.drain_deliveries()
+            self.assertEqual(sent, ["ops-orchestrator"])  # deferred as busy inside the window
+            clock[0] += dt.timedelta(minutes=10)
+            self.assertEqual(drain.drain_deliveries()["delivered"], 0)
+            receipt = self.read()["morning-brief"]
+            self.assertEqual((receipt["status"], receipt["last_result"], receipt["missed_runs"]), ("missed", "gave-up", 1))
+            self.assertEqual(self.tick(now=NOW + 11 * 60)["runs"], [])
+        self.assertEqual(sent, ["ops-orchestrator"])  # zero sends after the window closed
+        self.assertEqual(self.daemon.conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0], 0)
+
+    def test_removed_playbook_wake_never_sends_and_its_run_is_settled(self):
+        self.write(catchup_minutes=30)
+        drain, clock, sent = self.drainer(["busy"])
+        with self.owners():
+            self.tick()
+            drain.drain_deliveries()
+            self.write(id="evening-review", schedule="0 6 * * *")  # morning-brief is gone from the file
+            clock[0] += dt.timedelta(minutes=1)
+            self.assertEqual(drain.drain_deliveries()["delivered"], 0)
+            receipt = self.read()["morning-brief"]
+            self.assertEqual((receipt["status"], receipt["missed_runs"]), ("missed", 1))
+            self.assertEqual(self.tick(now=NOW + 120)["runs"], [])
+        self.assertEqual(sent, ["ops-orchestrator"])
+        self.assertEqual(self.daemon.conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0], 0)
+
+    def test_tick_settles_a_removed_playbooks_held_wake_even_with_no_file(self):
+        self.write()
+        with self.owners():
+            self.assertEqual(self.tick()["runs"][0]["status"], "busy")
+            with self.daemon.conn:
+                self.daemon.conn.execute("UPDATE deliveries SET status = 'held'")
+            self.path.unlink()
+            result = self.tick(now=NOW + 60)
+        self.assertFalse(result["ok"])
+        run = result["runs"][0]
+        self.assertEqual((run["id"], run["status"], run["last_result"], run["missed_runs"]),
+                         ("morning-brief", "missed", "gave-up", 1))
+        self.assertEqual(self.tick(now=NOW + 120)["runs"], [])
 
     def test_preflight_error_and_missing_skill_never_wake(self):
         for changes, expected in (({"preflight": [self.script("exit 1")]}, "error"),

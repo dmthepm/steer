@@ -45,6 +45,15 @@ def due_slot(spec, entry, zone, now):
     return local.strftime("%Y-%m-%d")
 
 
+def wake_slot_still_due(conn, preset_id, slot, now, config_fn):
+    """For the delivery drain at dispatch: is this preset's queued wake slot still the due one?"""
+    spec = presets.SPECS_BY_ID.get(preset_id)
+    if spec is None:
+        return False
+    entry = presets.read_stored_presets(conn).get(preset_id)
+    return entry is not None and due_slot(spec, entry, presets.preset_timezone(conn), now) == slot
+
+
 def preflight(pid, conn, db_path, now):
     import desk_d
     if pid == "evenings-back":

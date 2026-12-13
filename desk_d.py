@@ -2308,6 +2308,61 @@ def settle_scheduled_wake(conn: sqlite3.Connection, receipt: Dict[str, Any], *, 
     return True
 
 
+def _scheduled_wake_runner(decision_id: Any) -> Optional[Tuple[Any, str, str]]:
+    """(runner module, run id, slot) for a wake key; None for a key no runner owns."""
+    parts = str(decision_id or "").split(":", 3)
+    if len(parts) != 4 or parts[0] + ":" != SCHEDULED_WAKE_PREFIX:
+        return None
+    if parts[1] == "preset":
+        import preset_runner as module
+    elif parts[1] == "playbook":
+        import user_playbooks as module
+    else:
+        return None
+    return module, parts[2], parts[3]
+
+
+def scheduled_wake_waiting_receipt(conn: sqlite3.Connection, row: Any) -> Optional[Tuple[Any, str, str, Dict[str, Any], Dict[str, Any]]]:
+    """(module, run id, slot, all receipts, receipt) when the run receipt is still waiting on this exact wake row
+    (status busy, same delivery id, same slot), else None. Raises when the receipts can't be read."""
+    parsed = _scheduled_wake_runner(row["decision_id"])
+    if parsed is None:
+        return None
+    module, run_id, slot = parsed
+    state = module.read_runs(conn)
+    receipt = state.get(run_id)
+    if (isinstance(receipt, dict) and receipt.get("status") == "busy" and receipt.get("slot") == slot
+            and type(receipt.get("delivery_id")) is int and receipt["delivery_id"] == int(row["id"])):
+        return module, run_id, slot, state, receipt
+    return None
+
+
+def dispatch_scheduled_wake(conn: sqlite3.Connection, row: Any, now_ts: float,
+                            config_fn: Callable[[], Dict[str, Any]]) -> Optional[bool]:
+    """Re-check a queued wake at drain dispatch, inside the drain's write transaction. True: its receipt still
+    waits on it and its slot is still due under the current schedule, so send it. False: it was withdrawn (the
+    slot closed, the schedule was turned off or removed, or no receipt waits on this row any more); a receipt
+    that was waiting is counted missed. None: it can't be told now (unreadable receipts or Playbooks file), so
+    it stays queued unsent."""
+    try:
+        waiting = scheduled_wake_waiting_receipt(conn, row)
+        if waiting is None:
+            conn.execute("DELETE FROM deliveries WHERE id = ? AND item_id IS NULL AND status = 'queued'",
+                         (int(row["id"]),))
+            return False
+        module, run_id, slot, state, receipt = waiting
+        still_due = module.wake_slot_still_due(conn, run_id, slot, now_ts, config_fn)
+    except Exception:
+        return None
+    if still_due is None:
+        return None
+    if still_due:
+        return True
+    if settle_scheduled_wake(conn, receipt, still_due=False):
+        module.save_runs(conn, state)
+    return False
+
+
 class HCTransport:
     """Default delivery transport using verified local hc and SO_PEERCRED Unix socket (or gate-prompt)."""
 
@@ -8122,6 +8177,19 @@ class DeskDaemon:
             transport.verify_local_proc = True
         return transport
 
+    @staticmethod
+    def scheduled_wake_config_fn() -> Dict[str, Any]:
+        """The Steer config a scheduled wake's Playbook is re-checked against at dispatch."""
+        return steer_config.get_config()
+
+    @staticmethod
+    def _delivery_age_sec(row: sqlite3.Row, now: dt.datetime) -> float:
+        try:
+            created_dt = dt.datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
+            return max(0.0, (now - created_dt).total_seconds())
+        except Exception:
+            return 0.0
+
     def drain_deliveries(self, *, on_failure: Optional[Callable[[Dict[str, Any]], None]] = None) -> Dict[str, int]:
         counts = {"delivered": 0, "deferred": 0, "held": 0, "uncertain": 0}
         # Up to 5 bounded passes so ordered multi-part continuations unlock and send back-to-back
@@ -8182,12 +8250,7 @@ class DeskDaemon:
                     groups.setdefault((row["owner"], row["target_agent"]), []).append(row)
 
                 for (owner, target_agent), group in groups.items():
-                    oldest_age_sec = 0.0
-                    try:
-                        created_dt = dt.datetime.fromisoformat(str(group[0]["created_at"]).replace("Z", "+00:00"))
-                        oldest_age_sec = max(0.0, (now - created_dt).total_seconds())
-                    except Exception:
-                        oldest_age_sec = 0.0
+                    oldest_age_sec = max(self._delivery_age_sec(row, now) for row in group)
 
                     if oldest_age_sec < BURST_COALESCE_CAP_SECONDS:
                         pending_peer = self.conn.execute(
@@ -8202,8 +8265,18 @@ class DeskDaemon:
                             counts["deferred"] += len(group)
                             continue
 
-                    # A scheduled wake is never batched into a reply bundle: it goes alone, after the replies.
-                    wakes = [row for row in group if is_scheduled_wake_row(row)]
+                    # A scheduled wake is never batched into a reply bundle: it goes alone, after the replies,
+                    # and only while its run receipt waits on it and its slot is still due.
+                    wakes = []
+                    for row in group:
+                        if not is_scheduled_wake_row(row):
+                            continue
+                        verdict = dispatch_scheduled_wake(self.conn, row, now.timestamp(),
+                                                          self.scheduled_wake_config_fn)
+                        if verdict:
+                            wakes.append(row)
+                        elif verdict is None:
+                            counts["deferred"] += 1
                     replies = [row for row in group if not is_scheduled_wake_row(row)]
                     for chunk in self._chunk_delivery_group(replies) + [[row] for row in wakes]:
                         claim_tokens = {row["id"]: secrets.token_hex(12) for row in chunk}
@@ -8214,7 +8287,9 @@ class DeskDaemon:
                         )
                         if cur.rowcount != len(chunk):
                             raise RuntimeError("delivery group changed while claiming")
-                        claimed_groups.append((owner, target_agent, chunk, oldest_age_sec, claim_tokens))
+                        # The working-agent rule reads the age of what this prompt carries, never a peer's.
+                        chunk_age_sec = max(self._delivery_age_sec(row, now) for row in chunk)
+                        claimed_groups.append((owner, target_agent, chunk, chunk_age_sec, claim_tokens))
                 self.conn.execute("COMMIT")
             except Exception:
                 if self.conn.in_transaction:
@@ -8327,8 +8402,8 @@ class DeskDaemon:
 
     def _stuck_delivery_row(self, delivery_id: int, *, now: Optional[dt.datetime] = None) -> sqlite3.Row:
         row = self.conn.execute(
-            "SELECT id, status, prompt_text, next_attempt_at, after_delivery_id, claimed_at, created_at, claim_token "
-            "FROM deliveries WHERE id = ?",
+            "SELECT id, status, prompt_text, next_attempt_at, after_delivery_id, claimed_at, created_at, claim_token, "
+            "item_id, decision_id FROM deliveries WHERE id = ?",
             (int(delivery_id),),
         ).fetchone()
         ref_now = now if now is not None else self.now_fn()
@@ -8339,6 +8414,17 @@ class DeskDaemon:
             raise KeyError("no stuck message with that id")
         return row
 
+    def _scheduled_wake_retryable_in_tx(self, row: sqlite3.Row) -> bool:
+        """A card delivery is always retryable here. A scheduled wake only while its run receipt still waits on
+        it: once a tick settled the run (missed, woken, ambiguous) or a newer slot claimed it, Retry must not
+        revive the wake. The drain still re-checks the slot's deadline before it sends."""
+        if not is_scheduled_wake_row(row):
+            return True
+        try:
+            return scheduled_wake_waiting_receipt(self.conn, row) is not None
+        except Exception:
+            return False
+
     def retry_delivery(self, delivery_id: int) -> Dict[str, Any]:
         """Re-queue one held / failed / stale-sending delivery now with a fresh attempt budget. KeyError when not stuck."""
         now = self.now_fn()
@@ -8348,6 +8434,8 @@ class DeskDaemon:
             row = self._stuck_delivery_row(delivery_id, now=now)
             if row["prompt_text"] == EXPIRED_PROMPT_TEXT:
                 raise ValueError("this message expired and can't be resent; dismiss it instead")
+            if not self._scheduled_wake_retryable_in_tx(row):
+                raise ValueError("this scheduled run is already settled and can't be resent; its next slot runs")
             cur = self.conn.execute(
                 "UPDATE deliveries SET status = 'queued', attempts = 0, last_error = NULL, claimed_at = NULL, "
                 "claim_token = '', next_attempt_at = ? WHERE id = ? AND status = ? AND claim_token = ?",
@@ -8376,11 +8464,11 @@ class DeskDaemon:
         try:
             candidates = [
                 row for row in self.conn.execute(
-                    "SELECT id, status, claimed_at, created_at, claim_token FROM deliveries "
+                    "SELECT id, status, claimed_at, created_at, claim_token, item_id, decision_id FROM deliveries "
                     "WHERE status IN ('held', 'failed', 'sending') AND prompt_text != ? ORDER BY id ASC",
                     (EXPIRED_PROMPT_TEXT,),
                 ).fetchall()
-                if wanted is None or int(row["id"]) in wanted
+                if (wanted is None or int(row["id"]) in wanted) and self._scheduled_wake_retryable_in_tx(row)
             ]
             cur = self.conn.executemany(
                 "UPDATE deliveries SET status = 'queued', attempts = 0, last_error = NULL, claimed_at = NULL, "

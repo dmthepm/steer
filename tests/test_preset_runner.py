@@ -169,12 +169,13 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(rows[0]["decision_id"], "wake:preset:evenings-back:2026-12-06")
 
     def test_queued_wake_takes_verified_local_path_and_dead_terminal_never_sends(self):
+        self.enable("evenings-back")
         with self.owners():
-            with self.daemon.conn:
-                desk_d.enqueue_scheduled_wake(self.daemon.conn, "ops", "ops-orchestrator", "Run it.",
-                                              desk_d.scheduled_wake_key("preset", "evenings-back", "2026-12-06"), SUNDAY)
+            with mock.patch.object(runner, "preflight", return_value=0):
+                self.assertEqual(self.tick()["runs"][0]["status"], "busy")
             # A multi-user drain transport would use the business gate for replies; a wake never does.
-            drain = desk_d.DeskDaemon(self.path, transport=desk_d.HCTransport(single_user=False, verify_local_proc=False))
+            drain = desk_d.DeskDaemon(self.path, transport=desk_d.HCTransport(single_user=False, verify_local_proc=False),
+                                      now_fn=lambda: dt.datetime.fromtimestamp(SUNDAY, dt.timezone.utc))
             self.addCleanup(drain.close)
             dead = ({"name": "ops-orchestrator", "state": "dead"}, ("ok", ""))
             with mock.patch.object(desk_d.HCTransport, "_lookup_local_term", autospec=True, return_value=dead) as lookup, \
@@ -293,6 +294,108 @@ class RunnerTests(unittest.TestCase):
             runner.save_runs(self.daemon.conn, runs)
         run = self.tick(now=SUNDAY + 600)["runs"][0]
         self.assertEqual((run["status"], run["last_result"], run["missed_runs"]), ("missed", "gave-up", 1))
+
+    def test_drain_after_the_slot_closes_or_preset_turns_off_never_sends(self):
+        self.enable("evenings-back")
+        drain, clock, sent = self.drainer(["busy"])
+        with self.owners(), mock.patch.object(runner, "preflight", return_value=0):
+            self.tick()
+            drain.drain_deliveries()
+            # The drain runs after the scheduled local day ends but before any tick settles the run.
+            clock[0] += dt.timedelta(hours=6, minutes=1)
+            self.assertEqual(drain.drain_deliveries()["delivered"], 0)
+            receipt = runner.read_runs(self.daemon.conn)["evenings-back"]
+            self.assertEqual((receipt["status"], receipt["last_result"], receipt["missed_runs"]), ("missed", "gave-up", 1))
+            self.assertEqual(self.wake_rows(), [])
+            self.assertEqual(self.tick(now=SUNDAY + 6 * 3600 + 120)["runs"], [])
+            # Next week's slot is turned off while its wake is queued: withdrawn at dispatch, inside the day.
+            week = SUNDAY + 7 * 86400
+            self.tick(now=week)
+            self.daemon.set_routine_preset("evenings-back", {"enabled": False})
+            clock[0] = dt.datetime.fromtimestamp(week + 60, dt.timezone.utc)
+            self.assertEqual(drain.drain_deliveries()["delivered"], 0)
+        self.assertEqual(len(sent), 1)  # only the first, busy, attempt
+        receipt = runner.read_runs(self.daemon.conn)["evenings-back"]
+        self.assertEqual((receipt["status"], receipt["missed_runs"]), ("missed", 2))
+        self.assertEqual(self.wake_rows(), [])
+
+    def exhaust_attempts(self, drain):
+        """One more failed send holds the queued wake: its attempt budget is spent."""
+        with self.daemon.conn:
+            self.daemon.conn.execute("UPDATE deliveries SET attempts = ? WHERE status = 'queued' AND decision_id LIKE 'wake:%'",
+                                     (desk_d.MAX_DELIVERY_ATTEMPTS - 1,))
+        drain.drain_deliveries()
+        row = self.wake_rows()[-1]
+        self.assertEqual(row["status"], "held")
+        return row["id"]
+
+    def test_retry_never_revives_a_settled_wake_single_or_bulk(self):
+        self.enable("evenings-back")
+        drain, clock, sent = self.drainer(["failed"] * 4 + ["delivered"])
+        retries = (lambda did: self.assertRaises(ValueError, drain.retry_delivery, did),
+                   lambda did: self.assertEqual(drain.retry_all_deliveries([did])["count"], 0),
+                   lambda did: self.assertEqual(drain.retry_all_deliveries()["count"], 0))
+        with self.owners(), mock.patch.object(runner, "preflight", return_value=0):
+            for week, retry in enumerate(retries):
+                now = SUNDAY + week * 7 * 86400
+                clock[0] = dt.datetime.fromtimestamp(now, dt.timezone.utc)
+                self.assertEqual(self.tick(now=now)["runs"][0]["status"], "busy")
+                did = self.exhaust_attempts(drain)
+                run = self.tick(now=now + 60)["runs"][0]
+                self.assertEqual((run["status"], run["last_result"], run["missed_runs"]), ("missed", "gave-up", week + 1))
+                clock[0] += dt.timedelta(minutes=10)
+                retry(did)
+                self.assertEqual(self.wake_rows()[-1]["status"], "held")
+                drain.drain_deliveries()
+                self.assertEqual(runner.read_runs(self.daemon.conn)["evenings-back"]["status"], "missed")
+            self.assertEqual(len(sent), 3)
+            # Control: a held wake its run still waits on (no tick settled it yet) retries within its slot.
+            now = SUNDAY + 3 * 7 * 86400
+            clock[0] = dt.datetime.fromtimestamp(now, dt.timezone.utc)
+            self.tick(now=now)
+            did = self.exhaust_attempts(drain)
+            clock[0] += dt.timedelta(minutes=10)
+            self.assertEqual(drain.retry_delivery(did)["status"], "queued")
+            drain.drain_deliveries()
+            run = self.tick(now=now + 11 * 60)["runs"][0]
+        self.assertEqual((run["status"], run["missed_runs"]), ("woken", 3))
+        self.assertEqual(len(sent), 5)
+
+    def queue_reply(self, at):
+        with self.daemon.conn:
+            self.daemon.conn.execute(
+                "INSERT INTO deliveries(item_id, owner, target_agent, prompt_text, status, created_at) "
+                "VALUES (NULL, 'ops', 'ops-orchestrator', 'A reply for the agent.', 'queued', ?)",
+                (desk_d.iso_utc(dt.datetime.fromtimestamp(at, dt.timezone.utc)),))
+
+    def test_transport_age_is_per_prompt_in_both_arrival_orders(self):
+        self.enable("evenings-back")
+        clock = [dt.datetime.fromtimestamp(SUNDAY, dt.timezone.utc)]
+        ages = []
+
+        class Aged:
+            accepts_age = True
+
+            def deliver(self, owner, target, prompt, *, oldest_age_sec):
+                ages.append(("wake" if "evenings-back" in prompt else "reply", oldest_age_sec))
+                return "delivered", ""
+        drain = desk_d.DeskDaemon(self.path, transport=Aged(), now_fn=lambda: clock[0])
+        self.addCleanup(drain.close)
+        with self.owners(), mock.patch.object(runner, "preflight", return_value=0):
+            # A 120-second-old wake, then a new reply to the same agent.
+            self.tick()
+            clock[0] += dt.timedelta(seconds=120)
+            self.queue_reply(SUNDAY + 120)
+            drain.drain_deliveries()
+            self.assertEqual(sorted(ages), [("reply", 0.0), ("wake", 120.0)])
+            # A 120-second-old reply, then a new wake (next week's slot).
+            ages.clear()
+            week = SUNDAY + 7 * 86400
+            self.queue_reply(week - 120)
+            self.tick(now=week)
+            clock[0] = dt.datetime.fromtimestamp(week, dt.timezone.utc)
+            drain.drain_deliveries()
+        self.assertEqual(sorted(ages), [("reply", 120.0), ("wake", 0.0)])
 
     def test_corrupt_run_state_fails_closed(self):
         self.enable("evenings-back")
