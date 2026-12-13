@@ -1,6 +1,44 @@
 # Steer Setup Topologies
 
-Use the 5-question interview in `SKILL.md` to choose **one** primary topology and skip everything that does not apply.
+Use the 5-question interview in `SKILL.md` to choose **one** situation below, then answer with one short plan. Skip everything that does not apply.
+
+## Pick the situation
+
+| Situation | Offer and limit |
+| --- | --- |
+| Solo Mac | The deck and optional Herdr Desktop. Explain the sleep limit, and that host pressure reads only load and disk on macOS. For phone replies or scheduled agent wakes, recommend a Linux agent host with the Mac as a client. Never waive the process check that delivery makes. |
+| Solo Linux, even with many workspaces | Rootless `steer init --service`, private state and local `hc` under one login. Verify each workspace's route with a real reply the operator approves. Offer continuous monitoring only on a box with suitable uptime. |
+| Separate Linux accounts | Run the administrator recipe below **before** `steer init`. Missing infrastructure blocks isolated delivery: never silently collapse the accounts into one. |
+| Remote client | Pair to the one server, run `steer doctor --phase remote` on the client, and never start a second server. Desktop is optional; delivery still goes through `hc` on the server. |
+
+**Administrator recipe for separate accounts.** An administrator provides, before init: a map from each workspace to its OS account; a gate policy naming each workspace's account and platform socket; a Unix socket per workspace account whose peer UID Steer checks before delivering; private state for each account; and one verified read-only shared CLI and skills release that every agent account runs (see [operator-cli.md](operator-cli.md#shared-release-for-agent-accounts)). Then prove each workspace with its own route and a real reply, check the release with `steer doctor --phase core`, and run `steer doctor --phase agents` per account if the operator asks.
+
+**Scheduled wakes need local `hc`.** Built-in Playbooks and custom skill wakes always wake a verified `hc` terminal under the server's own account, even where card replies to a workspace go through a gate. A gate that delivers replies does not certify scheduled wakes: offer them only for a verified local target, usually the System terminal named in Q2.
+
+## Example plans
+
+Mark each item **already on / recommended / needs a prerequisite / skipped**, with its reason and how to undo it.
+
+**Solo Mac** (laptop, Tailscale, just the deck):
+
+- Already on: Release updates Playbook (undo: System → Playbooks).
+- Recommended: Tailscale Serve for private HTTPS (undo: `tailscale serve reset` when Steer is its only route); Home Screen app and push (undo: remove the app).
+- Needs a prerequisite: phone replies and scheduled wakes need a Linux agent host; offered later.
+- Skipped: `remote` (no second machine), `alerts` (no monitor yet), watchdog (not chosen).
+
+**Solo Linux, two projects under one login** (always-on box):
+
+- Already on: both workspaces from `steer init --workspace` with local `hc` replies; the default Playbooks.
+- Recommended: Codex usage through `steer quota --write --json` on a timer you own (undo: remove the timer); a backup-age Watch on your existing backup's success marker, from [day-2.md](day-2.md#watch-templates-backup-age-and-timer-overdue) (undo: remove its timer); one idle rescuer with `steer recovery set NAME` (undo: `steer recovery clear`).
+- Needs a prerequisite: none.
+- Skipped: `remote` (no client yet), watchdog (not chosen).
+
+**Separate Linux accounts** (one workspace per OS account):
+
+- Already on: nothing until the administrator recipe above is in place.
+- Recommended: one gate per workspace account, each proved with a real reply; the shared release checked by `steer doctor --phase core` (undo: the administrator removes that account's gate entry and release links).
+- Needs a prerequisite: the account map, gate policy, peer-checked sockets and shared release; isolated delivery stays blocked until they exist.
+- Skipped: scheduled wakes into workspace accounts (they need local `hc`); System wakes stay on the server's account.
 
 ## 1. Single Machine (Mac or Linux Workstation)
 
@@ -20,7 +58,7 @@ Best for continuous background work, overnight playbooks, and reliable phone not
 
 ## 3. Optional Add-On: Off-Host Outage Watchdog
 
-Add this only when the operator answers **yes** to Q4 (wants outage pages if the home box loses power or internet).
+Add this only when the operator chooses it in Q5 (wants outage pages if the home box loses power or internet).
 
 - **How it works:** the home host sends a signed 1-minute heartbeat (`watchdog_heartbeat.py`) to a tiny Cloudflare Worker (`edge/watchdog/`) running on separate power and network. If heartbeats stop or `/api/health` fails repeatedly, the Worker pushes an outage alert straight to the paired phone, followed by a recovery notice when the host returns.
 - **Data & secret boundary:**
