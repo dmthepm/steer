@@ -105,8 +105,18 @@ class AgentIsolationTests(unittest.TestCase):
             transport = desk_d.HCTransport(single_user=True, hc_bin=binary)
             self.assertEqual(transport.deliver(owner, target, "test")[0], "error")
             self.assertEqual(transport._hc_connect_send("t1", "test", if_idle=True, env={})[0], "error")
-        self.assertEqual(preset_runner.wake(steer_presets.SPECS_BY_ID["evenings-back"], cfg), "error")
-        self.assertEqual(user_playbooks.wake({"workspace": owner, "id": "sample"}, self.root, cfg), "error")
+        for wake_req in (
+            preset_runner.wake(steer_presets.SPECS_BY_ID["evenings-back"], cfg),
+            user_playbooks.wake({"workspace": owner, "id": "sample"}, self.root, cfg),
+        ):
+            self.assertIsInstance(wake_req, dict)
+            self.assertEqual((wake_req["owner"], wake_req["target"]), (owner, target))
+            for binary in (None, str(self.root / "custom-launcher")):
+                transport = desk_d.HCTransport(single_user=True, verify_local_proc=True, hc_bin=binary)
+                self.assertEqual(
+                    transport.deliver(wake_req["owner"], wake_req["target"], wake_req["prompt"])[0],
+                    "error",
+                )
 
     def test_business_gate_socket_files_and_notifications_are_inert(self):
         transport = desk_d.HCTransport(single_user=False, use_gate_socket=True)
