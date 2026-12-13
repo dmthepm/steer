@@ -8192,19 +8192,24 @@ class DeskDaemon:
         except Exception:
             return 0.0
 
-    def _claim_scheduled_wake_turn(self, delivery_id: int, now: dt.datetime, counts: Dict[str, int]
-                                   ) -> Optional[Tuple[List[sqlite3.Row], float, Dict[int, str]]]:
-        """Check and claim one queued wake at its own turn to send, in one write transaction with the given
-        fresh clock. Returns (chunk, age, claim tokens), or None when it was withdrawn, can't be told now
+    def _claim_scheduled_wake_turn(self, delivery_id: int, counts: Dict[str, int]
+                                   ) -> Optional[Tuple[dt.datetime, List[sqlite3.Row], float, Dict[int, str]]]:
+        """Check and claim one queued wake at its own turn to send, in one write transaction. The clock is read
+        once the write lock is held, so time spent waiting for the lock counts against the slot's deadline, and
+        that one reading serves the due check, the slot check and the claim. Returns (now, chunk, age, claim
+        tokens), or None when it was withdrawn, is not due yet (another drain deferred it), can't be told now
         (left queued; counted deferred) or is no longer queued."""
         self.conn.execute("BEGIN IMMEDIATE")
         try:
+            now = self.now_fn()
             row = self.conn.execute(
                 "SELECT *, NULL AS code FROM deliveries WHERE id = ? AND status = 'queued' AND item_id IS NULL",
                 (delivery_id,),
             ).fetchone()
             verdict = None
-            if row is not None and is_scheduled_wake_row(row):
+            if row is not None and row["next_attempt_at"] is not None and row["next_attempt_at"] > iso_utc(now):
+                counts["deferred"] += 1  # a concurrent drain backed it off (busy): wait for its retry time
+            elif row is not None and is_scheduled_wake_row(row):
                 verdict = dispatch_scheduled_wake(self.conn, row, now.timestamp(), self.scheduled_wake_config_fn)
                 if verdict is None:
                     counts["deferred"] += 1
@@ -8213,8 +8218,8 @@ class DeskDaemon:
                 claim_tokens = {int(row["id"]): secrets.token_hex(12)}
                 cur = self.conn.execute(
                     "UPDATE deliveries SET status = 'sending', claimed_at = ?, claim_token = ? "
-                    "WHERE id = ? AND status = 'queued'",
-                    (iso_utc(now), claim_tokens[int(row["id"])], int(row["id"])),
+                    "WHERE id = ? AND status = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)",
+                    (iso_utc(now), claim_tokens[int(row["id"])], int(row["id"]), iso_utc(now)),
                 )
                 if cur.rowcount != 1:
                     raise RuntimeError("scheduled wake changed while claiming")
@@ -8225,7 +8230,7 @@ class DeskDaemon:
             raise
         if not verdict:
             return None
-        return [row], self._delivery_age_sec(row, now), claim_tokens
+        return now, [row], self._delivery_age_sec(row, now), claim_tokens
 
     def drain_deliveries(self, *, on_failure: Optional[Callable[[Dict[str, Any]], None]] = None) -> Dict[str, int]:
         counts = {"delivered": 0, "deferred": 0, "held": 0, "uncertain": 0}
@@ -8334,13 +8339,13 @@ class DeskDaemon:
 
             for owner, target_agent, chunk, oldest_age_sec, claim_tokens in claimed_groups:
                 if claim_tokens is None:
-                    # A wake's turn comes after earlier transports finished: re-read the clock, then check and
-                    # claim it so a slot that closed (or a Playbook removed or reassigned) meanwhile never sends.
-                    now = self.now_fn()
-                    claimed = self._claim_scheduled_wake_turn(int(chunk[0]["id"]), now, counts)
+                    # A wake's turn comes after earlier transports finished: check and claim it under the write
+                    # lock with a clock read there, so a slot that closed (or a Playbook removed or reassigned)
+                    # meanwhile, or a backoff another drain set, is respected.
+                    claimed = self._claim_scheduled_wake_turn(int(chunk[0]["id"]), counts)
                     if claimed is None:
                         continue
-                    chunk, oldest_age_sec, claim_tokens = claimed
+                    now, chunk, oldest_age_sec, claim_tokens = claimed
                     now_str = iso_utc(now)
                 next_try = iso_utc(now + dt.timedelta(seconds=RETRY_BACKOFF_SECONDS))
                 if len(chunk) == 1:

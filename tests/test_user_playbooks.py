@@ -8,8 +8,9 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import threading
 import unittest
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from unittest import mock
 
 import desk_d
@@ -486,6 +487,77 @@ class PlaybooksTests(unittest.TestCase):
                     self.assertEqual(self.tick(now=NOW + 6 * 60)["runs"], [])
                 self.assertEqual(sent, [("reply", "ops-orchestrator")])
                 self.assertEqual(self.read()["morning-brief"]["missed_runs"], 1)
+
+    def test_time_spent_waiting_for_the_write_lock_counts_against_the_deadline(self):
+        self.write(catchup_minutes=5)
+        clock = [dt.datetime.fromtimestamp(NOW + 299, dt.timezone.utc)]
+        sent, locked, threads = [], threading.Event(), []
+
+        class Recording:
+            def deliver(self, owner, target, prompt):
+                sent.append("wake" if "Playbook morning-brief" in prompt else "reply")
+                return "busy", "agent state=working"
+
+        def writer():
+            with closing(sqlite3.connect(self.db, timeout=5)) as other:
+                other.execute("BEGIN IMMEDIATE")
+                locked.set()
+                threading.Event().wait(0.3)
+                clock[0] += dt.timedelta(seconds=4)  # +299 s becomes +303 s while another writer holds the lock
+                other.execute("COMMIT")
+
+        def lock_before_the_wake(_failure):
+            # The drain reports the deferred reply after recording it and right before the wake's turn.
+            if not threads:
+                threads.append(threading.Thread(target=writer))
+                threads[0].start()
+                self.assertTrue(locked.wait(5))
+
+        drain = desk_d.DeskDaemon(self.db, transport=Recording(), now_fn=lambda: clock[0])
+        self.addCleanup(drain.close)
+        with self.owners():
+            self.tick()
+            self.queue_reply(NOW + 299)
+            drain.drain_deliveries(on_failure=lock_before_the_wake)
+            threads[0].join(5)
+            self.assertEqual(self.tick(now=NOW + 6 * 60)["runs"], [])
+        self.assertEqual(sent, ["reply"])
+        receipt = self.read()["morning-brief"]
+        self.assertEqual((receipt["status"], receipt["last_result"], receipt["missed_runs"]), ("missed", "gave-up", 1))
+
+    def test_a_concurrent_drains_busy_backoff_is_respected_and_the_retry_still_wakes(self):
+        self.write(catchup_minutes=30)
+        clock = [dt.datetime.fromtimestamp(NOW + 60, dt.timezone.utc)]
+        sent, results = [], ["delivered", "busy", "delivered"]
+        drains = []
+
+        class Recording:
+            def deliver(self, owner, target, prompt):
+                kind = "wake" if "Playbook morning-brief" in prompt else "reply"
+                sent.append(kind)
+                result = results.pop(0)
+                if kind == "reply":
+                    drains[1].drain_deliveries()  # the other drain tries the wake while this reply is sending
+                return result, "agent state=working"
+        for _ in range(2):
+            drains.append(desk_d.DeskDaemon(self.db, transport=Recording(), now_fn=lambda: clock[0]))
+            self.addCleanup(drains[-1].close)
+        with self.owners():
+            self.tick()
+            self.queue_reply(NOW)
+            drains[0].drain_deliveries()
+            self.assertEqual(sent, ["reply", "wake"])  # only the other drain's busy attempt reached the wake
+            row = self.daemon.conn.execute("SELECT status, next_attempt_at FROM deliveries WHERE item_id IS NULL "
+                                           "AND decision_id LIKE 'wake:%'").fetchone()
+            self.assertEqual(tuple(row), ("queued", desk_d.iso_utc(clock[0] + dt.timedelta(seconds=30))))
+            for drain in drains:
+                drain.drain_deliveries()  # still inside the backoff
+            self.assertEqual(sent, ["reply", "wake"])
+            clock[0] += dt.timedelta(seconds=30)
+            drains[0].drain_deliveries()
+            run = self.tick(now=NOW + 120)["runs"][0]
+        self.assertEqual(sent, ["reply", "wake", "wake"])
+        self.assertEqual((run["status"], run["missed_runs"]), ("woken", 0))
 
     def test_reassigned_playbook_withdraws_the_old_wake_and_wakes_the_new_target_only_by_its_own_claim(self):
         self.write()
