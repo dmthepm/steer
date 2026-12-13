@@ -83,7 +83,7 @@ Every phase ends on `steer doctor --phase <phase>`. Treat the gate as **red** un
 | 8 | tour | send one Decision, Action, FYI and Alert about the setup itself, see [references/playbook.md](references/playbook.md) | answers each on the phone | each reply reaches you through `hc` (deck-only: chat) |
 | 9 | verify | gate each applicable phase by name | — | Done when, below |
 
-Install `steer-card` and `steer-visual` for sending agents, `steer-setup` for setup, and `steer-workspaces` for the System agent. Use `~/.claude/skills` (Claude Code) or `~/.agents/skills` (Codex and compatible agents). Finish with `steer doctor --test-push`.
+Install `steer-card` and `steer-visual` for senders, `steer-setup` for setup, `steer-workspaces` for System (`~/.claude/skills` or `~/.agents/skills`). Test push: `steer doctor --phase phone --test-push` (keep `alerts.secrets` passing).
 
 Workspace limits and letters: [references/topology.md](references/topology.md#workspace-entries). Names: `id` is short lowercase (`ops`, `shop`, `studio`); the orchestrator name must equal the live `hc` terminal name exactly, or replies wait in the queue.
 

@@ -49,14 +49,14 @@ Mark each item **already on / recommended / needs a prerequisite / skipped**, wi
 Best for Day 1 or trying Steer on one repo before dedicating an always-on host.
 
 - **Runs here:** `desk-deck`, `desk-drain`, your `hc` orchestrator(s), and optional Herdr Desktop.
-- **Phases to run:** `0 → 4` and `7 → 9`, plus `5` (`herdr`: hc server and orchestrators) when agents receive replies here; Desktop mods only if used. **Skip Phase 6 (`remote`)** — there is no second machine.
+- **Phases to run:** follow the applicable-phase checklist in `SKILL.md` (Done when): `preflight`, `core`, `service`, `expose`, and `phone`; add `herdr` only when Linux agents receive replies here (Desktop mods only if used); add `alerts` once a monitor runs (always verify `alerts.secrets` via `steer doctor --phase alerts --json`); finish with `tour` and `verify`. **Skip Phase 6 (`remote`)** — there is no second machine.
 - **Honest sleep limit:** when a laptop sleeps or closes its lid, Steer stops serving and delivering replies until the machine wakes. Push notifications queued while awake arrive on the phone, and replies wait until the laptop is back online. Move to Topology 2 once you want overnight routines or always-on phone triage.
 
 ## 2. Always-On Server / Mini-PC + Remote Laptop (Recommended)
 
 Best for continuous background work, overnight playbooks, and reliable phone notifications.
 
-- **Always-on box (Linux mini-PC or Mac Mini):** runs `desk-deck`, `desk-drain`, Tailscale Serve (or private TLS reverse proxy), and your workspace `hc` orchestrators. Run Phases **`0 → 5`, `7 → 9`** here; `herdr` checks this server's hc and orchestrators, and Desktop mods only if used.
+- **Always-on box (Linux mini-PC or Mac Mini):** runs `desk-deck`, `desk-drain`, Tailscale Serve (or private TLS reverse proxy), and (on Linux) your workspace `hc` orchestrators. Follow the applicable-phase checklist in `SKILL.md`: `preflight`, `core`, `service`, `expose`, and `phone`; add `herdr` only on a Linux server delivering to agents (Desktop mods only if used); add `alerts` once a monitor runs (always verify `alerts.secrets` via `steer doctor --phase alerts --json`); finish with `tour` and `verify`.
 - **Remote laptop:** with the Herdr remote profile, runs **Phase 6 (`remote`)** only — clone Steer (or install the Herdr mod), pair once to the always-on box's tailnet HTTPS URL, and verify with `steer doctor --phase remote`. A browser-only laptop opens that URL and runs no gate. Do **not** start a second `desk-deck` server on the laptop.
 - **Why it works better:** closing the laptop never interrupts agents, phone pushes, or reply delivery.
 
