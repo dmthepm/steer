@@ -344,7 +344,10 @@ const STATE = {
       { name: "ops-lane", owner: "ops", role: "task", state: "blocked" },
       { name: "infra-orchestrator", owner: "infra", role: "orchestrator", state: "idle" },
     ],
-    pulse: [{ owner: "product", state: "waiting_on_you", blocking_code: "D10" }, { owner: "ops", state: "moving" }],
+    pulse: [
+      { owner: "product", state: "waiting_on_you", blocking_code: "D10", priority: { text: "Land the importer before the demo, then the pricing page copy", set_at: "2026-12-01T00:00:00Z", age_seconds: 8 * 86400 } },
+      { owner: "ops", state: "moving" },
+    ],
     tiles: [
       { id: "pool-codex", group: "capacity", source: "local", label: "Codex", value: "27%", pct: 27, pace_pct: 40, level: "ok", detail: "Tank 1 at 81% · resets 4h" },
       { id: "pool-claude", group: "capacity", source: "local", label: "Claude", value: "82%", pct: 82, level: "warn", detail: "resets 3h" },
@@ -393,6 +396,32 @@ function settle(mod, cx, w) {
     tree = mod.render(cx);
   }
   return tree;
+}
+
+/**
+ * Live > Teams fully open (every row, the quiet folds, the inline priority editor) keeps the hairline
+ * grammar at this width: one container, typeScale() text only, every row at least 58px tall.
+ */
+function assertTeamsOpen(mod, cx, w, label) {
+  const owners = (byId(settle(mod, cx, w), "sys-teams")?.items || []).map((n) => n.nodeId.replace("sys-team-", ""));
+  assert.ok(owners.length >= 2, `${label}: Teams list rendered`);
+  for (const owner of owners) {
+    mod.system.openTiles.add(`team:${owner}`);
+    mod.system.openIdle.add(owner);
+  }
+  byId(settle(mod, cx, w), "sys-team-priority-edit-product").handlers.click({}, cx);
+  const open = settle(mod, cx, w);
+  assert.ok(byId(open, "sys-team-priority-editor-product"), `${label}: priority editor open`);
+  assert.ok(byId(open, "sys-team-cards-product"), `${label}: waiting cards listed`);
+  assert.ok(borderDepth(open) <= 1, `${label}+teams: border depth ${borderDepth(open)}`);
+  assertScaleSizes(open, `${label}+teams`);
+  for (const owner of owners) assert.ok(byId(open, `sys-team-${owner}`).props.min_h >= 58, `${label}: ${owner} row height`);
+  byId(open, "sys-team-priority-cancel-product").handlers.click({}, cx);
+  assert.equal(mod.system.priorityEdit, null);
+  for (const owner of owners) {
+    mod.system.openTiles.delete(`team:${owner}`);
+    mod.system.openIdle.delete(owner);
+  }
 }
 
 /** Width of the queue column the header spans: the rail (split) or the whole block (single column). */
@@ -570,6 +599,7 @@ test("WM-1. Mission Control width × pane matrix: queue header, pills, rail, Det
         assert.ok(tileW >= MIN_TILE_PX, `${label}: Live tile ${tileW}px < ${MIN_TILE_PX}`);
         mod.system.openTiles.delete("band:capacity");
         mod.system.openTiles.delete("band:host");
+        assertTeamsOpen(mod, cx, w, label);
       }
       if (view === "playbooks") {
         assert.ok(byId(tree, "sys-pb-filters"), `${label}: filter toggles`);
@@ -710,6 +740,7 @@ test("WM-4. Drawer widths: Live band + tiles, Playbooks tiles and deck cards at 
     assertScaleSizes(tree, `drawer-live@${w}`);
     assert.ok(borderDepth(tree) <= 1, `drawer-live@${w}: border depth`);
     mod.system.openTiles.delete("band:host");
+    assertTeamsOpen(mod, cx, w, `drawer-live@${w}`);
 
     mod.drawerTab = "deck";
     tree = settle(mod, cx, w);
@@ -1107,7 +1138,7 @@ test("WM-11. One name per thing in Herdr: the >_ badge on cards, Working, Teams 
     assert.match(texts(btn), /Open shell/);
   }
 
-  // Live: the System team row leads (pinned whatever its state) with the badge; the host column head is the host name.
+  // Live: the System team row keeps its badge and sorts like every other team (worst state first); the host column head is the host name.
   const data = { ...STATE.system, fleet: [...STATE.system.fleet, { name: "ops-orchestrator", owner: "ops", role: "orchestrator", state: "idle" }], pulse: [{ owner: "product", state: "waiting_on_you", blocking_code: "D10" }] };
   mod.system.data = data;
   tree = await missionRender(mod, cx, 1280, "live");
@@ -1115,16 +1146,20 @@ test("WM-11. One name per thing in Herdr: the >_ badge on cards, Working, Teams 
   tree = settle(mod, cx, 1280);
   const teams = byId(tree, "sys-teams");
   assert.ok(teams, "Teams list");
-  assert.equal(teams.items[0].nodeId, "sys-team-ops", "System row first");
+  assert.equal(teams.items[0].nodeId, "sys-team-product", "the team waiting on the operator leads; System is not pinned");
+  assert.ok(teams.items.some((n) => n.nodeId === "sys-team-ops"), "System row listed");
   assert.ok(hasMark(byId(teams, "sys-team-mark-ops")));
+  assert.equal(findAll(teams, (n) => n.tag === "svg" && /icons\/terminal\.svg$/.test(n.props.path || "")).length, 1, "only System wears the >_ mark");
   assert.match(texts(byId(tree, "sys-band-host")), /WORKSTATION/, "host column head = host name");
   assert.doesNotMatch(texts(teams), /Workstation/i, "Teams never show a machine");
 
   // Working: the System group is pinned first under its badge.
   mod.waiting = [{ code: "W2", kind: "dump", owner: "product", subject: "Draft", waiting_since: isoAgo(4e3) }, ...STATE.waiting];
   tree = await missionRender(mod, cx, 1280, "activity");
-  const groups = findAll(tree, (n) => /^activity-catchup-/.test(n.nodeId || "")).map((n) => n.nodeId.replace("activity-catchup-", ""));
+  const groups = findAll(tree, (n) => /^activity-working-group-/.test(n.nodeId || "")).map((n) => n.nodeId.replace("activity-working-group-", ""));
   assert.deepEqual(groups, ["ops", "product"], "Working groups lead with System");
+  assert.equal(findAll(tree, (n) => /^activity-catchup-/.test(n.nodeId || "")).length, 0, "no Catch me up on Working group heads");
+  assert.doesNotMatch(texts(tree), /Catch me up/);
 
   // History: one card per workspace like Working, System pinned first under its badge, then a hairline.
   mod.activity.segment = "history";

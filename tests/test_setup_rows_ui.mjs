@@ -38,7 +38,7 @@ function load(workspaces = WS, extra = {}) {
     ownerName: (o) => labels[o] || o,
     parkedActionItems: [], waitingItems: [], snoozedItems: [], allItems: [], activeOwner: "all", sortDir: "newest",
     CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/, DUMP_SUBJECT_SENTINEL: "operator-dump", UNDO_WINDOW_MS: 6000,
-    catchupButtonHtml: () => "", triggerHaptic() {},
+    triggerHaptic() {},
     toast: (msg) => log.toasts.push(msg),
     postDump: async (payload) => { log.dumps.push(payload); return { status: "routed", undo_codes: ["OS1"], undo_token: "tok" }; },
     showUndoToast: (summary, onUndo, ms) => { log.undos.push({ summary, onUndo, ms }); return 1; },
@@ -49,7 +49,7 @@ function load(workspaces = WS, extra = {}) {
     ...extra,
   };
   vm.createContext(ctx);
-  for (const f of ["owner_chip.js", "ui_helpers.js", "deck.js", "system.js", "focus_projects.js", "focus_sheet.js", "routines.js", "playbooks.js", "setup_rows.js"]) {
+  for (const f of ["owner_chip.js", "ui_helpers.js", "deck.js", "system.js", "teams.js", "routines.js", "playbooks.js", "setup_rows.js"]) {
     vm.runInContext(read(`static/js/${f}`), ctx, { filename: f });
   }
   ctx.toast = (msg) => log.toasts.push(msg); // ui_helpers.js declares its own toast
@@ -198,7 +198,7 @@ test("one workspace: rows ask that workspace by name (no System chip, no divider
 
 test("CSS: setup / fix rows use existing tokens, 44px tap target, reduced-motion fallback", () => {
   const css = read("static/css/components.css");
-  const block = css.slice(css.indexOf("/* 1-click setup / fix rows"), css.indexOf("/* 15px provider marks"));
+  const block = css.slice(css.indexOf("/* 1-click setup / fix rows"), css.indexOf("/* System › Playbooks rows grouped by workspace"));
   assert.match(block, /\.fix-btn \{[^}]*min-height: 44px/);
   assert.match(block, /@media \(prefers-reduced-motion: reduce\) \{ \.fix-btn \{ transition: none; \}/);
   for (const m of block.matchAll(/var\((--[a-z0-9-]+)\)/g)) {

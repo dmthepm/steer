@@ -1,28 +1,12 @@
 /* ---- D496: Catch me up waits in the shared 6s Undo window before anything is sent ----
- * One tap asks a workspace orchestrator for a status-rollup card (per-workspace cooldown). The tap only
+ * It has one home: Playbooks > On demand > Catch Up > Run now (routines.js). One tap asks a workspace
+ * orchestrator for a status-rollup card (per-workspace cooldown). The tap only
  * schedules the request through scheduleUndoable (undo.js): Undo puts the button back with nothing sent,
  * otherwise the POST goes out once when the window closes. A sign-in change drops it unsent.
  */
 function catchupStatePwa(owner) {
   if (_catchupInFlight.has(owner)) return { cooling: true, pending: true, until: "", label: "Asking…" };
   return window.SteerCore.catchupButtonState(owner, catchupCooldowns);
-}
-
-function catchupButtonHtml(owner) {
-  const st = catchupStatePwa(owner);
-  return `<button class="btn-catchup ${st.cooling ? "is-requested" : ""}" type="button" ${st.cooling ? "disabled" : ""}
-    data-owner="${esc(owner)}" onclick="requestWorkspaceCatchup(event, this.dataset.owner)">${esc(st.label)}</button>`;
-}
-
-// Every drawn Catch me up button for this workspace (Waiting group, System team) follows its state.
-function _paintCatchup(own, btn, label) {
-  if (btn && btn.isConnected !== false) {
-    btn.disabled = false; btn.textContent = label;
-    btn.classList?.remove("is-requested");
-  }
-  const all = typeof document.querySelectorAll === "function" ? document.querySelectorAll(".btn-catchup[data-owner]") : [];
-  for (const b of all) if (b !== btn && b.dataset?.owner === own) b.outerHTML = catchupButtonHtml(own);
-  if (typeof rerenderSystemTeamCatchup === "function") rerenderSystemTeamCatchup(own);
 }
 
 function requestWorkspaceCatchup(ev, owner) {
@@ -32,15 +16,14 @@ function requestWorkspaceCatchup(ev, owner) {
   const label = ownerName(own);
   triggerHaptic();
   if (typeof isDeviceOffline === "function" && isDeviceOffline()) { toast(`Offline — couldn't reach ${label}`, null, 3400); return; }
-  // The Focus sheet hands over its own delegated event: only a real button is relabelled.
+  // Only a real button is relabelled.
   const btn = ev?.currentTarget?.tagName === "BUTTON" ? ev.currentTarget : null, orig = btn ? btn.textContent : "";
   // This request's token: it frees only its own hold, never a newer request's for the same workspace.
   const tok = {}, free = () => _catchupInFlight.get(own) === tok && _catchupInFlight.delete(own);
   _catchupInFlight.set(own, tok);
   if (btn) { btn.disabled = true; btn.textContent = "Asking…"; }
-  _paintCatchup(own, null);
   scheduleUndoable(`Asking ${label} to catch you up`, {
-    onUndo: () => { free(); _paintCatchup(own, btn, orig); },
+    onUndo: () => { free(); if (btn && btn.isConnected !== false) { btn.disabled = false; btn.textContent = orig; } },
     onDrop: free,
     onCommit: live => _sendWorkspaceCatchup(own, label, btn, orig, live, free),
   });
@@ -80,8 +63,6 @@ async function _sendWorkspaceCatchup(own, label, btn, orig, live, free) {
   if (btn && btn.isConnected !== false) {
     const done = settled && catchupStatePwa(own).cooling;
     btn.disabled = done; btn.textContent = done ? "✓ Requested" : orig;
-    btn.classList?.[done ? "add" : "remove"]("is-requested");
   }
-  _paintCatchup(own, null);
   if (settled) loadState(true).catch(() => {});
 }

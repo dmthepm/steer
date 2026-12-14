@@ -159,7 +159,7 @@ class ShellRevTests(unittest.TestCase):
         # Every full-screen page, sheet and backdrop index.html ships is one of the classes the guard reads.
         index = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
         overlays = re.findall(r'<div class="([^"]+)" id="(\w+(?:Page|Sheet|Backdrop)|lightbox)"', index)
-        self.assertEqual(sorted(i for _c, i in overlays), ["balanceSheet", "detailPage", "focusSheet", "lightbox", "mixSheet",
+        self.assertEqual(sorted(i for _c, i in overlays), ["balanceSheet", "detailPage", "lightbox", "mixSheet",
                                                          "readerPage", "routinePage", "settingsSheet", "snoozeBackdrop", "sysPage"])
         for classes, el_id in overlays:
             hit = [c for c in classes.split() if f".{c}.open" in guard or f".{c}:not([hidden])" in guard]
@@ -167,7 +167,8 @@ class ShellRevTests(unittest.TestCase):
         for needle in (".composer-dock.ctx-dock", ".composer-dock.is-expanded",  # reply / contextual dock, Home expanded
                        "dumpLinks.length", "dumpAttachments.length", "dumpOwnerUserSet",  # Home draft and its team
                        "any(steerAttachments)", "any(steerLinks)", "ctxFiles.values()",  # closed docks keep these in memory
-                       "any(_cancelledFollowUpDrafts)", "inFlightCodes.size", "_pendingUndoables.size"):
+                       "any(_cancelledFollowUpDrafts)", "inFlightCodes.size", "_pendingUndoables.size",
+                       "teamPriorityEdit"):  # a team priority being typed, saved or retried
             self.assertIn(needle, guard)
         # A picked file is in no draft until its read ends: the one shared read entry counts it before anything
         # is awaited and gives the count back however the read ends, and the guard holds while the count is up.

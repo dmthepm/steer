@@ -126,10 +126,10 @@ LaunchAgents run while logged in; sleeping hosts collect on their next wake.
 `steer presets tick --json` evaluates enabled built-ins and operator-defined Playbooks.
 For custom TOML schedules, skill resolution and argv gates, see [playbooks.md](playbooks.md).
 `steer presets tick --only evenings-back --dry-run --json`
-checks that preset without sending, sampling guards or changing scheduler state. `--only` still
+checks that playbook without sending, sampling guards or changing scheduler state. `--only` still
 respects its toggle and schedule; it does not force execution. Quiet human output is empty.
 
-Weekly presets use the quiet-hours timezone and their selected schedule slot. A missed run
+Weekly built-in Playbooks use the quiet-hours timezone and their selected schedule slot. A missed run
 catches up later on the same local day. Host pressure runs each minute. Release updates (on by
 default unless a choice is stored) run once per day after 09:00 UTC. Off-host watchdog remains independently configured and is never
 run by this scheduler. Balance Deck remains in the catalog; Reading Mix is a separate opt-in.

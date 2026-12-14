@@ -3,7 +3,7 @@
 
 import { attachmentPayload, MAX_UPLOAD_BODY_BYTES } from "./attachments.js";
 import { scrubSecret, validateServerUrl } from "./auth.js";
-import { cleanContextRef } from "./steer_core.js";
+import { cleanContextRef, PRIORITY_MAX_CHARS } from "./steer_core.js";
 
 export class SteerApiError extends Error {
   constructor(message, { status = 0, isAuth = false, data = null } = {}) {
@@ -137,9 +137,9 @@ export function getRoutineDetail(baseUrl, token, owner, id) {
 /** Steer preset switch / slot: PUT /api/routine-presets/<id> with {enabled?, slot?} and an Idempotency-Key. */
 export function putRoutinePreset(baseUrl, token, presetId, body, idempotencyKey) {
   const id = typeof presetId === "string" ? presetId : "";
-  if (!PRESET_ID_RE.test(id)) return Promise.reject(new SteerApiError("Invalid preset."));
+  if (!PRESET_ID_RE.test(id)) return Promise.reject(new SteerApiError("Invalid playbook."));
   const patch = presetPatchBody(body);
-  if (!patch) return Promise.reject(new SteerApiError("Invalid preset change."));
+  if (!patch) return Promise.reject(new SteerApiError("Invalid playbook change."));
   const key = String(idempotencyKey || "");
   if (!IDEMPOTENCY_KEY_RE.test(key)) return Promise.reject(new SteerApiError("Invalid idempotency key."));
   return requestJson({
@@ -149,6 +149,33 @@ export function putRoutinePreset(baseUrl, token, presetId, body, idempotencyKey)
     path: `/api/routine-presets/${encodeURIComponent(id)}`,
     body: patch,
     headers: { "Idempotency-Key": key, "X-Requested-With": "XMLHttpRequest" },
+  });
+}
+
+/** The one-line team priority change the server accepts: {text: one line <= 80 chars ("" clears)} or {renew: true}. */
+export function teamPriorityBody(change) {
+  if (!change || typeof change !== "object" || Array.isArray(change)) return null;
+  const keys = Object.keys(change);
+  if (keys.length !== 1) return null;
+  if (keys[0] === "renew") return change.renew === true ? { renew: true } : null;
+  if (keys[0] !== "text" || typeof change.text !== "string" || /[\r\n]/.test(change.text)) return null;
+  const text = change.text.replace(/\s+/g, " ").trim();
+  return text.length <= PRIORITY_MAX_CHARS ? { text } : null;
+}
+
+/** Live > Teams priority line: PUT /api/team/<owner>/priority with {text} (save, "" clears) or {renew: true}. */
+export function putTeamPriority(baseUrl, token, owner, change) {
+  const own = typeof owner === "string" ? owner : ""; // exact: the server refuses any other spelling of a workspace
+  if (!OWNER_RE.test(own)) return Promise.reject(new SteerApiError("Invalid workspace."));
+  const body = teamPriorityBody(change);
+  if (!body) return Promise.reject(new SteerApiError("Invalid priority."));
+  return requestJson({
+    baseUrl: String(baseUrl || "").replace(/\/+$/, ""),
+    token,
+    method: "PUT",
+    path: `/api/team/${encodeURIComponent(own)}/priority`,
+    body,
+    headers: { "X-Requested-With": "XMLHttpRequest" },
   });
 }
 
@@ -201,6 +228,10 @@ export function createClient({ url, token = null }) {
 
     putRoutinePreset(presetId, body, idempotencyKey = newIdempotencyKey()) {
       return putRoutinePreset(baseUrl, token, presetId, body, idempotencyKey);
+    },
+
+    putTeamPriority(owner, change) {
+      return putTeamPriority(baseUrl, token, owner, change);
     },
 
     getAppearance() {

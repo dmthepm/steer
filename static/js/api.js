@@ -72,6 +72,7 @@ function steerBusyReason() {
       || (dumpOwnerUserSet && (selectedDumpOwner || "") !== home)) return "draft";
     if (any(steerAttachments) || any(steerLinks) || any(_cancelledFollowUpDrafts)
       || [...ctxFiles.values()].some(f => f.attachments.length || f.links.length)) return "draft";
+    if (typeof teamPriorityEdit !== "undefined" && teamPriorityEdit) return "draft";
     if (attachmentReadsPending > 0) return "reading";
     if (inFlightCodes.size || replyBusy.size || ctxBusy.size || refineBusy.size || nudgePendingCodes.size
       || _catchupInFlight.size || _pendingUndoables.size || _offlineMemOutbox.length || offlineDraining

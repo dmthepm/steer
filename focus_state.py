@@ -350,6 +350,39 @@ def clear_focus_entry(
     return _update_focus(state_dir, owner, None, allowed_owners=allowed_owners)
 
 
+# ---- Team priority: the operator's one optional line per team ----
+# Written only by the operator's own HTTP API (desk_d.set_team_priority) into the desk's meta table. No agent,
+# CLI verb or scheduled prompt writes it, and it never touches the focus entry above.
+
+TEAM_PRIORITY_MAX = 80
+TEAM_PRIORITY_STAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+
+def validate_team_priority(raw: Any) -> str:
+    """One line of at most TEAM_PRIORITY_MAX characters, or "" to clear. Line breaks, credentials and local
+    paths are refused rather than cleaned, so what is saved is what was typed."""
+    if not isinstance(raw, str) or len(raw) > TEAM_PRIORITY_MAX * 4 or "\n" in raw or "\r" in raw:
+        raise ValueError("priority must be one line of text")
+    clean = _clean_str(raw, TEAM_PRIORITY_MAX * 4)
+    if len(clean) > TEAM_PRIORITY_MAX:
+        raise ValueError(f"priority is at most {TEAM_PRIORITY_MAX} characters")
+    return _focus_text(clean, TEAM_PRIORITY_MAX) if clean else ""
+
+
+def parse_team_priorities(raw: Any) -> Dict[str, Dict[str, str]]:
+    """Tolerant read of the stored map: {owner: {"text", "set_at"}}; anything malformed is dropped."""
+    out: Dict[str, Dict[str, str]] = {}
+    for owner, record in (raw.items() if isinstance(raw, dict) else []):
+        if not isinstance(owner, str) or not _OWNER_RE.fullmatch(owner) or not isinstance(record, dict):
+            continue
+        text = _clean_str(record.get("text"), TEAM_PRIORITY_MAX)
+        stamp = record.get("set_at")
+        if text:
+            out[owner] = {"text": text,
+                          "set_at": stamp if isinstance(stamp, str) and TEAM_PRIORITY_STAMP_RE.fullmatch(stamp) else ""}
+    return out
+
+
 # ---- Project rows: a business's own collector publishes facts per project, beside (never inside) the headline ----
 
 PROJECTS_SCHEMA = "steer-focus-projects.v1"

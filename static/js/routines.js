@@ -31,7 +31,7 @@ const ROUTINE_STATE_META = {
 };
 
 function _routineOwnerLabel(owner) {
-  if (owner === PRESET_OWNER) return "Steer preset";
+  if (owner === PRESET_OWNER) return "Built-in playbook";
   return typeof ownerName === "function" ? ownerName(owner) : String(owner || "");
 }
 
@@ -407,7 +407,7 @@ function presetSectionHtml(data, nowMs = Date.now()) {
   if (!list.length) return "";
   const on = list.filter(p => p.enabled === true).length;
   return `<div class="preset-sec">
-    <div class="routine-group-h"><span class="routine-group-name">Steer presets</span><span class="routine-group-meta">· ${on} on${on < list.length ? ` · ${list.length - on} off` : ""}</span></div>
+    <div class="routine-group-h"><span class="routine-group-name">Built-in playbooks</span><span class="routine-group-meta">· ${on} on${on < list.length ? ` · ${list.length - on} off` : ""}</span></div>
     <p class="preset-sub">Built into Steer. Silent unless something changed.</p>
     <div class="preset-list" id="presetList">${list.map(p => presetRowHtml(p, nowMs)).join("")}</div>
   </div>`;

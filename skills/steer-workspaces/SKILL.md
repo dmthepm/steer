@@ -33,9 +33,11 @@ Start with one workspace for a shared workflow. Add a workspace when priorities,
 
 Recommend one recovery agent per account; it is opt-in, set with `steer recovery set NAME` once the operator chooses it. Prefer a subscription on an independent provider. Keep it in the account it serves. A configured fallback can take a new episode if the primary is unavailable. Follow [setup](../steer-setup/references/day-2.md#blocked-agents-and-quota) to enable the guard and verify health.
 
-## Keep Live > Teams current
+## Live > Teams needs no upkeep
 
-The orchestrator owns its workspace's Pipeline Rails. Refresh focus on pickup, dispatch, queue changes, shipment and stalls. Each set replaces the whole entry; include all current running, queued and shipped titles. PMs and lanes report changes to their orchestrator so competing writers do not overwrite its queue.
+Live > Teams is drawn from evidence, never from a report. A team reads `waiting on you` while it has any open Decision or Action card, otherwise `down`, `stalled`, `working` or `quiet` from Herdr role state, and a dash when nothing fresh is known. The one priority line under a team is the operator's: they type it in Steer. No agent sets it, and no card should ask for it.
+
+`steer focus` still records a workspace's goal and queue for `steer focus show`, the workspace snapshot and `steer doctor`; Live > Teams no longer draws it. If your workspace keeps one, the orchestrator owns it. Each set replaces the whole entry; PMs and lanes report changes to their orchestrator so competing writers do not overwrite its queue.
 
 ```bash
 steer focus set --headline "Release checkout" --summary "Verification underway" --running "Verify checkout|5m|Codex" --queued "Review rollout" --shipped "Prepare release" --jobs-cap 2 --dry-run --json
@@ -44,7 +46,7 @@ steer focus show --json
 steer focus clear --send
 ```
 
-A workspace with a tracker can publish project rows from its own collector (a plain scheduled script works; no agent or gate hop): the rail then shows PRIORITY (the headline), TODAY, NOW (live terminals grouped by the `<ws>.ticket` label; `standing` roles apart, unlabeled lanes `untracked`), NEXT and BLOCKED, each with its as-of. On the workspace account, `--send` replaces the rows in its own export file (`focus-projects.json` beside its `runtime.routines` snapshot; the name is fixed) and never touches the headline; rows older than 2 h read stale, never zero.
+A workspace with a tracker can publish project rows from its own collector (a plain scheduled script works; no agent or gate hop) for the same readers:
 
 ```bash
 steer focus projects --file rows.json --send --json   # or --file - to read stdin; --dry-run validates only

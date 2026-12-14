@@ -1701,7 +1701,9 @@ def _pulse_cards(db_path: Optional[Path], cutoff: float,
                  owners: Optional[tuple] = None) -> Optional[List[tuple]]:
     """Today's cards for `owners` (default: every configured workspace). None when the DB is unreadable.
 
-    The owner filter is built from one bound placeholder per owner, so any number of workspaces works;
+    Open Decision (question / approval) and Action cards are always returned, whatever their age: they are what
+    a team is waiting on the operator for. The last column is 1 for a Living Alert (its own primitive, never a
+    blocker). The owner filter is built from one bound placeholder per owner, so any number of workspaces works;
     zero owners needs no query at all.
     """
     if db_path is None:
@@ -1713,14 +1715,17 @@ def _pulse_cards(db_path: Optional[Path], cutoff: float,
     try:
         uri = Path(db_path).resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=1)) as conn:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(items)")}
+            is_alert = "alert_meta_json IS NOT NULL" if "alert_meta_json" in columns else "0"
             return conn.execute(
                 f"""
                 SELECT owner, code, status, kind, created_at, resolved_at, expires_at, snoozed_until,
-                       CASE WHEN status = 'open' AND kind IN ('question', 'approval')
-                                 AND LENGTH(subject) <= {_PULSE_SUBJECT_SOURCE_MAX:d} THEN subject END
+                       CASE WHEN status = 'open' AND kind IN ('question', 'approval', 'action')
+                                 AND LENGTH(subject) <= {_PULSE_SUBJECT_SOURCE_MAX:d} THEN subject END,
+                       {is_alert}
                 FROM items
                 WHERE owner IN ({marks}) AND (
-                    (status = 'open' AND kind IN ('question', 'approval'))
+                    (status = 'open' AND kind IN ('question', 'approval', 'action'))
                     OR julianday(created_at) >= julianday(?, 'unixepoch')
                     OR julianday(resolved_at) >= julianday(?, 'unixepoch')
                 )
@@ -1929,6 +1934,64 @@ def fleet_health_alerts(fleet: List[Dict[str, Any]]) -> List[tuple[str, str]]:
     return orch_alerts + shell_alerts
 
 
+# ---- The five team states (docs/DESIGN.md "Team status"): one derivation for Pulse, Teams and both clients.
+# First match wins, and that order is also the sort order (worst first). A team nobody has observed has no
+# status at all (None): silence is never read as quiet or down.
+TEAM_STATUSES = ("waiting_on_you", "down", "stalled", "working", "quiet")
+TEAM_WAITING_CARDS_MAX = 8
+# When each team's roles last answered a probe (epoch seconds), kept for the life of the process: an unobserved
+# team shows how long ago it was last seen.
+_TEAM_SEEN: Dict[str, float] = {}
+
+
+def team_waiting_cards(card_rows: Optional[List[tuple]], owner: str, now: float) -> tuple[int, List[Dict[str, Any]]]:
+    """(count, first cards) of what `owner` is waiting on the operator for: every open Decision or Action card,
+    read from the desk itself (never a field an agent has to fill). A snoozed card still waits, so it stays
+    listed (marked snoozed) and raises nothing new; an expired card and a Living Alert are not blockers."""
+    count = 0
+    cards: List[Dict[str, Any]] = []
+    for card_owner, code, status, kind, _created, _closed, expires, snoozed_until, subject, is_alert in card_rows or []:
+        expiry = _pulse_timestamp(expires)
+        if (card_owner != owner or status != "open" or kind not in ("question", "approval", "action") or is_alert
+                or (expiry is not None and expiry <= now)):
+            continue
+        count += 1
+        listed = _stored_card_code(code)
+        if listed is None or len(cards) >= TEAM_WAITING_CARDS_MAX:
+            continue
+        card: Dict[str, Any] = {"code": listed, "kind": "action" if kind == "action" else "decision",
+                                "subject": _pulse_text(subject, _PULSE_SUBJECT_LIMIT)}
+        wake = _pulse_timestamp(snoozed_until)
+        if wake is not None and wake > now:
+            card["snoozed"] = True
+        cards.append(card)
+    return count, cards
+
+
+def with_team_waiting(row: Dict[str, Any], card_rows: Optional[List[tuple]], now: float) -> Dict[str, Any]:
+    """A copy of one Pulse row with its open cards re-read: Pulse is cached for a few seconds, and an answered card
+    must release "waiting on you" on the very next snapshot. The state under the cards is `fleet_status`."""
+    count, cards = team_waiting_cards(card_rows, str(row.get("owner") or ""), now)
+    return {**row, "waiting_count": count, "waiting_cards": cards,
+            "status": "waiting_on_you" if count else row.get("fleet_status")}
+
+
+def team_status(*, waiting: int, observed: bool, down: bool, stalled: bool, working: int) -> Optional[str]:
+    """One team's state: waiting on you (any open Decision or Action card), then down, stalled, working, quiet.
+
+    Open cards come from the desk, so they hold whether or not the fleet answered. Every other state needs an
+    observation: with none, the answer is None and the clients show a dash with the last-seen age."""
+    if waiting > 0:
+        return "waiting_on_you"
+    if not observed:
+        return None
+    if down:
+        return "down"
+    if stalled:
+        return "stalled"
+    return "working" if working > 0 else "quiet"
+
+
 def collect_business_pulse(
     fleet: List[Dict[str, Any]], pools: List[Dict[str, Any]], db_path: Optional[Path],
     *, repo_path: Path = _PULSE_REPO, now_ts: Optional[float] = None,
@@ -1978,12 +2041,13 @@ def collect_business_pulse(
 
         opened = resolved = open_cards = 0
         blocking_code = blocking_subject = None
+        waiting_count, waiting_cards = team_waiting_cards(card_rows, owner, now)
         latest_card_ts = 0
-        for card_owner, code, status, kind, created, closed, expires, snoozed_until, subject in card_rows or []:
+        for card_owner, code, status, kind, created, closed, expires, snoozed_until, subject, _is_alert in card_rows or []:
             if card_owner != owner:
                 continue
             expiry = _pulse_timestamp(expires)
-            # A card snoozed by the operator is not waiting on them until it wakes. desk_d stores
+            # A card snoozed by the operator raises no pill or nudge until it wakes. desk_d stores
             # snoozed_until as UTC "%Y-%m-%dT%H:%M:%SZ" and treats snoozed_until <= now as awake.
             wake = _pulse_timestamp(snoozed_until)
             snoozed = wake is not None and wake > now
@@ -2026,11 +2090,17 @@ def collect_business_pulse(
         # open_cards and blocking_code stay on the row either way.
         # HS86 (D108): a dead orchestrator (bare shell or offline) outranks every other signal.
         health = team_health(agents, owner)
+        # A live role is stalled when it is working with no progress past the deadline, when it is blocked or
+        # in error, or when the team sits idle on a ready queue. Stalled never needs a published queue count:
+        # most teams publish none, and that gate kept the state from ever firing.
+        spinning = bool(working) and (oldest is not None and oldest <= now - _SPINNING_SECONDS
+                                      and work_transitions_known and latest_transition < now - _SPINNING_SECONDS)
+        held_up = sum(a.get("state") in ("blocked", "error") for a in agents)
+        idle_on_queue = (ready is not None and ready > 0 and transitions_known and idle_evidence is not None
+                         and max(idle_evidence, latest_transition) <= now - _STALLED_SECONDS)
         if health["orchestrator_down"]:
             state = "down"
         elif working:
-            spinning = (oldest is not None and oldest <= now - _SPINNING_SECONDS
-                        and work_transitions_known and latest_transition < now - _SPINNING_SECONDS)
             state = "spinning" if spinning else "moving"
         elif open_cards:
             state = "waiting_on_you"
@@ -2038,16 +2108,27 @@ def collect_business_pulse(
             # A blocked pool only reads as "quota" for a team with work it cannot start: a priority
             # team, or one reporting ready work. Idle teams with nothing queued stay calm.
             state = "quota"
-        elif (ready is not None and ready > 0 and transitions_known and idle_evidence is not None
-              and max(idle_evidence, latest_transition) <= now - _STALLED_SECONDS):
+        elif idle_on_queue or held_up:
             state = "stalled"
         elif card_rows is not None and (ready == 0 or (today and ready is None)):
             state = "caught_up"
         else:
             state = "quiet"
+        # The five-word status every surface shows. A role counts as observed once Herdr answered for it
+        # ("unknown" is a probe that did not answer); an expected role is any role that is not a task lane.
+        observed = any(str(a.get("state") or "unknown").lower() != "unknown" for a in agents)
+        if observed:
+            _TEAM_SEEN[owner] = now
+        role_down = any(a.get("role_kind") != "task" and not _is_orchestrator(a, owner) and down_word(a.get("state"))
+                        for a in agents)
+        fleet_status = team_status(waiting=0, observed=observed, down=health["orchestrator_down"] or role_down,
+                                   stalled=spinning or idle_on_queue or held_up > 0, working=len(working))
 
         pulse.append({
             "owner": owner, "team_label": TEAM_LABELS.get(owner, _humanize_slug(owner)), "state": state,
+            "status": "waiting_on_you" if waiting_count else fleet_status, "fleet_status": fleet_status,
+            "roster_count": len(agents), "seen_ts": _TEAM_SEEN.get(owner),
+            "waiting_count": waiting_count, "waiting_cards": waiting_cards,
             "active_count": len(working), "blocked_count": sum(a.get("state") == "blocked" for a in agents),
             "oldest_working_ts": oldest, "queue_ready": ready, "progress_ts": progress_ts,
             "quota_blocked": quota_blocked, "open_cards": open_cards, "blocking_code": blocking_code,
@@ -3275,8 +3356,49 @@ def working_fleet(fleet: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return [agent for agent in fleet if normalize_role_state(agent.get("state"), agent.get("app")) == "working"]
 
 
-FOCUS_DIM_AFTER_SECONDS = 2 * 3600
+# One age rule for a hand-set line, in whole days: it dims after a week and leaves the closed row after two.
+# A sentence meant for the week never reads as stale within hours of being written.
+FOCUS_DIM_AFTER_SECONDS = 7 * 86400
+FOCUS_HIDE_AFTER_SECONDS = 14 * 86400
 FOCUS_STALL_DROP_AFTER_SECONDS = 4 * 3600
+
+
+TEAM_PRIORITIES_META_KEY = "team_priorities"
+
+
+def load_team_priorities(db_path: Optional[Path]) -> Dict[str, Dict[str, str]]:
+    """The operator's one-line priority per team ({owner: {"text", "set_at"}}), read-only from the desk's meta
+    table. Only the operator's own API writes it (desk_d.set_team_priority); {} when nothing is readable."""
+    if not db_path or not Path(db_path).is_file():
+        return {}
+    try:
+        with closing(sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key = ?", (TEAM_PRIORITIES_META_KEY,)).fetchone()
+        return focus_state.parse_team_priorities(json.loads(row[0]) if row else None)
+    except (sqlite3.Error, OSError, ValueError, TypeError):
+        return {}
+
+
+def team_priority_view(record: Optional[Dict[str, str]], now: float) -> Optional[Dict[str, Any]]:
+    """One team's priority as the clients read it: {"text", "set_at", "age_seconds"}; None when unset. A stamp
+    that cannot be read (or sits in the future past the skew bound) carries no age, and the line then reads as
+    old, so nothing hand-written outlives its evidence."""
+    if not record or not record.get("text"):
+        return None
+    view: Dict[str, Any] = {"text": record["text"], "set_at": record.get("set_at") or ""}
+    stamp = _pulse_timestamp(record.get("set_at"))
+    if stamp is not None and stamp <= now + POOL_CLOCK_SKEW_SEC:
+        view["age_seconds"] = max(0, int(now - stamp))
+    return view
+
+
+def with_team_priority(row: Dict[str, Any], priorities: Dict[str, Dict[str, str]], now: float) -> Dict[str, Any]:
+    """A copy of one Pulse row carrying its team's `priority` (team_priority_view), or without the key when unset."""
+    view = team_priority_view(priorities.get(str(row.get("owner") or "")), now)
+    out = {key: value for key, value in row.items() if key != "priority"}
+    if view is not None:
+        out["priority"] = view
+    return out
 
 
 def _focus_age_label(seconds: float) -> str:
@@ -3288,7 +3410,7 @@ def _focus_age_label(seconds: float) -> str:
 
 
 def age_hand_set_focus(entry: Dict[str, Any], *, now: float) -> Dict[str, Any]:
-    """Hand-set focus text carries its age: stale after 2 h, and a stall reason older than 4 h is dropped.
+    """Hand-set focus text carries its age: stale (dimmed) after 7 days, and a stall reason older than 4 h is dropped.
 
     An entry with no readable stamp is treated as old, so nothing hand-written outlives its evidence."""
     out = dict(entry)
@@ -3597,6 +3719,13 @@ def collect_snapshot(
     focus_map = project_live_focus(snap["fleet"], manual_focus, _WORKSPACES_BY_ID, now=focus_now,
                                    owed=derive_owed_focus(db_path, now=focus_now), projects=project_feeds)
     snap["focus"] = focus_map
+    if isinstance(snap.get("pulse"), list):
+        fresh_cards = _pulse_cards(db_path, focus_now) if db_path else None
+        priorities = load_team_priorities(db_path)
+        snap["pulse"] = [
+            with_team_priority(row if fresh_cards is None else with_team_waiting(row, fresh_cards, focus_now),
+                               priorities, focus_now) if isinstance(row, dict) else row
+            for row in snap["pulse"]]
     if focus_map and isinstance(snap.get("pulse"), list):
         enriched_pulse = []
         for row in snap["pulse"]:

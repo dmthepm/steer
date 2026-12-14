@@ -1030,7 +1030,6 @@ test("Send, sheets and floating notifications keep the status area on the deck t
       ["Lightbox", 'openLightboxUrls(["/icon-180.png"], 0)', "closeLightbox()", "lightbox"],
       ["Reader", 'feedItems = [{id:"sample", title:"Sample", seen:true}]; openReaderSheet("sample")', "closeReaderSheet()", "page"],
       ["Balance", 'currentFamilyNote = {id:"sample"}; openBalanceSheet()', "closeBalanceSheet()", "sheet"],
-      ["Focus", "openFocusSheet(allItems[0].owner)", "closeFocusSheet()", "sheet"],
     ]) {
       if (kind === "filter" || kind === "scrolled") continue;
       await p.evaluate(`(async () => { ${open}; })()`);

@@ -276,6 +276,8 @@ async function bootSteer(role, state = missionState(), { routes = null, props = 
 function systemPayload() {
   return {
     level: "warn",
+    // A fresh snapshot: Live > Teams reads a dash on every row once the reading is stale or unreadable.
+    collected_at: new Date(Date.now() - 30e3).toISOString(),
     alerts: ["1 urgent alert"],
     alert_levels: ["crit"],
     pools: [{ name: "claude", pct: 82, reset: new Date(Date.now() + 3 * 3600e3).toISOString(), state: "ok" }, { name: "codex", used_pct: 40, window_end: new Date(Date.now() + 9 * 3600e3).toISOString() }],
@@ -823,7 +825,7 @@ test("S2-13. shared('steer.nav') from the sidebar/link reaches only the addresse
 
 // ---- D. System, Activity, link handler -------------------------------------------------------
 
-test("S2-14w. A waiting team's row says which card waits, and a click opens that card's Detail (D440)", async () => {
+test("S2-14w. An open waiting team lists the cards it waits on, and a click opens that card's Detail (D440)", async () => {
   h.reset();
   setStage("triage");
   const { mod, cx } = await bootSteer("mission");
@@ -833,18 +835,32 @@ test("S2-14w. A waiting team's row says which card waits, and a click opens that
     { owner: "product", state: "waiting_on_you", open_cards: 3, blocking_code: "D10", blocking_subject: "Ship the edge cache tonight?" },
     { owner: "ops", state: "moving" },
   ] };
-  const tree = mod.render(cx);
-  const line = byId(tree, "sys-team-waiting-product");
-  assert.ok(line, "the waiting line sits in the team's row");
-  assert.match(texts(line), /Ship the edge cache tonight\?/);
-  assert.match(texts(line), /D10 \+2/);
-  assert.equal(byId(tree, "sys-team-waiting-ops"), null, "only a team that waits on the operator has one");
-  click(tree, "sys-team-waiting-product", cx);
+  let tree = mod.render(cx);
+  assert.equal(byId(tree, "sys-team-waiting-product"), null, "no separate waiting pill row under a team");
+  assert.equal(texts(byId(tree, "sys-team-head-product")), "◆ Product › 1 of 1 agent · waiting on you", "the face is the disclosure only");
+  assert.equal(byId(tree, "sys-team-cards-product"), null, "cards sit inside the open row");
+  click(tree, "sys-team-head-product", cx);
+  click(mod.render(cx), "sys-team-head-ops", cx);
+  tree = mod.render(cx);
+  // An older server names one blocking card at most; the rest of its open cards count as "more".
+  assert.equal(texts(byId(tree, "sys-team-cards-product")), "Ship the edge cache tonight? D10 +2 more on the deck");
+  assert.equal(byId(tree, "sys-team-cards-ops"), null, "only a team that waits on the operator has cards");
+  // The server's own list: every card, snoozed ones marked, each opening (workspace, code).
+  mod.system.data = { ...mod.system.data, pulse: [
+    { owner: "product", status: "waiting_on_you", waiting_count: 2, waiting_cards: [
+      { code: "D10", kind: "decision", subject: "Ship the edge cache tonight?" },
+      { code: "A20", kind: "action", subject: "Rotate the key", snoozed: true },
+    ] },
+    { owner: "ops", status: "working" },
+  ] };
+  tree = mod.render(cx);
+  assert.equal(texts(byId(tree, "sys-team-cards-product")), "Ship the edge cache tonight? D10 Rotate the key A20 · snoozed");
+  click(tree, "sys-team-card-product-D10", cx);
   assert.deepEqual([mod.detailCode, mod.detailOwner], ["D10", "product"]);
   await mod.close(cx);
 });
 
-test("S2-14x. The waiting line and the quiet row open THAT team's card in a Detail that is on screen, also for a code two workspaces share", async () => {
+test("S2-14x. A team's waiting card and the quiet row open THAT team's card in a Detail that is on screen, also for a code two workspaces share", async () => {
   // Security round on 8355b9f: the System line set Detail state while Mission stayed on Live (nothing showed),
   // and the quiet row opened by code alone.
   h.reset();
@@ -872,7 +888,8 @@ test("S2-14x. The waiting line and the quiet row open THAT team's card in a Deta
   for (const owner of ["ops", "product"]) {
     const live = await onLive();
     assert.ok(byId(live, "sys-teams") && !/twin/.test(texts(byId(live, "mission-detail") || {})), "on Live: no Detail yet");
-    click(live, `sys-team-waiting-${owner}`, cx);
+    if (!mod.system.openTiles.has(`team:${owner}`)) click(live, `sys-team-head-${owner}`, cx);
+    click(mod.render(cx), `sys-team-card-${owner}-TW1`, cx);
     await cx.flush();
     assert.equal(mod.missionView, "deck", "Live has no Detail canvas: the click goes to the Deck view");
     assert.deepEqual([mod.detailCode, mod.detailOwner, mod.detailItem?.owner, mod.detailItem?.subject], ["TW1", owner, owner, CARDS[owner].subject]);
@@ -1072,7 +1089,7 @@ test("S2-14zb. The card's own 'Close in Sentry' (deck and Detail) asks for (its 
   }
 });
 
-test("S2-14za. A code twin stored in another spelling ('tw1' beside 'TW1') keeps its pill and its alert row, each opening its own card", async () => {
+test("S2-14za. A code twin stored in another spelling ('tw1' beside 'TW1') keeps its waiting card and its alert row, each opening its own card", async () => {
   // Security round on 6f97e18: the code was checked as stored, so the lowercase twin had no pill and no alert
   // row. It is read uppercased first, as the server finds a card by it; the workspace is never changed.
   const stored = { ops: "TW1", product: "tw1" };
@@ -1095,14 +1112,15 @@ test("S2-14za. A code twin stored in another spelling ('tw1' beside 'TW1') keeps
     mod.setMissionView("live", cx);
     await cx.flush();
     mod.system.data = { ...mod.system.data, pulse };
-    click(mod.render(cx), `sys-team-waiting-${owner}`, cx);
+    if (!mod.system.openTiles.has(`team:${owner}`)) click(mod.render(cx), `sys-team-head-${owner}`, cx);
+    click(mod.render(cx), `sys-team-card-${owner}-TW1`, cx);
     await cx.flush();
     assert.equal(itemCalls(calls).at(-1), `/api/item/TW1?owner=${owner}`);
     assert.deepEqual([mod.detailCode, mod.detailOwner, mod.detailItem?.owner, mod.detailItem?.subject], ["TW1", owner, owner, `${owner} twin`]);
     assert.match(texts(byId(mod.render(cx), "mission-detail")), new RegExp(`${owner} twin`));
   }
   // Security round on c340319: a padded or non-ASCII stored value is another row to the server (" tw1" is not
-  // TW1, "ß1" is not SS1, "ſ1" is not S1), so it gets no waiting line, no jump and no card action on its alert.
+  // TW1, "ß1" is not SS1, "ſ1" is not S1), so it gets no waiting card, no jump and no card action on its alert.
   for (const bad of [" tw1", "tw1 ", "tw1\n", "ß1", "ſ1", "Ｔw1"]) {
     mod.closeDetail(cx);
     mod.setMissionView("live", cx);
@@ -1116,7 +1134,8 @@ test("S2-14za. A code twin stored in another spelling ('tw1' beside 'TW1') keeps
     const live = mod.render(cx);
     const shown = JSON.stringify(bad);
     assert.ok(byId(live, `sys-needs-body-${rows[idx].id}`), shown);
-    assert.deepEqual([byId(live, "sys-team-waiting-ops"), byId(live, `sys-alert-open-${idx}`), byId(live, `sys-alert-close-${idx}`)], [null, null, null], shown);
+    assert.ok(mod.system.openTiles.has("team:ops") && byId(live, "sys-team-body-ops"), "the Ops row is open");
+    assert.deepEqual([byId(live, "sys-team-cards-ops"), byId(live, `sys-alert-open-${idx}`), byId(live, `sys-alert-close-${idx}`)], [null, null, null], shown);
     const before = calls.length;
     const [quiet] = core.quietTeamRows(mod.system.data.pulse, mod.workspaces || []);
     assert.deepEqual([quiet.waiting, quiet.blockingCode], [null, ""], shown);
@@ -1144,7 +1163,7 @@ test("S2-14za. A code twin stored in another spelling ('tw1' beside 'TW1') keeps
   await drawer.mod.close(drawer.cx);
 });
 
-test("S2-14. System view parity: Live (Needs you, one Teams list + Catch me up; 2 columns) | Playbooks; drawer 1 column + segment bar", async () => {
+test("S2-14. System view parity: Live (Needs you, one Teams list, no Catch me up; 2 columns) | Playbooks; drawer 1 column + segment bar", async () => {
   h.reset();
   setStage("triage");
   h.agentsList = [{ address: "t-1", tab_name: "product-orchestrator", status: "working", space: "s1" }];
@@ -1155,18 +1174,21 @@ test("S2-14. System view parity: Live (Needs you, one Teams list + Catch me up; 
   await cx.flush();
   assert.equal(mod.missionView, "live");
   let tree = mod.render(cx);
-  for (const id of ["sys-refresh", "sys-needs", "sys-teams", "sys-team-product", "sys-team-catchup-product", "sys-col-a", "sys-col-b"]) {
+  for (const id of ["sys-refresh", "sys-needs", "sys-teams", "sys-team-product", "sys-col-a", "sys-col-b"]) {
     assert.ok(byId(tree, id), `missing #${id}`);
   }
+  assert.equal(byId(tree, "sys-team-catchup-product"), null, "Catch me up lives in Playbooks > On demand only");
+  assert.doesNotMatch(texts(byId(tree, "sys-teams-sec")), /Catch me up|standby/);
   // This fixture predates tiles[]: Live keeps the legacy Pools + Host Vitals cards as its vitals.
   for (const id of ["sys-pools", "sys-vitals", "sys-incident-watch"]) assert.ok(byId(tree, id), `#${id} is Live's legacy vitals`);
   assert.equal(byId(tree, "sys-pulse"), null, "no separate Team Pulse card: one Teams list");
-  assert.equal(byId(tree, "sys-inactive"), null, "standby teams sit in the same list");
+  assert.equal(byId(tree, "sys-inactive"), null, "every team sits in the same list");
   assert.equal(byId(tree, "sys-routines"), null, "no playbooks on Live");
-  assert.doesNotMatch(texts(tree), /\d+ working/, "teams read N agents, never N working");
-  assert.match(texts(byId(tree, "sys-team-head-product")), /\b1 agent\b/);
-  const teamIds = findAll(byId(tree, "sys-teams"), (n) => /^sys-team-[a-z_]+$/.test(n.nodeId || "") && !/-head-|-catchup-|-body-/.test(n.nodeId)).map((n) => n.nodeId);
-  assert.equal(teamIds[0], "sys-team-product", "active teams first");
+  assert.equal(texts(byId(tree, "sys-teams-h")), "TEAMS · 1 ACTIVE");
+  assert.equal(texts(byId(tree, "sys-team-head-product")), "◆ Product › 1 of 1 agent · waiting on you");
+  assert.match(texts(byId(tree, "sys-team-line-ops")), /^0 of 1 agent · working$/, "the server's word for the team, over its roster");
+  const teamIds = (byId(tree, "sys-teams").items || []).map((n) => n.nodeId);
+  assert.deepEqual(teamIds, ["sys-team-product", "sys-team-ops"], "worst state first: waiting on you above working");
   assert.ok(borderDepth(byId(tree, "sys-teams")) <= 1, "one hairline list, no nested cards");
   click(tree, "sys-refresh", cx);
   await cx.flush();
@@ -1177,9 +1199,7 @@ test("S2-14. System view parity: Live (Needs you, one Teams list + Catch me up; 
   click(tree, "sys-alert-close-0", cx);
   await cx.flush();
   assert.ok(calls.some((c) => c.method === "POST" && c.path === "/api/alert-close-request"));
-  click(tree, "sys-team-catchup-product", cx);
-  await cx.flush();
-  assert.ok(calls.some((c) => c.method === "POST" && c.path === "/api/workspace/product/catchup"));
+  assert.equal(calls.some((c) => c.method === "POST" && /\/catchup$/.test(c.path)), false, "Live asks no team to catch up");
   tree = mod.render(cx);
   assert.equal(byId(tree, "sys-product-agent-product-orchestrator"), null, "roles hide until the team is expanded");
   click(tree, "sys-team-head-product", cx);
@@ -1605,7 +1625,8 @@ test("S2-17. summarizeQuietPulseStrip: one calm line, tone, segments; prototype-
     alerts: [{ severity: "urgent" }], parkedCount: 2, completedToday: 3,
   });
   assert.equal(s.tone, "urgent");
-  assert.equal(s.text, "1 alert · 2 teams active · 2 parked · 3 done");
+  // "spinning" is the old word for stalled: it is named, and never counted as an active team.
+  assert.equal(s.text, "1 alert · 1 stalled · 1 team active · 2 parked · 3 done");
   assert.deepEqual(s.teams.map((t) => t.owner), ["product", "ops"]);
   assert.equal(core.summarizeQuietPulseStrip({ alerts: [{}] }).text, "1 alert · All else calm");
   assert.equal(core.summarizeQuietPulseStrip({ parkedCount: 2 }).text, "All calm · 2 parked");
@@ -1613,7 +1634,7 @@ test("S2-17. summarizeQuietPulseStrip: one calm line, tone, segments; prototype-
   assert.equal(core.completedTodayFromStats(JSON.parse('{"__proto__":{"cleared_today":9}}')), 0);
 });
 
-test("S2-18. Herdr quiet strip: dot + one line + chevron, no Daily Pulse; expands to alerts, parked, teams + Catch me up", async () => {
+test("S2-18. Herdr quiet strip: dot + one line + chevron, no Daily Pulse; expands to alerts, parked and teams (no Catch me up)", async () => {
   h.reset();
   showPanel("steer-drawer");
   const st = missionState();
@@ -1631,9 +1652,16 @@ test("S2-18. Herdr quiet strip: dot + one line + chevron, no Daily Pulse; expand
   tree = mod.render(cx);
   assert.ok(byId(tree, "quiet-parked"));
   assert.ok(byId(tree, "quiet-team-product"));
-  click(tree, "quiet-catchup-ops", cx);
+  // Each Live Teams chip is one of the five status words (a waiting team names its card instead).
+  const labels = new Set(core.TEAM_STATUSES.map((x) => x.label));
+  for (const row of core.quietTeamRows(mod.dailyPulse, mod.workspaces)) {
+    assert.equal(texts(byId(tree, `quiet-team-chip-${row.owner}`)), row.chip);
+    assert.ok(row.waiting ? row.chip === row.waiting.subject : labels.has(row.chip), `${row.owner}: ${row.chip}`);
+    assert.equal(byId(tree, `quiet-catchup-${row.owner}`), null, "Catch me up lives in Playbooks > On demand only");
+  }
+  assert.doesNotMatch(texts(byId(tree, "steer-quiet-strip")), /Catch me up|Moving|Parked\b(?! Actions)|Clear\b|Spinning|Caught up/);
   await cx.flush();
-  assert.ok(calls.some((c) => c.method === "POST" && c.path === "/api/workspace/ops/catchup"));
+  assert.equal(calls.some((c) => c.method === "POST" && /\/catchup$/.test(c.path)), false);
   click(tree, "quiet-parked", cx);
   assert.equal(mod.shelves.parked, true, "Parked Actions jumps to My Actions");
   await mod.close(cx);
@@ -1882,7 +1910,7 @@ test("S2-25. [t14] /api/system loads on boot and every 45s while visible (live s
   await cx.flush();
   click(mod.render(cx), "sys-team-head-product", cx);
   const tree = mod.render(cx);
-  const staticTicket = byId(tree, "sys-product-ticket-product-orchestrator");
+  const staticTicket = byId(tree, "sys-product-meta-product-orchestrator");
   assert.ok(staticTicket);
   assert.equal(staticTicket.handlers.click, undefined, "no click handler without a URL");
   assert.match(texts(staticTicket), /ENG-1/);
@@ -1895,60 +1923,7 @@ test("S2-25. [t14] /api/system loads on boot and every 45s while visible (live s
 
 // ---- HS202 (D184): idle agent recency, Option C ------------------------------------------------
 
-test("S2-26. [D184] classifyIdleRecency / formatShortIdleAge: tiers, short ages, unknown never fakes 0m", () => {
-  const now = 1_800_000_000;
-  const at = (ago) => ({ state_since_ts: now - ago });
-  assert.deepEqual(core.classifyIdleRecency(at(30), now), { tier: "fresh", ageSec: 30, label: "<1m", activeToday: true });
-  assert.equal(core.classifyIdleRecency(at(18 * 60), now).label, "18m");
-  assert.equal(core.classifyIdleRecency(at(7199), now).tier, "fresh");
-  assert.deepEqual(core.classifyIdleRecency(at(7200), now), { tier: "today", ageSec: 7200, label: "2h", activeToday: true });
-  assert.equal(core.classifyIdleRecency(at(14 * 3600), now).label, "14h");
-  assert.equal(core.classifyIdleRecency(at(86399), now).tier, "today");
-  assert.deepEqual(core.classifyIdleRecency(at(86400), now), { tier: "cold", ageSec: 86400, label: "1d", activeToday: false });
-  assert.equal(core.classifyIdleRecency(at(4 * 86400), now).label, "4d");
-  assert.equal(core.classifyIdleRecency(at(15 * 86400), now).label, "2w");
-  // Small forward skew clamps to 0; beyond 5 minutes is unknown.
-  assert.deepEqual(core.classifyIdleRecency(at(-120), now), { tier: "fresh", ageSec: 0, label: "<1m", activeToday: true });
-  assert.equal(core.classifyIdleRecency(at(-300), now).tier, "fresh");
-  const unknown = { tier: "unknown", ageSec: null, label: "—", activeToday: false };
-  for (const bad of [at(-301), {}, null, { state_since_ts: 0 }, { state_since_ts: -1 }, { state_since_ts: NaN },
-    { state_since_ts: Infinity }, { state_since_ts: "1799999000" }, { state_since_ts: true }, Object.create({ state_since_ts: now - 10 })]) {
-    assert.deepEqual(core.classifyIdleRecency(bad, now), unknown);
-  }
-  assert.deepEqual(core.classifyIdleRecency(at(10), NaN), unknown);
-  for (const bad of [null, undefined, -1, NaN, Infinity, "5"]) assert.equal(core.formatShortIdleAge(bad), "—");
-  assert.equal(core.formatShortIdleAge(0), "<1m");
-  assert.equal(core.formatShortIdleAge(3599), "59m");
-  assert.equal(core.formatShortIdleAge(3600), "1h");
-  assert.equal(core.formatShortIdleAge(14 * 86400 - 1), "13d");
-  assert.equal(core.formatShortIdleAge(14 * 86400), "2w");
-});
-
-test("S2-27. [D184] prepareIdleAgents: most recent first, unknown last, label tie-break, active-today count", () => {
-  const now = 1_800_000_000;
-  const agents = [
-    { name: "z-cold", display_label: "Zed", state_since_ts: now - 4 * 86400 },
-    { name: "b-unknown", display_label: "Bravo" },
-    { name: "a-unknown", display_label: "Alpha" },
-    { name: "today", display_label: "Today PM", state_since_ts: now - 3 * 3600 },
-    { name: "fresh-2", display_label: "Yankee", state_since_ts: now - 18 * 60 },
-    { name: "fresh-1", display_label: "Xray", state_since_ts: now - 18 * 60 },
-    null, "junk",
-  ];
-  const out = core.prepareIdleAgents(agents, now);
-  assert.deepEqual(out.rows.map((r) => r.agent.name), ["fresh-1", "fresh-2", "today", "z-cold", "a-unknown", "b-unknown"]);
-  assert.deepEqual(out.rows.map((r) => r.label), ["18m", "18m", "3h", "4d", "—", "—"]);
-  assert.equal(out.activeTodayCount, 3);
-  assert.equal(out.hasRecencyData, true);
-  const none = core.prepareIdleAgents([{ name: "x" }, { name: "y", state_since_ts: "nope" }], now);
-  assert.equal(none.hasRecencyData, false);
-  assert.equal(none.activeTodayCount, 0);
-  assert.deepEqual(core.prepareIdleAgents(undefined, now), { rows: [], activeTodayCount: 0, hasRecencyData: false });
-  // Input is not mutated.
-  assert.equal(agents[0].name, "z-cold");
-});
-
-test("S2-28. [D184] Herdr idle / ready drawer: M active today header, dot + short age, zero DONE pills; live pills kept", async () => {
+test("S2-28. [D184] Herdr N quiet fold: quiet roles sit behind one toggle; down, stalled and working roles stay listed", async () => {
   h.reset();
   setStage("triage");
   const nowSec = Date.now() / 1000;
@@ -1967,48 +1942,41 @@ test("S2-28. [D184] Herdr idle / ready drawer: M active today header, dot + shor
   mod.setMissionView("system", cx);
   await cx.flush();
   let tree = mod.render(cx);
-  assert.equal(byId(tree, "sys-idle-toggle-product"), null, "the idle drawer sits inside the expanded team");
+  assert.equal(byId(tree, "sys-idle-toggle-product"), null, "the quiet fold sits inside the expanded team");
+  assert.equal(texts(byId(tree, "sys-team-line-product")), "1 of 6 agents · waiting on you");
   click(tree, "sys-team-head-product", cx);
   click(tree, "sys-team-head-ops", cx);
   tree = mod.render(cx);
-  const toggle = byId(tree, "sys-idle-toggle-product");
-  assert.match(texts(toggle), /4 idle \/ ready/);
-  assert.match(texts(toggle), /2 active today/, "header counts idle roles active within 24h before expanding");
+  assert.equal(texts(byId(tree, "sys-idle-toggle-product")), "4 quiet ›");
+  assert.equal(texts(byId(tree, "sys-idle-toggle-ops")), "1 quiet ›");
+  assert.doesNotMatch(texts(byId(tree, "sys-teams")), /idle \/ ready|active today|standby/);
   assert.equal(byId(tree, "sys-product-idle-agent-product-proj-a"), null, "collapsed by default");
-  // No timestamps at all: fall back to show / hide.
-  assert.match(texts(byId(tree, "sys-idle-toggle-ops")), /1 idle \/ ready\s+show/);
-  assert.equal(/active today/.test(texts(byId(tree, "sys-idle-toggle-ops"))), false);
 
   click(tree, "sys-idle-toggle-product", cx);
   tree = mod.render(cx);
+  assert.equal(texts(byId(tree, "sys-idle-toggle-product")), "4 quiet ⌄");
+  const model = core.fleetByTeam(payload.fleet, payload.pulse, { workspaces: mod.workspaces || [], nowSec }).teams.find((x) => x.owner === "product");
   const ids = [];
   walk(byId(tree, "sys-team-product"), (n) => { if (/^sys-product-idle-agent-/.test(n.nodeId || "")) ids.push(n.nodeId.slice("sys-product-idle-agent-".length)); });
-  assert.deepEqual(ids, ["product-proj-a", "product-proj-b", "product-research", "product-docs"], "most recent first, unknown last");
+  assert.deepEqual(ids, model.quiet.map((r) => r.name), "the core's order");
+  assert.deepEqual([...ids].sort(), ["product-docs", "product-proj-a", "product-proj-b", "product-research"]);
   const rowText = (name) => texts(byId(tree, `sys-product-idle-agent-${name}`));
-  assert.match(rowText("product-proj-a"), /Alpha PM Claude 18m/);
-  assert.match(rowText("product-proj-b"), /Bravo PM Codex 3h/);
-  assert.match(rowText("product-research"), /Research Antigravity 4d/);
-  assert.match(rowText("product-docs"), /Docs —/);
-  for (const name of ids) assert.equal(/\b(done|idle)\b/.test(rowText(name)), false, `no state pill in idle row ${name}`);
-  // Square 6px marks: fresh solid accent, today solid muted, cold / unknown hollow square; cold name dimmed.
-  const dotOf = (name) => {
-    let dot = null;
-    walk(byId(tree, `sys-product-idle-agent-${name}`), (n) => { if (!dot && n.props.w === 6 && n.props.h === 6) dot = n; });
-    return dot;
-  };
-  const sc = (await import(path.join(MOD_DIR, "ui.js"))).semanticColors(THEME);
-  assert.equal(dotOf("product-proj-a").props.bg, sc.action);
-  assert.equal(dotOf("product-proj-b").props.bg, THEME.muted);
-  assert.equal(dotOf("product-research").props.bg, undefined);
-  assert.equal(dotOf("product-research").props.border_1, true);
-  assert.equal(dotOf("product-docs").props.border_1, true);
-  let coldName = null;
-  walk(byId(tree, "sys-product-idle-agent-product-research"), (n) => { if (!coldName && n.items.includes("Research")) coldName = n; });
-  assert.equal(coldName.props.text_color, THEME.muted);
-  // Live rows outside the drawer keep their state pills.
-  assert.match(texts(byId(tree, "sys-product-agent-product-orchestrator")), /working/);
-  assert.match(texts(byId(tree, "sys-product-agent-product-blocker")), /blocked/);
-  // Clicking an idle row still focuses the agent (inside its workspace's own space).
+  // label · vendor (a small word) · the status word; a quiet role shows no held time.
+  assert.equal(rowText("product-proj-a"), "Alpha PM claude quiet");
+  assert.equal(rowText("product-proj-b"), "Bravo PM codex quiet");
+  assert.equal(rowText("product-research"), "Research antigravity quiet");
+  assert.equal(rowText("product-docs"), "Docs quiet");
+  let quietName = null;
+  walk(byId(tree, "sys-product-idle-agent-product-research"), (n) => { if (!quietName && n.items.includes("Research")) quietName = n; });
+  assert.equal(quietName.props.text_color, THEME.muted, "quiet roles read in muted ink");
+  // Roles outside the fold: worst first, each with its status word and how long it has held it.
+  const roles = byId(tree, "sys-team-roles-product").items.map((n) => n.nodeId);
+  assert.deepEqual(roles.slice(0, 3), ["sys-product-agent-product-blocker", "sys-product-agent-product-orchestrator", "sys-idle-toggle-product"]);
+  assert.equal(texts(byId(tree, "sys-product-agent-product-blocker")), "product-blocker stalled");
+  assert.equal(texts(byId(tree, "sys-product-agent-product-orchestrator")), "product-orchestrator working 10m");
+  const labels = new Set([...core.TEAM_STATUSES.map((x) => x.label), core.TEAM_STATUS_UNKNOWN.label]);
+  for (const r of [...model.active, ...model.quiet]) assert.ok(labels.has(r.status.label), r.name);
+  // Clicking a quiet row still focuses the agent (inside its workspace's own space).
   h.agentsList = [{ address: "t-9", tab_name: "product-proj-a", status: "idle", space: "s1" }];
   h.spacesList = [{ id: "s1", name: "Product" }];
   h.runCalls = [];

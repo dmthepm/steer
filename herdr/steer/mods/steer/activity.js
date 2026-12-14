@@ -1,6 +1,6 @@
 // Unified Activity view (HS228 / v0.4.0 parity): Working | Later | History.
 //
-//   Working — agents we are waiting on (workspace groups, Catch me up, All | Active | Acked
+//   Working — agents we are waiting on (workspace groups, All | Active | Acked
 //             filter, clean single-line status, Nudge with 6s deferred Undo, Hide)
 //   Later   — parked My Actions (cobalt rail, To deck) + Snoozed cards (Wake)
 //   History — Workspace ledger: GET /api/recent?group=thread&window=today|week|all (q= searches all
@@ -24,7 +24,6 @@ import {
   HISTORY_WINDOWS,
   activityCounts,
   beginHistoryLoad,
-  catchupButtonState,
   groupWaitingByOwner,
   cleanHistoryQuery,
   endHistoryLoad,
@@ -331,8 +330,6 @@ function renderWorkingPane(v, t, sc) {
   // One hairline card per workspace (Dither .wait-group): 48px head, rows split by hairlines.
   const groups = groupWaitingByOwner(filtered, { workspaces: v.workspaces || [] });
   for (const g of groups) {
-    const st = catchupButtonState(g.owner, v.catchupCooldowns);
-    const busy = v.catchupBusy === g.owner;
     const group = v_flex()
       .id(`activity-working-group-${g.owner}`)
       .w_full()
@@ -357,17 +354,6 @@ function renderWorkingPane(v, t, sc) {
               .child(ownerBadge(t, g.owner, v.workspaces, { size: typeScale().sub, upper: true, color: t.foreground }))
               .child(countBubble(t, g.items.length)),
           )
-          .child(
-            actionButton(t, {
-              id: `activity-catchup-${g.owner}`,
-              label: busy ? "Asking…" : st.label,
-              icon: "refresh",
-              variant: "outlinePill",
-              compact: true,
-              disabled: st.cooling || busy,
-              onClick: (_e, cx) => v.requestWorkspaceCatchup(g.owner, cx),
-            }),
-          ),
       );
 
     for (const w of g.items) {

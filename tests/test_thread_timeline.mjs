@@ -150,7 +150,7 @@ function loadPwa(items) {
     allItems: items, parkedActionItems: [], snoozedItems: [], waitingItems: [], activeDetailItem: null, activeDetailCode: null,
     viewEpoch: 1, userChangedView: false, activeOwner: "all", lastSystemData: {},
     CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/, DUMP_SUBJECT_SENTINEL: "operator-dump", UNDO_WINDOW_MS: 6000, UNDO_WINDOW_SECONDS: 6,
-    LOCAL_OWNER: "ops", catchupButtonHtml: () => "",
+    LOCAL_OWNER: "ops",
   };
   vm.createContext(ctx);
   for (const f of ["owner_chip.js", "ui_helpers.js", "deck.js", "detail.js"]) vm.runInContext(read(`static/js/${f}`), ctx, { filename: f });

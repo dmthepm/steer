@@ -432,118 +432,91 @@ _RENDER_PROBE = r"""
 import fs from "node:fs"; import path from "node:path"; import vm from "node:vm";
 const ROOT = process.cwd();
 const core = await import(path.join(ROOT, "shared/steer_core.js"));
-const { fleet, pulse, focus, workspaces } = JSON.parse(fs.readFileSync(0, "utf8"));
-const ctx = { console, CSS: { escape: (s) => String(s) }, window: { SteerCore: core, addEventListener() {} },
+const { fleet, pulse, workspaces, now } = JSON.parse(fs.readFileSync(0, "utf8"));
+const RealDate = Date;
+class FixedDate extends RealDate { constructor(...a) { super(...(a.length ? a : [now * 1000])); } static now() { return now * 1000; } }
+const ctx = { console, Date: FixedDate, CSS: { escape: (s) => String(s) }, window: { SteerCore: core, addEventListener() {} },
   localStorage: { getItem: () => null, setItem() {} },
   document: { getElementById: () => null, querySelector: () => null, querySelectorAll: () => [] },
   WORKSPACE_LIST: workspaces, pulseTeams: {}, CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/,
-  parkedActionItems: [], waitingItems: [], catchupButtonHtml: () => "", triggerHaptic() {} };
+  parkedActionItems: [], waitingItems: [], triggerHaptic() {} };
 vm.createContext(ctx);
-for (const f of ["ui_helpers.js", "deck.js", "system.js", "focus_projects.js", "focus_sheet.js"]) {
+for (const f of ["ui_helpers.js", "deck.js", "system.js", "teams.js"]) {
   vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js", f), "utf8"), ctx, { filename: f });
 }
-const data = { fleet, pulse, focus, incident_watch: null };
-vm.runInContext(`lastSystemData = ${JSON.stringify(data)}`, ctx);
+const data = { fleet, pulse, incident_watch: null, collected_at: new RealDate(now * 1000).toISOString() };
+vm.runInContext(`lastSystemData = ${JSON.stringify(data)}; ${JSON.stringify(workspaces.map((w) => "team:" + w.id))}.forEach((k) => openSystemTiles.add(k));`, ctx);
 const html = ctx.renderLiveSegment(data, { fleet: [], machine: [], level: "ok", levelLive: "ok" });
-const out = {};
+const model = Object.fromEntries(core.fleetByTeam(fleet, pulse, { workspaces, nowSec: now, staleAgeSec: null }).teams.map((t) => [t.owner, t]));
+const out = { order: [...html.matchAll(/id="sys-team-([a-z]+)"/g)].map((m) => m[1]), html };
 for (const w of workspaces) {
   const at = html.indexOf(`id="sys-team-${w.id}"`);
-  const card = at < 0 ? "" : html.slice(at).split('<div class="team-row ')[0];
-  const legend = Object.fromEntries([...card.matchAll(/<b>([^<]*)<\/b> (DONE|NOW|NEXT)/g)].map((m) => [m[2], m[1]]));
-  const line = (card.match(/focus-line-k">([A-Z ]+)<\/span><span class="focus-line-t">([^<]*)</) || []).slice(1);
-  const sheet = ctx.renderFocusSheetHtml(w.id, data);
-  out[w.id] = { legend, line, card, sheet, headline: !card.includes("No priority set"), meta: (sheet.match(/<div class="fsh-meta">([^<]*)</) || [])[1],
-    heading: (sheet.match(/RUNNING NOW \(([^)]*)\)/) || [])[1] };
+  const row = at < 0 ? "" : html.slice(at).split('<div class="team-row ')[0];
+  out[w.id] = { row, line: (row.match(/<span class="team-line">([^<]*)</) || [])[1],
+    mark: (row.match(/team-status-mark is-([a-z]+)/) || [])[1],
+    cards: [...row.matchAll(/class="team-card-t">([^<]*)<\/span><span class="team-card-m">([^<]*)</g)].map((m) => [m[1], m[2]]),
+    model: { line: model[w.id].line, status: model[w.id].status.key } };
 }
 console.log(JSON.stringify(out));
 """
 
 
-class PulseToTeamCardTests(unittest.TestCase):
-    """A 3x2: each case on every card branch reads the same evidence. Branches: no focus; a saved headline
-    (parse_focus_entry -> project_live_focus); a fresh validated project feed with no milestones or blockers
-    (validate_projects_feed -> project_live_focus -> project_feed_view)."""
-    BRANCHES = ("none", "headline", "feed")
+class PulseToTeamRowTests(unittest.TestCase):
+    """Server evidence to the phone's Teams row, end to end: collect_business_pulse (real), then the PWA's
+    renderLiveSegment over the shared core. Every row reads one of the five words, or a dash."""
 
-    def _render(self, fleet, db, branch):
-        import datetime as dt
+    def _render(self, fleet, cards=None):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             _patch_teams(stack)
-            path = _cards_db(Path(tmp), []) if db else None
+            path = _cards_db(Path(tmp), cards) if cards is not None else None
             fleet = system_status.normalize_fleet(fleet)
             pulse = system_status.collect_business_pulse(fleet, [], path, repo_path=Path(tmp), now_ts=NOW)
-            manual = {t: focus_state.parse_focus_entry({"headline": f"{LABELS[t]} beta", "updated_at": _iso(NOW - 600)})
-                      for t in TEAMS} if branch == "headline" else {}
-            feed = focus_state.validate_projects_feed({
-                "schema": focus_state.PROJECTS_SCHEMA, "source": "collector", "as_of": _iso(NOW - 300),
-                "projects": [{"id": "beta", "name": "Beta", "today": {"merged": 0, "proven": 0}, "blockers": []}],
-            }, now=dt.datetime.fromtimestamp(NOW, dt.timezone.utc))
-            projects = {t: feed for t in TEAMS} if branch == "feed" else None
-            focus = system_status.project_live_focus(fleet, manual, TEAMS, now=NOW, projects=projects)
-        if branch == "feed":
-            self.assertTrue(all(focus[t]["projects"]["state"] == "fresh" for t in TEAMS))
         workspaces = [{"id": t, "label": LABELS[t]} for t in TEAMS]
         res = subprocess.run(["node", "--input-type=module", "-e", _RENDER_PROBE], cwd=ROOT, check=True,
-                             input=json.dumps({"fleet": fleet, "pulse": pulse, "focus": focus, "workspaces": workspaces}),
+                             input=json.dumps({"fleet": fleet, "pulse": pulse, "workspaces": workspaces, "now": NOW}),
                              capture_output=True, text=True)
-        out = json.loads(res.stdout)
-        for owner in TEAMS:
-            self.assertEqual(out[owner]["headline"], branch == "headline", owner)
-        return {r["owner"]: r for r in pulse}, out
-
-    def _unknown_now(self, row, branch):
-        self.assertEqual(row["legend"]["NOW"], "?")
-        if branch == "feed":
-            self.assertIn("No working role verified: unknown, not zero.", row["sheet"])
-            self.assertNotIn("Nothing running.", row["sheet"])
-        else:
-            self.assertEqual(row["heading"], "?")
+        return {r["owner"]: r for r in pulse}, json.loads(res.stdout)
 
     @staticmethod
-    def _orch(owner, labels=None):
-        return {"owner": owner, "name": f"{owner}-orchestrator", "display_label": "Orchestrator",
-                "role_kind": "orchestrator", "state": "idle", "state_since_ts": NOW - 7200, "labels": labels or {}}
+    def _role(owner, name, state, kind="standing", labels=None):
+        return {"owner": owner, "name": f"{owner}-{name}", "display_label": name.title(), "role_kind": kind,
+                "state": state, "state_since_ts": NOW - 300, "labels": labels or {}}
 
-    def test_quiet_rows_never_read_all_clear_and_a_ready_queue_shows_on_every_branch(self):
-        fleet = [self._orch("product", {"biz.queue_ready": 3}), self._orch("shop")]
-        for branch in self.BRANCHES:
-            with self.subTest(branch=branch):
-                pulse, out = self._render(fleet, db=False, branch=branch)
-                # (a) studio: no fleet and no desk data.
-                self.assertEqual((pulse["studio"]["state"], pulse["studio"]["queue_ready"]), ("quiet", None))
-                studio = out["studio"]
-                self._unknown_now(studio, branch)
-                self.assertEqual(studio["line"], ["QUIET", "nothing observed; not confirmed clear"])
-                self.assertTrue(studio["meta"].startswith("Running: unknown · Quiet: nothing observed"), studio["meta"])
-                # (b) product: one idle orchestrator reporting biz.queue_ready=3. With a feed NEXT stays its
-                # milestones (none); the ready queue is line 4 either way.
-                self.assertEqual((pulse["product"]["state"], pulse["product"]["queue_ready"]), ("quiet", 3))
-                product = out["product"]
-                self.assertEqual((product["legend"]["NOW"], product["legend"]["NEXT"]), ("0", "0" if branch == "feed" else "3"))
-                self.assertEqual(product["line"], ["READY", "3 queued, none running"])
-                self.assertTrue(product["meta"].startswith("Nothing running · Ready: 3 queued, none running"), product["meta"])
-                # Control: shop's one orchestrator is measured idle with nothing queued.
-                self.assertEqual(pulse["shop"]["state"], "quiet")
-                self.assertEqual(out["shop"]["line"], ["ALL CLEAR", "nothing running or waiting"])
-                self.assertEqual(out["shop"]["legend"]["NOW"], "0")
-                self.assertTrue(out["shop"]["meta"].startswith("All clear · "), out["shop"]["meta"])
-                for owner in ("studio", "product"):
-                    text = out[owner]["card"] + out[owner]["sheet"]
-                    self.assertNotRegex(text, r"ALL CLEAR|All clear|data-focus-state=\"clear\"", owner)
+    def test_each_of_the_five_words_and_the_dash_reach_the_row(self):
+        fleet = [
+            self._role("ops", "orchestrator", "offline", "orchestrator"),
+            self._role("product", "orchestrator", "idle", "orchestrator"), self._role("product", "builder", "blocked"),
+            self._role("shop", "orchestrator", "idle", "orchestrator"), self._role("shop", "catalog", "working"),
+            self._role("personal", "orchestrator", "idle", "orchestrator"),
+        ]
+        pulse, out = self._render(fleet)
+        self.assertEqual([(t, pulse[t]["status"]) for t in TEAMS],
+                         [("ops", "down"), ("product", "stalled"), ("studio", None), ("shop", "working"), ("personal", "quiet")])
+        self.assertEqual((out["ops"]["mark"], out["ops"]["line"]), ("down", "0 of 1 agent · down"))
+        self.assertEqual((out["product"]["mark"], out["product"]["line"]), ("stalled", "0 of 2 agents · stalled"))
+        self.assertEqual((out["shop"]["mark"], out["shop"]["line"]), ("working", "1 of 2 agents · working"))
+        self.assertEqual((out["personal"]["mark"], out["personal"]["line"]), ("quiet", "0 of 1 agent · quiet"))
+        # Nothing observed for studio: a dash, never "quiet", never "down".
+        self.assertEqual(out["studio"]["mark"], "unknown")
+        self.assertTrue(out["studio"]["line"].startswith("—"), out["studio"]["line"])
+        self.assertNotRegex(out["studio"]["row"], r"quiet|down")
+        self.assertEqual(out["order"], ["ops", "product", "shop", "personal", "studio"], "worst first, unknown last")
+        for team in TEAMS:  # the phone prints exactly what the shared model says (the model Herdr draws too)
+            self.assertEqual(out[team]["line"], out[team]["model"]["line"], team)
+        self.assertNotRegex(out["html"], r"RUNNING NOW|ALL CLEAR|All clear|STALE|WAITING|standby|for you|owed|Catch me up")
 
-    def test_caught_up_is_the_affirmative_clear_on_every_branch(self):
-        fleet = [self._orch("personal", {"biz.queue_ready": 0})]
-        for branch in self.BRANCHES:
-            with self.subTest(branch=branch):
-                pulse, out = self._render(fleet, db=True, branch=branch)
-                self.assertEqual(pulse["personal"]["state"], "caught_up")
-                self.assertEqual(out["personal"]["line"], ["ALL CLEAR", "nothing running or waiting"])
-                self.assertEqual(out["personal"]["legend"]["NOW"], "0")
-                self.assertTrue(out["personal"]["meta"].startswith("All clear · "), out["personal"]["meta"])
-                # A readable desk alone does not clear a team that reported nothing.
-                self.assertEqual(pulse["studio"]["state"], "quiet")
-                self.assertEqual(out["studio"]["line"][0], "QUIET")
-                self._unknown_now(out["studio"], branch)
+    def test_an_open_decision_or_action_card_reads_waiting_on_you_with_its_subject(self):
+        fleet = [self._role("product", "orchestrator", "idle", "orchestrator"), self._role("product", "builder", "working"),
+                 self._role("shop", "orchestrator", "idle", "orchestrator"), self._role("shop", "catalog", "working")]
+        cards = [("product", "P7", "open", "action", _iso(NOW - 900), None, "Create the API token"),
+                 ("product", "P8", "open", "question", _iso(NOW - 600), None, "Ship the spring sale?")]
+        pulse, out = self._render(fleet, cards)
+        self.assertEqual((pulse["product"]["status"], pulse["product"]["fleet_status"]), ("waiting_on_you", "working"))
+        self.assertEqual((out["product"]["mark"], out["product"]["line"]), ("waiting", "1 of 2 agents · waiting on you"))
+        self.assertEqual(sorted(out["product"]["cards"]), [["Create the API token", "P7"], ["Ship the spring sale?", "P8"]])
+        # A team that is merely working, with roles running and no open card, shows no card rows and no count.
+        self.assertEqual((out["shop"]["line"], out["shop"]["cards"]), ("1 of 2 agents · working", []))
+        self.assertEqual(out["order"][0], "product")
 
 
 class FleetHealthPriorityTests(unittest.TestCase):

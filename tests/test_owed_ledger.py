@@ -1475,18 +1475,21 @@ class HandSetFocusAgeTests(unittest.TestCase):
         self.assertNotIn("stale", ops)
         self.assertEqual(ops["stall_reason"], "Waiting on the signing key")
 
-    def test_dims_after_two_hours_without_an_update(self) -> None:
-        self.assertNotIn("stale", self.aged(system_status.FOCUS_DIM_AFTER_SECONDS - 1))
-        for seconds in (system_status.FOCUS_DIM_AFTER_SECONDS, system_status.FOCUS_STALL_DROP_AFTER_SECONDS - 1):
-            ops = self.aged(seconds)
-            self.assertIs(ops["stale"], True)
-            self.assertEqual(ops["stall_reason"], "Waiting on the signing key", "the stall line survives until 4 h")
+    def test_dims_after_seven_days_never_by_the_hour(self) -> None:
+        for seconds in (2 * 3600, 6 * 86400, system_status.FOCUS_DIM_AFTER_SECONDS - 1):
+            self.assertNotIn("stale", self.aged(seconds), "nothing greys out two hours (or six days) after it was written")
+        self.assertEqual(system_status.FOCUS_DIM_AFTER_SECONDS, 7 * 86400)
+        self.assertEqual(system_status.FOCUS_HIDE_AFTER_SECONDS, 14 * 86400)
+        self.assertIs(self.aged(system_status.FOCUS_DIM_AFTER_SECONDS)["stale"], True)
+        ops = self.aged(system_status.FOCUS_STALL_DROP_AFTER_SECONDS - 1)
+        self.assertEqual(ops["stall_reason"], "Waiting on the signing key", "the stall line survives until 4 h")
 
     def test_stall_line_drops_after_four_hours_unless_re_set(self) -> None:
         ops = self.aged(5 * 3600)
         self.assertNotIn("stall_reason", ops, "nothing claims 'waiting on X' five hours after it was written")
-        self.assertEqual((ops["stall_expired"], ops["stale"], ops["headline"], ops["summary"]),
-                         (True, True, "Release week", "Publishing waits on the key"))
+        self.assertNotIn("stale", ops)
+        self.assertEqual((ops["stall_expired"], ops["headline"], ops["summary"]),
+                         (True, "Release week", "Publishing waits on the key"))
         now_dt = dt.datetime.fromtimestamp(self.NOW, dt.timezone.utc)
         with mock.patch.object(focus_state, "_update_focus", side_effect=lambda _dir, owner, entry, **_kw: {"owners": {owner: entry}}):
             saved = focus_state.save_focus_entry(Path("."), "ops", {"headline": "Release week", "stall_reason": "Waiting on the signing key"},

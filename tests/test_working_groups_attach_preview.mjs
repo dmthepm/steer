@@ -31,7 +31,6 @@ function loadActivity({ stored = null, storageThrows = false } = {}) {
     window: { SteerCore: core },
     esc: (s) => String(s ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`),
     ownerName: (o) => String(o || "").replace(/^./, (c) => c.toUpperCase()),
-    catchupButtonHtml: (owner) => `<button class="btn-catchup" type="button" data-owner="${owner}">↻ Catch me up</button>`,
     localStorage: {
       getItem: (k) => { if (storageThrows) throw new Error("denied"); return store.get(k) ?? null; },
       setItem: (k, v) => { if (storageThrows) throw new Error("denied"); store.set(k, v); },
@@ -67,7 +66,7 @@ const groupHtml = (html, owner) => {
   return html.slice(at, html.indexOf("</section>", at) + 10);
 };
 
-test("each workspace renders as its own card with a real toggle button, count and a sibling Catch me up", () => {
+test("each workspace renders as its own card with a real toggle button and count, and no Catch me up", () => {
   const { ctx, list } = loadActivity();
   ctx.renderWaitingList();
   const html = list.innerHTML;
@@ -75,10 +74,9 @@ test("each workspace renders as its own card with a real toggle button, count an
   const product = groupHtml(html, "product");
   assert.match(product, /<button class="wait-group-toggle" type="button" aria-expanded="true" aria-controls="waitGroupRows0"/);
   assert.match(product, /<span class="wait-group-name">Product<\/span><span class="wait-group-count">2<\/span>/);
-  // Catch me up sits beside the toggle, never inside it, so its tap can never toggle the card.
-  const toggle = product.slice(product.indexOf("<button class=\"wait-group-toggle\""), product.indexOf("</button>") + 9);
-  assert.doesNotMatch(toggle, /btn-catchup/);
-  assert.match(product, /<\/button>\s*<button class="btn-catchup"/);
+  // Catch me up has one home (Playbooks > On demand): a Working group head is the toggle and nothing else.
+  assert.doesNotMatch(html, /btn-catchup|Catch me up/);
+  assert.match(product, /<\/button>\s*<\/div>\s*<div class="wait-group-rows"/);
   assert.match(product, /<div class="wait-group-rows" id="waitGroupRows0">/);
   assert.equal((product.match(/class="drawer-item tappable wait-row/g) || []).length, 2);
   // Keep the reply and its controls together inside the card.
@@ -97,7 +95,6 @@ test("minimizing one workspace persists and survives poll re-renders; the other 
     assert.match(product, /<section class="wait-group is-collapsed" data-owner="product">/);
     assert.match(product, /aria-expanded="false"/);
     assert.match(product, /<div class="wait-group-rows" id="waitGroupRows0" hidden>/);
-    assert.match(product, /btn-catchup/, "Catch me up stays reachable on a minimized card");
     const ops = groupHtml(list.innerHTML, "ops");
     assert.match(ops, /<section class="wait-group" data-owner="ops">/);
     assert.match(ops, /aria-expanded="true"/);
@@ -158,7 +155,7 @@ test("cards are separate hairline cards on --bg with a 44px+ header toggle and r
   assert.match(CSS, /\.wait-group-count \{[^}]*tabular-nums/);
   assert.match(CSS, /\.wait-group\.is-collapsed \.wait-group-chev \{ transform: rotate\(-90deg\); \}/);
   assert.match(CSS, /prefers-reduced-motion: reduce\) \{\s*\.wait-group-chev \{ transition: none; \}/);
-  const block = CSS.slice(CSS.indexOf(".wait-group + .wait-group"), CSS.indexOf(".btn-catchup {"));
+  const block = CSS.slice(CSS.indexOf(".wait-group + .wait-group"), CSS.indexOf(".btn-wait-nudge.is-nudged {"));
   assert.doesNotMatch(block, /#[0-9a-f]{3,8}\b|rgba?\(/i, "tokens only");
 });
 

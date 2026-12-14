@@ -210,56 +210,6 @@ header {
   font-size: 13.5px; font-weight: 600; color: var(--ink); margin-bottom: 5px;
 }
 .meter-sub { font-size: 12px; font-weight: 500; color: var(--muted); }
-.fleet-grid { display: flex; flex-direction: column; gap: 8px; }
-.fleet-row {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding-top: 8px; border-top: 1px solid var(--border); font-size: 13.5px;
-}
-.fleet-row:first-child { padding-top: 0; border-top: none; }
-.fleet-name { font-weight: 600; color: var(--ink); }
-.fleet-main { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-.fleet-title-line { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; }
-.fleet-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 11.5px; }
-.ticket-link, .pr-link {
-  display: inline-flex; align-items: center; gap: 3px; font-weight: 600; text-decoration: none;
-  color: var(--ink); background: var(--pill); border: 1px solid var(--border);
-  padding: 1.5px 7px; border-radius: 6px; font-size: 11px;
-}
-.ticket-state { color: var(--muted); font-weight: 500; }
-.ticket-stale { color: var(--pulse-warn-ink); font-weight: 600; }
-.fleet-subhead {
-  font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
-  color: var(--muted); margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border);
-}
-.fleet-idle-details {
-  margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border);
-}
-.fleet-idle-details summary {
-  cursor: pointer; list-style: none; display: flex; align-items: center; justify-content: space-between;
-  font-size: 12px; font-weight: 600; color: var(--muted); user-select: none; padding: 2px 0;
-}
-.fleet-idle-details summary::-webkit-details-marker { display: none; }
-.fleet-idle-details[open] summary .idle-chev { transform: rotate(90deg); }
-.idle-chev { display: inline-block; transition: transform 0.16s ease; margin-right: 5px; }
-.fleet-idle-body { margin-top: 8px; }
-/* Idle recency. Quiet 7px dot + tabular short age; no DONE pill in the idle drawer. */
-.idle-active-today { color: var(--muted); font-weight: 600; font-variant-numeric: lining-nums tabular-nums; }
-.idle-active-today.has-active { color: var(--action); }
-.fleet-name.cold { color: var(--muted); font-weight: 550; }
-.idle-recency {
-  display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
-  font-size: 12px; font-weight: 650; color: var(--ink);
-  font-variant-numeric: lining-nums tabular-nums;
-}
-.idle-dot {
-  width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0;
-  background: transparent; box-shadow: inset 0 0 0 1.5px var(--muted); /* hollow 1.5px ring (borders snap to 1px) */
-}
-.idle-age { min-width: 2.4em; text-align: right; }
-.idle-recency--fresh .idle-dot { background: var(--action); box-shadow: none; }
-.idle-recency--today .idle-dot { background: var(--muted); box-shadow: none; }
-.idle-recency--cold, .idle-recency--unknown { color: var(--muted); font-weight: 550; }
-.idle-recency--unknown .idle-dot { opacity: 0.6; }
 .hist-load-status { padding: 8px 14px 12px; }
 .hist-retry-btn {
   width: 100%; border: 1px solid var(--border); background: var(--pill); color: var(--ink);
@@ -268,15 +218,6 @@ header {
 }
 .hist-retry-btn:active { background: var(--surface); }
 .hist-retry-btn:disabled { color: var(--muted); cursor: default; }
-.state-pill {
-  font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em;
-  padding: 2.5px 8px; border-radius: 999px; background: var(--pill); color: var(--muted);
-}
-.state-pill.ok { color: var(--approve); background: var(--accent-tint); }
-.state-pill.working { color: var(--info); background: var(--pill); }
-.state-pill.blocked { color: var(--urgent-ink); background: var(--urgent-bg); }
-/* A role whose agent died to a bare shell is neither running nor ready. */
-.state-pill.shell { color: var(--pulse-warn-ink); background: var(--pulse-warn-bg); }
 .btn-alert-open, .btn-alert-closeout {
   display: inline-flex; align-items: center; gap: 5px;
   min-height: 32px; padding: 5px 11px; border-radius: 999px;
@@ -1156,8 +1097,6 @@ button.pb-tag.is-live:focus-visible { box-shadow: 0 0 0 2px var(--accent-line); 
 }
 .prov-mark-wrap .prov-mark[style] [stroke] { stroke: var(--mark-ink); }
 .prov-mark-wrap .prov-mark[style] [fill]:not([fill="none"]) { fill: var(--mark-ink); }
-:is(.fleet-row, .fsh-run-row) .prov-mark-wrap { color: var(--muted); }
-:is(.fleet-row, .fsh-run-row) .prov-mark-wrap .prov-mark { width: 15px; height: 15px; }
 .nav-title .prov-mark-wrap { font-size: 12px; }
 .agent-update-history-meta:has(.prov-mark-wrap) { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
 @media (max-width: 359px) {
@@ -1284,7 +1223,7 @@ button.pb-tag.is-live:focus-visible { box-shadow: 0 0 0 2px var(--accent-line); 
    --approve fills. */
 .opt-btn:focus-visible, .btn:focus-visible, .btn-ack:focus-visible, .btn-steer-full:focus-visible,
 .btn-snooze:focus-visible, .qsteer-chip:focus-visible, .chip:focus-visible,
-.tile:focus-visible, .tile-steer-btn:focus-visible, .btn-catchup:focus-visible,
+.tile:focus-visible, .tile-steer-btn:focus-visible,
 .routine-row:focus-visible, .preset-switch:focus-visible, .preset-slot:focus-visible,
 #setQuietStart:focus-visible, #setQuietEnd:focus-visible { outline: 2px solid var(--approve); outline-offset: 2px; }
 
@@ -2244,18 +2183,9 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
 .wait-late { color: var(--pulse-warn-ink); font-weight: 600; }
 /* A notice on an owed row is its newest word, labelled as a status that closed nothing. */
 .wait-notice { color: var(--body); font-weight: 600; }
-.wait-group-h .btn-catchup { position: relative; }
-.wait-group-h .btn-catchup::before { content: ""; position: absolute; inset: -7px -4px; }
 @media (prefers-reduced-motion: reduce) {
   .wait-group-chev { transition: none; }
 }
-.btn-catchup {
-  border: 1px solid var(--border); background: var(--pill); color: var(--ink);
-  border-radius: 999px; padding: 5px 11px; min-height: 30px;
-  font: inherit; font-size: 12px; font-weight: 700; cursor: pointer; flex-shrink: 0; white-space: nowrap;
-}
-.btn-catchup:active { transform: scale(0.95); }
-.btn-catchup.is-requested { color: var(--muted); cursor: default; border-style: dashed; }
 .btn-wait-nudge.is-nudged {
   border-color: var(--border); background: var(--pill); color: var(--muted);
 }
@@ -2543,7 +2473,6 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 .quiet-team { display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--border); }
 .quiet-team:first-of-type { border-top: 0; }
 .quiet-team .daily-pulse-row { flex: 1; min-width: 0; }
-.quiet-team .btn-catchup { flex-shrink: 0; }
 
 /* ---- header [bell nudge] [● System], System sheet = Activity | Live | Playbooks + ⚙ ↻, tile grid, Settings sheet ---- */
 .gear-btn {
@@ -2720,11 +2649,6 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 .tile .fix-btn { min-height: 34px; }
 @media (prefers-reduced-motion: reduce) { .fix-btn { transition: none; } .fix-btn:active { transform: none; } }
 
-/* 15px provider marks (Claude / Codex / Antigravity / bare-shell terminal) for every role row. */
-.role-mark { width: 15px; height: 15px; flex-shrink: 0; display: inline-grid; place-items: center; color: var(--muted); }
-.role-mark svg { width: 15px; height: 15px; display: block; }
-.role-mark.is-shell { color: var(--pulse-warn-ink); }
-
 /* System › Playbooks rows grouped by workspace (tap opens the Routine Inspector). Each group is one
    calm card of hairline rows, the same shape as Steer presets; on-demand playbooks lead their group. */
 .routine-group + .routine-group { margin-top: var(--space-5); }
@@ -2822,13 +2746,112 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 .vital.is-word.is-crit .vital-v { color: var(--alert-urgent-ink); }
 .vital.is-unknown .vital-v { color: var(--muted); }
 
-/* System › Live, part 3: ONE Teams list, one four-line card per team (the card rules sit with the Pipeline Rail). */
-.team-list { display: flex; flex-direction: column; gap: 10px; }
+/* System › Live, part 3: ONE hairline Teams list (teams.js), the same rows Herdr draws. A closed row is the status
+   mark, the team, "N of M agents · <status>" and the optional priority line; its whole face is one disclosure.
+   Open, it holds the priority and its inline editor, the waiting cards, the roles, then "N quiet". */
+.team-list {
+  display: flex; flex-direction: column; overflow: hidden;
+  background: var(--card); border: 1px solid var(--border); border-radius: var(--r-sys);
+}
 .team-row { scroll-margin-top: 10px; }
-/* The blocking card under a waiting team's card: one tap opens it. */
-.team-waiting { min-height: 44px; padding: 8px 14px; border-top: 1px solid var(--border); font-variant-numeric: lining-nums tabular-nums; }
-.team-waiting:active { background: var(--accent-wash); }
-.team-waiting:focus-visible { outline: 2px solid var(--approve); outline-offset: -2px; }
+.team-row + .team-row { border-top: 1px solid var(--border); }
+.team-face {
+  width: 100%; min-height: 58px; display: flex; flex-direction: column; justify-content: center; gap: 3px;
+  padding: 10px 14px; border: 0; background: transparent; color: var(--ink); font: inherit; text-align: left;
+  cursor: pointer; -webkit-tap-highlight-color: transparent;
+}
+.team-face:active, .team-card:active, .team-quiet-btn:active { background: var(--accent-wash); }
+.team-face:focus-visible, .team-card:focus-visible, .team-quiet-btn:focus-visible { outline: 2px solid var(--approve); outline-offset: -2px; }
+.team-face-top { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.team-name {
+  flex: 0 1 auto; min-width: 0; font-size: 15px; font-weight: 650; line-height: 1.25; color: var(--ink);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.team-chev { margin-left: auto; flex-shrink: 0; color: var(--muted); transition: transform var(--dur-reveal) ease; }
+.team-row.is-open > .team-face .team-chev, .team-quiet-btn[aria-expanded="true"] .team-chev { transform: rotate(90deg); }
+.team-line, .team-pri { padding-left: 19px; }
+.team-line {
+  font-size: 12.5px; line-height: 1.3; color: var(--muted); font-variant-numeric: lining-nums tabular-nums;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* The operator's one line. It keeps full ink for a week, dims to secondary ink from day 7 and leaves the closed row
+   at day 14 (teams.js); its age sits at the right and the text gives way first. */
+.team-pri { display: flex; align-items: baseline; gap: 10px; min-width: 0; font-size: 13px; line-height: 1.3; color: var(--body); }
+.team-pri-t { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.team-pri-age { flex-shrink: 0; margin-left: auto; font-size: 11.5px; font-weight: 500; color: var(--muted); font-variant-numeric: lining-nums tabular-nums; }
+.team-pri.is-dim, .team-pri-full.is-dim { color: var(--muted); }
+
+/* The five states as shapes (always beside their literal words): amber diamond, red cross, amber pause, violet
+   square, hollow gray square; a dash while nothing fresh is known. */
+.team-status-mark { position: relative; flex: none; box-sizing: border-box; width: 10px; height: 10px; }
+.team-status-mark.is-waiting { width: 8px; height: 8px; margin: 1px; background: var(--alert-watch-bar); transform: rotate(45deg); }
+.team-status-mark.is-down::before, .team-status-mark.is-down::after {
+  content: ""; position: absolute; left: 4px; top: -1px; width: 2px; height: 12px; background: var(--alert-urgent-bar);
+}
+.team-status-mark.is-down::before { transform: rotate(45deg); }
+.team-status-mark.is-down::after { transform: rotate(-45deg); }
+.team-status-mark.is-stalled { border-inline: 3px solid var(--alert-watch-bar); }
+.team-status-mark.is-working { background: var(--meter); }
+.team-status-mark.is-quiet { box-shadow: inset 0 0 0 1.5px var(--muted); }
+.team-status-mark.is-unknown::before { content: ""; position: absolute; inset: 4px 0 auto; height: 2px; background: var(--muted); }
+
+.team-body { display: flex; flex-direction: column; padding: 0 14px 10px 33px; }
+.team-sec { display: flex; flex-direction: column; }
+.team-sec + .team-sec { border-top: 1px solid var(--border); }
+.team-pri-full { font-size: 14px; line-height: 1.35; color: var(--ink); overflow-wrap: anywhere; }
+.team-pri-acts { display: flex; flex-wrap: wrap; gap: 0 20px; }
+.team-link {
+  min-height: 44px; padding: 0; border: 0; background: none; color: var(--ink); font: inherit; font-size: 13px;
+  font-weight: 600; text-decoration: underline; text-decoration-color: var(--accent-line); text-underline-offset: 3px;
+  cursor: pointer;
+}
+.team-link:focus-visible, .team-btn:focus-visible, .team-pri-input:focus-visible, a.team-role-meta:focus-visible { outline: 2px solid var(--approve); outline-offset: 2px; }
+.team-link:disabled, .team-btn:disabled { color: var(--muted); cursor: default; }
+.team-pri-form { display: flex; flex-direction: column; gap: 8px; padding: 4px 0 10px; }
+/* 16px keeps iOS from zooming the page when the field takes focus. */
+.team-pri-input {
+  width: 100%; min-height: 44px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--r-btn);
+  background: var(--bg); color: var(--ink); font: inherit; font-size: 16px;
+}
+.team-pri-btns { display: flex; flex-wrap: wrap; gap: 8px; }
+.team-btn {
+  min-height: 44px; padding: 0 16px; border: 1px solid var(--border); border-radius: var(--r-btn);
+  background: var(--surface); color: var(--ink); font: inherit; font-size: 13.5px; font-weight: 600; cursor: pointer;
+}
+.team-btn:active { background: var(--pill); }
+.team-btn.is-primary { border-color: var(--approve); background: var(--approve); color: var(--on-approve); }
+.team-btn.is-primary:active { background: var(--approve-press); }
+.team-btn.is-primary:disabled { color: var(--on-approve); opacity: 0.6; }
+.team-pri-err { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--alert-urgent-ink); }
+.team-card {
+  display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 6px 0; border: 0;
+  background: none; color: var(--ink); font: inherit; font-size: 13.5px; text-align: left; cursor: pointer;
+}
+.team-card-t { flex: 1 1 auto; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.team-card-m, .team-more { font-size: 11.5px; color: var(--muted); font-variant-numeric: lining-nums tabular-nums; }
+.team-card-m { flex-shrink: 0; }
+.team-more { padding: 2px 0 8px; }
+/* One grid for the list, so every row's status word and its age or ticket line up in columns. */
+.team-roles { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; column-gap: 12px; padding: 4px 0; }
+.team-role {
+  display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; align-items: baseline;
+  min-height: 30px; padding: 5px 0; font-size: 13px;
+}
+.team-role-who { display: flex; align-items: baseline; gap: 7px; min-width: 0; }
+.team-role-name { min-width: 0; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.team-role-vendor { flex-shrink: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); }
+.team-role-state { font-size: 12.5px; color: var(--body); }
+.team-role.is-down .team-role-state { font-weight: 600; color: var(--alert-urgent-ink); }
+.team-role.is-stalled .team-role-state { font-weight: 600; color: var(--alert-watch-ink); }
+.team-role.is-quiet .team-role-state, .team-role.is-unknown .team-role-state { color: var(--muted); }
+.team-role-meta { justify-self: end; font-size: 12px; color: var(--muted); font-variant-numeric: lining-nums tabular-nums; white-space: nowrap; }
+a.team-role-meta { color: var(--ink); text-decoration: underline; text-decoration-color: var(--accent-line); text-underline-offset: 3px; }
+.team-quiet-btn {
+  display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 44px; padding: 0;
+  border: 0; background: none; color: var(--muted); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer;
+  font-variant-numeric: lining-nums tabular-nums;
+}
+@media (prefers-reduced-motion: reduce) { .team-chev { transition: none; } }
 
 /* System › Live, part 4: Watchers · Steer service · Other boxes folded to one quiet line while calm. */
 .infra-foot { --tile-tone: color-mix(in srgb, var(--muted) 60%, var(--pill)); margin-top: var(--space-5); }
@@ -3254,7 +3277,6 @@ div.vitals-col:active { background: transparent; }
 .set-kv-v { color: var(--ink); font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
 @media (prefers-reduced-motion: reduce) {
   .set-switch, .set-switch-knob, .sys-seg-btn, .tile { transition: none; }
-  .btn-catchup:active { transform: none; }
 }
 
 /* ---- Calm layers. Header = one System pill · Home = deck (+ a quiet shortcut at Queue Zero) · System › Activity ---- */
@@ -3587,212 +3609,6 @@ html[data-theme="dither"] .quiet-dot.is-decision { background: var(--dither); }
   html[data-theme="dither"] .pulse-dot,
   html[data-theme="dither"] .home-activity-pill.is-working .hap-dot { animation: none; }
 }
-
-/* Live > Teams: one card per team (name · priority · Pipeline Rail DONE -> NOW -> NEXT · one keyed line), tap opens
-   the Live Focus Sheet. A stalled team or a blocked / down role warms the border; a standby team drops its lift. */
-.team-row.is-focus {
-  padding: 0; background: var(--card); border: 1px solid var(--border); border-radius: var(--r-sys);
-  box-shadow: var(--shadow); overflow: hidden;
-}
-.team-row.is-focus.is-stalled, .team-row.is-focus.is-alert {
-  border-color: color-mix(in srgb, var(--warn) 68%, var(--border));
-}
-.team-row.is-focus.is-standby { background: var(--surface); box-shadow: none; }
-.team-focus-btn {
-  width: 100%; display: flex; flex-direction: column; gap: 7px; padding: 13px 14px 14px;
-  border: 0; background: transparent; color: var(--ink); font: inherit; text-align: left; cursor: pointer;
-  -webkit-tap-highlight-color: transparent;
-}
-.team-focus-btn:active { background: var(--accent-wash); }
-.team-focus-btn:focus-visible { outline: 2px solid var(--meter); outline-offset: -2px; }
-.focus-row-top {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-width: 0;
-}
-.focus-team-name {
-  font-size: 13px; font-weight: 500; line-height: 1.25; color: var(--body); min-width: 0;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.focus-for-you {
-  display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 6px;
-  font-size: 11.5px; font-weight: 600; line-height: 1.1; font-variant-numeric: tabular-nums;
-  border: 1px solid color-mix(in srgb, var(--meter) 50%, var(--border));
-  background: color-mix(in srgb, var(--meter) 10%, var(--surface));
-  color: var(--ink); white-space: nowrap; flex-shrink: 0;
-}
-.focus-for-you.is-zero { border-color: var(--border); background: transparent; color: var(--muted); font-weight: 500; }
-.focus-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--meter); flex-shrink: 0; }
-.focus-headline {
-  font-size: 16px; font-weight: 650; line-height: 1.25; letter-spacing: -0.01em; color: var(--ink);
-  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-/* Hand-set focus text shows its age and dims once it is stale (2 h without an update). */
-.focus-set-age {
-  margin-right: auto; flex-shrink: 0; font-size: 11.5px; line-height: 1.25; color: var(--muted);
-  font-variant-numeric: lining-nums tabular-nums; white-space: nowrap;
-}
-.focus-headline.is-stale, .fsh-title.is-stale, .focus-headline.is-unset { color: var(--muted); }
-.focus-headline.is-unset { font-weight: 500; }
-.pipe-rail {
-  display: flex; align-items: stretch; gap: 3px; width: 100%; height: 10px; margin-top: 2px;
-}
-.pipe-seg { display: block; height: 100%; border-radius: 2px; min-width: 14px; }
-.pipe-seg.is-done {
-  background-color: color-mix(in srgb, var(--muted) 18%, var(--surface));
-  background-image: repeating-linear-gradient(
-    -45deg,
-    color-mix(in srgb, var(--muted) 42%, transparent) 0 1px,
-    transparent 1px 3px
-  );
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--muted) 32%, var(--border));
-}
-.pipe-seg.is-now { background: var(--meter); }
-.pipe-seg.is-next {
-  background-color: var(--surface);
-  background-image: radial-gradient(color-mix(in srgb, var(--muted) 60%, transparent) 1px, transparent 1px);
-  background-size: 4px 4px;
-  box-shadow: inset 0 0 0 1px var(--border);
-}
-/* A zero, or a stale / unreadable / unknown count ("?", never drawn as zero): a dashed empty segment. */
-.pipe-seg.is-empty, .pipe-seg.is-unknown { background: transparent; border: 1.5px dashed color-mix(in srgb, var(--muted) 72%, var(--border)); }
-.pipe-seg.is-waiting {
-  background-color: color-mix(in srgb, var(--warn) 24%, var(--surface));
-  background-image: repeating-linear-gradient(
-    -45deg,
-    color-mix(in srgb, var(--warn) 46%, transparent) 0 1px,
-    transparent 1px 3px
-  );
-  box-shadow: inset 0 0 0 1px var(--warn);
-}
-.pipe-legend {
-  display: flex; align-items: baseline; gap: 8px; width: 100%;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 500;
-  letter-spacing: 0.03em; line-height: 1.25; font-variant-numeric: tabular-nums; color: var(--muted);
-}
-.pipe-lbl { white-space: nowrap; }
-.pipe-lbl b { font-weight: 700; }
-.pipe-lbl.is-done b { color: var(--ink); }
-.pipe-lbl.is-now { color: var(--meter); }
-.pipe-lbl.is-now b { color: var(--meter); }
-.pipe-lbl.is-next b { color: var(--body); }
-.pipe-lbl.is-empty b { color: var(--ink); }
-.pipe-lbl.is-waiting { color: var(--alert-watch-ink); }
-.pipe-lbl.is-waiting b { color: var(--warn); }
-.pipe-lbl.is-unknown b { color: var(--muted); }
-.pipe-lbl.is-blocked { flex: none; margin-left: auto; font-weight: 700; color: var(--alert-watch-ink); }
-/* Line 4, worst first: OVERDUE milestone, BLOCKED / DOWN roles, STALE rows, else NEXT. */
-.focus-line {
-  display: flex; align-items: baseline; gap: 8px; width: 100%; min-width: 0;
-  font-size: 13px; line-height: 1.3; color: var(--body); font-variant-numeric: lining-nums tabular-nums;
-}
-.focus-line-k {
-  flex-shrink: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 600;
-  letter-spacing: 0.04em; color: var(--kicker);
-}
-.focus-line-t { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.focus-line-m { flex-shrink: 0; font-size: 12px; color: var(--muted); white-space: nowrap; }
-.focus-line.is-late .focus-line-k { font-weight: 700; color: var(--alert-urgent-ink); }
-.focus-line.is-alert .focus-line-k, .focus-line.is-alert .focus-line-t,
-.focus-line.is-blocked .focus-line-k { font-weight: 600; color: var(--alert-watch-ink); }
-.focus-line.is-stale .focus-line-k { color: var(--alert-watch-ink); }
-.focus-line.is-stale .focus-line-t { font-style: italic; color: var(--muted); }
-.focus-line.is-clear .focus-line-k { font-weight: 700; color: var(--ink); }
-.focus-line.is-clear .focus-line-t { color: var(--muted); }
-.pipe-stall-banner {
-  border-left: 2.5px solid var(--warn); background: var(--alert-watch-wash);
-  padding: 7px 10px; border-radius: 0 5px 5px 0; margin-top: 2px;
-  font-size: 12px; line-height: 1.35; color: var(--body);
-}
-.pipe-stall-tag {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700;
-  letter-spacing: 0.05em; color: var(--alert-watch-ink);
-}
-/* Project rows (a workspace's own feed) in the Focus Sheet: one section per rail line, each with its own as-of. */
-.prail-overdue { font-weight: 700; color: var(--alert-watch-ink); }
-.fsh-proj-pri { font-size: 15px; font-weight: 650; line-height: 1.3; color: var(--ink); text-wrap: balance; }
-.fsh-proj-pri.is-stale { color: var(--muted); }
-.fsh-proj-row {
-  display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
-  padding: 10px 0; border-bottom: 1px solid var(--border); min-width: 0;
-}
-.fsh-proj-name { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: 13.5px; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
-.fsh-proj-sub, .fsh-proj-src {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 400;
-  color: var(--muted); font-variant-numeric: lining-nums tabular-nums;
-}
-.fsh-proj-val {
-  flex-shrink: 0; max-width: 55%; text-align: right; font-size: 12.5px; color: var(--body);
-  font-variant-numeric: lining-nums tabular-nums;
-}
-.fsh-proj-row.is-untracked .fsh-proj-name { color: var(--alert-watch-ink); }
-.fsh-proj-row.is-unknown .fsh-proj-val { color: var(--muted); font-style: italic; }
-.fsh-proj-link { color: inherit; text-decoration: underline; text-decoration-color: var(--border); text-underline-offset: 3px; }
-.fsh-proj-link:focus-visible { outline: 2px solid var(--meter); outline-offset: 2px; border-radius: 2px; }
-.fsh-empty.is-stale, .fsh-empty.is-unknown { font-style: italic; }
-
-/* Live Focus Sheet modal */
-.focus-sheet { max-height: 86%; display: flex; flex-direction: column; overflow: hidden; padding-bottom: calc(16px + var(--safe-bottom)); }
-.focus-sheet .set-grabber { touch-action: none; }
-@media (prefers-reduced-motion: reduce) {
-  .focus-sheet, .focus-sheet-wrap > .bal-backdrop { transition: none !important; }
-}
-#focusSheetContent { display: flex; flex-direction: column; gap: 14px; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; }
-.fsh-head-wrap { display: flex; flex-direction: column; gap: 4px; }
-.fsh-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
-.fsh-title { margin: 0; flex: 1; min-width: 0; font-size: 17px; font-weight: 650; line-height: 1.25; color: var(--ink); letter-spacing: -0.01em; text-wrap: balance; }
-.fsh-meta {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
-  color: var(--muted); font-variant-numeric: tabular-nums;
-}
-.focus-sheet .mix-close-x { flex: none; }
-.focus-sheet .mix-close-x:focus-visible {
-  outline: 2px solid var(--approve);
-  outline-offset: -2px;
-}
-.fsh-body { display: flex; flex-direction: column; gap: 16px; }
-.fsh-sec { display: flex; flex-direction: column; gap: 8px; }
-.fsh-sec-h {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; font-weight: 600;
-  letter-spacing: 0.08em; color: var(--kicker); font-variant-numeric: tabular-nums;
-}
-.fsh-list { display: flex; flex-direction: column; border-top: 1px solid var(--border); }
-.fsh-run-row, .fsh-ship-row {
-  display: flex; align-items: center; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--border); min-width: 0;
-}
-.fsh-idx {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted);
-  font-variant-numeric: tabular-nums; flex-shrink: 0; min-width: 20px;
-}
-.fsh-pulse-dot {
-  width: 7px; height: 7px; border-radius: 50%; background: var(--meter); flex-shrink: 0;
-  animation: ditherBlink 1.6s steps(1, end) infinite;
-}
-@media (prefers-reduced-motion: reduce) { .fsh-pulse-dot { animation: none; } }
-.fsh-run-title { flex: 1; min-width: 0; font-size: 13.5px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fsh-elapsed, .fsh-age {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: var(--muted);
-  font-variant-numeric: tabular-nums; flex-shrink: 0;
-}
-.fsh-model {
-  padding: 2px 7px; border-radius: 5px; border: 1px solid var(--border); background: var(--surface);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--body); flex-shrink: 0;
-}
-.fsh-chips { display: flex; flex-wrap: wrap; gap: 6px; }
-.fsh-chip {
-  padding: 5px 9px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface);
-  font-size: 12px; color: var(--body); line-height: 1.2;
-}
-.fsh-check { color: var(--muted); font-size: 12px; flex-shrink: 0; }
-.fsh-ship-title { flex: 1; min-width: 0; font-size: 13px; color: var(--body); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fsh-empty { font-size: 12.5px; color: var(--muted); padding: 6px 0; }
-.fsh-foot { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding-top: 4px; }
-.fsh-btn-primary, .fsh-btn-ghost {
-  min-height: 44px; padding: 0 12px; border-radius: var(--r-btn); font: inherit; font-size: 13.5px; font-weight: 600;
-  cursor: pointer; display: inline-flex; align-items: center; justify-content: center; text-align: center;
-}
-.fsh-btn-primary { border: 1px solid var(--approve); background: var(--approve); color: var(--on-approve); }
-.fsh-btn-primary:active { background: var(--approve-press); }
-.fsh-btn-ghost { border: 1px solid var(--border); background: transparent; color: var(--ink); }
-.fsh-btn-ghost:active { background: var(--surface); }
 
 /* Quiet release approval link, using the offline status grammar. */
 #releaseStrip[hidden] { display: none; }

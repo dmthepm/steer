@@ -11,7 +11,6 @@ import { handoffButtonLabel, isCompactMissionWidth, isValidHandoffCode, resolveH
 import {
   buildActionFeedCue,
   buildFeedSummary,
-  catchupButtonState,
   cleanContextRef,
   formatReplyReceipt,
   groupWaitingByOwner,
@@ -1686,29 +1685,14 @@ function renderFixResend(v, t, item) {
   );
 }
 
-/**
- * Workspace header inside Working with agents with a 1-tap Catch me up button
- * (calm "✓ Requested · 2m" during the per-workspace cooldown).
- */
+/** Workspace header inside Working with agents: the workspace mark and its count. */
 function renderWaitingGroupHeader(v, t, group, workspaces) {
-  const st = catchupButtonState(group.owner, v.catchupCooldowns);
-  const busy = v.catchupBusy === group.owner;
   return h_flex()
     .w_full()
     .items_center()
-    .justify_between()
     .gap(8)
     .pt(2)
-    .child(ownerBadge(t, group.owner, workspaces, { size: typeScale().pill, upper: true, suffix: ` · ${group.items.length}` }))
-    .child(
-      actionButton(t, {
-        id: `waiting-catchup-${group.owner}`,
-        label: busy ? "Asking…" : st.label,
-        variant: "secondary",
-        disabled: st.cooling || busy,
-        onClick: (_e, cx) => v.requestWorkspaceCatchup(group.owner, cx),
-      }),
-    );
+    .child(ownerBadge(t, group.owner, workspaces, { size: typeScale().pill, upper: true, suffix: ` · ${group.items.length}` }));
 }
 
 function renderShelfHeader(v, t, { key, title, count, badgeColor, subtitle = "" }) {

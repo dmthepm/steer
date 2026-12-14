@@ -457,7 +457,7 @@ test("RP-2. Playbooks: Steer presets pinned on top + workspace groups as hairlin
   for (const id of ["sys-tiles-capacity-row-0", "sys-vitals-band", "sys-teams"]) assert.equal(byId(tree, id), null, `#${id} lives in Live`);
 
   const sec = byId(tree, "sys-presets-sec");
-  assert.match(texts(sec.items[0]), /STEER PRESETS 2 · 1 on/);
+  assert.match(texts(sec.items[0]), /BUILT-IN PLAYBOOKS 2 · 1 on/);
   const order = findAll(tree, (n) => typeof n.nodeId === "string" && /^sys-(pb-filters|presets-sec|routine-sec-product)$/.test(n.nodeId)).map((n) => n.nodeId);
   assert.deepEqual(order, ["sys-pb-filters", "sys-presets-sec", "sys-routine-sec-product"], "filters, then presets pinned, then workspaces");
   const card = byId(tree, "sys-presets");
@@ -804,7 +804,7 @@ test("RP-8. Preset inspector: live switch in the header, slot picker saves with 
   assert.deepEqual(routeCalls(calls, /^\/api\/routine\//).map((c) => c.path), ["/api/routine/steer/balance-deck-curate"]);
   let tree = mod.render(cx);
   assert.equal(texts(byId(tree, "sys-routine-insp-title")), "Balance Deck Curator");
-  assert.match(texts(byId(tree, "sys-routine-insp-meta")), /Steer preset .*Active/);
+  assert.match(texts(byId(tree, "sys-routine-insp-meta")), /Built-in playbook .*Active/);
   assert.equal(texts(byId(tree, "sys-routine-insp-toggle")), "On");
   assert.match(texts(byId(tree, "sys-routine-insp-status-line")), /3 votes this week/);
   assert.equal(byId(tree, "sys-routine-insp-steer"), null, "presets have no quick-steer chips");

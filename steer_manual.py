@@ -145,7 +145,7 @@ steer breakdown OS10 \
 Re-running `steer alert` with the same `--key source:id` updates the card in place.
 
 ### Team focus (`steer focus`)
-`steer focus set --headline "Release checkout" --queued "Review rollout" --send` replaces the workspace's goal and queue. Running Now comes from live Herdr panes. Queued Next lists what the workspace still owes (`steer owed`) ahead of any `--queued` entries, and Shipped Today is only what was closed today with `steer done <CODE> --proof "..."`. Add `--summary` or `--stalled` for context: hand-set text shows its age, dims after 2 h, and a `--stalled` reason is dropped after 4 h unless you set it again. `steer focus clear --send` ends it; `steer focus show --json` reads it. Workspace accounts omit `--owner`.
+`steer focus set --headline "Release checkout" --queued "Review rollout" --send` replaces the workspace's recorded goal and queue. `steer focus show --json` reads it back with what the workspace still owes (`steer owed`) and what it closed today with `steer done <CODE> --proof "..."`. Add `--summary` or `--stalled` for context: a `--stalled` reason is dropped after 4 h unless you set it again. `steer focus clear --send` ends it. Workspace accounts omit `--owner`. Live > Teams does not draw this record: it shows each team's live status and the one priority line the operator types in Steer.
 
 ### Lookups (`steer owed`, `steer actions`, `steer open`, `steer show`, `steer deliveries`)
 ```bash

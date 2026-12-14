@@ -1,5 +1,6 @@
 // Status primitives (docs/DESIGN.md): live agents / teams, working requests, parked / later never
-// share a word. "working" only ever counts in-flight requests; agent panes read "N agents".
+// share a word. "N working" only ever counts in-flight requests; agent panes read "N agents", and a team's
+// health is one of the five status words (waiting on you, down, stalled, working, quiet).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -31,15 +32,30 @@ function loadPwa() {
     WORKSPACE_LIST: WORKSPACES, pulseTeams: { ops: "Ops", product: "Product" },
     CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/,
     parkedActionItems: [{ code: "A1" }], snoozedItems: [{ code: "S1" }], waitingItems: WAITING,
-    catchupButtonHtml: (owner) => `<button class="btn-catchup" data-owner="${owner}">Catch me up</button>`,
     triggerHaptic() {},
   };
   vm.createContext(ctx);
-  for (const f of ["ui_helpers.js", "system.js", "activity.js"]) {
+  for (const f of ["ui_helpers.js", "system.js", "teams.js", "activity.js"]) {
     vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js", f), "utf8"), ctx, { filename: f });
   }
   vm.runInContext(`businessPulse = ${JSON.stringify(PULSE)}; recentStatsCache = { cleared_today: 47 };`, ctx);
   return ctx;
+}
+
+// The card rows inside a team's open Live row (teams.js), drawn from the same Pulse row the pill reads.
+function teamCardsHtml(ctx, row) {
+  ctx.__row = row;
+  const html = vm.runInContext(`(() => {
+    const t = window.SteerCore.fleetByTeam([], [__row], { workspaces: teamWorkspaces() }).teams.find(x => x.pulse);
+    if (!t) return "";
+    openSystemTiles.add("team:" + t.owner);
+    return teamRowHtml(t);
+  })()`, ctx);
+  const at = html.indexOf('<div class="team-sec team-cards">');
+  if (at < 0) return "";
+  const rest = html.slice(at);
+  const next = rest.indexOf('<div class="team-sec', 1);
+  return next < 0 ? rest : rest.slice(0, next);
 }
 
 test("Pulse strip owns fleet + today: explicit team noun, no request count, no 'working'/'waiting'", () => {
@@ -70,7 +86,20 @@ test("D440 Waiting on you says which card: subject, code as secondary, +N, and a
   assert.equal(core.pulseSummaryLine(row), "PS2 +2 · 2 agents");
   const [team] = core.quietTeamRows([row], WORKSPACES);
   assert.deepEqual([team.chip, team.blockingCode, team.waiting.meta], ["Checkout latency: ship edge cache tonight?", "PS2", "PS2 +2"]);
-  assert.equal(core.quietTeamRows([{ owner: "product", state: "waiting_on_you", blocking_code: "PS2" }], WORKSPACES)[0].chip, "Waiting");
+  assert.equal(core.quietTeamRows([{ owner: "product", state: "waiting_on_you", blocking_code: "PS2" }], WORKSPACES)[0].chip, "waiting on you",
+    "no subject: the chip is the literal status words");
+  // The server's own list (v0.13): any open Decision or Action card waits on you, a snoozed one included; the
+  // first card that is not snoozed leads the pill, and +N counts every card behind it.
+  const listed = { owner: "product", status: "waiting_on_you", fleet_status: "working", waiting_count: 3, waiting_cards: [
+    { code: "PS9", kind: "decision", subject: "Parked until Monday", snoozed: true },
+    { code: "PS6", kind: "action", subject: "Create the API token" },
+    { code: "PS2", kind: "decision", subject: "Ship the edge cache?" }] };
+  const lp = core.waitingPill(listed);
+  assert.deepEqual([lp.code, lp.text, lp.meta, lp.more, lp.owner], ["PS6", "Create the API token", "PS6 +2", 2, "product"]);
+  assert.deepEqual(core.teamWaitingCards(listed).cards.map((c) => [c.code, c.kind, c.snoozed]),
+    [["PS9", "decision", true], ["PS6", "action", false], ["PS2", "decision", false]]);
+  assert.equal(core.waitingPill({ ...listed, status: "working" }), null, "the status is the server's call, whatever cards are listed");
+  assert.equal(core.waitingPill({ owner: "product", status: "waiting_on_you", waiting_count: 2, waiting_cards: [] }), null, "no card named: no pill");
 
   const ctx = loadPwa();
   const evil = { ...row, blocking_subject: `"><img src=x onerror=alert(1)>` };
@@ -78,13 +107,22 @@ test("D440 Waiting on you says which card: subject, code as secondary, +N, and a
   assert.match(badge, /class="pulse-badge is-waiting is-alert"/);
   assert.match(badge, />Checkout latency: ship edge cache tonight\?<\/span>$/);
   assert.doesNotMatch(badge, /Waiting on you</, "the pill is the subject, not the bare state");
-  assert.equal(vm.runInContext(`pulseBadge({ owner: "ops", state: "stalled" })`, ctx), `<span class="pulse-badge is-alert">Stalled</span>`);
-  const line = vm.runInContext(`teamWaitingHtml(${JSON.stringify(row)})`, ctx);
+  // The badge is one of the five status words, in the words every surface uses.
+  assert.equal(vm.runInContext(`pulseBadge({ owner: "ops", state: "stalled" })`, ctx), `<span class="pulse-badge is-alert">stalled</span>`);
+  assert.equal(vm.runInContext(`pulseBadge({ owner: "ops", status: "down" })`, ctx), `<span class="pulse-badge is-alert is-crit">down</span>`);
+  assert.equal(vm.runInContext(`pulseBadge({ owner: "ops", status: "working" })`, ctx), `<span class="pulse-badge">working</span>`);
+  assert.equal(vm.runInContext(`pulseBadge({ owner: "ops", status: "quiet" })`, ctx), `<span class="pulse-badge">quiet</span>`);
+  assert.equal(vm.runInContext(`pulseBadge({ owner: "ops", status: null })`, ctx), `<span class="pulse-badge">—</span>`, "not observed is a dash");
+  for (const old of ["moving", "spinning", "caught_up", "quota"]) {
+    assert.doesNotMatch(vm.runInContext(`pulseBadge({ owner: "ops", state: ${JSON.stringify(old)} })`, ctx), /Moving|Spinning|Clear|Quota|Waiting|Stalled|Down/, old);
+  }
+  // The same card is a row inside the team's open Live row: subject, code, and a tap that carries (owner, code).
+  const line = teamCardsHtml(ctx, row);
   assert.equal(pill.owner, "product", "the pill names its workspace exactly as the row gave it");
-  assert.match(line, /^<button class="quiet-row team-waiting" type="button" data-code="PS2" data-owner="product" aria-label="Waiting on you: [^"]+\. Open card" onclick="openTeamTileCard\(event, this\.dataset\.code, this\.dataset\.owner\)">/);
-  assert.match(line, /<span class="quiet-row-meta">PS2 \+2<\/span><\/button>$/);
-  assert.equal(vm.runInContext(`teamWaitingHtml({ owner: "ops", state: "moving", blocking_code: "PS2" })`, ctx), "");
-  for (const html of [vm.runInContext(`pulseBadge(${JSON.stringify(evil)})`, ctx), vm.runInContext(`teamWaitingHtml(${JSON.stringify(evil)})`, ctx)]) {
+  assert.match(line, /<button class="team-card" type="button" data-code="PS2" data-owner="product" aria-label="Checkout latency: ship edge cache tonight\?\. Open decision card PS2" onclick="openTeamTileCard\(event, this\.dataset\.code, this\.dataset\.owner\)">/);
+  assert.match(line, /<span class="team-card-m">PS2<\/span><\/button><div class="team-more">\+2 more on the deck<\/div>/);
+  assert.equal(teamCardsHtml(ctx, { owner: "ops", state: "moving", blocking_code: "PS2" }), "");
+  for (const html of [vm.runInContext(`pulseBadge(${JSON.stringify(evil)})`, ctx), teamCardsHtml(ctx, evil)]) {
     assert.doesNotMatch(html, /<img|onerror=alert\(1\)>/, "a subject is text, never markup");
   }
 });
@@ -116,10 +154,10 @@ test("D440 a waiting pill opens its own workspace's card in Detail, also for a c
     const card = CARDS[u.searchParams.get("owner")];
     return u.searchParams.has("owner") ? (card ? { status: 200, body: card } : { status: 404, body: {} }) : { status: 409, body: { error: "ambiguous code" } };
   });
-  // The home strip row and the System line under the team's card both carry (owner, code).
+  // The home strip row and the card row inside the team's open Live row both carry (owner, code).
   await vm.runInContext(`openPulseTeam("ops")`, exact.ctx);
   for (const row of exact.pulse) {
-    const html = vm.runInContext(`teamWaitingHtml(${JSON.stringify(row)})`, exact.ctx);
+    const html = teamCardsHtml(exact.ctx, row);
     const [, code, owner] = html.match(/data-code="(\w+)" data-owner="(\w+)"/);
     await vm.runInContext(`openTeamTileCard(null, ${JSON.stringify(code)}, ${JSON.stringify(owner)})`, exact.ctx);
   }
@@ -242,7 +280,7 @@ test("A code twin stored in another spelling ('a1' beside 'A1') keeps its pill a
   Object.assign(ctx, { openArchivedCard: (code, _epoch, owner) => { log.push([code, owner]); return Promise.resolve(true); } });
   vm.runInContext(`businessPulse = ${JSON.stringify(pulse)};`, ctx);
   for (const row of pulse) {
-    assert.match(vm.runInContext(`teamWaitingHtml(${JSON.stringify(row)})`, ctx), new RegExp(`data-code="A1" data-owner="${row.owner}"`));
+    assert.match(teamCardsHtml(ctx, row), new RegExp(`data-code="A1" data-owner="${row.owner}"`));
     await vm.runInContext(`openPulseTeam(${JSON.stringify(row.owner)})`, ctx);
   }
   assert.deepEqual(log, [["A1", "ops"], ["A1", "product"]]);
@@ -275,7 +313,7 @@ test("A code twin stored in another spelling ('a1' beside 'A1') keeps its pill a
     page.sys = { alerts: [], incident_watch: { status: "watch", active_alerts: [{ business: "ops", business_label: "Ops", issue_id: "1", short_id: "OPS-1", severity_label: "urgent", steer_card_code: bad, title: "Request failed" }] } };
     page.bad = bad;
     vm.runInContext(`lastSystemData = sys; systemSegment = "live"; for (const r of window.SteerCore.needsYouModel(sys).rows) openSystemTiles.add(r.key);`, page);
-    assert.equal(vm.runInContext(`teamWaitingHtml(row)`, page), "", shown);
+    assert.equal(teamCardsHtml(page, page.row), "", shown);
     assert.doesNotMatch(vm.runInContext(`needsYouHtml(sys)`, page), /Open card|Ask agent to close/, shown);
     assert.equal(await vm.runInContext(`openTeamTileCard(null, bad, "ops")`, page), false, shown);
     await vm.runInContext(`requestSentryCloseout(bad, null, "ops")`, page);
@@ -315,7 +353,7 @@ test("D440 one waitingPill result decides what a pill shows AND where its tap go
     vm.runInContext(`businessPulse = ${JSON.stringify([row])};`, ctx);
     assert.equal(core.waitingPill(row), null);
     assert.doesNotMatch(vm.runInContext(`pulseBadge(${JSON.stringify(row)})`, ctx), /is-waiting/);
-    assert.equal(vm.runInContext(`teamWaitingHtml(${JSON.stringify(row)})`, ctx), "");
+    assert.equal(teamCardsHtml(ctx, row), "");
     await vm.runInContext(`openPulseTeam("product")`, ctx);
     assert.deepEqual([log.cards.length, log.pages.length], [0, 1]);
   }
@@ -330,17 +368,23 @@ test("Live Teams rows count agent panes as agents and omit card-churn new/done c
   }
 });
 
-test("Fleet tiles and strip use the same agent noun as Live Teams", () => {
+test("Fleet strip and Live Teams rows use the same agent noun, over the roster", () => {
   const fleet = [
     { owner: "ops", name: "ops-a", state: "working" },
     { owner: "ops", name: "ops-b", state: "working" },
     { owner: "product", name: "product-a", state: "blocked" },
   ];
   assert.equal(core.fleetStripSummary({ fleet }), "2 teams · 2 agents · 1 blocked");
-  const { active } = core.fleetByTeam(fleet, [], {});
-  const ops = active.find((t) => t.owner === "ops");
-  assert.equal(ops.tile.value, "2 agents");
-  assert.match(ops.meta, /^2 agents/);
+  const { teams, activeCount } = core.fleetByTeam(fleet, [], {});
+  const ops = teams.find((t) => t.owner === "ops");
+  assert.deepEqual([ops.working, ops.roster, ops.line], [2, 2, "2 of 2 agents · working"]);
+  assert.equal(teams.find((t) => t.owner === "product").line, "0 of 1 agent · stalled");
+  assert.equal(activeCount, 1, "Teams · N active counts teams with a working agent");
+  // The roster is the server's count when it sends one; a working count is never above it.
+  const [row] = core.fleetByTeam([], [{ owner: "ops", status: "working", active_count: 1, roster_count: 5 }], {}).teams;
+  assert.equal(row.line, "1 of 5 agents · working");
+  assert.equal(core.fleetByTeam([], [{ owner: "ops", status: "working", active_count: 3, roster_count: 1 }], {}).teams[0].line, "3 of 3 agents · working");
+  for (const t of teams) assert.doesNotMatch(t.line, /\d+ working|\d+ active/, "never 'N working' or a bare 'N active'");
 });
 
 test("PWA Home: one screen, one 'working' (the Activity pill), matching the Working segment", () => {
@@ -351,7 +395,10 @@ test("PWA Home: one screen, one 'working' (the Activity pill), matching the Work
   assert.match(html, /<span class="pulse-summary" title="1 agent">1 agent<\/span>/);
   assert.match(html, /<span class="pulse-summary" title="2 agents">2 agents<\/span>/);
   assert.doesNotMatch(html, /23 new|23 done|16 new|17 done|No updates reported/);
-  assert.doesNotMatch(html, /\bworking\b|\bwaiting\b/i);
+  // "working" appears only as a team's status word (its badge), never as a count; nothing here waits.
+  assert.equal((html.match(/<span class="pulse-badge">working<\/span>/g) || []).length, 2);
+  assert.doesNotMatch(html.replace(/<span class="pulse-badge">working<\/span>/g, ""), /\bworking\b|\bwaiting\b/i);
+  assert.doesNotMatch(html, /\d+ working|btn-catchup|Catch me up/, "no request count and no Catch me up on the strip");
   // A quiet team with only opened_today / resolved_today omits the summary span completely
   vm.runInContext(`businessPulse = [{ owner: "ops", state: "caught_up", opened_today: 8, resolved_today: 8 }];`, ctx);
   const quietHtml = ctx.renderQuietPulseStrip();

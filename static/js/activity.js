@@ -1,6 +1,6 @@
 /* ---- Activity: the first tab of the System sheet (Working · Later · History chips) + the Home shortcut ----
  * Home is the deck plus one header pill. Everything that is in motion or deferred lives one tap away:
- *   Working  agents we are waiting on (workspace groups, Catch me up, live elapsed, Nudge + Undo)
+ *   Working  agents we are waiting on (workspace groups, live elapsed, Nudge + Undo)
  *   Later    parked My Actions + Snoozed cards
  *   History  one row per thread, one card per workspace (tap a row for its Detail)
  * The panes are static markup inside #sysPage, which sits under #detailPage in the DOM, so a row opens Detail
@@ -189,7 +189,6 @@ function renderWaitingList() {
           <button class="wait-group-toggle" type="button" aria-expanded="${!shut}" aria-controls="waitGroupRows${i}" data-owner="${esc(g.owner)}" aria-label="${esc(name)}, ${g.items.length} ${waits ? "waiting" : "working"}" onclick="toggleWaitGroup(this.dataset.owner)">
             ${WAIT_GROUP_CHEV}${waits ? `<span class="wait-group-name">Waiting</span>` : ownerChipHtml(g.owner, "wait-group-name")}<span class="wait-group-count">${g.items.length}</span>
           </button>
-          ${waits ? "" : catchupButtonHtml(g.owner)}
         </div>
         <div class="wait-group-rows" id="waitGroupRows${i}"${shut ? " hidden" : ""}>${g.items.map(w => renderWaitingRow(w, waits)).join("")}</div>
       </section>`;

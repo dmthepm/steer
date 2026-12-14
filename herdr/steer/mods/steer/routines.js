@@ -12,7 +12,7 @@
 //                    status dot, On demand badge or preset switch), quick-steer chips, a vertical
 //                    pipeline rail (Trigger or Schedule first), hairline facts and the skill's SKILL.md
 //                    as unboxed page prose, inside the 760px measure. An on-demand Catch Up's Run now
-//                    asks the workspace for its catch-up (the Catch me up cooldown applies).
+//                    asks the workspace for its catch-up (the one Catch me up; its cooldown applies).
 //
 // render() stays pure: GET /api/routine/<owner>/<id> starts from the row's click handler only, and
 // every PUT from a switch, slot or Undo handler. Quick-steer chips reuse the same-owner-only routine
@@ -375,7 +375,7 @@ export function undoPreset(v, entry, cx) {
 }
 
 /**
- * Run now on an on-demand Catch Up: the same request as the Catch me up button (cooldown, busy
+ * Run now on an on-demand Catch Up: the one Catch me up request in Herdr (cooldown, busy
  * guard and notification live in main.js requestWorkspaceCatchup). False while cooling down.
  */
 export function runCatchupPlaybook(v, r, cx) {
@@ -483,7 +483,7 @@ function renderPresetSection(v, t, sc, presets, nowMs) {
     .id("sys-presets-sec")
     .w_full()
     .gap(8)
-    .child(eyebrow(t, "STEER PRESETS", `${presets.length} · ${on} on`))
+    .child(eyebrow(t, "BUILT-IN PLAYBOOKS", `${presets.length} · ${on} on`))
     .child(card);
 }
 
@@ -563,7 +563,7 @@ function renderHeader(v, t, sc, r) {
   const state = routineState(r);
   const meta = ROUTINE_STATE_META[state];
   const tone = meta.dot === "warn" ? sc.alertWatch : (meta.dot === "ok" ? t.foreground : t.muted);
-  const owner = r.preset ? "Steer preset" : workspaceLabel(r.owner, v.workspaces || []);
+  const owner = r.preset ? "Built-in playbook" : workspaceLabel(r.owner, v.workspaces || []);
   const bar = h_flex()
     .id("sys-routine-insp-bar")
     .w_full()
@@ -575,7 +575,7 @@ function renderHeader(v, t, sc, r) {
       variant: "subtle",
       onClick: (_e, cx) => closeRoutineInspector(v, cx),
     }))
-    .child(div().flex_1().min_w(0).text_size(ts.sub).text_color(t.muted).truncate().child(r.preset ? "Steer preset" : "Playbook"));
+    .child(div().flex_1().min_w(0).text_size(ts.sub).text_color(t.muted).truncate().child(r.preset ? "Built-in playbook" : "Playbook"));
   if (r.preset) bar.child(renderPresetToggle(v, t, sc, r, "sys-routine-insp-toggle"));
   return v_flex()
     .w_full()
@@ -618,7 +618,7 @@ function renderChips(v, t, r) {
         .gap(8)
         .children(chips.map((c) => {
           if (c.catchup) {
-            // Run now = the Catch me up request itself (cooldown + busy state shared with the button).
+            // Run now = the Catch me up request itself (per-workspace cooldown + busy state).
             const st = catchupButtonState(r.owner, v.catchupCooldowns);
             const busy = v.catchupBusy === r.owner;
             return actionButton(t, {

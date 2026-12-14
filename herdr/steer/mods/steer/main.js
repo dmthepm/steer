@@ -70,7 +70,7 @@ import {
   stageToggleCommands,
   terminalFocusCommand,
 } from "./steer_bus.js";
-import { hostAgeTick, landSystemSegment, loadSystem, newSystemState, renderSystemSegment, stuckDeliveryRows, systemSegmentOf } from "./system.js";
+import { closePriorityEditor, hostAgeTick, landSystemSegment, loadSystem, newSystemState, renderSystemSegment, stuckDeliveryRows, systemSegmentOf } from "./system.js";
 import { closeRoutineInspector, findSystemRoutine, openRoutineInspector, undoPreset } from "./routines.js";
 import { handleTriageKey, handleTriageNamed } from "./triage.js";
 import { ModalLease, steerModalOpen } from "./modal.js";
@@ -352,6 +352,7 @@ export default class SteerMod extends View {
       this.setupTokenInput,
       this.dumpComposer?.text?.state,
       this.downvote?.noteInput,
+      this.system?.priorityEdit?.input,
     ]) {
       input?.release?.();
     }
@@ -622,6 +623,8 @@ export default class SteerMod extends View {
     const isSystem = view === "live" || view === "playbooks";
     // The Routine Inspector lives in Playbooks: any other view closes it (handler only).
     if (this.system.inspector && view !== "playbooks") closeRoutineInspector(this, cx);
+    // The priority editor lives in Live > Teams: leaving Live drops it, so triage keys work again.
+    if (this.system.priorityEdit && view !== "live") closePriorityEditor(this, cx, { quiet: true });
     if (this.role === "drawer") {
       if (view === "settings") {
         this.showSetup = true;
@@ -773,6 +776,7 @@ export default class SteerMod extends View {
       this.fixOpenCode ||
       this.followUpCode ||
       this.downvote ||
+      this.system?.priorityEdit ||
       this.showSetup ||
       Boolean(this.activity?.searchOpen) ||
       (this.role === "mission" && this.missionView === "settings"),
@@ -781,6 +785,7 @@ export default class SteerMod extends View {
 
   handleEscape(cx) {
     if (this.downvote) return this.closeDownvote(cx), true;
+    if (this.system.priorityEdit) return closePriorityEditor(this, cx), true;
     if (this.fixOpenCode) return this.toggleFixResend(this.fixOpenCode, cx), true;
     if (this.followUpCode) return this.toggleFollowUp(this.followUpCode, cx), true;
     if (this.replyOpenCode) return this.closeReply(cx), true;

@@ -277,7 +277,7 @@ export function chip(t, { id, label, active = false, count = null, isSystem = fa
  *   action      cobalt fill (Action Done only)
  *   secondary   matte surface (t.raised) + 1px hairline, ink text
  *   quiet       transparent + 1px hairline, muted text (Snooze, Hide, Cancel-class)
- *   outlinePill 999px pill, accent-tint fill + accent-line hairline, ink text (Close in Sentry, Catch me up, Nudge)
+ *   outlinePill 999px pill, accent-tint fill + accent-line hairline, ink text (Close in Sentry, Nudge)
  *   danger      urgent badge fill + urgent hairline, AA urgent ink
  *   inverse     bold canvas-ink text on the inverted (foreground) Undo pill, no fill at rest
  * `subtle` is the legacy name for `quiet`; `activeColor` on quiet / subtle colors its text + icon.

@@ -115,7 +115,7 @@ test("Steer presets section renders title, subtitle, schedule lines, live status
   const data = vm.runInContext("lastSystemData", ctx);
   const sec = ctx.renderPlaybooksSegment({ ...data, tiles: [] });
   assert.ok(sec.indexOf("preset-sec") > sec.indexOf("pb-filters"), "presets pin right under the filter toggles, even with no runner routines");
-  assert.match(sec, /routine-group-name">Steer presets<\/span><span class="routine-group-meta">· 2 on · 1 off</);
+  assert.match(sec, /routine-group-name">Built-in playbooks<\/span><span class="routine-group-meta">· 2 on · 1 off</);
   assert.match(sec, /Built into Steer\. Silent unless something changed\./);
   const rows = sec.match(/<div class="preset-row[^"]*"/g) || [];
   assert.deepEqual(rows, ['<div class="preset-row"', '<div class="preset-row"', '<div class="preset-row is-off"']);
@@ -191,7 +191,7 @@ test("inspector shows SKILL.md and a Schedule select of the six slots; picking o
   assert.ok(page.classList.contains("open"));
   assert.equal(env.fetches[0].url, "/api/routine/steer/balance-deck-curate");
   assert.match(page.innerHTML, /routine-h1" id="routineInspectorTitle">Balance Deck Curator</);
-  assert.match(page.innerHTML, /routine-owner-pill">Steer preset</);
+  assert.match(page.innerHTML, /routine-owner-pill">Built-in playbook</);
   assert.doesNotMatch(page.innerHTML, /routine-steer-bar|routineSteerInput/, "presets take no free-text steer");
   assert.match(page.innerHTML, /<label class="preset-sched-k" for="presetSlot">Schedule<\/label>/);
   const opts = page.innerHTML.match(/<option value="([a-z0-9_]+)"( selected)?>([^<]+)<\/option>/g);

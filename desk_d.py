@@ -2541,6 +2541,47 @@ class DeskDaemon:
             raise
         return dict(presets[preset_id])
 
+    def get_team_priorities(self) -> Dict[str, Dict[str, str]]:
+        """The operator's one-line priority per team: {owner: {"text", "set_at"}}."""
+        import focus_state
+
+        row = self.conn.execute("SELECT value FROM meta WHERE key = 'team_priorities'").fetchone()
+        try:
+            return focus_state.parse_team_priorities(json.loads(row[0]) if row else None)
+        except (ValueError, TypeError):
+            return {}
+
+    def set_team_priority(self, owner: Any, *, text: Any = None, renew: bool = False) -> Optional[Dict[str, str]]:
+        """Save, clear or renew one team's priority line and return what is stored (None once cleared).
+
+        `text` is one line of at most 80 characters ("" clears); `renew` keeps the stored words and only moves
+        the stamp, so a line the operator still means stays out of the fade. The stamp is this server's clock.
+        """
+        import focus_state
+
+        if not isinstance(owner, str) or owner not in OWNERS:
+            raise KeyError("unknown workspace")
+        if renew == (text is not None):
+            raise ValueError("expected exactly one of text or renew")
+        clean = None if renew else focus_state.validate_team_priority(text)
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            stored = {key: value for key, value in self.get_team_priorities().items() if key in OWNERS}
+            if renew and owner not in stored:
+                raise ValueError("no priority to renew")
+            if clean == "":
+                stored.pop(owner, None)
+            else:
+                stored[owner] = {"text": stored[owner]["text"] if renew else clean, "set_at": iso_utc(self.now_fn())}
+            self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('team_priorities', ?)",
+                              (json.dumps(stored, sort_keys=True, ensure_ascii=False),))
+            self.conn.execute("COMMIT")
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+        return stored.get(owner)
+
     def balance_deck_stats(self, *, days: int = 7, deck_path: Optional[Path] = None) -> Dict[str, Any]:
         """Read-only Balance Deck signal; the deck defaults to balance-deck/deck.json beside the DB."""
         path = deck_path if deck_path is not None else self.db_path.parent / "balance-deck" / "deck.json"

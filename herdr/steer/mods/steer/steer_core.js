@@ -1421,25 +1421,7 @@ const PULSE_STATE_LABELS = lookupTable({
   idle: "Clear",
 });
 
-/**
- * Daily Pulse chip label + tone for a team's pulse state.
- */
-export function pulseChip(row) {
-  const state = String(row?.state || "").toLowerCase();
-  const label = ownValue(PULSE_STATE_LABELS, state) || "Clear";
-  const tone = label === "Waiting" ? "decision"
-    : label === "Moving" ? "action"
-      : (label === "Stalled" || label === "Down") ? "urgent"
-        : (label === "Spinning" || label === "Quota") ? "watch"
-          : "muted";
-  return { owner: String(row?.owner || ""), label, tone };
-}
-
 // ---- Slice 2: Quiet Balance Deck footer strip, card links, Activity paging, System dashboard model.
-
-const QUIET_ACTIVE_STATES = new Set(["moving", "working", "spinning"]);
-const QUIET_WATCH_STATES = new Set(["stalled", "quota", "spinning"]);
-const QUIET_DOWN_STATES = new Set(["down"]);
 
 function quietCount(raw) {
   const n = Number(raw);
@@ -1457,14 +1439,15 @@ function quietAlertSeverity(a) {
   return s === "urgent" || s === "p0" || s === "crit" ? "urgent" : "watch";
 }
 
-/** Per-team tone for the quiet strip's micro-dots and expanded Live Teams rows. */
-export function quietTeamTone(state) {
-  const s = String(state ?? "").trim().toLowerCase();
-  if (QUIET_DOWN_STATES.has(s)) return "urgent";
-  if (s === "waiting_on_you" || s === "waiting") return "decision";
-  if (s === "stalled" || s === "quota") return "watch";
-  if (QUIET_ACTIVE_STATES.has(s)) return "active";
-  return "calm";
+const QUIET_TONE_BY_STATUS = lookupTable({ waiting_on_you: "decision", down: "urgent", stalled: "watch", working: "active" });
+
+/**
+ * Per-team tone for the quiet strip's micro-dots and expanded Live Teams rows, from the team's status
+ * (teamStatus): a Pulse row, or an older server's bare state word.
+ */
+export function quietTeamTone(row) {
+  const status = teamStatus(row && typeof row === "object" ? row : { state: row });
+  return ownValue(QUIET_TONE_BY_STATUS, status.key) || "calm";
 }
 
 /**
@@ -1489,13 +1472,12 @@ export function summarizeQuietPulseStrip({ pulse = [], alerts = [], parkedCount 
   for (const row of rows) {
     const owner = String(ownValue(row, "owner") ?? ownValue(row, "id") ?? "").trim().toLowerCase();
     if (!owner || BADGE_FORBIDDEN_KEYS.has(owner)) continue;
-    const state = String(ownValue(row, "state") ?? "").trim().toLowerCase();
-    const tone = quietTeamTone(state);
+    const tone = quietTeamTone(row);
     teams.push({ owner, tone });
     if (tone === "urgent") down += 1;
     else if (tone === "watch") stalled += 1;
     else if (tone === "decision") waitingOnYou += 1;
-    if (QUIET_ACTIVE_STATES.has(state) || (tone !== "urgent" && quietCount(ownValue(row, "active_count")) > 0)) active += 1;
+    if (tone === "active" || (tone !== "urgent" && quietCount(ownValue(row, "active_count")) > 0)) active += 1;
   }
   const parked = quietCount(parkedCount);
   const done = quietCount(completedToday);
@@ -2200,33 +2182,30 @@ export function teamDownNotes(row) {
 const WAITING_PILL_CHARS = 48;
 
 /**
- * The "Waiting on you" pill as an answer to "waiting for what?": the blocking card's subject (`text`), its
+ * The "waiting on you" pill as an answer to "waiting for what?": the first waiting card's subject (`text`), its
  * code with "+N" when more cards wait behind it (`meta`), one spoken sentence (`label`), and the row's `owner`
  * exactly as given, so a tap can open that workspace's card. Every surface reads this one result for what it
- * shows AND for where a tap goes (both spellings of the state, `waiting_on_you` and the older `waiting`), so a
- * pill is never drawn without its jump or its code. null unless the
- * row is waiting on the operator and names a blocking card: which rows wait is the server's call
- * (collect_business_pulse), never decided here. Without a subject on the row, `text` is "Waiting on you".
+ * shows AND for where a tap goes, so a pill is never drawn without its jump or its code. null unless the team's
+ * status is waiting on you and it names a card: which teams wait is the server's call, never decided here.
+ * A card that is not snoozed leads; without a subject, `text` is "Waiting on you".
  */
 export function waitingPill(row) {
-  if (!row || typeof row !== "object") return null;
-  const state = String(ownValue(row, "state") ?? "").toLowerCase();
-  const code = storedCardCode(ownValue(row, "blocking_code")); // what the pill shows is what its tap can open
-  if ((state !== "waiting_on_you" && state !== "waiting") || !code) return null;
-  const raw = ownValue(row, "blocking_subject");
-  const whole = typeof raw === "string" ? cleanSingleLine(raw).slice(0, 140) : "";
+  if (teamStatus(row).key !== "waiting_on_you") return null;
+  const { cards, total } = teamWaitingCards(row);
+  const first = cards.find((c) => !c.snoozed) || cards[0];
+  if (!first) return null;
+  const whole = first.subject;
   const subject = whole.length > WAITING_PILL_CHARS ? `${whole.slice(0, WAITING_PILL_CHARS - 1).trimEnd()}…` : whole;
-  const more = Math.max(0, quietCount(ownValue(row, "open_cards")) - 1);
-  const owner = ownValue(row, "owner");
+  const more = Math.max(0, total - 1);
   return {
     // The card is this team's: a tap opens (owner, code), never the code alone (two workspaces can share one).
-    owner: typeof owner === "string" ? owner : "",
-    code,
+    owner: first.owner,
+    code: first.code,
     subject,
     more,
     text: subject || "Waiting on you",
-    meta: more ? `${code} +${more}` : code,
-    label: `Waiting on you: ${whole ? `${whole} (${code})` : code}${more ? `, and ${more} more` : ""}`,
+    meta: more ? `${first.code} +${more}` : first.code,
+    label: `Waiting on you: ${whole ? `${whole} (${first.code})` : first.code}${more ? `, and ${more} more` : ""}`,
   };
 }
 
@@ -2431,8 +2410,8 @@ export function quietTeamRows(pulse, workspaces = []) {
     return {
       owner,
       label: teamLabel(owner, { row, workspaces }),
-      tone: quietTeamTone(ownValue(row, "state")),
-      chip: (waiting && waiting.subject) || pulseChip({ owner, state: ownValue(row, "state") }).label,
+      tone: quietTeamTone(row),
+      chip: (waiting && waiting.subject) || teamStatus(row).label,
       waiting,
       line: pulseSummaryLine(row),
       blockingCode: storedCardCode(ownValue(row, "blocking_code")),
@@ -2480,165 +2459,170 @@ export function sortFleet(list) {
   });
 }
 
-function isOrchestratorDown(a) {
-  const st = fleetState(a);
-  return ownValue(a, "role_kind") === "orchestrator" && (st === "shell" || st === "offline");
-}
-
-/** Live / down roles that make a team Active: working, blocked, error, bare shell, a ticket, or a dead orchestrator. */
-export function isFleetAgentLive(a) {
-  return isFleetAgentActive(a) || isOrchestratorDown(a);
-}
-
-const TILE_TONE_RANK = Object.freeze({ crit: 0, warn: 1, ok: 2, unknown: 3 });
-const PULSE_WARN_STATES = new Set(["waiting_on_you", "waiting", "stalled", "spinning", "quota"]);
-
 function plural(n, one, many = `${one}s`) {
   return `${n} ${n === 1 ? one : many}`;
 }
 
+// ---- Team status: five words, one derivation (docs/DESIGN.md "Team status") --------------------
+
 /**
- * Machine-style tile model for one team: { tone, value, subvalue, detail }.
- * tone: crit (down / urgent alert), warn (waiting, stalled, spinning, quota, shell, blocked, watch alert),
- * ok (working / moving), unknown (standby: calm, hollow dot).
+ * The five team states, worst first. That order is the sort order of every Teams list, and each state is
+ * always shown as its mark AND its literal words. The server decides which state a team is in
+ * (system_status.team_status); the clients only read it.
  */
-export function teamTileModel(team) {
-  const t = team && typeof team === "object" ? team : {};
-  const p = t.pulse && typeof t.pulse === "object" ? t.pulse : null;
-  const c = t.counts || {};
-  const size = quietCount(t.size);
-  const state = p ? String(ownValue(p, "state") ?? "").toLowerCase() : "";
-  const inc = p ? ownValue(p, "incident") : null;
-  const p0 = inc && typeof inc === "object" ? quietCount(ownValue(inc, "p0")) : 0;
-  const p1 = inc && typeof inc === "object" ? quietCount(ownValue(inc, "p1")) : 0;
-  const breaker = Boolean(inc && typeof inc === "object" && ownValue(inc, "breaker_tripped") === true);
-  const orchDown = state === "down" || (p && ownValue(p, "orchestrator_down") === true) || Boolean(t.orchDownState);
-  const orchState = (p && ownValue(p, "orchestrator_state")) || t.orchDownState || "";
-  const code = p ? storedCardCode(ownValue(p, "blocking_code")) : "";
-  const ready = p ? ownValue(p, "queue_ready") : undefined;
-  const roles = size ? plural(size, "role") : "";
-  let tone;
-  if (!t.active) tone = "unknown";
-  else if (orchDown || p0) tone = "crit";
-  else if (PULSE_WARN_STATES.has(state) || c.shell || c.blocked || c.error || p1 || breaker) tone = "warn";
-  else tone = "ok";
+export const TEAM_STATUSES = Object.freeze([
+  Object.freeze({ key: "waiting_on_you", label: "waiting on you", mark: "◆", tone: "waiting", rank: 0 }),
+  Object.freeze({ key: "down", label: "down", mark: "×", tone: "down", rank: 1 }),
+  Object.freeze({ key: "stalled", label: "stalled", mark: "Ⅱ", tone: "stalled", rank: 2 }),
+  Object.freeze({ key: "working", label: "working", mark: "■", tone: "working", rank: 3 }),
+  Object.freeze({ key: "quiet", label: "quiet", mark: "□", tone: "quiet", rank: 4 }),
+]);
+/** No fresh observation: a dash, never a guess at quiet or down. */
+export const TEAM_STATUS_UNKNOWN = Object.freeze({ key: "unknown", label: "—", mark: "—", tone: "unknown", rank: 5 });
+const TEAM_STATUS_BY_KEY = lookupTable(Object.fromEntries(TEAM_STATUSES.map((s) => [s.key, s])));
+// Pulse rows from a server that predates `status`: its older state words, read into the same five.
+const LEGACY_PULSE_STATUS = lookupTable({
+  waiting_on_you: "waiting_on_you", waiting: "waiting_on_you", down: "down", stalled: "stalled", spinning: "stalled",
+  quota: "stalled", moving: "working", working: "working", caught_up: "quiet", quiet: "quiet",
+});
+const ROLE_STATUS = lookupTable({
+  working: "working", blocked: "stalled", error: "stalled", shell: "down", offline: "down", finished: "down",
+  exited: "down", dead: "down", stopped: "down", idle: "quiet", done: "quiet", waiting: "quiet",
+});
+const VENDOR_LABELS = lookupTable({ claude: "claude", codex: "codex", agy: "antigravity", gemini: "gemini", jev: "jev", shell: "shell" });
 
-  let value;
-  let subvalue = "";
-  if (!t.active) {
-    if (c.ready) { value = `${c.ready} ready`; subvalue = state === "caught_up" ? "Clear" : ""; }
-    else if (c.unverified) { value = "Unverified"; subvalue = roles; }
-    else if (size) { value = "Parked"; subvalue = roles; }
-    else { value = state === "caught_up" ? "Clear" : "Quiet"; }
-  } else if (orchDown) {
-    value = "Down";
-    subvalue = orchState === "offline" ? "offline" : "bare shell";
-  } else if (c.working) {
-    value = plural(c.working, "agent");
-    subvalue = c.shell ? `${c.shell} shell`
-      : (state === "spinning" ? "Spinning" : (state === "waiting_on_you" || state === "waiting" ? (code || "Waiting") : roles));
-  } else if (state === "waiting_on_you" || state === "waiting") {
-    value = "Waiting";
-    subvalue = code || (quietCount(ownValue(p, "open_cards")) ? plural(quietCount(ownValue(p, "open_cards")), "card") : roles);
-  } else if (state === "stalled" || state === "spinning" || state === "quota") {
-    value = pulseChip({ state }).label;
-    subvalue = quietCount(ready) ? `${quietCount(ready)} ready` : roles;
-  } else if (p0 || p1 || breaker) {
-    value = p0 ? "Urgent" : (breaker ? "Breaker" : "Watch");
-    subvalue = p0 + p1 ? plural(p0 + p1, "alert") : "tripped";
-  } else if (c.shell) {
-    value = `${c.shell} at shell`;
-    subvalue = roles;
-  } else if (c.blocked || c.error) {
-    value = `${c.blocked + c.error} blocked`;
-    subvalue = roles;
-  } else if (state === "moving" || state === "working") {
-    value = "Moving";
-    subvalue = roles;
-  } else {
-    value = c.tickets ? plural(c.tickets, "task") : "Active";
-    subvalue = roles;
-  }
+export const PRIORITY_MAX_CHARS = 80;
+export const PRIORITY_DIM_DAYS = 7;
+export const PRIORITY_HIDE_DAYS = 14;
 
-  const notes = Array.isArray(t.downNotes) ? t.downNotes.filter(Boolean) : [];
-  // The tile's "N ready" counts ready roles, so the Pulse queue reads "N queued" here (and 0 is dropped).
-  const drop = new Set([value, subvalue, code].filter(Boolean));
-  const summary = p ? pulseSummaryLine(p).split(" · ")
-    .map((x) => x.replace(/^(\d+) ready$/, (_m, n) => (n === "0" ? "" : `${n} queued`)))
-    .filter((x) => x && !drop.has(x) && !/^\d+ agents?$/.test(x) && !notes.includes(x)) : [];
-  const detail = [...notes, ...summary].join(" · ");
-  return { tone, value, subvalue, detail };
+/** One of the five states for a Pulse row, or the unknown dash. `stale` (no fresh snapshot) is always unknown. */
+export function teamStatus(row, { stale = false } = {}) {
+  if (stale || !row || typeof row !== "object") return TEAM_STATUS_UNKNOWN;
+  const key = Object.hasOwn(row, "status")
+    ? String(ownValue(row, "status") ?? "")
+    : ownValue(LEGACY_PULSE_STATUS, String(ownValue(row, "state") ?? "").toLowerCase()) || "";
+  return ownValue(TEAM_STATUS_BY_KEY, key) || TEAM_STATUS_UNKNOWN;
 }
 
-export function focusForTeam(owner, data) {
-  const key = String(owner || "");
-  if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(key)) return null;
-  let raw = data && data.focus && typeof data.focus === "object" && Object.hasOwn(data.focus, key) ? data.focus[key] : null;
-  if (!raw && data && Array.isArray(data.pulse)) {
-    const p = data.pulse.find(r => r && r.owner === key && r.focus);
-    if (p) raw = p.focus;
-  }
+/** One role's state in the same words (never "waiting on you": only cards wait on the operator). */
+export function roleStatus(a) {
+  const st = fleetState(a);
+  const key = ownValue(ROLE_STATUS, st) || "";
+  // A task lane that left is done, not down: only an expected role's absence reads as down.
+  const task = String(ownValue(a, "role_kind") ?? "standing") === "task";
+  return ownValue(TEAM_STATUS_BY_KEY, key === "down" && task ? "quiet" : key) || TEAM_STATUS_UNKNOWN;
+}
+
+/** A team's state from its roles alone, for a team the server sent no Pulse row for. */
+function statusFromRoles(list) {
+  const keys = new Set(list.map((a) => roleStatus(a).key));
+  const key = ["down", "stalled", "working", "quiet"].find((k) => keys.has(k));
+  return key ? ownValue(TEAM_STATUS_BY_KEY, key) : TEAM_STATUS_UNKNOWN;
+}
+
+/** "last seen 4m ago" for an age in seconds; "" when the age is not a number >= 0. */
+export function lastSeenText(ageSec) {
+  if (typeof ageSec !== "number" || !Number.isFinite(ageSec) || ageSec < 0) return "";
+  const m = Math.floor(ageSec / 60);
+  if (m < 1) return "last seen just now";
+  return `last seen ${m < 60 ? `${m}m` : m < 1440 ? `${Math.floor(m / 60)}h` : `${Math.floor(m / 1440)}d`} ago`;
+}
+
+/**
+ * The operator's one-line priority on a Pulse row, or null when unset:
+ * { text, ageDays, ageText ("today", "2d"), dim (7 days and older), hidden (14 days and older: left off the
+ * closed row), renewable (dim: "Keep this week" is offered) }. A line with no readable age reads as dim.
+ * Age only ever changes how the line is drawn, never a team's status.
+ */
+export function teamPriority(row) {
+  const raw = row && typeof row === "object" ? ownValue(row, "priority") : null;
   if (!raw || typeof raw !== "object") return null;
-  const headline = String(raw.headline || "").trim();
-  if (!headline) return null;
-  const running = Array.isArray(raw.running)
-    ? raw.running.filter(r => r && typeof r === "object" && String(r.title || "").trim())
-    : [];
-  const queued = Array.isArray(raw.queued)
-    ? raw.queued.filter(q => q && typeof q === "object" && String(q.title || "").trim()).slice(0, 20)
-    : [];
-  const shipped = Array.isArray(raw.shipped)
-    ? raw.shipped.filter(s => s && typeof s === "object" && String(s.title || "").trim()).slice(0, 10)
-    : [];
-  const pct = typeof raw.progress_pct === "number" && Number.isFinite(raw.progress_pct)
-    ? Math.max(0, Math.min(100, Math.round(raw.progress_pct)))
-    : null;
-  const cap = typeof raw.jobs_cap === "number" && Number.isInteger(raw.jobs_cap) && raw.jobs_cap >= 1 && raw.jobs_cap <= 64
-    ? raw.jobs_cap
-    : null;
+  const text = cleanSingleLine(String(ownValue(raw, "text") ?? "")).slice(0, PRIORITY_MAX_CHARS);
+  if (!text) return null;
+  const age = ownValue(raw, "age_seconds");
+  const ageDays = typeof age === "number" && Number.isFinite(age) && age >= 0 ? Math.floor(age / 86400) : null;
+  const dim = ageDays === null || ageDays >= PRIORITY_DIM_DAYS;
   return {
-    owner: key,
-    headline,
-    summary: String(raw.summary || "").trim(),
-    stall_reason: String(raw.stall_reason || "").trim(),
-    progress_pct: pct,
-    jobs_cap: cap,
-    running,
-    queued,
-    shipped,
-    updated_at: String(raw.updated_at || "").trim(),
-    set_age_seconds: Number.isFinite(raw.set_age_seconds) && raw.set_age_seconds >= 0 ? Math.floor(raw.set_age_seconds) : null,
-    stale: raw.stale === true,
+    text, ageDays, ageText: ageDays === null ? "" : (ageDays === 0 ? "today" : `${ageDays}d`),
+    dim, hidden: ageDays !== null && ageDays >= PRIORITY_HIDE_DAYS, renewable: dim,
   };
 }
 
-/** Age of the hand-set focus text ("set 3h ago"); "" for a focus derived only from live work. */
-export function focusSetAgeText(focus) {
-  if (!focus || focus.set_age_seconds === null || focus.set_age_seconds === undefined) return focus && focus.stale ? "set a while ago" : "";
-  const m = Math.floor(focus.set_age_seconds / 60);
-  return m < 1 ? "set just now" : m < 60 ? `set ${m}m ago` : m < 1440 ? `set ${Math.floor(m / 60)}h ago` : `set ${Math.floor(m / 1440)}d ago`;
+/**
+ * What a team is waiting on the operator for: its open Decision and Action cards as the server listed them
+ * (`waiting_cards`), each { owner, code, kind, snoozed, subject, text }. `owner` is the row's own, exactly as
+ * given, so a tap opens that workspace's card. An older server names one blocking card at most.
+ */
+export function teamWaitingCards(row) {
+  if (!row || typeof row !== "object") return { cards: [], total: 0 };
+  const owner = typeof ownValue(row, "owner") === "string" ? ownValue(row, "owner") : "";
+  const listed = ownValue(row, "waiting_cards");
+  const cards = [];
+  const push = (code, subject, kind, snoozed) => {
+    const c = storedCardCode(code);
+    if (!c) return;
+    const whole = typeof subject === "string" ? cleanSingleLine(subject).slice(0, 140) : "";
+    cards.push({ owner, code: c, kind: kind === "action" ? "action" : "decision", snoozed: snoozed === true, subject: whole, text: whole || c });
+  };
+  if (Array.isArray(listed)) {
+    for (const card of listed) {
+      if (card && typeof card === "object") push(ownValue(card, "code"), ownValue(card, "subject"), ownValue(card, "kind"), ownValue(card, "snoozed"));
+    }
+    return { cards, total: Math.max(cards.length, quietCount(ownValue(row, "waiting_count"))) };
+  }
+  const legacy = String(ownValue(row, "state") ?? "").toLowerCase();
+  if (legacy === "waiting_on_you" || legacy === "waiting") push(ownValue(row, "blocking_code"), ownValue(row, "blocking_subject"), "decision", false);
+  return { cards, total: Math.max(cards.length, cards.length ? quietCount(ownValue(row, "open_cards")) : 0) };
 }
 
-export const DEFAULT_STALL_REASON = "paused or waiting — nothing running";
+function elapsedText(sec) {
+  const m = Math.floor(sec / 60);
+  if (m < 1) return "<1m";
+  if (m < 60) return `${m}m`;
+  return m < 1440 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${Math.floor(m / 1440)}d`;
+}
 
-export function focusPipelineState(focus) {
-  if (!focus) return "clear";
-  if (focus.stall_reason || (focus.queued.length > 0 && focus.running.length === 0)) return "stalled";
-  return focus.running.length > 0 ? "running" : "clear";
+/** The vendor a role runs on, as a small mono word ("claude", "codex", "antigravity"); "" when unknown. */
+export function roleVendor(a) {
+  return ownValue(VENDOR_LABELS, fleetProviderKey(a)) || "";
 }
 
 /**
- * Live Fleet by Team for the System view: { system, active, inactive, teams, activeCount } where each
- * team is { owner, teamName, letter, pulse, live, quiet, meta, downNotes, size, counts, active, tile,
- * isSystem }. The System team (`kind: "system"`) is pinned as `system`, outside the Active / Standby
- * sort and regardless of its state or pulse flag; `teams` is the listing order (System, active,
- * standby) and `activeCount` counts every listed active team.
- * D248: a team is Active when any role is live / down (working, blocked, error, shell, ticket, dead
- * orchestrator) or its Pulse row is active; quiet / caught-up teams with no live roles are standby.
- * Active teams are ordered crit -> warn -> ok, keeping config order inside each tone.
+ * One role row: { name, label, status, vendor, meta, ticketUrl, agent }. `meta` is the role's ticket, else how
+ * long it has held a state that is not quiet ("1h 12m").
  */
-export function fleetByTeam(fleet, pulse = [], { teamOrder = [], workspaces = [], focus = null } = {}) {
+export function roleRowModel(a, nowSec = Date.now() / 1000) {
+  const status = roleStatus(a);
+  const tm = ownValue(a, "ticket_meta");
+  const ticket = tm && typeof tm === "object" ? String(ownValue(tm, "ticket") ?? "") : "";
+  const since = [ownValue(a, "working_started_at"), ownValue(a, "state_since_ts")]
+    .find((ts) => typeof ts === "number" && Number.isFinite(ts) && ts > 0 && ts <= nowSec);
+  const held = status.key !== "quiet" && status.key !== "unknown" && since !== undefined ? elapsedText(nowSec - since) : "";
+  return {
+    name: String(ownValue(a, "name") ?? ""),
+    label: String(ownValue(a, "display_label") || ownValue(a, "name") || "Role"),
+    status, vendor: roleVendor(a), meta: ticket || held,
+    ticketUrl: ticket && tm ? String(ownValue(tm, "ticket_url") ?? "") : "",
+    agent: a,
+  };
+}
+
+/**
+ * Live > Teams as one list, the same on the phone and in Herdr: { teams, activeCount, reported }.
+ * Every configured workspace is listed (a team that has reported nothing is a dash, never a gap), plus any
+ * team the fleet or Pulse names. Teams sort worst state first, then by name; the System team keeps its mark
+ * and sorts like the rest. `activeCount` is the number of teams with a working agent.
+ *
+ * A team: { owner, teamName, letter, isSystem, pulse, size, status, working, roster, line, priority, cards,
+ * moreCards, active, quiet }.
+ *  - `line`: "1 of 5 agents · working" (working roles over the roster), or "— · last seen 4m ago" / "—" when
+ *    the team (or the whole snapshot: `staleAgeSec`) has no fresh observation.
+ *  - `cards`: what it waits on the operator for (teamWaitingCards); `moreCards` counts those not listed.
+ *  - `active`: role rows that are down, stalled or working, in that order; `quiet`: every other role.
+ */
+export function fleetByTeam(fleet, pulse = [], { teamOrder = [], workspaces = [], nowSec = Date.now() / 1000, staleAgeSec = null } = {}) {
   const sysId = systemOwnerId(workspaces);
+  const stale = staleAgeSec !== null;
   const groups = new Map();
   for (const a of Array.isArray(fleet) ? fleet : []) {
     if (!a || typeof a !== "object") continue;
@@ -2652,62 +2636,43 @@ export function fleetByTeam(fleet, pulse = [], { teamOrder = [], workspaces = []
     const own = teamOwner(ownValue(row, "owner"));
     if (own && !pulseBy.has(own)) pulseBy.set(own, row);
   }
-  const order = (Array.isArray(teamOrder) ? teamOrder : []).map((x) => String(x || "")).filter(Boolean);
-  const focusData = { focus, pulse };
-  const owners = [
-    ...order.filter((o) => groups.has(o) || pulseBy.has(o) || focusForTeam(o, focusData)),
-    ...[...new Set([...groups.keys(), ...pulseBy.keys()])].filter((o) => !order.includes(o)).sort(),
-  ];
-  // The System team is listed even with no roles or Pulse row reported yet.
-  if (sysId && !owners.includes(sysId)) owners.unshift(sysId);
-  const active = [];
-  const inactive = [];
-  let system = null;
-  for (const owner of owners) {
-    const list = groups.get(owner) || [];
+  const configured = [
+    ...(Array.isArray(teamOrder) ? teamOrder : []),
+    ...(Array.isArray(workspaces) ? workspaces : []).map((w) => (w && typeof w === "object" ? ownValue(w, "id") : "")),
+  ].map(teamOwner).filter(Boolean);
+  const owners = [...new Set([...configured, ...groups.keys(), ...pulseBy.keys()])];
+  const teams = owners.map((owner) => {
+    const list = sortFleet(groups.get(owner) || []);
     const p = pulseBy.get(owner) || null;
-    const teamName = teamLabel(owner, { row: p, agents: list, workspaces });
-    const live = sortFleet(list.filter((a) => isFleetAgentActive(a) || isFleetAgentDown(a)));
-    const quiet = sortFleet(list.filter((a) => !isFleetAgentActive(a) && !isFleetAgentDown(a)));
-    const count = (st) => list.filter((a) => fleetState(a) === st).length;
-    const counts = {
-      working: count("working"),
-      blocked: count("blocked"),
-      error: count("error"),
-      shell: count("shell"),
-      offline: list.filter((a) => isFleetAgentDown(a) && fleetState(a) === "offline").length,
-      unverified: list.filter((a) => isFleetAgentDown(a) && fleetState(a) === "unknown").length,
-      tickets: list.filter(fleetHasTicket).length,
-      ready: quiet.length,
+    const status = stale ? TEAM_STATUS_UNKNOWN : (p ? teamStatus(p) : statusFromRoles(list));
+    const counted = (key, fallback) => {
+      const n = p ? ownValue(p, key) : undefined;
+      return typeof n === "number" && Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
     };
-    const meta = [];
-    if (counts.working) meta.push(plural(counts.working, "agent"));
-    if (counts.shell) meta.push(`${counts.shell} at shell`);
-    if (counts.blocked) meta.push(`${counts.blocked} blocked`);
-    if (counts.error) meta.push(`${counts.error} error`);
-    if (quiet.length) meta.push(`${quiet.length} ready`);
-    const downNotes = p ? teamDownNotes(p) : [];
-    const orchDown = list.find(isOrchestratorDown) || null;
-    const orchDownState = orchDown ? fleetState(orchDown) : "";
-    if (!p && orchDown) downNotes.push(orchDownState === "shell" ? "Orchestrator down (bare shell)" : "Orchestrator offline");
-    if (!p && counts.shell > (orchDownState === "shell" ? 1 : 0)) {
-      const n = counts.shell - (orchDownState === "shell" ? 1 : 0);
-      downNotes.push(`${n} role${n === 1 ? "" : "s"} at bare shell`);
-    }
-    const isActive = list.some(isFleetAgentLive) || isPulseRowActive(p);
-    const team = {
-      owner, teamName, letter: teamLetter(owner, workspaces), pulse: p, live, quiet,
-      focus: focusForTeam(owner, focusData),
-      meta: meta.join(" · ") || `${list.length} active`, downNotes, size: list.length, counts,
-      orchDownState, active: isActive, isSystem: owner === sysId,
+    const working = counted("active_count", list.filter((a) => fleetState(a) === "working").length);
+    const roster = Math.max(working, counted("roster_count", list.length));
+    const seen = p ? ownValue(p, "seen_ts") : null;
+    const seenAge = stale ? staleAgeSec : (typeof seen === "number" && Number.isFinite(seen) && seen > 0 ? Math.max(0, nowSec - seen) : NaN);
+    const line = status.key === "unknown"
+      ? ["—", lastSeenText(seenAge)].filter(Boolean).join(" · ")
+      : [roster ? `${working} of ${plural(roster, "agent")}` : "", status.label].filter(Boolean).join(" · ");
+    const waiting = stale ? { cards: [], total: 0 } : teamWaitingCards(p);
+    // A stale snapshot says nothing about a role either: no status words and no "N quiet" from old readings.
+    const rows = stale ? [] : list.map((a) => roleRowModel(a, nowSec));
+    const active = rows.filter((r) => r.status.rank <= 3).sort((a, b) => a.status.rank - b.status.rank);
+    return {
+      owner, teamName: teamLabel(owner, { row: p, agents: list, workspaces }), letter: teamLetter(owner, workspaces),
+      isSystem: Boolean(sysId) && owner === sysId, pulse: p, size: list.length, status, working, roster, line,
+      priority: teamPriority(p), cards: waiting.cards, moreCards: Math.max(0, waiting.total - waiting.cards.length),
+      active, quiet: rows.filter((r) => r.status.rank > 3),
     };
-    team.tile = teamTileModel(team);
-    if (team.isSystem) system = team;
-    else (isActive ? active : inactive).push(team);
-  }
-  active.sort((a, b) => TILE_TONE_RANK[a.tile.tone] - TILE_TONE_RANK[b.tile.tone]);
-  const teams = [...(system ? [system] : []), ...active, ...inactive];
-  return { system, active, inactive, teams, activeCount: teams.filter((x) => x.active).length };
+  });
+  teams.sort((a, b) => (a.status.rank - b.status.rank) || a.teamName.localeCompare(b.teamName) || a.owner.localeCompare(b.owner));
+  return {
+    teams,
+    activeCount: stale ? 0 : teams.filter((t) => t.working > 0).length,
+    reported: teams.some((t) => t.size || t.pulse),
+  };
 }
 
 const SHELL_APP_NAMES = new Set(["bash", "sh", "zsh", "dash", "fish", "ksh"]);
@@ -2768,63 +2733,6 @@ export function fleetLiveRoles(fleet, { teamOrder = [], workspaces = [], pulse =
     };
   });
   return { show: picked.some(isFleetAgentActive), rows };
-}
-
-// ---- HS202 (D184): idle agent recency (Option C: quiet dot + short age, no DONE pills).
-
-export const IDLE_FRESH_SEC = 2 * 3600;
-export const IDLE_TODAY_SEC = 24 * 3600;
-export const IDLE_FUTURE_SKEW_SEC = 300;
-
-/** Short idle age: "<1m", "18m", "3h", "4d", "2w"; "—" when the age is not a finite number >= 0. */
-export function formatShortIdleAge(ageSec) {
-  if (typeof ageSec !== "number" || !Number.isFinite(ageSec) || ageSec < 0) return "—";
-  if (ageSec < 60) return "<1m";
-  if (ageSec < 3600) return `${Math.floor(ageSec / 60)}m`;
-  if (ageSec < 86400) return `${Math.floor(ageSec / 3600)}h`;
-  if (ageSec < 14 * 86400) return `${Math.floor(ageSec / 86400)}d`;
-  return `${Math.floor(ageSec / (7 * 86400))}w`;
-}
-
-/**
- * Recency of one idle agent from its own `state_since_ts` (epoch seconds):
- * { tier: "fresh" | "today" | "cold" | "unknown", ageSec, label, activeToday }.
- * Missing, non-numeric, <= 0 or more than 5 minutes in the future reads "unknown" / "—" (never a fake "0m");
- * smaller forward clock skew clamps to age 0.
- */
-export function classifyIdleRecency(agent, nowSec) {
-  const unknown = { tier: "unknown", ageSec: null, label: "—", activeToday: false };
-  const ts = ownValue(agent, "state_since_ts");
-  if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) return unknown;
-  if (typeof nowSec !== "number" || !Number.isFinite(nowSec) || nowSec <= 0) return unknown;
-  const diff = nowSec - ts;
-  if (diff < -IDLE_FUTURE_SKEW_SEC) return unknown;
-  const ageSec = Math.max(0, Math.floor(diff));
-  const tier = ageSec < IDLE_FRESH_SEC ? "fresh" : (ageSec < IDLE_TODAY_SEC ? "today" : "cold");
-  return { tier, ageSec, label: formatShortIdleAge(ageSec), activeToday: tier !== "cold" };
-}
-
-/**
- * Idle / ready drawer rows, most recently active first (unknown last, then by display label):
- * { rows: [{ agent, tier, ageSec, label, activeToday }], activeTodayCount, hasRecencyData }.
- */
-export function prepareIdleAgents(agents, nowSec) {
-  const name = (a) => String(ownValue(a, "display_label") || ownValue(a, "name") || "");
-  const rows = (Array.isArray(agents) ? agents : [])
-    .filter((a) => a && typeof a === "object")
-    .map((agent) => ({ agent, ...classifyIdleRecency(agent, nowSec) }));
-  rows.sort((a, b) => {
-    const ua = a.ageSec === null;
-    const ub = b.ageSec === null;
-    if (ua !== ub) return ua ? 1 : -1;
-    if (!ua && a.ageSec !== b.ageSec) return a.ageSec - b.ageSec;
-    return name(a.agent).localeCompare(name(b.agent));
-  });
-  return {
-    rows,
-    activeTodayCount: rows.filter((r) => r.activeToday).length,
-    hasRecencyData: rows.some((r) => r.ageSec !== null),
-  };
 }
 
 /** Incident Watch health line for Host Vitals: { text, level: "" | "warn" | "crit" }. */

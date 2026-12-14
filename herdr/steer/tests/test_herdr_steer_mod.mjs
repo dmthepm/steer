@@ -1577,7 +1577,7 @@ test("11. Detail renders structured context_blocks natively with zero duplicate 
 
 // ---------------------------------------------------------------------------
 // Slice 1: /api/state poller, Quick Dump, universal Undo, Balance Deck, Quick-Steer,
-// Fix & resend, Follow-up, Open shell, keyboard triage, Catch me up, shared badge.
+// Fix & resend, Follow-up, Open shell, keyboard triage, catch-up request, shared badge.
 // ---------------------------------------------------------------------------
 
 const core = await import(path.join(MOD_DIR, "steer_core.js"));
@@ -1708,7 +1708,10 @@ test("12. steer_core Slice 1 pure helpers: links, triage keys, balance shuffle, 
     ["Still fresh?", "Show visual", "2nd opinion", "A + note…"]);
   assert.deepEqual(core.groupWaitingByOwner([{ code: "1", owner: "b" }, { code: "2", owner: "a" }, { code: "3", owner: "b" }])
     .map((g) => [g.owner, g.items.map((i) => i.code)]), [["b", ["1", "3"]], ["a", ["2"]]]);
-  assert.equal(core.pulseChip({ owner: "ops", state: "waiting_on_you" }).label, "Waiting");
+  // One status vocabulary: a server `status` wins, a legacy `state` maps onto the same five words.
+  assert.equal(core.teamStatus({ owner: "ops", state: "waiting_on_you" }).label, "waiting on you");
+  assert.equal(core.teamStatus({ owner: "ops", status: "stalled", state: "moving" }).label, "stalled");
+  assert.equal(core.pulseChip, undefined, "the old Waiting / Moving chip is gone");
 });
 
 test("13. api.js Slice 1 client: /api/state rev header, dump/undo, recent, system, votes, fix-resend, appearance, catch-up", async () => {
@@ -2021,7 +2024,8 @@ test("17. Balance Deck empty state: 👍 advances, 👎 dialog with reasons + 28
     click(tree, "steer-pulse-toggle", cx);
     tree = mod.render(cx);
     assert.ok(findNodeById(tree, "quiet-team-ops"));
-    assert.match(collectText(tree).join(" "), /Waiting.*Moving/);
+    assert.match(collectText(tree).join(" "), /LIVE TEAMS Product waiting on you Ops working$/);
+    assert.equal(findNodeById(tree, "quiet-catchup-ops"), null, "no Catch me up on the Balance strip");
   } finally {
     globalThis.fetch = origFetch;
     globalThis.localStorage = origStorage;
@@ -2166,7 +2170,7 @@ test("19. Keyboard-first triage: j/k, option keys, y/n, d, g, r, s, p, f, u, Tab
   }
 });
 
-test("20. Working with agents groups by workspace with a 1-tap Catch me up and a calm Requested cooldown", async () => {
+test("20. Working with agents groups by workspace with no Catch me up; the request and its cooldown still notify", async () => {
   const origStorage = globalThis.localStorage;
   globalThis.localStorage = createMockLocalStorage();
   const origFetch = globalThis.fetch;
@@ -2180,15 +2184,18 @@ test("20. Working with agents groups by workspace with a 1-tap Catch me up and a
     let tree = mod.render(cx);
     const productGroup = findNodeById(tree, "waiting-group-product");
     assert.ok(productGroup && findNodeById(tree, "waiting-group-ops"));
-    assert.match(collectText(productGroup).join(" "), /PRODUCT · 2.*↻ Catch me up.*Re-running integration tests.*Pricing copy pass/);
+    assert.match(collectText(productGroup).join(" "), /^PRODUCT · 2 Re-running integration tests.*Pricing copy pass/);
+    // Catch me up has one home (Playbooks > On demand): the Working shelf carries no button for it.
+    assert.equal(/Catch me up/.test(collectText(tree).join(" ")), false);
+    for (const owner of ["product", "ops"]) assert.equal(findNodeById(tree, `waiting-catchup-${owner}`), null);
 
-    click(tree, "waiting-catchup-product", cx);
+    // The request itself (sent from Playbooks > On demand) still posts once and stores the cooldown.
+    mod.requestWorkspaceCatchup("product", cx);
     await cx.flush();
     assert.deepEqual([posts().at(-1).path, posts().at(-1).body], ["/api/workspace/product/catchup", {}]);
     assert.match(harness.notifyCalls.at(-1).body, /catch you up on 2 requests/);
-    tree = mod.render(cx);
-    assert.match(collectText(findNodeById(tree, "waiting-catchup-product")).join(" "), /✓ Requested · /);
-    assert.match(collectText(findNodeById(tree, "waiting-catchup-ops")).join(" "), /↻ Catch me up/);
+    assert.equal(core.catchupButtonState("product", mod.catchupCooldowns).cooling, true);
+    assert.equal(core.catchupButtonState("ops", mod.catchupCooldowns).cooling, false);
 
     // 429 cooldown and offline fetch failure both emit visible notifications in Herdr.
     const { mod: m2, cx: cx2 } = await bootSlice1(slice1State(), {
@@ -2323,7 +2330,7 @@ test("22. Review fixes: badge injection, zero stored cx, dump close() badge + re
     assert.equal(core.sanitizeSteerBadge(JSON.parse('{"total":"toString"}')).total, 0);
     for (const name of protoNames) {
       assert.equal(core.triageCommandForKey(name), null, `triage key ${name} must not resolve`);
-      assert.equal(core.pulseChip({ owner: "ops", state: name }).label, "Clear");
+      assert.equal(core.teamStatus({ owner: "ops", state: name }).label, "—");
       assert.equal(core.catchupButtonState(name, {}).cooling, false);
     }
 
@@ -2573,33 +2580,457 @@ test("Herdr Live Teams and Home quiet strip omit opened_today/resolved_today chu
 });
 
 
-test("Herdr Live Pipeline shows the projected panes and only reports explicit or queue stalls", async () => {
+// ---- v0.13 Live > Teams: one hairline list, five status words, the operator's priority line ----------------
+
+const TEAM_WS = [
+  { id: "ops", label: "System", kind: "system" },
+  { id: "alpha", label: "Alpha" }, { id: "bravo", label: "Bravo" }, { id: "charlie", label: "Charlie" },
+  { id: "delta", label: "Delta" }, { id: "echo", label: "Echo" }, { id: "zulu", label: "Zulu" },
+];
+const DAY = 86400;
+
+function teamsPayload({ pulse = [], fleet = [], agoMs = 5000 } = {}) {
+  return { level: "ok", collected_at: isoAgo(agoMs), fleet, pulse, tiles: [], routines: [], routine_presets: [] };
+}
+
+/** Container depth: bordered boxes nested inside each other (controls and <= 24px marks never count). */
+function borderDepthOf(node, d = 0) {
+  if (!node || typeof node !== "object") return d;
+  const p = node.props || {};
+  const mark = typeof p.size === "number" && p.size <= 24;
+  const control = typeof p.rounded === "number" && (p.rounded <= 8 || p.rounded >= 999);
+  const here = d + (p.border_1 && !mark && !control ? 1 : 0);
+  let m = here;
+  for (const c of node.items || []) m = Math.max(m, borderDepthOf(c, here));
+  return m;
+}
+
+/** Boot Mission Control on Live with one /api/system payload; `routes` may answer the priority PUT. */
+async function bootTeams(payload, routes = null) {
+  const boot = await bootSlice1(slice1State({ items: [], waiting: [], pulse: [], config: { workspaces: TEAM_WS } }), {
+    routes: (method, p, body) => (routes && routes(method, p, body))
+      || (method === "GET" && p.startsWith("/api/system") ? { body: payload } : null),
+  });
+  boot.mod.system.data = payload;
+  boot.mod.setMissionView("live", boot.cx);
+  await boot.cx.flush();
+  boot.mod.system.data = payload;
+  boot.teamIds = () => (findNodeById(boot.mod.render(boot.cx), "sys-teams")?.items || []).map((n) => n.nodeId);
+  boot.text = (id) => collectText(findNodeById(boot.mod.render(boot.cx), id)).join(" ");
+  boot.node = (id) => findNodeById(boot.mod.render(boot.cx), id);
+  boot.puts = () => boot.calls.filter((c) => c.method === "PUT");
+  return boot;
+}
+
+function fiveStatePayload() {
+  return teamsPayload({
+    pulse: [
+      { owner: "alpha", status: "quiet" },
+      { owner: "bravo", status: "working" },
+      { owner: "charlie", status: "stalled" },
+      { owner: "delta", status: "down" },
+      { owner: "echo", status: "waiting_on_you", waiting_count: 1, waiting_cards: [{ code: "D7", kind: "decision", subject: "Ship the pricing page?" }] },
+      { owner: "ops", status: "working" },
+    ],
+    fleet: [
+      { owner: "alpha", name: "alpha-orchestrator", state: "idle", role_kind: "orchestrator" },
+      { owner: "bravo", name: "bravo-orchestrator", state: "working", role_kind: "orchestrator" },
+      { owner: "bravo", name: "bravo-reviewer", state: "idle", role_kind: "standing" },
+      { owner: "charlie", name: "charlie-orchestrator", state: "blocked", role_kind: "orchestrator" },
+      { owner: "delta", name: "delta-orchestrator", state: "offline", role_kind: "orchestrator" },
+      { owner: "echo", name: "echo-orchestrator", state: "idle", role_kind: "orchestrator" },
+      { owner: "ops", name: "ops-orchestrator", state: "working", role_kind: "orchestrator" },
+    ],
+  });
+}
+
+test("T13-1. Live Teams: the five states read their mark and literal label, worst first, System unpinned", async () => {
   const origFetch = globalThis.fetch;
   const origStorage = globalThis.localStorage;
   try {
     globalThis.localStorage = createMockLocalStorage();
-    const { mod, cx } = await bootSlice1(slice1State({ items: [] }));
-    const focus = { headline: "Release", queued: [{ title: "Publish" }], running: [] };
-    mod.system.data = { fleet: [], pulse: [{ owner: "ops" }], focus: { ops: focus }, tiles: [] };
-    mod.setMissionView("live", cx);
-    mod.system.openTiles.add("team:ops");
-    const teamText = () => collectText(findNodeById(mod.render(cx), "sys-team-ops")).join(" ");
-    assert.match(teamText(), /STALLED .* nothing running/);
-    focus.running.push({ title: "Verify release", elapsed: "1h 5m", model: "Codex" });
-    assert.match(teamText(), /Running Now \(1\).*Verify release · 1h 5m · Codex/);
-    assert.doesNotMatch(teamText(), /STALLED|0 tok/);
-    focus.stall_reason = "Publish paused";
-    assert.match(teamText(), /STALLED · Publish paused.*Running Now \(1\)/);
-    focus.queued = [];
-    focus.running = [];
-    assert.match(teamText(), /STALLED · Publish paused.*Running Now \(0\)/);
-    focus.stall_reason = "";
-    assert.match(teamText(), /ALL CLEAR/);
-    assert.doesNotMatch(teamText(), /STALLED/);
+    const t = await bootTeams(fiveStatePayload());
+    const sc = ui.semanticColors(harness.themeTokens);
+    const muted = harness.themeTokens.muted;
+    // Worst state first, then by name: System sorts as "System" between Bravo and the quiet teams.
+    assert.deepEqual(t.teamIds(), ["echo", "delta", "charlie", "bravo", "ops", "alpha", "zulu"].map((o) => `sys-team-${o}`));
+    const expected = {
+      echo: ["◆", sc.watchInk, "0 of 1 agent · waiting on you"],
+      delta: ["×", sc.urgentInk, "0 of 1 agent · down"],
+      charlie: ["Ⅱ", sc.watchInk, "0 of 1 agent · stalled"],
+      bravo: ["■", sc.rec, "1 of 2 agents · working"],
+      ops: ["■", sc.rec, "1 of 1 agent · working"],
+      alpha: ["□", muted, "0 of 1 agent · quiet"],
+      zulu: ["—", muted, "—"],
+    };
+    for (const [owner, [mark, color, line]] of Object.entries(expected)) {
+      const dot = t.node(`sys-team-dot-${owner}`);
+      assert.deepEqual(collectText(dot), [mark], `${owner} mark`);
+      assert.equal(dot.items[0].props.text_color, color, `${owner} mark colour`);
+      assert.equal(t.text(`sys-team-line-${owner}`), line, `${owner} line`);
+    }
+    assert.deepEqual(core.TEAM_STATUSES.map((s) => s.label), ["waiting on you", "down", "stalled", "working", "quiet"]);
+    assert.equal(t.text("sys-teams-h"), "TEAMS · 2 ACTIVE");
+    // The face is one disclosure: a chevron, no nested action, no old tags.
+    assert.match(t.text("sys-team-head-bravo"), /^■ Bravo › 1 of 2 agents · working$/);
+    assert.ok(t.node("sys-team-mark-ops"), "System keeps its >_ badge");
+    assert.ok(t.node("sys-team-ops").props.min_h >= 58);
+    const all = collectText(t.node("sys-teams-sec")).join(" ");
+    assert.doesNotMatch(all, /Catch me up|standby|RUNNING NOW|Running Now|Queued Next|Shipped Today|ALL CLEAR|STALE\b|owed|Moving|Parked/);
+    for (const id of ["sys-team-catchup-bravo", "sys-team-waiting-echo", "sys-focus-rail-bravo"]) assert.equal(t.node(id), null, id);
+
+    // No working team: the head is just "Teams".
+    const idle = await bootTeams(teamsPayload({ pulse: [{ owner: "alpha", status: "quiet" }], fleet: [] }));
+    assert.equal(idle.text("sys-teams-h"), "TEAMS");
+    // Nothing reported at all: the setup slot stands in for the list.
+    const none = await bootTeams(teamsPayload());
+    assert.equal(none.node("sys-teams"), null);
+    assert.ok(none.node("sys-teams-empty"));
   } finally {
     globalThis.fetch = origFetch;
     globalThis.localStorage = origStorage;
   }
+});
+
+test("T13-2. Live Teams: priority line at 6 days (ink), 7 days (dim + Keep this week when open), 14 days (hidden closed)", async () => {
+  const origFetch = globalThis.fetch;
+  const origStorage = globalThis.localStorage;
+  try {
+    globalThis.localStorage = createMockLocalStorage();
+    const pri = (days) => ({ text: `Line at ${days}`, set_at: "2026-12-01T00:00:00Z", age_seconds: days * DAY + 60 });
+    const t = await bootTeams(teamsPayload({
+      pulse: [
+        { owner: "alpha", status: "quiet", priority: pri(6) },
+        { owner: "bravo", status: "quiet", priority: pri(7) },
+        { owner: "charlie", status: "quiet", priority: pri(14) },
+        { owner: "delta", status: "quiet", priority: { text: "Fresh line", set_at: "2026-12-14T00:00:00Z", age_seconds: 30 } },
+        { owner: "echo", status: "quiet" },
+      ],
+    }));
+    const th = harness.themeTokens;
+    const line = (owner) => t.node(`sys-team-priority-${owner}`);
+    assert.deepEqual(collectText(line("alpha")), ["Line at 6", "6d"]);
+    assert.equal(line("alpha").items[0].props.text_color, th.foreground, "6 days: ink");
+    assert.equal(line("alpha").items[0].props.truncate, true, "one ellipsized line");
+    assert.deepEqual(collectText(line("bravo")), ["Line at 7", "7d"]);
+    assert.equal(line("bravo").items[0].props.text_color, th.muted, "7 days: dim");
+    assert.equal(line("charlie"), null, "14 days: off the closed row");
+    assert.deepEqual(collectText(line("delta")), ["Fresh line", "today"]);
+    assert.equal(line("echo"), null, "no priority, no line");
+    assert.doesNotMatch(collectText(t.node("sys-teams")).join(" "), /Keep this week|Edit priority|Add priority/, "closed rows carry no actions");
+
+    for (const owner of ["alpha", "bravo", "charlie", "echo"]) click(t.mod.render(t.cx), `sys-team-head-${owner}`, t.cx);
+    assert.equal(t.text("sys-team-chev-alpha"), "⌄");
+    assert.equal(line("alpha"), null, "open: the full line replaces the closed one");
+    assert.equal(t.text("sys-team-body-alpha"), "Line at 6 6d Edit priority");
+    assert.equal(t.text("sys-team-body-bravo"), "Line at 7 7d Edit priority Keep this week");
+    assert.equal(t.node("sys-team-priority-full-bravo").items[0].props.truncate, undefined, "the open line wraps");
+    assert.equal(t.text("sys-team-body-charlie"), "Line at 14 14d Edit priority Keep this week", "14 days: readable and editable open");
+    assert.equal(t.text("sys-team-body-echo"), "Add priority");
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.localStorage = origStorage;
+  }
+});
+
+test("T13-3. Live Teams: a stale snapshot reads a dash and its age on every row", async () => {
+  const origFetch = globalThis.fetch;
+  const origStorage = globalThis.localStorage;
+  try {
+    globalThis.localStorage = createMockLocalStorage();
+    const stale = fiveStatePayload();
+    stale.collected_at = isoAgo(4 * 60 * 1000 + 5000);
+    const t = await bootTeams(stale);
+    const muted = harness.themeTokens.muted;
+    for (const owner of ["alpha", "bravo", "charlie", "delta", "echo", "ops", "zulu"]) {
+      assert.equal(t.text(`sys-team-line-${owner}`), "— · last seen 4m ago", owner);
+      assert.deepEqual(collectText(t.node(`sys-team-dot-${owner}`)), ["—"]);
+      assert.equal(t.node(`sys-team-dot-${owner}`).items[0].props.text_color, muted);
+    }
+    assert.equal(t.text("sys-teams-h"), "TEAMS", "no team counts as active on a stale snapshot");
+    // A failed load is stale too, at whatever age the last payload has.
+    const fresh = await bootTeams(fiveStatePayload());
+    assert.equal(fresh.text("sys-team-line-bravo"), "1 of 2 agents · working");
+    fresh.mod.system.failed = true;
+    assert.match(fresh.text("sys-team-line-bravo"), /^— · last seen just now$/);
+    // No readable collected_at: a bare dash.
+    const bare = await bootTeams({ ...fiveStatePayload(), collected_at: "" });
+    assert.equal(bare.text("sys-team-line-bravo"), "—");
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.localStorage = origStorage;
+  }
+});
+
+test("T13-4. Live Teams expanded: priority, its actions, waiting cards, active roles, then N quiet", async () => {
+  const origFetch = globalThis.fetch;
+  const origStorage = globalThis.localStorage;
+  try {
+    globalThis.localStorage = createMockLocalStorage();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const t = await bootTeams(teamsPayload({
+      pulse: [{
+        owner: "bravo", status: "waiting_on_you", roster_count: 4, waiting_count: 4,
+        priority: { text: "Land the importer before the demo", set_at: "2026-12-12T00:00:00Z", age_seconds: 2 * DAY + 5 },
+        waiting_cards: [
+          { code: "D7", kind: "decision", subject: "Ship the pricing page?" },
+          { code: "A9", kind: "action", subject: "Rotate the staging key", snoozed: true },
+        ],
+      }],
+      fleet: [
+        { owner: "bravo", name: "bravo-orchestrator", state: "working", role_kind: "orchestrator", app: "claude", ticket_meta: { ticket: "HS42", ticket_url: "https://example.com/HS42" } },
+        { owner: "bravo", name: "bravo-reviewer", state: "blocked", role_kind: "standing", app: "codex", state_since_ts: nowSec - 4320 },
+        { owner: "bravo", name: "bravo-writer", state: "idle", role_kind: "standing" },
+        { owner: "bravo", name: "bravo-scout", state: "idle", role_kind: "standing" },
+      ],
+    }));
+    assert.equal(t.node("sys-team-body-bravo"), null, "closed by default");
+    assert.deepEqual(collectText(t.node("sys-team-priority-bravo")), ["Land the importer before the demo", "2d"]);
+    click(t.mod.render(t.cx), "sys-team-head-bravo", t.cx);
+    const model = core.fleetByTeam(t.mod.system.data.fleet, t.mod.system.data.pulse, { workspaces: TEAM_WS, nowSec }).teams.find((x) => x.owner === "bravo");
+    assert.deepEqual(model.active.map((r) => r.status.key), ["stalled", "working"]);
+    const body = t.node("sys-team-body-bravo");
+    assert.deepEqual(body.items.map((n) => n.nodeId), ["sys-team-priority-full-bravo", "sys-team-priority-actions-bravo", "sys-team-cards-bravo", "sys-team-roles-bravo"]);
+    assert.equal(t.text("sys-team-priority-actions-bravo"), "Edit priority", "2 days old: nothing to renew");
+    assert.equal(t.text("sys-team-cards-bravo"), "Ship the pricing page? D7 Rotate the staging key A9 · snoozed +2 more on the deck");
+    const roles = t.node("sys-team-roles-bravo");
+    assert.deepEqual(roles.items.map((n) => n.nodeId), ["sys-bravo-agent-bravo-reviewer", "sys-bravo-agent-bravo-orchestrator", "sys-idle-toggle-bravo"]);
+    for (const [i, r] of model.active.entries()) {
+      const want = [r.label, r.vendor, r.status.label, r.ticketUrl ? `${r.meta} ↗` : r.meta].filter(Boolean).join(" ");
+      assert.equal(collectText(roles.items[i]).join(" "), want);
+    }
+    assert.match(collectText(roles.items[0]).join(" "), / codex stalled 1h 12m$/);
+    assert.match(collectText(roles.items[1]).join(" "), / claude working HS42 ↗$/);
+    assert.equal(t.text("sys-idle-toggle-bravo"), "2 quiet ›");
+    assert.equal(t.node("sys-bravo-idle-agent-bravo-writer"), null);
+    click(t.mod.render(t.cx), "sys-idle-toggle-bravo", t.cx);
+    assert.ok(t.mod.system.openIdle.has("bravo"));
+    assert.deepEqual(t.node("sys-team-roles-bravo").items.slice(3).map((n) => n.nodeId).sort(), ["sys-bravo-idle-agent-bravo-scout", "sys-bravo-idle-agent-bravo-writer"]);
+    assert.ok(borderDepthOf(t.node("sys-teams")) <= 1, "one hairline list, no nested cards");
+
+    // A waiting card opens (workspace, code); a role focuses its terminal.
+    const opened = [];
+    t.mod.openCardFromSystem = (code, _cx, owner) => opened.push([code, owner]);
+    click(t.mod.render(t.cx), "sys-team-card-bravo-D7", t.cx);
+    assert.deepEqual(opened, [["D7", "bravo"]]);
+    assert.equal(typeof t.node("sys-bravo-agent-bravo-reviewer").handlers.click, "function");
+    assert.equal(t.node("sys-team-head-bravo").handlers.click !== undefined, true);
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.localStorage = origStorage;
+  }
+});
+
+test("T13-5. Priority editor: Save, Clear and Keep this week send one exact PUT; a failure keeps the draft with Retry", async () => {
+  const origFetch = globalThis.fetch;
+  const origStorage = globalThis.localStorage;
+  try {
+    globalThis.localStorage = createMockLocalStorage();
+    let fail = false;
+    const answers = [];
+    const routes = (method, p, body) => {
+      if (method !== "PUT" || !p.startsWith("/api/team/")) return null;
+      if (fail) return { status: 503, body: { error: "busy" } };
+      const owner = p.split("/")[3];
+      const prev = answers.at(-1)?.priority || null;
+      const priority = body.renew ? { ...prev, age_seconds: 0 } : (body.text ? { text: body.text, set_at: "2026-12-14T00:00:00Z", age_seconds: 0 } : null);
+      answers.push({ ok: true, owner, priority });
+      return { body: answers.at(-1) };
+    };
+    const t = await bootTeams(teamsPayload({ pulse: [{ owner: "bravo", status: "quiet" }, { owner: "alpha", status: "quiet" }] }), routes);
+    const ed = () => t.mod.system.priorityEdit;
+    click(t.mod.render(t.cx), "sys-team-head-bravo", t.cx);
+    assert.equal(t.text("sys-team-body-bravo"), "Add priority");
+
+    // Add: one single-line field, Save / Cancel (no Clear while nothing is saved); typing turns triage keys off.
+    click(t.mod.render(t.cx), "sys-team-priority-edit-bravo", t.cx);
+    assert.equal(ed().owner, "bravo");
+    assert.equal(ed().input.focused, true);
+    assert.equal(t.mod.isTextEntryOpen(), true);
+    const field = t.node("sys-team-priority-editor-bravo");
+    assert.equal(field.items[0].tag, "Input");
+    assert.equal(field.items[0].props.h, 34, "single line");
+    assert.equal(t.text("sys-team-priority-editor-bravo"), "Save Cancel");
+    assert.equal(t.node("sys-team-priority-edit-bravo"), null, "the editor replaces Add priority");
+
+    // Over the limit: nothing is sent, the draft stays.
+    ed().input.set_value("x".repeat(core.PRIORITY_MAX_CHARS + 1));
+    click(t.mod.render(t.cx), "sys-team-priority-save-bravo", t.cx);
+    await t.cx.flush();
+    assert.deepEqual(t.puts(), []);
+    assert.match(t.text("sys-team-priority-note-bravo"), /^81 of 80 characters/);
+
+    // A failed save keeps the editor and the words, and offers Retry.
+    ed().input.set_value("  Land the   importer  ");
+    fail = true;
+    click(t.mod.render(t.cx), "sys-team-priority-save-bravo", t.cx);
+    await t.cx.flush();
+    assert.deepEqual(t.puts().map((c) => [c.path, c.body]), [["/api/team/bravo/priority", { text: "Land the importer" }]]);
+    assert.equal(t.puts()[0].headers["Content-Type"], "application/json");
+    assert.equal(ed().input.value(), "  Land the   importer  ", "the draft stays as typed");
+    assert.equal(t.text("sys-team-priority-failed-bravo"), "Couldn’t save. Retry");
+    assert.equal(t.node("sys-team-priority-bravo"), null);
+
+    // Retry re-sends; success closes the editor and patches the row without a System reload.
+    fail = false;
+    const systemGets = t.calls.filter((c) => c.method === "GET" && c.path.startsWith("/api/system")).length;
+    click(t.mod.render(t.cx), "sys-team-priority-retry-bravo", t.cx);
+    await t.cx.flush();
+    assert.deepEqual(t.puts().at(-1).body, { text: "Land the importer" });
+    assert.equal(ed(), null);
+    assert.equal(t.mod.isTextEntryOpen(), false);
+    assert.equal(t.node("sys-team-priority-failed-bravo"), null);
+    assert.equal(t.text("sys-team-body-bravo"), "Land the importer today Edit priority");
+    assert.equal(t.calls.filter((c) => c.method === "GET" && c.path.startsWith("/api/system")).length, systemGets);
+
+    // Edit: seeded with the saved line, and now Clear is offered. Enter saves, Escape cancels.
+    click(t.mod.render(t.cx), "sys-team-priority-edit-bravo", t.cx);
+    assert.equal(ed().input.value(), "Land the importer");
+    assert.equal(t.text("sys-team-priority-editor-bravo"), "Save Cancel Clear");
+    ed().input.set_value("Ship the importer");
+    t.node("sys-team-priority-editor-bravo").handlers.key_down({ key: "enter" }, t.cx);
+    await t.cx.flush();
+    assert.deepEqual(t.puts().at(-1).body, { text: "Ship the importer" });
+    assert.equal(ed(), null);
+    click(t.mod.render(t.cx), "sys-team-priority-edit-bravo", t.cx);
+    const input = ed().input;
+    input.set_value("thrown away");
+    t.node("sys-team-priority-editor-bravo").handlers.key_down({ key: "escape" }, t.cx);
+    assert.equal(ed(), null);
+    assert.equal(input.released, true);
+    assert.equal(t.puts().length, 3, "Cancel sends nothing");
+    assert.match(t.text("sys-team-body-bravo"), /^Ship the importer today/);
+
+    // Keep this week: {renew: true}, offered only once the line is 7 days old.
+    t.mod.system.data = { ...t.mod.system.data, pulse: t.mod.system.data.pulse.map((r) => (r.owner === "bravo" ? { ...r, priority: { ...r.priority, age_seconds: 8 * DAY } } : r)) };
+    assert.equal(t.text("sys-team-priority-actions-bravo"), "Edit priority Keep this week");
+    click(t.mod.render(t.cx), "sys-team-priority-keep-bravo", t.cx);
+    await t.cx.flush();
+    assert.deepEqual([t.puts().at(-1).path, t.puts().at(-1).body], ["/api/team/bravo/priority", { renew: true }]);
+    assert.equal(t.text("sys-team-body-bravo"), "Ship the importer today Edit priority");
+
+    // A failed renew has no editor: the row still says Couldn't save, and Retry sends the same change.
+    t.mod.system.data = { ...t.mod.system.data, pulse: t.mod.system.data.pulse.map((r) => (r.owner === "bravo" ? { ...r, priority: { ...r.priority, age_seconds: 8 * DAY } } : r)) };
+    fail = true;
+    click(t.mod.render(t.cx), "sys-team-priority-keep-bravo", t.cx);
+    await t.cx.flush();
+    assert.equal(t.text("sys-team-priority-failed-bravo"), "Couldn’t save. Retry");
+    fail = false;
+    click(t.mod.render(t.cx), "sys-team-priority-retry-bravo", t.cx);
+    await t.cx.flush();
+    assert.deepEqual(t.puts().at(-1).body, { renew: true });
+    assert.equal(t.node("sys-team-priority-failed-bravo"), null);
+
+    // Clear: {text: ""}; the line leaves the row. A failed Clear retries as a Clear, never as a save of the draft.
+    click(t.mod.render(t.cx), "sys-team-priority-edit-bravo", t.cx);
+    fail = true;
+    click(t.mod.render(t.cx), "sys-team-priority-clear-bravo", t.cx);
+    await t.cx.flush();
+    assert.deepEqual(t.puts().at(-1).body, { text: "" });
+    assert.equal(ed().input.value(), "Ship the importer", "the field keeps its words");
+    assert.equal(t.text("sys-team-priority-failed-bravo"), "Couldn’t save. Retry");
+    fail = false;
+    click(t.mod.render(t.cx), "sys-team-priority-retry-bravo", t.cx);
+    await t.cx.flush();
+    assert.deepEqual(t.puts().at(-1).body, { text: "" });
+    assert.equal(ed(), null);
+    assert.equal(t.text("sys-team-body-bravo"), "Add priority");
+
+    // A System poll that started before a save cannot bring the old line back; the next poll is the truth again.
+    const liveFetch = globalThis.fetch;
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    globalThis.fetch = async (url, opts = {}) => {
+      const res = await liveFetch(url, opts);
+      if ((opts.method || "GET") === "GET" && String(url).includes("/api/system")) await gate;
+      return res;
+    };
+    t.mod.system.loading = false;
+    assert.equal(t.mod.loadSystem(t.cx), true, "the old poll is in flight");
+    click(t.mod.render(t.cx), "sys-team-priority-edit-bravo", t.cx);
+    ed().input.set_value("Newest line");
+    click(t.mod.render(t.cx), "sys-team-priority-save-bravo", t.cx);
+    await t.cx.flush();
+    assert.equal(t.text("sys-team-body-bravo"), "Newest line today Edit priority");
+    release();
+    await t.cx.flush();
+    assert.equal(t.text("sys-team-body-bravo"), "Newest line today Edit priority", "the older poll (no priority) lost");
+    globalThis.fetch = liveFetch;
+    assert.equal(t.mod.loadSystem(t.cx), true);
+    await t.cx.flush();
+    assert.equal(t.text("sys-team-body-bravo"), "Add priority", "a poll that started after the save is the server's word");
+    assert.equal(t.mod.system.priorityStamps.size, 0);
+
+    // Saving an empty field with nothing saved is a plain Cancel; folding the row drops the editor.
+    click(t.mod.render(t.cx), "sys-team-head-alpha", t.cx);
+    click(t.mod.render(t.cx), "sys-team-priority-edit-alpha", t.cx);
+    const sent = t.puts().length;
+    click(t.mod.render(t.cx), "sys-team-priority-save-alpha", t.cx);
+    await t.cx.flush();
+    assert.equal(ed(), null);
+    click(t.mod.render(t.cx), "sys-team-priority-edit-alpha", t.cx);
+    click(t.mod.render(t.cx), "sys-team-head-alpha", t.cx);
+    assert.equal(ed(), null, "a folded row holds no live field");
+    click(t.mod.render(t.cx), "sys-team-head-alpha", t.cx);
+    click(t.mod.render(t.cx), "sys-team-priority-edit-alpha", t.cx);
+    t.mod.setMissionView("deck", t.cx);
+    assert.equal(ed(), null, "leaving Live drops the editor");
+    assert.equal(t.puts().length, sent);
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.localStorage = origStorage;
+  }
+});
+
+test("T13-6. api.js team priority PUT: exact bodies, exact owner, nothing else", async () => {
+  const api = await import(path.join(MOD_DIR, "api.js"));
+  assert.deepEqual(api.teamPriorityBody({ text: " a  b " }), { text: "a b" });
+  assert.deepEqual(api.teamPriorityBody({ text: "" }), { text: "" });
+  assert.deepEqual(api.teamPriorityBody({ renew: true }), { renew: true });
+  assert.equal(api.teamPriorityBody({ text: "x".repeat(80) }).text.length, 80);
+  for (const bad of [null, [], {}, { renew: false }, { renew: "true" }, { text: 3 }, { text: "a\nb" }, { text: "x".repeat(81) }, { text: "a", renew: true }, { owner: "ops" }]) {
+    assert.equal(api.teamPriorityBody(bad), null, JSON.stringify(bad));
+  }
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, opts = {}) => {
+    calls.push({ url: String(url), method: opts.method, body: opts.body, headers: opts.headers });
+    return { ok: true, status: 200, async json() { return { ok: true, owner: "ops", priority: null }; } };
+  };
+  try {
+    const client = api.createClient({ url: BASE, token: "tok" });
+    await client.putTeamPriority("ops", { text: "One line" });
+    assert.deepEqual([calls[0].url, calls[0].method, calls[0].body], [`${BASE}/api/team/ops/priority`, "PUT", '{"text":"One line"}']);
+    assert.equal(calls[0].headers["Content-Type"], "application/json");
+    assert.equal(calls[0].headers.Authorization, "Bearer tok");
+    for (const owner of ["Ops", "../ops", "", "ops/x", null, "a".repeat(33)]) {
+      await assert.rejects(() => client.putTeamPriority(owner, { text: "x" }), /Invalid workspace/);
+    }
+    await assert.rejects(() => client.putTeamPriority("ops", { text: "a\nb" }), /Invalid priority/);
+    assert.equal(calls.length, 1, "a refused change never reaches the network");
+    await assert.rejects(() => api.putRoutinePreset(BASE, "tok", "NOPE", { enabled: true }, "abcd1234"), /Invalid playbook\./);
+    await assert.rejects(() => api.putRoutinePreset(BASE, "tok", "balance-deck-curate", { nope: 1 }, "abcd1234"), /Invalid playbook change\./);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("T13-7. Catch me up has one home: no button for it on Live, the Balance strip, Activity or the Working shelf", () => {
+  const src = (f) => fs.readFileSync(path.join(MOD_DIR, f), "utf8");
+  for (const f of ["system.js", "balance.js", "activity.js", "cards.js", "mission.js"]) {
+    assert.doesNotMatch(src(f), /catchupButtonState|requestWorkspaceCatchup|Catch me up/, `${f} draws no Catch me up`);
+  }
+  assert.match(src("routines.js"), /requestWorkspaceCatchup/, "Playbooks > On demand keeps it");
+  const sys = src("system.js");
+  for (const gone of ["renderFocusRail", "focusPipelineState", "focusSetAgeText", "DEFAULT_STALL_REASON", "Running Now", "Queued Next", "Shipped Today", "standby", "sys-team-waiting", "teamToneColor"]) {
+    assert.equal(sys.includes(gone), false, `system.js still has ${gone}`);
+  }
+  for (const gone of ["teamTileModel", "focusForTeam", "focusSetAgeText", "focusPipelineState", "DEFAULT_STALL_REASON", "pulseChip"]) {
+    assert.equal(core[gone], undefined, `core.${gone} is gone`);
+  }
+  assert.match(src("routines.js"), /"BUILT-IN PLAYBOOKS"/);
+  assert.doesNotMatch(src("routines.js"), /STEER PRESETS|"Steer preset"/);
+  assert.match(src("undo.js"), /"Playbook updated"/);
 });
 
 test("Quick Dump defaults to the active workspace or System, preserves Auto across polls, and resets after send", async () => {

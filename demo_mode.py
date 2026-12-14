@@ -441,6 +441,14 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
             d.record_balance_vote(card_id=f"starter-{n:02d}", vote="up")
         for n in (11, 12):
             d.record_balance_vote(card_id=f"starter-{n:02d}", vote="down", reason="Too generic")
+        # Live > Teams priority lines at every age the list draws: fresh (2 days), dimmed with "Keep this week"
+        # (9 days), and Personal with none, so "Add priority" shows too.
+        now = desk_d.utc_now()
+        d.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('team_priorities', ?)", (json.dumps({
+            "product": {"text": "Get Checkout V2 into public beta", "set_at": desk_d.iso_utc(now - dt.timedelta(days=2))},
+            "ops": {"text": "Resume every role after a reboot", "set_at": desk_d.iso_utc(now - dt.timedelta(days=9))},
+        }),))
+        d.conn.commit()
     finally:
         d.close()
 
@@ -673,12 +681,15 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any],
              "ticket_meta": {"ticket": "OPS-42", "status": "In Progress"}},
             {"owner": "personal", "team_label": "Personal", "name": "personal-orchestrator", "display_label": "Orchestrator", "role_kind": "orchestrator", "state": "idle"},
         ],
+        # Every configured workspace has a Pulse row. `fleet_status` is the state under the open cards; the desk's
+        # own open Decision and Action cards decide "waiting on you" below, as on a live desk.
         "pulse": [
-            {"owner": "product", "state": "waiting_on_you", "active_count": 2, "outcome_line": "Waiting on checkout cache decision",
-             "open_cards": 2, "blocking_code": "PS2", "blocking_subject": "Checkout latency: ship edge cache tonight?"},
-            {"owner": "ops", "state": "stalled", "active_count": 0, "outcome_line": "PR #412 ready for deploy window"},
-            # D248: every configured workspace has a Pulse row; a caught-up team renders as a Standby tile.
-            {"owner": "personal", "state": "caught_up", "active_count": 0, "queue_ready": 0, "resolved_today": 3},
+            {"owner": "product", "state": "moving", "fleet_status": "working", "active_count": 2, "roster_count": 7,
+             "seen_ts": now_ts, "outcome_line": "Waiting on checkout cache decision"},
+            {"owner": "ops", "state": "stalled", "fleet_status": "stalled", "active_count": 0, "roster_count": 4,
+             "seen_ts": now_ts, "blocked_count": 1, "outcome_line": "PR #412 ready for deploy window"},
+            {"owner": "personal", "state": "caught_up", "fleet_status": "quiet", "active_count": 0, "roster_count": 1,
+             "seen_ts": now_ts, "queue_ready": 0, "resolved_today": 3},
         ],
         "steer_counts": {"product": 1, "ops": 0, "personal": 0},
         "focus": {
@@ -761,6 +772,10 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any],
     snap["focus"] = system_status.project_live_focus(snap["fleet"], snap["focus"], snap["focus"].keys(), now=now_ts,
                                                      owed=system_status.derive_owed_focus(db_path, now=now_ts),
                                                      projects={"product": demo_projects_feed(now_dt)})
+    cards = system_status._pulse_cards(db_path, now_ts, tuple(row["owner"] for row in snap["pulse"]))
+    priorities = system_status.load_team_priorities(db_path)
+    snap["pulse"] = [system_status.with_team_priority(system_status.with_team_waiting(row, cards, now_ts), priorities, now_ts)
+                     for row in snap["pulse"]]
     return snap
 
 

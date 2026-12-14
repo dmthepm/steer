@@ -193,7 +193,6 @@ function _syncBodyOverflow() {
   const setSheet = document.getElementById("settingsSheet");
   const balSheet = document.getElementById("balanceSheet");
   const mixSheet = document.getElementById("mixSheet");
-  const focusSheet = document.getElementById("focusSheet");
   const snooze = document.getElementById("snoozeBackdrop");
   const detailOpen = !!(d && d.classList.contains("open")) || !!(rd && rd.classList.contains("open"));
   const sysOpen = !!(s && s.classList.contains("open")) || !!(rp && rp.classList.contains("open"));
@@ -202,7 +201,6 @@ function _syncBodyOverflow() {
     (setSheet && !setSheet.hidden)
     || (balSheet && !balSheet.hidden)
     || (mixSheet && !mixSheet.hidden)
-    || (focusSheet && !focusSheet.hidden)
     || (snooze && snooze.classList.contains("open"))
   );
   const anyOpen = detailOpen || sysOpen || lbOpen || sheetOpen;

@@ -39,25 +39,30 @@ test("systemWorkspace / orderWorkspaces / teamMark", () => {
   assert.equal(core.systemOwnerId(WS), "ops");
 });
 
-test("fleetByTeam pins System first regardless of state or pulse flag", () => {
+test("fleetByTeam lists System with its mark and sorts it by status like every team", () => {
   const fleet = [
     { owner: "product", name: "product-orchestrator", role_kind: "orchestrator", state: "working" },
     { owner: "ops", name: "ops-orchestrator", role_kind: "orchestrator", state: "idle" },
   ];
-  const out = core.fleetByTeam(fleet, [], { teamOrder: ORDER, workspaces: WS });
-  assert.equal(out.system.owner, "ops");
-  assert.equal(out.system.isSystem, true);
-  assert.equal(out.system.active, false, "a quiet System stays standby but still leads");
-  assert.deepEqual(out.teams.map((t) => t.owner), ["ops", "product"]);
-  assert.ok(!out.active.some((t) => t.isSystem) && !out.inactive.some((t) => t.isSystem));
+  const pulse = [
+    { owner: "product", status: "working", fleet_status: "working", active_count: 1, roster_count: 1 },
+    { owner: "ops", status: "quiet", fleet_status: "quiet", active_count: 0, roster_count: 1 },
+  ];
+  const out = core.fleetByTeam(fleet, pulse, { teamOrder: ORDER, workspaces: WS });
+  assert.deepEqual(out.teams.map((t) => [t.owner, t.status.key]), [["product", "working"], ["ops", "quiet"], ["personal", "unknown"]],
+    "worst status first: a quiet System follows a working team, and a silent configured team is a dash");
+  assert.deepEqual(out.teams.map((t) => t.isSystem), [false, true, false]);
   assert.equal(out.activeCount, 1);
-  // No roles reported yet: the System row is still listed.
+  // A System that is down leads, like any team that is down.
+  const down = core.fleetByTeam(fleet, [pulse[0], { ...pulse[1], status: "down", fleet_status: "down" }], { teamOrder: ORDER, workspaces: WS });
+  assert.equal(down.teams[0].owner, "ops");
+  // No roles reported yet: every configured workspace is still listed, and nothing counts as reported.
   const empty = core.fleetByTeam([], [], { teamOrder: ORDER, workspaces: WS });
-  assert.deepEqual(empty.teams.map((t) => t.owner), ["ops"]);
-  // Legacy config: no System, old shape still holds.
-  const legacy = core.fleetByTeam(fleet, [], { teamOrder: ORDER, workspaces: LEGACY });
-  assert.equal(legacy.system, null);
-  assert.deepEqual(legacy.teams.map((t) => t.owner), ["product", "ops"]);
+  assert.deepEqual(empty.teams.map((t) => t.owner).sort(), ["ops", "personal", "product"]);
+  assert.equal(empty.reported, false);
+  // Legacy config: no System workspace, no System row.
+  const legacy = core.fleetByTeam(fleet, pulse, { teamOrder: ORDER, workspaces: LEGACY });
+  assert.ok(legacy.teams.every((t) => !t.isSystem));
 });
 
 test("groupWaitingByOwner and playbookGroups pin System first", () => {

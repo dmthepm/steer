@@ -473,6 +473,26 @@ class DeckApp:
         out["preset"] = next(p for p in out["presets"] if p["id"] == preset_id)
         return out
 
+    def set_team_priority(self, owner: str, payload: Any) -> Dict[str, Any]:
+        """The operator's one-line priority for a team: {"text": "<= 80 chars"} saves ("" clears) and
+        {"renew": true} keeps the words and moves the stamp. Returns the stored line as /api/system shows it."""
+        if not isinstance(payload, dict) or set(payload) not in ({"text"}, {"renew"}) or payload.get("renew") not in (None, True):
+            raise ValueError("expected {text} or {renew: true}")
+        if not self.lock.acquire(timeout=PRESET_WRITE_WAIT_SEC):
+            raise PresetWriteBusy()
+        try:
+            d = self._open(busy_timeout_ms=int(PRESET_WRITE_WAIT_SEC * 1000))
+            try:
+                stored = d.set_team_priority(owner, text=payload.get("text"), renew="renew" in payload)
+            except sqlite3.OperationalError as exc:
+                raise PresetWriteBusy() from exc
+            finally:
+                d.close()
+        finally:
+            self.lock.release()
+        now_ts = desk_d.utc_now(self.now_fn()).timestamp()
+        return {"ok": True, "owner": owner, "priority": system_status.team_priority_view(stored, now_ts)}
+
     def attach_routine_presets(self, snap: Dict[str, Any]) -> Dict[str, Any]:
         """/api/system with the presets section; runner rows that materialize a preset are not listed twice."""
         out = dict(snap)
@@ -2537,7 +2557,9 @@ def make_handler(app: DeckApp):
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "cross-site request blocked"})
                 return
             preset_id = path[len("/api/routine-presets/"):] if path.startswith("/api/routine-presets/") else None
-            if path != "/api/preferences" and preset_id is None:
+            team_owner = (path[len("/api/team/"):-len("/priority")]
+                          if path.startswith("/api/team/") and path.endswith("/priority") else None)
+            if path != "/api/preferences" and preset_id is None and team_owner is None:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                 return
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -2559,6 +2581,9 @@ def make_handler(app: DeckApp):
                 return
             if preset_id is not None:
                 self._put_routine_preset(preset_id, payload)
+                return
+            if team_owner is not None:
+                self._put_team_priority(team_owner, payload)
                 return
             if (
                 not isinstance(payload, dict)
@@ -2604,6 +2629,18 @@ def make_handler(app: DeckApp):
                 self._send_json(HTTPStatus.OK, app.set_routine_preset(preset_id, payload, idempotency_key=key))
             except desk_d.IdempotencyConflictError as exc:
                 self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except PresetWriteBusy:
+                self._send(HTTPStatus.SERVICE_UNAVAILABLE, json.dumps({"error": "busy, try again"}).encode("utf-8"),
+                           "application/json; charset=utf-8", extra_headers={"Retry-After": "1"})
+
+        def _put_team_priority(self, owner: str, payload: Any) -> None:
+            """The operator's own line for one configured team. Nothing but this route writes it."""
+            try:
+                self._send_json(HTTPStatus.OK, app.set_team_priority(owner, payload))
+            except KeyError:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown workspace"})
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             except PresetWriteBusy:

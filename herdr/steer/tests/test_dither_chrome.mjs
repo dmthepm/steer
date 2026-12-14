@@ -764,6 +764,17 @@ test("DC-5. Contrast across the 5 shipped theme JSONs: badge, chip, keycap and b
       aa(t.foreground, t.raised, "secondary button / option label");
       aa(t.muted, sc.accentTint, "ALERT pill");
       aa(t.canvas, sc.action, "Action Done");
+      // Live > Teams: the status mark is a non-text glyph (3:1 on the card and on the row's hover fill);
+      // the words beside it (status label, vendor, age) read in the AA ink steps checked above.
+      for (const [what, hue] of [["waiting / stalled mark", sc.watchInk], ["down mark", sc.urgentInk], ["working mark", sc.rec], ["quiet mark", t.muted]]) {
+        for (const bg of [card, t.hover || t.raised]) {
+          const r = contrast(hue, bg, card);
+          assert.ok(r >= 3, `${f}: ${what} ${hue} on ${bg} = ${r.toFixed(2)}:1 (want >= 3)`);
+        }
+      }
+      aa(t.muted, t.hover || t.raised, "muted ink on a hovered team row");
+      aa(sc.watchInk, t.hover || t.raised, "stalled role label on a hovered row");
+      aa(sc.urgentInk, t.hover || t.raised, "down role label on a hovered row");
       // Hover steps further from the card than the matte surface (dither-light used to invert it).
       assert.ok(contrast(t.hover, card) > contrast(t.raised, card), `${f}: hover is a step beyond raised`);
       assert.ok(contrast(sc.body, card) < contrast(t.foreground, card) && contrast(sc.body, card) > contrast(t.muted, card), `${f}: body sits between ink and muted`);

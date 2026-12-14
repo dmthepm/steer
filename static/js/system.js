@@ -142,31 +142,15 @@ function _stopHostAgeTicker() {
 }
 
 let businessPulse = [];
-const pulseStates = {
-  waiting_on_you: "Waiting on you", quota: "Quota", spinning: "Spinning",
-  moving: "Moving", stalled: "Stalled", caught_up: "Caught up", quiet: "Quiet", down: "Down",
-};
-const pulseAlerts = new Set(["spinning", "stalled", "quota", "waiting_on_you", "down"]);
-// HS86 (D108): a dead orchestrator is crit, not just amber.
-const pulseCrit = new Set(["down"]);
-function pulseAlertClass(row) {
-  return (pulseAlerts.has(row.state) ? " is-alert" : "") + (pulseCrit.has(row.state) ? " is-crit" : "");
-}
 
+// A team's health on the Pulse strip: one of the five status words (core teamStatus), or, while it waits on
+// you, what it is waiting for (the first waiting card's subject).
 function pulseBadge(row) {
-  // Waiting on you: the pill says what is waiting (the blocking card's subject), not only that something is.
   const waiting = window.SteerCore.waitingPill(row);
   if (waiting) return `<span class="pulse-badge is-waiting is-alert" title="${esc(waiting.label)}">${esc(waiting.text)}</span>`;
-  const label = Object.hasOwn(pulseStates, row.state) ? pulseStates[row.state] : pulseStates.quiet;
-  return `<span class="pulse-badge${pulseAlertClass(row)}">${label}</span>`;
-}
-
-// System team rows: the same answer as one tappable line under the row, opening the blocking card.
-function teamWaitingHtml(pulse) {
-  const waiting = window.SteerCore.waitingPill(pulse);
-  if (!waiting) return "";
-  return `<button class="quiet-row team-waiting" type="button" data-code="${esc(waiting.code)}" data-owner="${esc(waiting.owner)}" aria-label="${esc(`${waiting.label}. Open card`)}" onclick="openTeamTileCard(event, this.dataset.code, this.dataset.owner)">`
-    + `<span class="quiet-row-dot is-action" aria-hidden="true"></span><span class="quiet-row-text">${esc(waiting.text)}</span><span class="quiet-row-meta">${esc(waiting.meta)}</span></button>`;
+  const st = window.SteerCore.teamStatus(row);
+  const cls = st.key === "down" ? " is-alert is-crit" : (st.key === "stalled" || st.key === "waiting_on_you" ? " is-alert" : "");
+  return `<span class="pulse-badge${cls}">${esc(st.label)}</span>`;
 }
 
 // Status primitives (docs/DESIGN.md): live panes read "N agents"; "working" is reserved for requests.
@@ -219,7 +203,7 @@ function quietPulseRows() {
 }
 
 // HS199=A / D182: quiet Balance Deck footer strip. Collapsed: one tone dot + one calm line +
-// chevron (no "Daily Pulse" label). Expanded: Active Alerts, Parked Actions, Live Teams + Catch me up.
+// chevron (no "Daily Pulse" label). Expanded: Active Alerts, Parked Actions, Live Teams.
 // Session-only open state survives re-renders.
 let pulseMiniOpen = false;
 let quietAlerts = [];
@@ -247,7 +231,7 @@ function renderQuietPulseStrip() {
   const sum = _quietSummary(rows);
   const parked = Array.isArray(parkedActionItems) ? parkedActionItems.length : 0;
   if (!rows.length && !quietAlerts.length && !parked && sum.tone === "calm" && sum.text === "All calm") return "";
-  const dots = rows.map(row => `<span class="quiet-dot is-${esc(window.SteerCore.quietTeamTone(row.state))}" title="${esc(pulseTeamLabel(row))}"></span>`).join("");
+  const dots = rows.map(row => `<span class="quiet-dot is-${esc(window.SteerCore.quietTeamTone(row))}" title="${esc(pulseTeamLabel(row))}"></span>`).join("");
   const alertsHtml = quietAlerts.length ? `<div class="quiet-sec">
       <div class="quiet-sec-h">Active Alerts</div>
       ${_quietAlertRows().map(a => {
@@ -268,7 +252,6 @@ function renderQuietPulseStrip() {
           <span class="pulse-team-line">${esc(pulseTeamLabel(row))} ${pulseBadge(row)}${pulseIncidentBadge(row)}</span>
           ${pulseSummary(row)}
         </button>
-        ${catchupButtonHtml(row.owner)}
       </div>`).join("")}
     </div>` : "";
   return `<details class="quiet-strip is-${esc(sum.tone)}" id="quietStrip"${pulseMiniOpen ? " open" : ""} ontoggle="setPulseMiniOpen(this.open)">
@@ -481,120 +464,6 @@ function machineHostStripHtml(data) {
     </div>`;
 }
 
-// ---- Live: teams --------------------------------------------------------------------------------
-// One Teams list (active first, standby muted beneath); a row expands its live roles in place.
-
-const ROLE_MARK_SVGS = {
-  shell: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="4" width="19" height="16" rx="3"/><polyline points="7 10 10 12.5 7 15"/><line x1="12.5" y1="15" x2="16.5" y2="15"/></svg>`,
-};
-
-function shellMarkHtml(row) {
-  return window.SteerCore.fleetProviderKey(row) === "shell"
-    ? `<span class="role-mark is-shell" role="img" aria-label="Bare shell" title="Bare shell">${ROLE_MARK_SVGS.shell}</span>`
-    : "";
-}
-
-function ticketChipsHtml(a) {
-  const tm = a && a.ticket_meta && a.ticket_meta.ticket ? a.ticket_meta : null;
-  if (!tm) return "";
-  const parts = [];
-  if (tm.ticket_url && safeHttpUrl(tm.ticket_url)) {
-    parts.push(`<a class="ticket-link" href="${esc(tm.ticket_url)}" target="_blank" rel="noopener noreferrer">${esc(tm.ticket)} ↗</a>`);
-  } else {
-    parts.push(`<span class="ticket-state">${esc(tm.ticket)}</span>`);
-  }
-  if (tm.status) parts.push(`<span class="ticket-state">${esc(tm.status)}</span>`);
-  if (tm.stale && tm.verified_label) {
-    parts.push(`<span class="ticket-stale">${esc(tm.verified_label)}</span>`);
-  } else if (tm.verified_label) {
-    parts.push(`<span class="ticket-state">${esc(tm.verified_label)}</span>`);
-  }
-  if (tm.pr && tm.pr_url && safeHttpUrl(tm.pr_url)) {
-    parts.push(`<a class="pr-link" href="${esc(tm.pr_url)}" target="_blank" rel="noopener noreferrer">${esc(tm.pr)} ↗</a>`);
-  }
-  return `<div class="fleet-meta">${parts.join("")}</div>`;
-}
-
-function fleetStateClass(st) {
-  return (st === "idle" || st === "done") ? "ok" : (st === "working" ? "working" : (st === "blocked" ? "blocked" : (st === "shell" ? "shell" : "")));
-}
-
-// Live / down roles in the Focus Sheet's ROLES (core sortFleet order; tasks under "Active Tasks").
-function fleetRowsHtml(list) {
-  if (!list.length) return `<div class="meter-sub">None reported.</div>`;
-  const hasStanding = list.some(x => (x.role_kind || "standing") !== "task" && !(x.ticket_meta && x.ticket_meta.ticket));
-  let sawTaskHeader = false;
-  return list.map(a => {
-    const st = String(a.state || "unknown").toLowerCase();
-    const isTask = a.role_kind === "task" || Boolean(a.ticket_meta && a.ticket_meta.ticket);
-    let sep = "";
-    if (!sawTaskHeader && isTask && hasStanding) {
-      sawTaskHeader = true;
-      sep = `<div class="fleet-subhead">Active Tasks</div>`;
-    }
-    return `${sep}<div class="fleet-row" data-agent-name="${esc(a.name)}" title="${esc(a.name)}">
-      <div class="fleet-main">
-        <div class="fleet-title-line">${shellMarkHtml(a)}<span class="fleet-name">${esc(a.display_label || a.name)}</span></div>
-        ${ticketChipsHtml(a)}
-      </div>
-      ${providerMarkHtml(a, { live: true })}
-      <span class="state-pill ${fleetStateClass(st)}">${esc(st)}</span>
-    </div>`;
-  }).join("");
-}
-
-// HS202 (D184) Option C: idle / ready rows show a quiet recency dot + short age, most recent first.
-function idleDrawerHtml(owner, list) {
-  if (!list.length) return "";
-  const prep = window.SteerCore.prepareIdleAgents(list, Date.now() / 1000);
-  let headRight = `<span>tap to expand</span>`;
-  const rowsHtml = prep.rows.map(r => {
-    const a = r.agent;
-    const ageTitle = r.ageSec === null ? "No idle timestamp yet" : `Idle ${r.label}`;
-    return `<div class="fleet-row idle-row" data-agent-name="${esc(a.name)}" title="${esc(a.name)}">
-      <div class="fleet-main">
-        <div class="fleet-title-line">${shellMarkHtml(a)}<span class="fleet-name${r.tier === "cold" ? " cold" : ""}">${esc(a.display_label || a.name)}</span></div>
-      </div>
-      ${providerMarkHtml(a, { live: true })}
-      <span class="idle-recency idle-recency--${esc(r.tier)}" title="${esc(ageTitle)}"><span class="idle-dot" aria-hidden="true"></span><span class="idle-age">${esc(r.label)}</span></span>
-    </div>`;
-  }).join("");
-  if (prep.hasRecencyData) {
-    headRight = `<span class="idle-active-today${prep.activeTodayCount > 0 ? " has-active" : ""}">${prep.activeTodayCount} active today</span>`;
-  }
-  return `<details class="fleet-idle-details" data-idle-owner="${esc(owner)}">
-      <summary><span><span class="idle-chev" aria-hidden="true">▸</span>${list.length} idle / ready</span>${headRight}</summary>
-      <div class="fleet-idle-body"><div class="fleet-grid">${rowsHtml || `<div class="meter-sub">None reported.</div>`}</div></div>
-    </details>`;
-}
-
-// Live > Teams: every reported team (core order: System, active, standby), then every configured workspace that
-// has reported nothing yet, so a silent team still gets its card (in the no-data state), never a gap.
-function liveTeams(data) {
-  const ws = teamWorkspaces();
-  const t = window.SteerCore.fleetByTeam(data && data.fleet, data && data.pulse, { teamOrder: ws.map(w => w.id), workspaces: ws, focus: data && data.focus });
-  const all = t.teams || [...t.active, ...t.inactive];
-  const roster = (Array.isArray(WORKSPACE_LIST) ? WORKSPACE_LIST : []).filter(w => w && TEAM_OWNER_RE.test(String(w.id || "")));
-  const silent = roster.filter(w => !all.some(x => x.owner === w.id)).map(w => ({ owner: w.id, teamName: pulseTeamLabel({ owner: w.id }),
-    pulse: null, live: [], quiet: [], size: 0, counts: {}, active: false, isSystem: false, focus: null, tile: { detail: "" } }));
-  return { all: [...all, ...silent], activeN: typeof t.activeCount === "number" ? t.activeCount : t.active.length };
-}
-
-// The one team the Focus Sheet is about (focus_sheet.js calls this), so its counts match the card's.
-function teamForOwner(owner, data = lastSystemData) {
-  return data ? liveTeams(data).all.find(x => x.owner === owner) || null : null;
-}
-
-// The Focus Sheet's ROLES: live / down roles, then the idle drawer (focus_sheet.js calls this; "" with none).
-function teamRolesHtml(owner, data = lastSystemData) {
-  const t = teamForOwner(owner, data);
-  if (!t || !t.size) return "";
-  return `<div class="fsh-sec fsh-roles"><div class="fsh-sec-h">ROLES (${t.size})</div>`
-    + (t.live.length ? `<div class="fleet-grid">${fleetRowsHtml(t.live)}</div>` : "")
-    + idleDrawerHtml(t.owner, t.quiet)
-    + (t.tile.detail ? `<div class="meter-sub">${esc(t.tile.detail)}</div>` : "") + `</div>`;
-}
-
 // Live, part 1: the 2-column vitals band. Left = combined Fleet Quota rollup (or single pool when
 // only 1 exists): big %, combined bar, quiet peak/count subline; right = Mem · Disk · Swap · Load
 // slim meters. Each column is a <button> that expands its full tiles (Capacity / Host) right below.
@@ -691,19 +560,7 @@ function renderLiveSegment(data, scopes) {
   const expanded = [["capacity", "sysPoolsCard"], ["host", "sysVitalsCard"]]
     .filter(([id]) => openSystemTiles.has(`band:${id}`) && byId(id))
     .map(([id, dom]) => tileGroupHtml(id === "host" ? _liveHostGroup(byId(id), data) : byId(id), dom)).join("");
-  const needs = needsYouHtml(data);
-  const { all, activeN } = liveTeams(data);
-  // Pinned System card (any state) · businesses · configured teams that are still silent. Until any team reports,
-  // the setup hint sits under the cards.
-  const reported = all.some(team => team.size || team.pulse || team.focus);
-  const hint = `<div class="sys-empty">No agents reported yet.</div>${_setupRow("teams")}`;
-  const teamsHtml = all.length
-    ? `<section class="tile-group" id="sysTeams" data-tile-group="teams">
-        <div class="sys-sec-h"><span>Teams${activeN ? ` · ${activeN} active` : ""}</span></div>
-        <div class="team-list">${typeof focusTeamRowHtml === "function" ? all.map(team => focusTeamRowHtml(team, data)).join("") : ""}</div>
-      </section>${reported ? "" : hint}`
-    : hint;
-  return `${band}${expanded}${needs}${teamsHtml}${infraFooterHtml(data, groups)}`;
+  return `${band}${expanded}${needsYouHtml(data)}${teamsSectionHtml(data)}${infraFooterHtml(data, groups)}`;
 }
 
 /* A team's blocking card is that team's card: a code can exist in two workspaces, so the tap carries the workspace
@@ -887,10 +744,12 @@ function renderSystemPage(data) {
   const focus = document.activeElement?.closest?.(".needs-row");
   const focusId = focus?.querySelector(".needs-face")?.dataset.needsId;
   const focusIndex = focus ? [...document.querySelectorAll(".needs-row")].indexOf(focus) : -1;
+  const typing = teamsBeforeRender();
   const body = systemSegment === "playbooks" && typeof renderPlaybooksSegment === "function"
     ? renderPlaybooksSegment(data, _systemScopes(data)) : renderLiveSegment(data, _systemScopes(data));
   scroll.innerHTML = `<div class="detail-inner sys-${systemSegment}" id="sysSegment-${systemSegment}">${body}</div>`;
   scroll.scrollTop = keepTop;
+  teamsAfterRender(typing);
   if (focusId) {
     const next = document.getElementById(`needs-face-${focusId}`) || document.querySelectorAll(".needs-face")[Math.max(0, focusIndex)] || document.querySelector(".needs-face") || document.getElementById("needsHeading") || document.getElementById("sysRefreshBtn");
     next?.focus({ preventScroll: true });
@@ -936,6 +795,7 @@ async function openSystemPage(force = false, team = "", segment = "") {
   } else if (team) {
     systemSegment = "live";
     systemSegmentPinned = true;
+    if (TEAM_OWNER_RE.test(team)) openSystemTiles.add(`team:${team}`);  // a team deep link opens that row
   } else if (!wasOpen) {
     systemSegment = _landingSegment(lastSystemData);
     systemSegmentPinned = false;

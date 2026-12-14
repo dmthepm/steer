@@ -1,6 +1,6 @@
 # User Playbooks
 
-Built-ins remain managed by the existing Presets controls. Custom Playbooks are opt-in, operator-owned TOML. Create `~/.config/steer` with mode 0700 and `playbooks.toml` with mode 0600. `STEER_PLAYBOOKS_PATH` can select another file. An absent file is healthy. Every ancestor must be safe and non-symlink; group/world writable files or directories are refused. Limits are 64 KiB and 32 entries.
+Built-in Playbooks keep their own switches under System › Playbooks › Built-in playbooks. Custom Playbooks are opt-in, operator-owned TOML. Create `~/.config/steer` with mode 0700 and `playbooks.toml` with mode 0600. `STEER_PLAYBOOKS_PATH` can select another file. An absent file is healthy. Every ancestor must be safe and non-symlink; group/world writable files or directories are refused. Limits are 64 KiB and 32 entries.
 
 A minimal six-line entry:
 

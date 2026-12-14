@@ -37,7 +37,6 @@ function load(workspaces = WS, { files = [], extra = {} } = {}) {
     ownerName: (o) => labels[o] || o,
     parkedActionItems: [], waitingItems: [], snoozedItems: [], allItems: [], activeOwner: "all", sortDir: "newest",
     CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/, DUMP_SUBJECT_SENTINEL: "operator-dump",
-    catchupButtonHtml: (owner) => `<button class="btn-catchup" data-owner="${owner}">Catch me up</button>`,
     triggerHaptic() {}, toast() {},
     ...extra,
   };
@@ -125,18 +124,23 @@ test("Playbooks: presets › System group › hairline › businesses", () => {
   assert.match(read("static/css/components.css"), /\.routine-group\.is-system \+ \.routine-group \{[^}]*border-top: 1px solid var\(--border\)/);
 });
 
-test("Live: System row pinned regardless of state; host column head is the host name, never a team", () => {
-  const { ctx } = load(WS, { files: ["static/js/deck.js", "static/js/system.js", "static/js/focus_projects.js", "static/js/focus_sheet.js"] });
+test("Live: the System row keeps its chip and sorts by status like every team; host column head is the host name", () => {
+  const { ctx } = load(WS, { files: ["static/js/deck.js", "static/js/system.js", "static/js/teams.js"] });
   const fleet = [
     { owner: "product", name: "product-orchestrator", role_kind: "orchestrator", state: "working" },
     { owner: "ops", name: "ops-orchestrator", role_kind: "orchestrator", state: "idle" },
   ];
   const scopes = { fleet: [], machine: [], level: "ok" };
-  const html = ctx.renderLiveSegment({ fleet, pulse: [], incident_watch: null, machine: { host: "my-workstation.local" },
+  const pulse = [
+    { owner: "product", status: "working", fleet_status: "working", active_count: 1, roster_count: 1 },
+    { owner: "ops", status: "quiet", fleet_status: "quiet", active_count: 0, roster_count: 1 },
+  ];
+  const html = ctx.renderLiveSegment({ fleet, pulse, collected_at: new Date().toISOString(), incident_watch: null, machine: { host: "my-workstation.local" },
     tiles: [{ id: "memory", group: "host", label: "Memory", value: "40%", pct: 40, level: "ok" }] }, scopes);
   const order = [...html.matchAll(/id="sys-team-([a-z]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(order, ["ops", "product", "personal"], "a standby System still leads; a silent configured team still gets its card");
-  assert.match(html, /class="team-row is-focus is-clear is-system is-standby" id="sys-team-ops"[\s\S]*?<span class="focus-team-name owner-chip is-system">/);
+  assert.deepEqual(order, ["product", "ops", "personal"], "worst status first: a quiet System follows a working team; a silent configured team still gets its row");
+  assert.match(html, /class="team-row is-quiet is-system" id="sys-team-ops"[\s\S]*?<span class="team-name owner-chip is-system">/);
+  assert.match(html, /id="sys-team-personal"[\s\S]*?<span class="team-line">—<\/span>/, "nothing is inferred from silence");
   assert.match(html, /<span>Teams · 1 active<\/span>/);
   assert.match(html, /<span class="vitals-k vitals-host-name">My Workstation<\/span>/);
 });

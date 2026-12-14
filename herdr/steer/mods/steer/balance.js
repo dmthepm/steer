@@ -2,14 +2,13 @@
 // repeats via steer_core.nextBalanceCardId + localStorage), 👍 / 👎 votes with a compact
 // downvote modal (reason chips + 280-char note), and the quiet footer strip (HS199 = A / D182):
 // one calm, label-free line (status dot + summary + team micro-dots + chevron) that expands into
-// Active Alerts, Parked Actions and Live Teams with 1-tap Catch me up.
+// Active Alerts, Parked Actions and Live Teams.
 //
 // render() stays pure: the card is picked (and the seen list written) only from handlers.
 
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Input } from "gpui-base";
 import {
-  catchupButtonState,
   collectActiveAlerts,
   completedTodayFromStats,
   nextBalanceCardId,
@@ -152,7 +151,6 @@ function renderQuietExpansion(v, t, sc) {
     body.child(stripSection(t, "Live Teams", ts));
     body.children(teams.map((row) => {
       const color = quietToneColor(t, sc, row.tone);
-      const st = catchupButtonState(row.owner, v.catchupCooldowns);
       return h_flex()
         .id(`quiet-team-${row.owner}`)
         .w_full()
@@ -179,15 +177,6 @@ function renderQuietExpansion(v, t, sc) {
                 .child(div().id(`quiet-team-chip-${row.owner}`).min_w(0).text_size(ts.pill).font_semibold().text_color(color).truncate().child(row.chip)),
             )
             .when(Boolean(row.line), (el) => el.child(div().text_size(ts.pill).text_color(t.muted).truncate().child(row.line))),
-        )
-        .child(
-          actionButton(t, {
-            id: `quiet-catchup-${row.owner}`,
-            label: v.catchupBusy === row.owner ? "Requesting…" : st.label,
-            variant: "subtle",
-            disabled: st.cooling || Boolean(v.catchupBusy),
-            onClick: (_e, cx) => v.requestWorkspaceCatchup(row.owner, cx),
-          }),
         );
     }));
   }

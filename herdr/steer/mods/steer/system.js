@@ -5,12 +5,14 @@
 //               its tank + Mem / Disk / Swap / Load slim meters; a click on either column expands the
 //               full Capacity / Host tiles), Needs you only while something alerts (fleet + machine
 //               one priority-ordered accordion with named actions and a header bulk audit),
-//               ONE Teams hairline list (active teams first with N agents + Catch me up, standby
-//               muted beneath; click a team to expand its live roles + idle drawer), and a quiet
+//               ONE Teams hairline list, worst state first (status mark · name · chevron, then
+//               "N of M agents · <status>" and the operator's one priority line; a click expands the
+//               priority with its inline editor, the cards waiting on the operator, the working
+//               roles and an "N quiet" fold), and a quiet
 //               1-line Watchers · Steer service · Other boxes footer that opens on its own when any
 //               of them warns. Older servers without tiles[] get the legacy Pools + Host Vitals.
-//   Playbooks — "what runs, and when?": Scheduled / On demand filter toggles (none = all), Steer
-//               presets pinned on top, then one group per workspace mixing its on-demand playbooks
+//   Playbooks — "what runs, and when?": Scheduled / On demand filter toggles (none = all), the
+//               built-in playbooks pinned on top, then one group per workspace mixing its on-demand playbooks
 //               (Catch Up) and scheduled routines (routines.js). A row opens the Routine Inspector
 //               in place of the Playbooks view.
 //
@@ -22,20 +24,15 @@
 // from theme(). render() is pure: tile toggles, filters and segment switches happen in handlers.
 
 import { div } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { h_flex, v_flex, Input, InputState } from "gpui-base";
 import { run } from "herdr";
 import {
-  providerMark,
-  DEFAULT_STALL_REASON,
   alertWorkspace,
-  catchupButtonState,
   cleanContextRef,
   collectActiveAlerts,
   fleetByTeam,
   fleetStripSummary,
-  focusPipelineState,
   hostReadingAge,
-  focusSetAgeText,
   incidentWatchLine,
   liveInfraSummary,
   liveVitals,
@@ -48,17 +45,16 @@ import {
   normalizeTileAction,
   playbookGroups,
   playbookPresetsVisible,
+  PRIORITY_MAX_CHARS,
   poolRow,
-  prepareIdleAgents,
-  pulseSummaryLine,
   routineTrigger,
   scopeAlerts,
   storedCardCode,
   SYSTEM_SEGMENTS,
   systemLandingSegment,
   systemSegmentFromView,
+  teamPriority,
   tileGridColumns,
-  waitingPill,
 } from "./steer_core.js";
 import {
   actionButton,
@@ -75,10 +71,10 @@ import {
   safeHttpUrl,
   semanticColors,
   squareDot,
+  styledInputField,
   tint,
   typeScale,
   ownerBadge,
-  providerMarkEl,
   workspaceLabel,
 } from "./ui.js";
 import { presetViews, renderPlaybookRows, renderRoutineInspector, systemRoutines } from "./routines.js";
@@ -104,7 +100,12 @@ export function newSystemState() {
     error: "",
     seq: 0,
     openIdle: new Set(),
-    inactiveOpen: false,
+    // Live > Teams priority line: the one open inline editor ({ owner, input, note }), the team whose save is
+    // in flight, the last failed change ({ owner, change }) and saved lines newer than a poll in flight.
+    priorityEdit: null,
+    priorityBusy: "",
+    priorityFailed: null,
+    priorityStamps: new Map(),
     collectedAt: "",
     // Issue #4: the shown segment, the operator's last explicit pick, and whether the next payload
     // may still move a smart ("system" alias) landing to the alerting job.
@@ -190,6 +191,11 @@ export function loadSystem(v, cx, { refresh = false } = {}) {
       for (const r of needsRows) if (!s.needsFocus.has(r.id)) s.needsFocus.set(r.id, cx.focus_handle());
       for (const id of s.needsFocus.keys()) if (!needsRows.some(r => r.id === id)) s.needsFocus.delete(id);
       for (const key of s.openTiles) if (key.startsWith("needs:") && key !== "needs:more" && !needsKeys.has(key)) s.openTiles.delete(key);
+      // A priority saved after this poll started: keep the saved line over the older answer.
+      for (const [owner, stamp] of s.priorityStamps) {
+        if (seq <= stamp.seq) s.data = withPriority(s.data, owner, stamp.priority);
+        else s.priorityStamps.delete(owner);
+      }
       s.error = "";
       s.failed = false;
       s.hostAgeNotified = liveHostAge(v).text;
@@ -549,19 +555,6 @@ function renderStuckList(v, t, sc, data) {
   );
 }
 
-function catchupButton(v, t, owner, idPrefix) {
-  const st = catchupButtonState(owner, v.catchupCooldowns);
-  return actionButton(t, {
-    id: `${idPrefix}-catchup-${owner}`,
-    label: v.catchupBusy === owner ? "Requesting…" : st.label,
-    icon: "refresh",
-    variant: "outlinePill",
-    compact: true,
-    disabled: st.cooling || Boolean(v.catchupBusy),
-    onClick: (_e, cx) => v.requestWorkspaceCatchup(owner, cx),
-  });
-}
-
 function renderPools(v, t, sc, data) {
   const pools = Array.isArray(data?.pools) ? data.pools : [];
   const el = card(t, "sys-pools", "Subscription Pools", relativeTime(data?.collected_at));
@@ -633,127 +626,11 @@ function renderVitals(v, t, sc, data) {
   return el;
 }
 
-function fleetStateColor(t, sc, st) {
-  if (st === "working") return sc.action;
-  if (st === "blocked" || st === "error" || st === "shell") return sc.alertUrgent;
-  if (st === "offline" || st === "unknown") return sc.alertWatch;
-  return t.done || sc.alertResolved;
-}
-
-function fleetStateInk(t, sc, st) {
-  if (st === "working") return sc.actionInk;
-  if (st === "blocked" || st === "error" || st === "shell") return sc.urgentInk;
-  if (st === "offline" || st === "unknown") return sc.watchInk;
-  return sc.resolvedInk;
-}
-
-function renderFleetRow(v, t, sc, a, idPrefix) {
-  const st = String(a.state || "unknown").toLowerCase();
-  const color = fleetStateColor(t, sc, st);
-  const tm = a.ticket_meta && a.ticket_meta.ticket ? a.ticket_meta : null;
-  const chips = h_flex().gap(4).flex_wrap();
-  if (tm) {
-    const ticketUrl = safeHttpUrl(tm.ticket_url);
-    if (ticketUrl) {
-      chips.child(actionButton(t, { id: `${idPrefix}-ticket-${a.name}`, label: `${tm.ticket} ↗`, variant: "subtle", onClick: () => openExternalUrl(ticketUrl) }));
-    } else {
-      // No safe ticket URL: a static badge, never a button that opens nothing.
-      chips.child(div().id(`${idPrefix}-ticket-${a.name}`).child(pill(t, String(tm.ticket), { fg: t.muted, bg: t.raised })));
-    }
-    const prUrl = safeHttpUrl(tm.pr_url);
-    if (tm.pr && prUrl) chips.child(actionButton(t, { id: `${idPrefix}-pr-${a.name}`, label: `${tm.pr} ↗`, variant: "subtle", onClick: () => openExternalUrl(prUrl) }));
-    if (tm.status) chips.child(div().text_size(typeScale().pill).text_color(t.muted).child(String(tm.status)));
-  }
-  const ts = typeScale();
-  const modelMark = providerMarkEl(providerMark(a, { live: true }), t.muted, 15);
-  return h_flex()
-    .id(`${idPrefix}-agent-${a.name}`)
-    .w_full()
-    .px(8)
-    .py(8)
-    .gap(8)
-    .items_center()
-    .rounded(6)
-    .bg(t.surface)
-    .cursor_pointer()
-    .hover((s) => s.bg(t.hover || t.raised))
-    .on_click(() => focusFleetAgent(v, a))
-    .child(
-      v_flex()
-        .flex_1()
-        .min_w(0)
-        .gap(4)
-        .child(
-          h_flex()
-            .gap(8)
-            .items_center()
-            .child(div().text_size(ts.cardTitle).font_semibold().text_color(t.foreground).truncate().child(String(a.display_label || a.name || "")))
-            .when(a.state === "shell", (el) => el.child(div().text_size(ts.pill).text_color(t.muted).child("Bare shell"))),
-        )
-        .when(Boolean(tm), (el) => el.child(chips)),
-    )
-    .when(Boolean(modelMark), (el) => el.child(modelMark))
-    .child(
-      h_flex()
-        .px(8)
-        .py(2)
-        .rounded(6)
-        .bg(sc.badgeBg(color))
-        .flex_none()
-        .child(div().text_size(ts.pill).font_semibold().text_color(fleetStateInk(t, sc, st)).child(st)),
-    );
-}
-
-// HS202 (D184) Option C: a quiet 7px recency dot + short tabular age stand in for the DONE pill inside
-// the idle / ready drawer. fresh = solid accent, today = solid muted, cold / unknown = hollow muted ring.
-function idleRecencyMark(t, sc, row) {
-  const dot = div().w(6).h(6).flex_none();
-  const accent = sc.action || t.accent;
-  const styled = row.tier === "fresh" ? dot.bg(accent)
-    : row.tier === "today" ? dot.bg(t.muted)
-    : dot.border_1().border_color(row.tier === "unknown" ? (t.dim || t.muted) : t.muted);
-  const bright = row.tier === "fresh" || row.tier === "today";
-  return h_flex()
-    .gap(8)
-    .items_center()
-    .flex_none()
-    .child(styled)
-    .child(h_flex().w(26).justify_end().child(
-      div().text_size(typeScale().pill).font_semibold().text_color(bright ? t.foreground : t.muted).child(row.label),
-    ));
-}
-
-function renderIdleRow(v, t, sc, row, idPrefix) {
-  const ts = typeScale();
-  const a = row.agent;
-  const modelMark = providerMarkEl(providerMark(a, { live: true }), t.muted, 15);
-  const cold = row.tier === "cold";
-  return h_flex()
-    .id(`${idPrefix}-agent-${a.name}`)
-    .w_full()
-    .px(8)
-    .py(8)
-    .gap(8)
-    .items_center()
-    .rounded(6)
-    .bg(t.surface)
-    .cursor_pointer()
-    .hover((s) => s.bg(t.hover || t.raised))
-    .on_click(() => focusFleetAgent(v, a))
-    .child(
-      h_flex()
-        .flex_1()
-        .min_w(0)
-        .gap(8)
-        .items_center()
-        .child(div().text_size(ts.cardTitle).font_semibold().text_color(cold ? t.muted : t.foreground).truncate().child(String(a.display_label || a.name || "")))
-        .when(Boolean(a.app) && !modelMark, (el) => el.child(div().text_size(ts.pill).text_color(t.muted).child(String(a.app)))),
-    )
-    .when(Boolean(modelMark), (el) => el.child(modelMark))
-    .child(idleRecencyMark(t, sc, row));
-}
-
 // ---- Live: one Teams hairline list -------------------------------------------------------------
+// The same list as the phone, from the same core model (steer_core.fleetByTeam): a closed row is the
+// status mark, the team name and a chevron over "N of M agents · <status>" and the operator's one
+// priority line; an open row adds the full priority with its editor, the cards the team waits on the
+// operator for, its down / stalled / working roles and an "N quiet" fold for the rest.
 
 /** Small-caps section head in one run: `TEAMS · 2 ACTIVE` (bold muted, uppercase). */
 function sectionLabel(t, id, label, right = "") {
@@ -767,167 +644,354 @@ function sectionLabel(t, id, label, right = "") {
     .child(div().min_w(0).text_size(ts.pill).font_bold().text_color(t.muted).truncate().child(text.toUpperCase()));
 }
 
-function teamToneColor(t, sc, tone) {
-  if (tone === "crit") return sc.alertUrgent;
-  if (tone === "warn") return sc.alertWatch;
-  if (tone === "ok") return sc.rec;
-  return t.dim || t.muted;
+/**
+ * The colour of a status mark: amber waits and stalls, red is down, violet works, quiet and unknown stay
+ * muted. Amber and red use the theme's AA ink step, so the glyph holds 3:1 on the card and on a hovered row.
+ */
+function statusMarkColor(t, sc, key) {
+  if (key === "waiting_on_you" || key === "stalled") return sc.watchInk;
+  if (key === "down") return sc.urgentInk;
+  if (key === "working") return sc.rec;
+  return t.muted;
 }
 
-/** Expanded team: down notes or the Pulse line, live roles, then the idle / ready drawer. */
-function renderTeamBody(v, t, sc, team, nowSec) {
+/** The AA ink of a status word: only a state that needs the operator's eye leaves the muted line. */
+function statusInk(t, sc, key) {
+  if (key === "waiting_on_you" || key === "stalled") return sc.watchInk;
+  if (key === "down") return sc.urgentInk;
+  return t.muted;
+}
+
+const TEAM_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const TEAM_PAD_PX = 14;
+const TEAM_INDENT_PX = 20;
+
+function priorityRow(s, owner) {
+  const rows = Array.isArray(s.data?.pulse) ? s.data.pulse : [];
+  return rows.find((row) => row && typeof row === "object" && row.owner === owner) || null;
+}
+
+/** A copy of the payload with one team's priority replaced by the server's answer (null = cleared). */
+function withPriority(data, owner, priority) {
+  if (!data || !Array.isArray(data.pulse)) return data;
+  return {
+    ...data,
+    pulse: data.pulse.map((row) => {
+      if (!row || typeof row !== "object" || row.owner !== owner) return row;
+      const { priority: _old, ...rest } = row;
+      return priority && typeof priority === "object" ? { ...rest, priority } : rest;
+    }),
+  };
+}
+
+/** Open the inline priority editor for one team (one editor at a time), seeded with the saved line. */
+export function openPriorityEditor(v, owner, cx) {
+  const s = v.system;
+  if (!TEAM_OWNER_RE.test(String(owner || "")) || s.priorityBusy) return false;
+  if (s.priorityEdit) closePriorityEditor(v, cx, { quiet: true });
+  const current = teamPriority(priorityRow(s, owner));
+  const input = InputState.new({ value: current ? current.text : "", placeholder: "One line: what matters most this week" });
+  s.priorityEdit = { owner, input, note: "" };
+  if (s.priorityFailed?.owner === owner) s.priorityFailed = null;
+  if (typeof input.focus === "function") input.focus();
+  cx.notify();
+  return true;
+}
+
+/** Cancel: drop the draft and hand the keyboard back to triage. */
+export function closePriorityEditor(v, cx, { quiet = false } = {}) {
+  const s = v.system;
+  const ed = s.priorityEdit;
+  if (!ed) return false;
+  s.priorityEdit = null;
+  if (s.priorityFailed?.owner === ed.owner) s.priorityFailed = null;
+  v.restoreTriageFocus?.(ed.input);
+  ed.input?.release?.();
+  if (!quiet) cx.notify();
+  return true;
+}
+
+/** Save the open editor's line. An empty line clears a saved priority; a line over the limit stays a draft. */
+export function submitPriorityEditor(v, cx) {
+  const s = v.system;
+  const ed = s.priorityEdit;
+  if (!ed || s.priorityBusy) return false;
+  const text = String(ed.input?.value?.() || "").replace(/\s+/g, " ").trim();
+  if (text.length > PRIORITY_MAX_CHARS) {
+    ed.note = `${text.length} of ${PRIORITY_MAX_CHARS} characters. Shorten it to save.`;
+    cx.notify();
+    return false;
+  }
+  if (!text && !teamPriority(priorityRow(s, ed.owner))) return closePriorityEditor(v, cx);
+  return savePriority(v, ed.owner, { text }, cx);
+}
+
+/**
+ * Send one priority change ({text} saves, {text: ""} clears, {renew: true} keeps the words and moves
+ * the stamp). Only this request writes the line. On failure the draft stays and the row offers Retry.
+ */
+export function savePriority(v, owner, change, cx) {
+  const s = v.system;
+  const api = v.client();
+  if (!api || s.priorityBusy || !TEAM_OWNER_RE.test(String(owner || ""))) return false;
+  s.priorityBusy = owner;
+  s.priorityFailed = null;
+  if (s.priorityEdit?.owner === owner) s.priorityEdit.note = "";
+  cx.notify();
+  cx.spawn(async (cx) => {
+    try {
+      const res = await api.putTeamPriority(owner, change);
+      if (v.closed) return;
+      const priority = res && typeof res.priority === "object" ? res.priority : null;
+      // A poll that started before this answer still carries the old line: keep the saved one over it.
+      s.priorityStamps.set(owner, { seq: s.seq, priority });
+      s.data = withPriority(s.data, owner, priority);
+      if (s.priorityEdit?.owner === owner) closePriorityEditor(v, cx, { quiet: true });
+    } catch (err) {
+      if (v.closed) return;
+      s.priorityFailed = { owner, change };
+      if (err?.isAuth && typeof v.handleMutationError === "function") v.handleMutationError(err, "Priority not saved.", cx);
+    } finally {
+      if (!v.closed) {
+        s.priorityBusy = "";
+        cx.notify();
+      }
+    }
+  });
+  return true;
+}
+
+/** Retry the failed change: the same request again (a typed draft stays in the field; Save sends that). */
+export function retryPriority(v, owner, cx) {
+  const failed = v.system.priorityFailed;
+  return failed && failed.owner === owner ? savePriority(v, owner, failed.change, cx) : false;
+}
+
+/** Keys in the priority field: Enter saves, Escape cancels; neither reaches the triage router. */
+export function onPriorityEditorKey(v, e, cx) {
+  const key = String(e?.key ?? e?.keystroke?.key ?? "").toLowerCase();
+  if (key !== "enter" && key !== "escape") return false;
+  if (key === "enter") submitPriorityEditor(v, cx);
+  else closePriorityEditor(v, cx);
+  if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
+  return true;
+}
+
+/** One role line: label · vendor · status · ticket or held time. A click focuses the role's terminal. */
+function renderRoleRow(v, t, sc, role, idPrefix) {
   const ts = typeScale();
-  const body = v_flex().id(`sys-team-body-${team.owner}`).w_full().gap(4).pt(4);
-  if (team.focus) {
-    const f = team.focus;
-    const cap = f.jobs_cap === null ? "" : ` (cap ${f.jobs_cap})`;
-    const section = (label, rows) => v_flex().gap(3)
-      .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).child(label))
-      .children(rows.map((row) => div().text_size(ts.sub).text_color(t.muted).child(row)));
-    body.child(v_flex().gap(3)
-      .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).child(`Running Now (${f.running.length})${cap}`))
-      .children(f.running.map((r) => {
-        const mark = r.app ? providerMarkEl(providerMark(r, { live: true }), t.muted, 15) : null;
-        return h_flex().gap(6).items_center()
-          .child(div().min_w(0).text_size(ts.sub).text_color(t.muted).truncate()
-            .child([r.title, r.elapsed, r.app ? "" : r.model].filter(Boolean).join(" · ")))
-          .when(Boolean(mark), (el) => el.child(mark));
-      })));
-    if (f.queued.length) body.child(section(`Queued Next (${f.queued.length})`,
-      f.queued.map((q) => [q.title, q.age].filter(Boolean).join(" · "))));
-    if (f.shipped.length) body.child(section(`Shipped Today (${f.shipped.length})`,
-      f.shipped.map((s) => [s.title, s.age].filter(Boolean).join(" · "))));
+  const a = role.agent;
+  const ticketUrl = role.ticketUrl ? safeHttpUrl(role.ticketUrl) : "";
+  const row = h_flex()
+    .id(`${idPrefix}-agent-${role.name}`)
+    .w_full()
+    .min_h(30)
+    .px(8)
+    .gap(8)
+    .items_center()
+    .rounded(6)
+    .cursor_pointer()
+    .hover((s) => s.bg(t.hover || t.raised))
+    .on_click(() => focusFleetAgent(v, a))
+    .child(div().flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(role.status.key === "quiet" || role.status.key === "unknown" ? t.muted : t.foreground).truncate().child(role.label));
+  if (role.vendor) row.child(div().flex_none().text_size(ts.pill).text_color(t.muted).child(role.vendor));
+  row.child(div().flex_none().text_size(ts.pill).font_semibold().text_color(statusInk(t, sc, role.status.key)).child(role.status.label));
+  if (role.meta && ticketUrl) {
+    row.child(actionButton(t, { id: `${idPrefix}-ticket-${role.name}`, label: `${role.meta} ↗`, variant: "subtle", compact: true, onClick: () => openExternalUrl(ticketUrl) }));
+  } else if (role.meta) {
+    row.child(div().id(`${idPrefix}-meta-${role.name}`).flex_none().text_size(ts.pill).text_color(t.muted).child(role.meta));
   }
-  if (team.downNotes.length) {
-    body.child(div().text_size(ts.sub).font_semibold().text_color(sc.watchInk).child(team.downNotes.join(" · ")));
-  } else if (team.pulse) {
-    const line = pulseSummaryLine(team.pulse);
-    if (line) body.child(div().text_size(ts.sub).text_color(t.muted).child(line));
-  }
-  if (team.live.length) {
-    body.children(team.live.map((a) => renderFleetRow(v, t, sc, a, `sys-${team.owner}`)));
-  } else {
-    body.child(div().text_size(ts.sub).text_color(t.muted).child(team.size && team.quiet.length === team.size ? `All ${team.size} roles ready.` : "No roles active."));
-  }
-  if (team.quiet.length) {
-    const open = v.system.openIdle.has(team.owner);
-    const idle = prepareIdleAgents(team.quiet, nowSec);
-    const accent = sc.action || t.accent;
+  return row;
+}
+
+/** The inline editor: one line, Save / Cancel / Clear. The draft survives every re-render and a failed save. */
+function renderPriorityEditor(v, t, sc, team) {
+  const ts = typeScale();
+  const s = v.system;
+  const ed = s.priorityEdit;
+  const busy = s.priorityBusy === team.owner;
+  const el = v_flex()
+    .id(`sys-team-priority-editor-${team.owner}`)
+    .w_full()
+    .gap(8)
+    .on_key_down((e, cx) => onPriorityEditorKey(v, e, cx))
+    .child(styledInputField(t, Input.new(ed.input), { height: 34 }))
+    .child(
+      h_flex()
+        .gap(8)
+        .items_center()
+        .child(actionButton(t, { id: `sys-team-priority-save-${team.owner}`, label: busy ? "Saving…" : "Save", variant: "primary", compact: true, disabled: Boolean(s.priorityBusy), onClick: (_e, cx) => submitPriorityEditor(v, cx) }))
+        .child(actionButton(t, { id: `sys-team-priority-cancel-${team.owner}`, label: "Cancel", variant: "quiet", compact: true, disabled: busy, onClick: (_e, cx) => closePriorityEditor(v, cx) }))
+        .when(Boolean(team.priority), (row) => row.child(actionButton(t, { id: `sys-team-priority-clear-${team.owner}`, label: "Clear", variant: "quiet", compact: true, disabled: Boolean(s.priorityBusy), onClick: (_e, cx) => savePriority(v, team.owner, { text: "" }, cx) }))),
+    );
+  if (ed.note) el.child(div().id(`sys-team-priority-note-${team.owner}`).text_size(ts.sub).text_color(sc.watchInk).child(ed.note));
+  return el;
+}
+
+/** "Couldn't save. Retry": shown under the editor or the priority actions until a save lands. */
+function renderPriorityFailed(v, t, sc, owner) {
+  return h_flex()
+    .id(`sys-team-priority-failed-${owner}`)
+    .gap(8)
+    .items_center()
+    .child(div().text_size(typeScale().sub).font_semibold().text_color(sc.urgentInk).child("Couldn’t save."))
+    .child(actionButton(t, { id: `sys-team-priority-retry-${owner}`, label: "Retry", variant: "subtle", compact: true, disabled: Boolean(v.system.priorityBusy), onClick: (_e, cx) => retryPriority(v, owner, cx) }));
+}
+
+/** Expanded team, in order: priority + its actions, waiting cards, down / stalled / working roles, N quiet. */
+function renderTeamBody(v, t, sc, team) {
+  const ts = typeScale();
+  const s = v.system;
+  const pr = team.priority;
+  const editing = s.priorityEdit?.owner === team.owner;
+  const body = v_flex().id(`sys-team-body-${team.owner}`).w_full().gap(8).pl(TEAM_PAD_PX + TEAM_INDENT_PX).pr(TEAM_PAD_PX).pb(10);
+  if (pr && !editing) {
     body.child(
       h_flex()
-        .id(`sys-idle-toggle-${team.owner}`)
-        .justify_between()
-        .items_center()
-        .py(4)
-        .cursor_pointer()
-        .on_click((_e, cx) => {
-          if (open) v.system.openIdle.delete(team.owner);
-          else v.system.openIdle.add(team.owner);
-          cx.notify();
-        })
-        .child(div().text_size(ts.sub).font_semibold().text_color(t.muted).child(`${open ? "▾" : "▸"} ${team.quiet.length} idle / ready`))
-        .child(idle.hasRecencyData
-          ? div().text_size(ts.pill).font_semibold().text_color(idle.activeTodayCount > 0 ? accent : (t.dim || t.muted)).child(`${idle.activeTodayCount} active today`)
-          : div().text_size(ts.pill).text_color(t.dim || t.muted).child(open ? "hide" : "show")),
+        .id(`sys-team-priority-full-${team.owner}`)
+        .w_full()
+        .gap(8)
+        .items_start()
+        .child(div().flex_1().min_w(0).text_size(ts.body).text_color(pr.dim ? t.muted : t.foreground).child(pr.text))
+        .when(Boolean(pr.ageText), (row) => row.child(div().flex_none().text_size(ts.pill).text_color(t.muted).child(pr.ageText))),
     );
-    if (open) body.children(idle.rows.map((row) => renderIdleRow(v, t, sc, row, `sys-${team.owner}-idle`)));
+  }
+  if (editing) {
+    body.child(renderPriorityEditor(v, t, sc, team));
+  } else {
+    const busy = s.priorityBusy === team.owner;
+    body.child(
+      h_flex()
+        .id(`sys-team-priority-actions-${team.owner}`)
+        .gap(8)
+        .items_center()
+        .child(actionButton(t, { id: `sys-team-priority-edit-${team.owner}`, label: pr ? "Edit priority" : "Add priority", variant: "subtle", compact: true, disabled: Boolean(s.priorityBusy), onClick: (_e, cx) => openPriorityEditor(v, team.owner, cx) }))
+        .when(Boolean(pr && pr.renewable), (row) => row.child(actionButton(t, { id: `sys-team-priority-keep-${team.owner}`, label: busy ? "Saving…" : "Keep this week", variant: "subtle", compact: true, disabled: Boolean(s.priorityBusy), onClick: (_e, cx) => savePriority(v, team.owner, { renew: true }, cx) }))),
+    );
+  }
+  if (s.priorityFailed?.owner === team.owner) body.child(renderPriorityFailed(v, t, sc, team.owner));
+  if (team.cards.length) {
+    const cards = v_flex().id(`sys-team-cards-${team.owner}`).w_full().pt(4).border_t(1).border_color(t.border);
+    cards.children(team.cards.map((card) => h_flex()
+      .id(`sys-team-card-${team.owner}-${card.code}`)
+      .w_full()
+      .min_h(30)
+      .px(8)
+      .gap(8)
+      .items_center()
+      .rounded(6)
+      .cursor_pointer()
+      .hover((st) => st.bg(t.hover || t.raised))
+      // The card is this team's: a click opens (workspace, code), never the code alone.
+      .on_click((_e, cx) => v.openCardFromSystem(card.code, cx, card.owner))
+      .child(div().flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(card.snoozed ? t.muted : t.foreground).truncate().child(card.text))
+      .child(div().flex_none().text_size(ts.pill).text_color(t.muted).child(card.snoozed ? `${card.code} · snoozed` : card.code))));
+    if (team.moreCards) cards.child(div().id(`sys-team-cards-more-${team.owner}`).px(8).text_size(ts.pill).text_color(t.muted).child(`+${team.moreCards} more on the deck`));
+    body.child(cards);
+  }
+  if (team.active.length || team.quiet.length) {
+    const roles = v_flex().id(`sys-team-roles-${team.owner}`).w_full().pt(4).border_t(1).border_color(t.border);
+    roles.children(team.active.map((role) => renderRoleRow(v, t, sc, role, `sys-${team.owner}`)));
+    if (team.quiet.length) {
+      const open = s.openIdle.has(team.owner);
+      roles.child(
+        h_flex()
+          .id(`sys-idle-toggle-${team.owner}`)
+          .w_full()
+          .min_h(30)
+          .px(8)
+          .justify_between()
+          .items_center()
+          .rounded(6)
+          .cursor_pointer()
+          .hover((st) => st.bg(t.hover || t.raised))
+          .on_click((_e, cx) => {
+            if (open) s.openIdle.delete(team.owner);
+            else s.openIdle.add(team.owner);
+            cx.notify();
+          })
+          .child(div().text_size(ts.sub).font_semibold().text_color(t.muted).child(`${team.quiet.length} quiet`))
+          .child(div().flex_none().text_size(ts.sub).text_color(t.muted).child(open ? "⌄" : "›")),
+      );
+      if (open) roles.children(team.quiet.map((role) => renderRoleRow(v, t, sc, role, `sys-${team.owner}-idle`)));
+    }
+    body.child(roles);
   }
   return body;
 }
 
-function renderFocusRail(t, sc, focus, owner) {
-  const ts = typeScale();
-  const mode = focusPipelineState(focus);
-  const done = focus.shipped.length;
-  const now = focus.running.length;
-  const next = focus.queued.length;
-  const segments = now
-    ? [[done, t.muted], [now, sc.rec], [next, t.border]]
-    : [[1, t.border], [next, sc.watchInk]];
-  const counts = now ? `${done} DONE · ${now} NOW · ${next} NEXT`
-    : mode === "stalled" ? `0 NOW · ${next} WAITING` : "ALL CLEAR · 0 now · 0 next";
-  // Hand-set text carries its age and dims once stale; the server already dropped an expired stall line.
-  const label = [counts, focusSetAgeText(focus)].filter(Boolean).join(" · ");
-  return v_flex().id(`sys-focus-rail-${owner}`).gap(3)
-    .child(div().text_size(ts.body).font_semibold().text_color(focus.stale ? t.muted : t.foreground).child(focus.headline))
-    .child(h_flex().w_full().children(segments.flatMap(([count, color]) =>
-      Array.from({ length: count }, () => div().flex_1().h(mode === "clear" ? 1 : 3).bg(color)))))
-    .child(div().text_size(ts.sub).text_color(t.muted).child(label))
-    .when(mode === "stalled", (el) => el.child(div().text_size(ts.sub).text_color(sc.watchInk)
-      .child(`STALLED · ${focus.stall_reason || DEFAULT_STALL_REASON}`)));
-}
-
 /**
- * One team row: dot · name over "N agents" (teamTileModel) · Catch me up (active) or a muted
- * "standby". A click on the row expands its roles; the button stops propagation.
+ * One team row. The whole face (mark · name · chevron, the count and status line, the priority line),
+ * edge to edge and at least 58px tall, is the disclosure: a click opens or closes the row in place, and
+ * nothing on the face is its own action.
  */
-function renderTeamRow(v, t, sc, team, idx, nowSec) {
+function renderTeamRow(v, t, sc, team, idx) {
   const ts = typeScale();
   const key = `team:${team.owner}`;
   const open = v.system.openTiles.has(key);
-  const tile = team.tile || { tone: "unknown", value: "", subvalue: "" };
-  const standby = !team.active;
-  const color = teamToneColor(t, sc, tile.tone);
-  // Dither square marks: solid while active, a hollow square for standby.
-  const dot = squareDot(color, { hollow: standby, id: `sys-team-dot-${team.owner}` });
-  const sub = [tile.value, tile.subvalue].filter(Boolean).join(" · ");
-  const waiting = waitingPill(team.pulse);
-  const head = h_flex()
+  const st = team.status;
+  const pr = team.priority;
+  const face = v_flex()
     .id(`sys-team-head-${team.owner}`)
     .w_full()
-    .gap(12)
-    .items_center()
+    .min_h(58)
+    .px(TEAM_PAD_PX)
+    .py(10)
+    .gap(2)
+    .justify_center()
     .cursor_pointer()
-    .on_click((_e, cx) => toggleTile(v, key, cx))
-    .child(dot)
+    .hover((s) => s.bg(t.hover || t.raised))
+    .on_click((_e, cx) => {
+      // Folding the row drops its open editor: no text field stays live off screen.
+      if (open && v.system.priorityEdit?.owner === team.owner) closePriorityEditor(v, cx, { quiet: true });
+      toggleTile(v, key, cx);
+    })
     .child(
-      v_flex()
-        .flex_1()
-        .min_w(0)
-        .gap(2)
-        .child(team.isSystem
-          ? h_flex().child(ownerBadge(t, team.owner, v.workspaces || [], { size: ts.body, id: `sys-team-mark-${team.owner}` }))
-          : div().text_size(ts.body).font_semibold().text_color(standby ? t.muted : t.foreground).truncate().child(team.teamName))
-        .when(Boolean(sub), (el) => el.child(div().text_size(ts.sub).text_color(t.muted).truncate().child(sub))),
+      h_flex()
+        .w_full()
+        .gap(8)
+        .items_center()
+        .child(h_flex().id(`sys-team-dot-${team.owner}`).w(12).flex_none().justify_center()
+          .child(div().text_size(ts.body).font_bold().text_color(statusMarkColor(t, sc, st.key)).child(st.mark)))
+        .child(h_flex().flex_1().min_w(0).child(team.isSystem
+          ? ownerBadge(t, team.owner, v.workspaces || [], { size: ts.body, id: `sys-team-mark-${team.owner}` })
+          : div().min_w(0).text_size(ts.body).font_semibold().text_color(t.foreground).truncate().child(team.teamName)))
+        .child(div().id(`sys-team-chev-${team.owner}`).flex_none().text_size(ts.body).text_color(t.muted).child(open ? "⌄" : "›")),
     )
-    .child(standby
-      ? div().flex_none().text_size(ts.pill).text_color(t.dim || t.muted).child("standby")
-      : catchupButton(v, t, team.owner, "sys-team"));
+    .child(
+      h_flex()
+        .id(`sys-team-line-${team.owner}`)
+        .w_full()
+        .pl(TEAM_INDENT_PX)
+        .min_w(0)
+        .child(div().min_w(0).text_size(ts.sub).text_color(t.muted).truncate().child(team.line)),
+    );
+  // Closed: the priority is one ellipsized line with its age at the right, and it leaves at 14 days.
+  if (pr && !open && !pr.hidden) {
+    face.child(
+      h_flex()
+        .id(`sys-team-priority-${team.owner}`)
+        .w_full()
+        .pl(TEAM_INDENT_PX)
+        .gap(8)
+        .items_center()
+        .child(div().flex_1().min_w(0).text_size(ts.sub).text_color(pr.dim ? t.muted : t.foreground).truncate().child(pr.text))
+        .when(Boolean(pr.ageText), (row) => row.child(div().flex_none().text_size(ts.pill).text_color(t.muted).child(pr.ageText))),
+    );
+  }
   return v_flex()
     .id(`sys-team-${team.owner}`)
     .w_full()
     .min_h(58)
-    .px(14)
-    .py(10)
-    .gap(4)
-    .justify_center()
-    .hover((st) => st.bg(t.hover || t.raised))
     .when(idx > 0, (el) => el.border_t(1).border_color(t.border))
-    .child(head)
-    // Waiting on you, said as the blocking card's subject; a click opens that card's Detail.
-    .when(Boolean(waiting), (el) => el.child(
-      h_flex()
-        .id(`sys-team-waiting-${team.owner}`)
-        .w_full()
-        .gap(8)
-        .py(4)
-        .items_center()
-        .rounded(6)
-        .cursor_pointer()
-        .hover((st) => st.bg(t.raised))
-        .on_click((_e, cx) => v.openCardFromSystem(waiting.code, cx, waiting.owner))
-        .child(div().flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(color).truncate().child(waiting.text))
-        .child(div().flex_none().text_size(ts.pill).text_color(t.muted).child(waiting.meta)),
-    ))
-    .when(Boolean(team.focus), (el) => el.child(renderFocusRail(t, sc, team.focus, team.owner)))
-    .when(open, (el) => el.child(renderTeamBody(v, t, sc, team, nowSec)));
+    .child(face)
+    .when(open, (el) => el.child(renderTeamBody(v, t, sc, team)));
 }
 
-/** ONE Teams list: the System row pinned (any state), then active (crit → warn → ok), standby beneath. */
-function renderTeamsList(v, t, sc, teams, nowSec) {
-  const all = teams.teams || [...teams.active, ...teams.inactive];
-  // A pinned System row alone (no roles or Pulse yet) is still "no teams reported": the empty state.
-  if (!all.some((team) => team.size || team.pulse || team.focus)) return null;
+/** ONE Teams list, worst state first, then by name; the System row keeps its mark and sorts like the rest. */
+function renderTeamsList(v, t, sc, teams) {
+  // No team has reported a role or a Pulse row yet: the empty state stands in.
+  if (!teams.reported) return null;
   const card = v_flex()
     .id("sys-teams")
     .w_full()
@@ -935,12 +999,12 @@ function renderTeamsList(v, t, sc, teams, nowSec) {
     .bg(t.background)
     .border_1()
     .border_color(t.border)
-    .children(all.map((team, idx) => renderTeamRow(v, t, sc, team, idx, nowSec)));
+    .children(teams.teams.map((team, idx) => renderTeamRow(v, t, sc, team, idx)));
   return v_flex()
     .id("sys-teams-sec")
     .w_full()
     .gap(8)
-    .child(sectionLabel(t, "sys-teams-h", "Teams", `${typeof teams.activeCount === "number" ? teams.activeCount : teams.active.length} active`))
+    .child(sectionLabel(t, "sys-teams-h", "Teams", teams.activeCount ? `${teams.activeCount} active` : ""))
     .child(card);
 }
 
@@ -1176,8 +1240,12 @@ export function renderLiveView(v, t, { columns = 1, tileColumns = 2, nowSec = Da
   const root = systemShell(v, t, sc, "Live", strip);
   if (!data) return root;
   const scopes = scopeAlerts(data);
+  // HS622: a snapshot past 120s (or a failed load) is no observation: every team reads a dash with the
+  // snapshot's age, and the host rows below blank the same way.
+  const age = liveHostAge(v, nowSec * 1000);
   const teams = fleetByTeam(data.fleet, data.pulse, {
-    teamOrder: (v.workspaces || []).map((w) => w?.id), workspaces: v.workspaces || [], focus: data.focus,
+    teamOrder: (v.workspaces || []).map((w) => w?.id), workspaces: v.workspaces || [], nowSec,
+    staleAgeSec: age.stale ? (age.ageSec === null ? NaN : age.ageSec) : null,
   });
   const colA = [];
   let infra = null;
@@ -1186,7 +1254,6 @@ export function renderLiveView(v, t, { columns = 1, tileColumns = 2, nowSec = Da
     const ids = tileElementIds(groups);
     // The host column is headed by the machine's own name (a machine place, never a team).
     // HS622: a host reading past 120s (or a failed load) blanks the host rows and names its age.
-    const age = liveHostAge(v, nowSec * 1000);
     colA.push(renderVitalsBand(v, t, sc, liveVitals(groups, { hostStale: age.stale }), machineStripParts(data).host, age.text));
     for (const [key, gid] of [[BAND_CAPACITY, "capacity"], [BAND_HOST, "host"]]) {
       const g = groups.find((x) => x.id === gid);
@@ -1199,7 +1266,7 @@ export function renderLiveView(v, t, { columns = 1, tileColumns = 2, nowSec = Da
   }
   const needs = renderNeedsYou(v, t, sc, data);
   if (needs) colA.push(needs);
-  const teamsEl = renderTeamsList(v, t, sc, teams, nowSec) || renderTeamsEmpty(v, t);
+  const teamsEl = renderTeamsList(v, t, sc, teams) || renderTeamsEmpty(v, t);
   const tail = infra ? [infra] : [];
   if (columns >= 2) {
     return root.child(

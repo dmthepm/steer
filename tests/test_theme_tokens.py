@@ -136,6 +136,11 @@ UI_PAIRS = [
     ("--urgent-bar", ["--card"]),
     ("--action-rail", ["--card"]),
     ("--approve", ["--bg", "--card"]),  # focus ring and selected-chip outline
+    # Live > Teams status marks (.team-status-mark): diamond and pause, cross, working square, quiet outline and dash.
+    ("--alert-watch-bar", ["--card"]),
+    ("--alert-urgent-bar", ["--card"]),
+    ("--meter", ["--card"]),
+    ("--muted", ["--card"]),
 ]
 
 

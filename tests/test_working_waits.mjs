@@ -59,7 +59,6 @@ function loadActivity() {
     window: { SteerCore: core },
     esc: (s) => String(s ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`),
     ownerName: (o) => String(o || "").replace(/^./, (c) => c.toUpperCase()),
-    catchupButtonHtml: (owner) => `<button class="btn-catchup" type="button" data-owner="${owner}">↻ Catch me up</button>`,
     localStorage: { getItem: () => null, setItem: () => {} },
     document: { getElementById: (id) => (id === "waitingList" ? list : null), querySelector: () => null },
     DUMP_SUBJECT_SENTINEL: "operator-dump",

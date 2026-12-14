@@ -20,13 +20,12 @@ function makeClassList(init = []) {
   };
 }
 
-function makeBtn(label = "↻ Catch me up") {
-  return { tagName: "BUTTON", textContent: label, disabled: false, isConnected: true, classList: makeClassList(["btn-catchup"]) };
+function makeBtn(label = "Run now") {
+  return { tagName: "BUTTON", textContent: label, disabled: false, isConnected: true, classList: makeClassList() };
 }
 
 function loadCatchupHarness({ online = true, fetchImpl } = {}) {
   const toasts = [];
-  const rerenders = [];
   const posts = [];
   const timers = new Map();
   let nextTimer = 1;
@@ -61,7 +60,6 @@ function loadCatchupHarness({ online = true, fetchImpl } = {}) {
     esc: (s) => String(s ?? ""),
     ownerName: (o) => ({ product: "Product", ops: "Ops" }[o] || o),
     triggerHaptic: () => {},
-    rerenderSystemTeamCatchup: (own) => { rerenders.push(own); },
   });
   ctx.window = ctx;
   ctx.SteerCore = core;
@@ -80,7 +78,7 @@ function loadCatchupHarness({ online = true, fetchImpl } = {}) {
   ctx.toast = (msg, fn, dur) => { toasts.push({ msg, hasAction: Boolean(fn), dur }); return realToast(msg, fn, dur); };
   ctx.loadState = async () => { loadStateCalls += 1; };
   const h = {
-    ctx, nav, toasts, rerenders, posts,
+    ctx, nav, toasts, posts,
     get loadStateCalls() { return loadStateCalls; },
     get undoBtn() { return undoBtn; },
     get undoMsg() { return undoMsg; },
@@ -140,7 +138,6 @@ test("Catch me up: a tap sends nothing, shows the 6s Undo bar, and posts once wh
   assert.equal(btn.disabled, true);
   assert.equal(btn.textContent, "Asking…");
   assert.equal(h.ctx.catchupStatePwa("product").label, "Asking…", "a redraw inside the window keeps the button locked");
-  assert.match(h.ctx.catchupButtonHtml("product"), /disabled[\s\S]*>Asking…<\/button>/);
   assert.ok(h.busy() > 0, "the page is busy while a catch-up waits");
 
   h.tap("product", makeBtn());
@@ -156,8 +153,6 @@ test("Catch me up: a tap sends nothing, shows the 6s Undo bar, and posts once wh
   assert.equal(h.toasts.at(-1).msg, "Asked Product to catch you up on 2 requests");
   assert.equal(btn.disabled, true);
   assert.equal(btn.textContent, "✓ Requested");
-  assert.equal(btn.classList.contains("is-requested"), true);
-  assert.ok(h.rerenders.includes("product"));
   assert.equal(h.loadStateCalls, 1);
   assert.equal(h.busy(), 0);
 });
@@ -169,8 +164,7 @@ test("Catch me up: Undo inside the window cancels with nothing sent and gives th
   h.undoBtn.onclick();
   await flush();
   assert.equal(btn.disabled, false);
-  assert.equal(btn.textContent, "↻ Catch me up");
-  assert.equal(btn.classList.contains("is-requested"), false);
+  assert.equal(btn.textContent, "Run now");
   assert.equal(h.ctx.catchupStatePwa("product").cooling, false);
   assert.equal(h.busy(), 0, "nothing left pending");
   await h.closeWindow();
@@ -256,14 +250,12 @@ test("Security D496 #1: a late answer heard after a sign-in change sets no coold
     const btn = h.tap("product");
     await h.closeWindow();
     assert.equal(h.posts.length, 1);
-    const paints = h.rerenders.length;
     vm.runInContext("offlineAuthGeneration += 1", h.ctx);
     release(await late());
     await flush();
     assert.deepEqual(JSON.parse(JSON.stringify(h.ctx.catchupCooldowns)), {}, "no cooldown from the old sign-in");
     assert.equal(h.toasts.length, 0, "nothing said");
     assert.equal(h.loadStateCalls, 0, "nothing reloaded");
-    assert.equal(h.rerenders.length, paints, "nothing repainted");
     assert.equal(btn.textContent, "Asking…", "the old page is left alone");
     assert.equal(h.busy(), 0, "its own hold is freed");
   }
@@ -292,7 +284,7 @@ test("Catch me up: offline at the tap schedules nothing; network and timeout thr
   assert.equal(h.undoShowing, false, "no Undo bar for something that cannot go");
   assert.equal(h.toasts.at(-1).msg, "Offline — couldn't reach Product");
   assert.equal(btnOff.disabled, false);
-  assert.equal(btnOff.textContent, "↻ Catch me up");
+  assert.equal(btnOff.textContent, "Run now");
   assert.equal(h.busy(), 0);
 
   h.nav.onLine = true;
@@ -302,7 +294,7 @@ test("Catch me up: offline at the tap schedules nothing; network and timeout thr
   assert.equal(h.toasts.at(-1).msg, "Couldn't reach Product — try again when back online");
   assert.doesNotMatch(h.toasts.at(-1).msg, /Load failed|TypeError/);
   assert.equal(btnNet.disabled, false);
-  assert.equal(btnNet.textContent, "↻ Catch me up");
+  assert.equal(btnNet.textContent, "Run now");
 
   h.setFetch(async () => { throw Object.assign(new Error("The operation was aborted"), { name: "AbortError" }); });
   const btnTimeout = h.tap("ops", makeBtn("Run now"));
@@ -312,12 +304,12 @@ test("Catch me up: offline at the tap schedules nothing; network and timeout thr
   assert.equal(btnTimeout.textContent, "Run now");
 });
 
-test("Catch me up: the Focus sheet's delegated event is never relabelled as if it were the button", async () => {
+test("Catch me up: an event target that is not the button is never relabelled as if it were", async () => {
   const h = loadCatchupHarness();
-  const sheet = { tagName: "DIV", textContent: "Focus sheet body", disabled: false, isConnected: true, classList: makeClassList() };
+  const sheet = { tagName: "DIV", textContent: "Row body", disabled: false, isConnected: true, classList: makeClassList() };
   h.tap("product", sheet);
   await h.closeWindow();
-  assert.equal(sheet.textContent, "Focus sheet body");
+  assert.equal(sheet.textContent, "Row body");
   assert.equal(sheet.disabled, false);
   assert.equal(h.posts.length, 1);
 });
@@ -376,7 +368,7 @@ test("Security D496 r3 #1: a confirmed session change between the tap and the wi
   vm.runInContext("rememberSession('B')", h.ctx);
   await h.closeWindow();
   // r5: no revocation on this page, so the tap is put back (the button returns), and nothing is sent.
-  assert.deepEqual([h.posts.length, h.toasts.length, h.busy(), btn.textContent], [0, 0, 0, "↻ Catch me up"]);
+  assert.deepEqual([h.posts.length, h.toasts.length, h.busy(), btn.textContent], [0, 0, 0, "Run now"]);
 });
 
 test("Round 3: an HTML 200 to Catch me up is a failure, never a request", async () => {
@@ -385,7 +377,7 @@ test("Round 3: an HTML 200 to Catch me up is a failure, never a request", async 
   await h.closeWindow();
   assert.equal(h.posts.length, 1);
   assert.equal(h.toasts.at(-1).msg, "Couldn't ask Product: HTTP 200");
-  assert.deepEqual([btn.disabled, btn.textContent], [false, "↻ Catch me up"]);
+  assert.deepEqual([btn.disabled, btn.textContent], [false, "Run now"]);
   assert.deepEqual(JSON.parse(JSON.stringify(h.ctx.catchupCooldowns)), {});
   assert.equal(h.loadStateCalls, 0);
 });
@@ -408,7 +400,7 @@ test("Security D496 r4: Catch me up is refused on a stale tab and dropped when a
   otherTab(stale, "B");
   const btn = stale.tap("product");
   assert.equal(stale.undoShowing, false, "no Undo bar on a stale tab");
-  assert.deepEqual([btn.disabled, btn.textContent], [false, "↻ Catch me up"], "the button is given back");
+  assert.deepEqual([btn.disabled, btn.textContent], [false, "Run now"], "the button is given back");
   assert.equal(stale.toasts.at(-1).msg, "Signed in on another tab — reload Steer");
   await stale.closeWindow();
   assert.deepEqual([stale.posts.length, stale.busy()], [0, 0]);
@@ -440,7 +432,7 @@ test("Security D496 r5: Catch me up needs both sessions known, nonempty and equa
   const unread = loadCatchupHarness();  // (a) the shared session can't be read at the tap
   unread.ctx.localStorage = broken;
   const b1 = unread.tap("product");
-  assert.deepEqual([unread.undoShowing, b1.textContent, unread.toasts.at(-1)?.msg], [false, "↻ Catch me up", "Sign-in not confirmed yet — try again"]);
+  assert.deepEqual([unread.undoShowing, b1.textContent, unread.toasts.at(-1)?.msg], [false, "Run now", "Sign-in not confirmed yet — try again"]);
   await unread.closeWindow();
   assert.deepEqual([unread.posts.length, unread.busy()], [0, 0]);
 
@@ -448,12 +440,12 @@ test("Security D496 r5: Catch me up needs both sessions known, nonempty and equa
   const b2 = later.tap("product");
   later.ctx.localStorage = broken;
   await later.closeWindow();
-  assert.deepEqual([later.posts.length, later.toasts.length, later.busy(), b2.textContent], [0, 0, 0, "↻ Catch me up"]);
+  assert.deepEqual([later.posts.length, later.toasts.length, later.busy(), b2.textContent], [0, 0, 0, "Run now"]);
 
   const empty = loadCatchupHarness();  // (b) no confirmed page session, B in storage
   vm.runInContext("steerSession = ''; localStorage.setItem(STEER_SESSION_KEY, 'B')", empty.ctx);
   const b3 = empty.tap("product");
-  assert.deepEqual([empty.undoShowing, b3.textContent], [false, "↻ Catch me up"]);
+  assert.deepEqual([empty.undoShowing, b3.textContent], [false, "Run now"]);
   await empty.closeWindow();
   assert.deepEqual([empty.posts.length, empty.busy()], [0, 0]);
 

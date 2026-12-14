@@ -4261,10 +4261,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_quota.add_argument("--claude-statusline-stdin", action="store_true")
     p_presets = sub.add_parser("presets", help="Run enabled built-in Playbooks")
     ps = p_presets.add_subparsers(dest="preset_cmd", required=True)
-    pt = ps.add_parser("tick", help="Evaluate due presets and their zero-token preflights")
+    pt = ps.add_parser("tick", help="Evaluate due built-in Playbooks and their zero-token preflights")
     pt.add_argument("--json", action="store_true")
     pt.add_argument("--dry-run", action="store_true")
-    pt.add_argument("--only", metavar="ID", help="Evaluate one built-in preset, respecting its toggle and schedule")
+    pt.add_argument("--only", metavar="ID", help="Evaluate one built-in Playbook, respecting its toggle and schedule")
 
     p_playbooks = sub.add_parser("playbooks", help="Inspect and run operator-defined Playbooks")
     pb = p_playbooks.add_subparsers(dest="playbook_cmd", required=True)

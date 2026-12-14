@@ -1,4 +1,4 @@
-// System › Live sees every configured team (one Teams list: active first, standby muted; calm strip).
+// System › Live sees every configured team: one hairline Teams list, worst status first, and a calm strip.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -45,45 +45,50 @@ test("D248 mirror: shared steer_core.js is byte-identical to the Herdr copy", ()
   assert.equal(fs.readFileSync(SHARED, "utf8"), fs.readFileSync(MIRROR, "utf8"));
 });
 
-test("D248 fleetByTeam: every working team is Active (no 2-team cap), quiet teams are Standby", () => {
-  const { active, inactive } = core.fleetByTeam(FLEET, PULSE, { teamOrder: ORDER, workspaces: WORKSPACES });
-  assert.deepEqual(active.map((t) => t.owner).sort(), ["product", "shop", "studio"]);
-  assert.deepEqual(inactive.map((t) => t.owner), ["ops", "personal"]);
-  // Tone order: warn (bare shell) before ok; config order inside a tone.
-  assert.deepEqual(active.map((t) => t.owner), ["shop", "product", "studio"]);
-  const shop = active[0];
-  assert.equal(shop.tile.tone, "warn");
-  assert.equal(shop.tile.value, "1 agent");
-  assert.equal(shop.tile.subvalue, "1 shell");
-  assert.match(shop.tile.detail, /1 role at bare shell/);
-  assert.equal(shop.letter, "H");
-  assert.equal(shop.teamName, "Shop");
-  const studio = active.find((t) => t.owner === "studio");
-  assert.deepEqual([studio.tile.tone, studio.tile.value], ["ok", "1 agent"]);
-  const personal = inactive.find((t) => t.owner === "personal");
-  assert.deepEqual([personal.tile.tone, personal.tile.value, personal.tile.subvalue], ["unknown", "2 ready", "Clear"]);
-  assert.ok(!/0 ready/.test(personal.tile.detail), "the Pulse queue never contradicts the ready-role count");
-  assert.equal(personal.tile.detail, "", "standby team with only card churn omits redundant detail line");
-  assert.doesNotMatch(personal.tile.detail, /\bnew\b|\bdone\b|No updates reported/i);
+test("D248 fleetByTeam: every configured team is one row (no cap), worst status first and then by name", () => {
+  const { teams, activeCount, reported } = core.fleetByTeam(FLEET, PULSE, { teamOrder: ORDER, workspaces: WORKSPACES });
+  assert.deepEqual(teams.map((t) => t.owner), ["product", "shop", "studio", "ops", "personal"], "working teams, then quiet ones, each by name");
+  assert.deepEqual(teams.map((t) => t.status.key), ["working", "working", "working", "quiet", "quiet"]);
+  assert.deepEqual([activeCount, reported], [3, true], "every team with a working agent counts, not two");
+  const by = Object.fromEntries(teams.map((t) => [t.owner, t]));
+  assert.deepEqual([by.product.working, by.product.roster, by.product.line], [2, 2, "2 of 2 agents · working"]);
+  assert.deepEqual([by.studio.working, by.studio.roster, by.studio.line], [1, 2, "1 of 2 agents · working"]);
+  assert.equal(by.personal.line, "0 of 2 agents · quiet");
+  assert.deepEqual([by.shop.letter, by.shop.teamName, by.shop.size], ["H", "Shop", 2]);
+  // A bare-shell role is down inside its team; the team's own word stays the server's.
+  assert.deepEqual(by.shop.active.map((r) => [r.name, r.status.key]), [["shop-catalog", "down"], ["shop-orchestrator", "working"]]);
+  assert.deepEqual(by.personal.active, []);
+  assert.deepEqual(by.personal.quiet.map((r) => r.name), ["personal-orchestrator", "personal-notes"]);
+  for (const t of teams) {
+    assert.deepEqual(Object.keys(t).sort(), ["active", "cards", "isSystem", "letter", "line", "moreCards", "owner", "priority", "pulse", "quiet",
+      "roster", "size", "status", "teamName", "working"], "one team shape for both clients");
+    assert.doesNotMatch(t.line, /\d+ working|ready|standby|Clear/i);
+  }
 });
 
-test("D248 fleetByTeam: active Pulse state or a dead orchestrator alone makes a team Active", () => {
-  const waiting = core.fleetByTeam([role("shop", "shop-orchestrator", "idle", { role_kind: "orchestrator" })],
-    [{ owner: "shop", state: "waiting_on_you", blocking_code: "S12" }], { workspaces: WORKSPACES });
-  assert.equal(waiting.active.length, 1);
-  assert.deepEqual([waiting.active[0].tile.tone, waiting.active[0].tile.value, waiting.active[0].tile.subvalue], ["warn", "Waiting", "S12"]);
+test("D248 fleetByTeam: the server's status word wins; roles alone decide only when no Pulse row was sent", () => {
+  const one = (fleet, pulse, opts = { workspaces: WORKSPACES }) => core.fleetByTeam(fleet, pulse, opts).teams.find((t) => t.size || t.pulse);
+  // An older server's waiting row names one blocking card: the team waits on you, and the card is listed.
+  const waiting = one([role("shop", "shop-orchestrator", "idle", { role_kind: "orchestrator" })],
+    [{ owner: "shop", state: "waiting_on_you", blocking_code: "S12", blocking_subject: "Ship it?" }]);
+  assert.deepEqual([waiting.status.key, waiting.line], ["waiting_on_you", "0 of 1 agent · waiting on you"]);
+  assert.deepEqual(waiting.cards.map((c) => [c.owner, c.code, c.kind, c.text]), [["shop", "S12", "decision", "Ship it?"]]);
 
-  const down = core.fleetByTeam([role("studio", "studio-orchestrator", "offline", { role_kind: "orchestrator" })], [], {});
-  assert.equal(down.active.length, 1);
-  assert.deepEqual([down.active[0].tile.tone, down.active[0].tile.value, down.active[0].tile.subvalue], ["crit", "Down", "offline"]);
+  const down = one([role("studio", "studio-orchestrator", "offline", { role_kind: "orchestrator" })], [], {});
+  assert.deepEqual([down.status.key, down.line], ["down", "0 of 1 agent · down"]);
+  assert.deepEqual(down.active.map((r) => r.status.key), ["down"]);
 
-  const incident = core.fleetByTeam([], [{ owner: "personal", state: "quiet", incident: { p0: 0, p1: 2 } }], {});
-  assert.equal(incident.active.length, 1);
-  assert.deepEqual([incident.active[0].tile.tone, incident.active[0].tile.value], ["warn", "Watch"]);
+  // An incident is Needs you's business: it never changes a team's status word.
+  const incident = one([], [{ owner: "personal", state: "quiet", incident: { p0: 0, p1: 2 } }], {});
+  assert.deepEqual([incident.status.key, incident.line], ["quiet", "quiet"]);
 
-  const unverified = core.fleetByTeam([role("shop", "shop-orchestrator", "unknown", { role_kind: "orchestrator" })], [{ owner: "shop", state: "quiet" }], {});
-  assert.equal(unverified.inactive.length, 1, "an unverified orchestrator is not live work");
-  assert.equal(unverified.inactive[0].tile.value, "Unverified");
+  // A role nobody has verified is not quiet and not down: with no Pulse row the team is a dash.
+  const unverified = one([role("shop", "shop-orchestrator", "unknown", { role_kind: "orchestrator" })], [], {});
+  assert.deepEqual([unverified.status.key, unverified.line], ["unknown", "—"]);
+  // The server's field decides, also against an older state word on the same row.
+  assert.equal(one([], [{ owner: "shop", status: "quiet", state: "down" }]).status.key, "quiet");
+  assert.equal(one([], [{ owner: "shop", status: null, state: "moving" }]).status.key, "unknown", "null is 'not observed', never the old word");
+  assert.equal(one([], [{ owner: "shop", status: "ALL CLEAR" }]).status.key, "unknown", "a word outside the five is a dash");
 });
 
 test("D248 fleetByTeam: labels resolve row -> workspace -> role -> humanized; letters are validated", () => {
@@ -92,20 +97,23 @@ test("D248 fleetByTeam: labels resolve row -> workspace -> role -> humanized; le
     [{ owner: "studio", state: "quiet" }, { owner: "__proto__", state: "moving" }, { owner: "<img src=x>", state: "moving" }],
     { workspaces: [...WORKSPACES, { id: "evil", label: "Evil", letter: "<b>" }] },
   );
-  const all = [...out.active, ...out.inactive];
-  assert.deepEqual(all.map((t) => t.owner).sort(), ["night-shift", "studio"]);
+  const all = out.teams;
+  assert.deepEqual(all.map((t) => t.owner).sort(), ["evil", "night-shift", "ops", "personal", "product", "shop", "studio"],
+    "every configured workspace plus the reported teams; a forbidden or malformed owner is no team");
+  assert.deepEqual(all.filter((t) => t.size || t.pulse).map((t) => t.owner).sort(), ["night-shift", "studio"]);
   assert.equal(all.find((t) => t.owner === "night-shift").teamName, "Night Shift");
   assert.equal(all.find((t) => t.owner === "night-shift").letter, "N");
   assert.equal(all.find((t) => t.owner === "studio").teamName, "Studio");
+  assert.equal(all.find((t) => t.owner === "evil").letter, "E");
   assert.equal(core.teamLetter("evil", [{ id: "evil", letter: "<b>" }]), "E");
   assert.equal(core.teamLetter("_x", []), "?");
 });
 
-test("D248 fleetStripParts: team count equals Active + Standby tiles (fleet ∪ pulse owners)", () => {
+test("D248 fleetStripParts: team count equals the Teams rows (fleet ∪ pulse owners)", () => {
   const data = { fleet: FLEET, pulse: [...PULSE, { owner: "garden", state: "quiet" }] };
   const p = core.fleetStripParts(data);
-  const { active, inactive } = core.fleetByTeam(data.fleet, data.pulse, { teamOrder: ORDER, workspaces: WORKSPACES });
-  assert.equal(p.teams, active.length + inactive.length);
+  const { teams } = core.fleetByTeam(data.fleet, data.pulse, {});
+  assert.equal(p.teams, teams.length);
   assert.equal(p.teams, 6);
   assert.deepEqual([p.teamsLabel, p.countsLabel], ["6 teams", "4 agents · 1 down"]);
   assert.equal(core.fleetStripSummary(data), "6 teams · 4 agents · 1 down");
@@ -157,13 +165,12 @@ function loadPwa({ workspaces = WORKSPACES, pulseTeams = { ops: "Ops", product: 
     document: { getElementById: () => null, querySelector: () => null, querySelectorAll: () => [] },
     WORKSPACE_LIST: workspaces, pulseTeams, CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/,
     parkedActionItems: [], waitingItems: [],
-    catchupButtonHtml: (owner) => `<button class="btn-catchup" data-owner="${owner}">Catch me up</button>`,
     triggerHaptic() {},
   };
   vm.createContext(ctx);
   vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js/ui_helpers.js"), "utf8"), ctx, { filename: "ui_helpers.js" });
   vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js/deck.js"), "utf8"), ctx, { filename: "deck.js" });
-  for (const f of ["system.js", "focus_projects.js", "focus_sheet.js"]) {
+  for (const f of ["system.js", "teams.js"]) {
     vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js", f), "utf8"), ctx, { filename: f });
   }
   return ctx;
@@ -171,128 +178,130 @@ function loadPwa({ workspaces = WORKSPACES, pulseTeams = { ops: "Ops", product: 
 
 const scopes = { fleet: [], machine: [], levelFleet: "ok", levelMachine: "ok", level: "ok", levelLive: "ok", levelPlaybooks: "ok" };
 
-test("PWA Live: ONE Teams list, one card per team (active first, standby muted beneath), no Live Roles card", () => {
+// A snapshot the clients treat as fresh: without `collected_at` every team reads as a dash (nothing is inferred).
+const live = (extra = {}) => ({ fleet: FLEET, pulse: PULSE, incident_watch: null, collected_at: new Date().toISOString(), ...extra });
+const rowsOf = (html) => [...html.matchAll(/id="sys-team-([a-z-]+)" data-team="[a-z-]+" data-status="([a-z_]+)"/g)].map((m) => `${m[1]}:${m[2]}`);
+const rowOf = (html, own) => html.slice(html.indexOf(`id="sys-team-${own}"`)).split('<div class="team-row ')[0];
+const lineOf = (html, own) => (rowOf(html, own).match(/<span class="team-line">([^<]*)</) || [])[1];
+const RETIRED = /RUNNING NOW|QUEUED NEXT|SHIPPED TODAY|ALL CLEAR|All clear|\bSTALE\b|\bWAITING\b|\bowed\b|standby|for you|No priority set|pipe-rail|focus-line|team-focus-btn/;
+
+test("PWA Live: ONE hairline Teams list, one row per team, worst status first; no rails, no Live Roles card", () => {
   const ctx = loadPwa();
-  const html = ctx.renderLiveSegment({ fleet: FLEET, pulse: PULSE, incident_watch: null }, scopes);
+  const html = ctx.renderLiveSegment(live(), scopes);
   assert.match(html, /id="sysTeams"[\s\S]*<span>Teams · 3 active<\/span>/);
   assert.equal((html.match(/class="team-list"/g) || []).length, 1, "one list, not Active + Standby sections");
-  const order = [...html.matchAll(/id="sys-team-([a-z]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(order, ["shop", "product", "studio", "ops", "personal"], "active (crit → warn → ok) first, standby after");
-  assert.equal((html.match(/class="team-row is-focus /g) || []).length, 5, "every team is the same card");
-  assert.equal((html.match(/No priority set/g) || []).length, 5);
-  assert.doesNotMatch(html, /btn-catchup|data-catchup-owner|team-row-face/, "Catch me up moved behind the tap");
-  for (const own of ["ops", "personal"]) assert.match(html, new RegExp(`class="team-row is-focus is-clear is-standby" id="sys-team-${own}"`));
-  // With no focus, NOW is the team's working terminals; a bare-shell role is down and is line 4.
-  assert.match(html, /id="sys-team-product"[\s\S]*?<b>2<\/b> NOW/);
-  assert.match(html, /class="team-row is-focus is-running is-alert" id="sys-team-shop"[\s\S]*?focus-line-k">DOWN<\/span><span class="focus-line-t">1 of 2 roles down</);
-  assert.doesNotMatch(html, /\d+ working/, "status primitives: live panes read N agents");
-  assert.doesNotMatch(html, /sysLiveRoles|sysActiveTeams|sysStandbyTeams|team-tile|sys-host-strip/);
+  assert.deepEqual(rowsOf(html), ["product:working", "shop:working", "studio:working", "ops:quiet", "personal:quiet"], "status rank, then name");
+  assert.equal((html.match(/<div class="team-row is-/g) || []).length, 5, "every team is the same row");
+  assert.equal((html.match(/<button class="team-face" type="button" data-tile-key="team:[a-z]+" aria-expanded="false"/g) || []).length, 5, "the whole face is the disclosure");
+  assert.deepEqual(["product", "shop", "studio", "ops", "personal"].map((own) => lineOf(html, own)),
+    ["2 of 2 agents · working", "1 of 2 agents · working", "1 of 2 agents · working", "0 of 2 agents · quiet", "0 of 2 agents · quiet"]);
+  assert.match(rowOf(html, "product"), /<span class="team-status-mark is-working" aria-hidden="true"><\/span><span class="team-name">Product<\/span>/);
+  assert.match(rowOf(html, "ops"), /<span class="team-status-mark is-quiet" aria-hidden="true"><\/span>/);
+  assert.doesNotMatch(html, /btn-catchup|data-catchup-owner|Catch me up/, "Catch me up has one home: Playbooks");
+  assert.doesNotMatch(html, RETIRED);
+  assert.doesNotMatch(html, /\d+ working/, "status primitives: live panes read N of M agents");
+  assert.doesNotMatch(html, /sysLiveRoles|sysActiveTeams|sysStandbyTeams|team-tile|sys-host-strip|team-body/, "closed rows carry no body");
   assert.doesNotMatch(html, /sysNeedsYou/, "Needs you renders only while something alerts");
-  assert.doesNotMatch(html, /routine-|preset-/, "routines and Steer presets live on Playbooks, never on Live");
+  assert.doesNotMatch(html, /routine-|preset-/, "routines and built-in playbooks live on Playbooks, never on Live");
 });
 
-test("PWA Live: a card opens the Focus Sheet, whose ROLES list live roles and the idle drawer", () => {
+test("PWA Live: a row opens in place: the roles that are down, stalled or working, then the N quiet fold", () => {
   const ctx = loadPwa();
-  const data = { fleet: FLEET, pulse: PULSE, incident_watch: null };
-  const html = ctx.renderLiveSegment(data, scopes);
-  assert.match(html, /<button class="team-focus-btn" type="button" data-focus-owner="studio" aria-label="Studio: no priority set\. 0 done, 1 now, 0 next\. now: studio-editor\. 1 for you"/);
-  const roles = ctx.teamRolesHtml("studio", data);
-  assert.match(roles, /<div class="fsh-sec-h">ROLES \(2\)<\/div>/);
-  assert.match(roles, /studio-editor/);
-  assert.match(roles, /1 idle \/ ready/);
-  assert.equal(ctx.teamRolesHtml("nowhere", data), "");
+  const data = live();
+  vm.runInContext('openSystemTiles.add("team:studio"); openSystemTiles.add("team:shop")', ctx);
+  let html = ctx.renderLiveSegment(data, scopes);
+  const studio = rowOf(html, "studio");
+  assert.match(studio, /<button class="team-face" type="button" data-tile-key="team:studio" aria-expanded="true" aria-controls="sys-team-body-studio" aria-label="Studio: 1 of 2 agents · working"/);
+  assert.match(studio, /<div class="team-body" id="sys-team-body-studio">/);
+  assert.match(studio, /<div class="team-role is-working" data-agent-name="studio-editor"[^>]*>[\s\S]*?team-role-name">studio-editor<\/span><span class="team-role-vendor">claude<\/span><\/span><span class="team-role-state">working<\/span>/);
+  assert.match(studio, /<button class="team-quiet-btn" type="button" data-tile-key="quiet:studio" aria-expanded="false" onclick="toggleSystemTile\(this\)"><span>1 quiet<\/span>/);
+  assert.doesNotMatch(studio, /studio-orchestrator/, "quiet roles stay behind the fold");
+  // Down leads working inside a team; a bare shell names its vendor as the shell it is.
+  const shop = [...rowOf(html, "shop").matchAll(/data-agent-name="([a-z-]+)"[\s\S]*?team-role-state">([a-z ]+)</g)].map((m) => `${m[1]}:${m[2]}`);
+  assert.deepEqual(shop, ["shop-catalog:down", "shop-orchestrator:working"]);
+  assert.doesNotMatch(rowOf(html, "product"), /team-body/, "the others stay closed");
+  ctx.toggleSystemTile({ dataset: { tileKey: "quiet:studio" } });
+  html = ctx.renderLiveSegment(data, scopes);
+  assert.match(rowOf(html, "studio"), /data-tile-key="quiet:studio" aria-expanded="true"[\s\S]*<div class="team-roles is-quiet"><div class="team-role is-quiet" data-agent-name="studio-orchestrator"[\s\S]*team-role-state">quiet</);
+  assert.doesNotMatch(html, /fsh-|idle \/ ready|state-pill|ROLES \(/, "no sheet, no idle drawer, no state pills");
 });
 
-// Security HOLD on 22315804, case 3: cards come from the configured roster as well as from reports. No Pulse or Focus
-// row is injected for the silent team.
-test("PWA Live: a configured team that reports nothing still gets its card, in the no-data state", () => {
+// Security HOLD on 22315804, case 3: rows come from the configured roster as well as from reports. No Pulse row is
+// injected for the silent team, and silence is a dash: never quiet, never down.
+test("PWA Live: a configured team that reports nothing still gets its row, as a dash", () => {
   const roster = [{ id: "ops", label: "System", kind: "system" }, { id: "product", label: "Product" }];
   const ctx = loadPwa({ workspaces: roster, pulseTeams: {} });
-  const cards = (html) => [...html.matchAll(/id="sys-team-([a-z]+)" data-team="[a-z]+" data-focus-state="([a-z]+)"/g)].map((m) => `${m[1]}:${m[2]}`);
-  let html = ctx.renderLiveSegment({ fleet: [role("ops", "ops-orchestrator", "idle", { role_kind: "orchestrator" })], pulse: [], incident_watch: null }, scopes);
-  assert.deepEqual(cards(html), ["ops:clear", "product:nodata"]);
-  assert.match(html, /id="sys-team-product"[\s\S]*?focus-line-k">NO DATA<\/span><span class="focus-line-t">nothing reported yet</);
+  let html = ctx.renderLiveSegment(live({ fleet: [role("ops", "ops-orchestrator", "idle", { role_kind: "orchestrator" })], pulse: [] }), scopes);
+  assert.deepEqual(rowsOf(html), ["ops:quiet", "product:unknown"]);
+  assert.equal(lineOf(html, "product"), "—");
+  assert.match(rowOf(html, "product"), /<span class="team-status-mark is-unknown" aria-hidden="true"><\/span>/);
   assert.doesNotMatch(html, /sys-empty/, "a team has reported, so no setup hint");
-  html = ctx.renderLiveSegment({ fleet: [], pulse: [], incident_watch: null }, scopes);
-  assert.deepEqual(cards(html), ["ops:nodata", "product:nodata"], "both silent: both cards, neither reads clear");
-  assert.doesNotMatch(html, /ALL CLEAR/);
-  assert.match(html, /<\/section><div class="sys-empty">No agents reported yet\.<\/div>/, "the setup hint sits under the cards");
+  html = ctx.renderLiveSegment(live({ fleet: [], pulse: [] }), scopes);
+  assert.deepEqual(rowsOf(html), [], "nobody has reported: the setup hint stands in for the list");
+  assert.match(html, /<div class="sys-empty">No agents reported yet\.<\/div>/);
+  assert.doesNotMatch(html, /team-list|sysTeams|ALL CLEAR|>quiet</);
 });
 
-// Security HOLD r2 case 1: the sheet reads the card's own state, through the real renderers (no stubbed team).
-test("PWA Live: card and sheet agree for silent, blocked, down, idle and working teams", () => {
+// Security HOLD r2 case 1, on the rows themselves: with no Pulse row a team's word comes from its roles alone.
+test("PWA Live: silent, blocked, down, idle and working teams each read their own word", () => {
   const roster = [{ id: "ops", label: "System", kind: "system" }, { id: "product", label: "Product" }, { id: "studio", label: "Studio" },
     { id: "shop", label: "Shop" }, { id: "personal", label: "Personal" }, { id: "quiet", label: "Quiet" }];
   const ctx = loadPwa({ workspaces: roster, pulseTeams: {} });
-  const data = { fleet: [
+  const data = live({ fleet: [
     role("product", "product-qa", "blocked"), role("product", "product-docs", "idle"),
     role("studio", "studio-orchestrator", "offline", { role_kind: "orchestrator" }), role("studio", "studio-editor", "idle"),
     role("shop", "shop-catalog", "idle"), role("personal", "personal-notes", "working", { display_label: "Notes lane" }),
-  ], pulse: [], incident_watch: null };
-  vm.runInContext(`lastSystemData = ${JSON.stringify(data)}`, ctx);
-  const card = (own) => { const html = ctx.renderLiveSegment(data, scopes); return html.slice(html.indexOf(`id="sys-team-${own}"`)).split('<div class="team-row ')[0]; };
-  const meta = (own) => (ctx.renderFocusSheetHtml(own, data).match(/<div class="fsh-meta">([^<]*)</) || [])[1];
-  const heading = (own) => (ctx.renderFocusSheetHtml(own, data).match(/RUNNING NOW \(([^)]*)\)/) || [])[1];
-  assert.match(card("quiet"), /<b>\?<\/b> NOW/);
-  assert.deepEqual([meta("quiet"), heading("quiet")], ["No data reported yet · 0 waiting on you", "?"], "silent stays unknown in the sheet");
-  assert.match(card("product"), /focus-line-k">BLOCKED<\/span><span class="focus-line-t">1 of 2 roles blocked</);
-  assert.equal(meta("product"), "Nothing running · Blocked: 1 of 2 roles blocked · 0 waiting on you");
-  assert.match(card("studio"), /focus-line-k">DOWN</);
-  assert.equal(meta("studio"), "Nothing running · Down: 1 of 2 roles down · 0 waiting on you");
-  for (const own of ["product", "studio"]) assert.doesNotMatch(card(own) + ctx.renderFocusSheetHtml(own, data), /ALL CLEAR|All clear/);
-  assert.match(card("shop"), /focus-line-k">ALL CLEAR</);
-  assert.equal(meta("shop"), "All clear · 0 waiting on you");
-  // Security HOLD r2 case 2b: a lone working role is line 4, by its running title.
-  assert.match(card("personal"), /<b>1<\/b> NOW[\s\S]*focus-line-k">NOW<\/span><span class="focus-line-t">Notes lane</);
-  assert.deepEqual([meta("personal"), heading("personal")], ["1 running · 0 waiting on you", "1"]);
+  ], pulse: [] });
+  vm.runInContext('for (const o of ["product", "studio", "shop", "personal", "quiet"]) openSystemTiles.add("team:" + o)', ctx);
+  const html = ctx.renderLiveSegment(data, scopes);
+  assert.deepEqual(rowsOf(html), ["studio:down", "product:stalled", "personal:working", "shop:quiet", "quiet:unknown", "ops:unknown"],
+    "worst first; the System team (ops) sorts by its name like every other team");
+  assert.deepEqual(["quiet", "product", "studio", "shop", "personal"].map((own) => lineOf(html, own)),
+    ["—", "0 of 2 agents · stalled", "0 of 2 agents · down", "0 of 1 agent · quiet", "1 of 1 agent · working"]);
+  assert.match(rowOf(html, "product"), /<div class="team-role is-stalled" data-agent-name="product-qa"[\s\S]*?team-role-state">stalled</);
+  assert.match(rowOf(html, "studio"), /<div class="team-role is-down" data-agent-name="studio-orchestrator"[\s\S]*?team-role-state">down</);
+  assert.match(rowOf(html, "personal"), /team-role-name">Notes lane<\/span><\/span><span class="team-role-state">working</);
+  assert.doesNotMatch(rowOf(html, "quiet"), /team-role|team-quiet-btn/, "a silent team lists no roles");
+  assert.doesNotMatch(html, RETIRED);
 });
 
-// Security HOLD r3, and the sweep of every input core teamTileModel reads (active, Pulse state, incident p0 / p1 /
-// breaker, orchestrator_down / orchestrator_state, blocking_code, open_cards, queue_ready, and the fleet counts working /
-// shell / blocked / error / offline / unverified / tickets / ready): each one, alone and with no focus, through the real
-// card and sheet. None may read ALL CLEAR except the measured-idle control, and a Pulse row with no role seen is NOW ?.
-test("PWA Live: every tile-model input reaches the card and the sheet; only a measured idle team is ALL CLEAR", () => {
+// Security HOLD r3, kept as a sweep of every input a team's word can come from: each older Pulse state word, the new
+// `status` field, and each role state, alone, through the real row. Every one reads one of the five words or a dash.
+test("PWA Live: every Pulse state and role state reaches the row as one of the five words, or a dash", () => {
   const roster = [{ id: "ops", label: "System", kind: "system" }, { id: "alpha", label: "Alpha" }];
   const ctx = loadPwa({ workspaces: roster, pulseTeams: {} });
   const P = (extra) => [{ owner: "alpha", team_label: "Alpha", ...extra }];
   const R = (state, extra) => [role("alpha", "alpha-docs", state, extra)];
   const cases = [
-    ["unknown standing role (_gate_unknown_role)", R("unknown"), [], "?", "UNKNOWN", /1 of 1 role unverified/, /Running: unknown/],
-    ["Pulse-only down, orchestrator offline", [], P({ state: "down", orchestrator_state: "offline" }), "?", "DOWN", /orchestrator offline/, /Down: orchestrator offline/],
-    ["Pulse orchestrator_down flag", [], P({ state: "quiet", orchestrator_down: true }), "?", "DOWN", /orchestrator down/, /Down: /],
-    ["fleet orchestrator offline", [role("alpha", "alpha-orchestrator", "offline", { role_kind: "orchestrator" })], [], "0", "DOWN", /1 of 1 role down/, /Down: /],
-    ["Pulse waiting_on_you with a card", [], P({ state: "waiting_on_you", blocking_code: "S12", blocking_subject: "Ship it?" }), "?", "WAITING", /Ship it\?/, /Waiting: Ship it\?/],
-    ["Pulse waiting with no card", [], P({ state: "waiting", open_cards: 2 }), "?", "WAITING", /Waiting · 2 cards/, /Waiting: /],
-    ["Pulse stalled", [], P({ state: "stalled", queue_ready: 3 }), "?", "STALLED", /3 ready/, /Stalled: /],
-    ["Pulse spinning", [], P({ state: "spinning" }), "?", "SPINNING", /Spinning/, /Spinning: /],
-    ["Pulse quota", [], P({ state: "quota" }), "?", "QUOTA", /Quota/i, /Quota: /i],
-    ["Pulse urgent incident (p0)", [], P({ state: "quiet", incident: { p0: 1, p1: 0 } }), "?", "URGENT", /1 alert/, /Urgent: /],
-    ["Pulse watch incident (p1)", [], P({ state: "quiet", incident: { p0: 0, p1: 2 } }), "?", "WATCH", /2 alerts/, /Watch: /],
-    ["Pulse breaker tripped", [], P({ state: "quiet", incident: { breaker_tripped: true } }), "?", "BREAKER", /tripped/, /Breaker: /],
-    ["Pulse moving, no working role", [], P({ state: "moving", active_count: 2 }), "?", "UNKNOWN", /no working role seen/, /Running: unknown/],
-    ["Pulse working, no working role", [], P({ state: "working" }), "?", "UNKNOWN", /no working role seen/, /Running: unknown/],
-    ["task role in the unknown state", R("unknown", { role_kind: "task" }), [], "?", "UNKNOWN", /1 of 1 role unverified/, /Running: unknown/],
-    ["blocked role", R("blocked"), [], "0", "BLOCKED", /1 of 1 role blocked/, /Blocked: /],
-    ["error role", R("error"), [], "0", "BLOCKED", /1 of 1 role blocked/, /Blocked: /],
-    ["bare-shell role", R("shell", { app: "bash" }), [], "0", "DOWN", /1 of 1 role down/, /Down: /],
-    ["idle role holding a ticket", R("idle", { ticket_meta: { ticket: "A-1" } }), [], "0", "TASKS", /1 held, none running/, /^Nothing running · /],
-    ["working role", R("working", { display_label: "Docs lane" }), [], "1", "NOW", /Docs lane/, /^1 running · /],
-    ["measured idle (control)", R("idle"), P({ state: "caught_up" }), "0", "ALL CLEAR", /nothing running or waiting/, /^All clear · /],
+    ["unknown standing role", R("unknown"), [], "unknown", "—"],
+    ["task role in the unknown state", R("unknown", { role_kind: "task" }), [], "unknown", "—"],
+    ["Pulse-only down", [], P({ state: "down", orchestrator_state: "offline" }), "down", "down"],
+    ["fleet orchestrator offline", [role("alpha", "alpha-orchestrator", "offline", { role_kind: "orchestrator" })], [], "down", "0 of 1 agent · down"],
+    ["Pulse waiting_on_you with a card", [], P({ state: "waiting_on_you", blocking_code: "S12", blocking_subject: "Ship it?" }), "waiting_on_you", "waiting on you"],
+    ["Pulse waiting with no card", [], P({ state: "waiting", open_cards: 2 }), "waiting_on_you", "waiting on you"],
+    ["Pulse stalled", [], P({ state: "stalled", queue_ready: 3 }), "stalled", "stalled"],
+    ["Pulse spinning", [], P({ state: "spinning" }), "stalled", "stalled"],
+    ["Pulse quota", [], P({ state: "quota" }), "stalled", "stalled"],
+    ["Pulse incident only", [], P({ state: "quiet", incident: { p0: 1, p1: 0 } }), "quiet", "quiet"],
+    ["Pulse moving", [], P({ state: "moving", active_count: 2 }), "working", "2 of 2 agents · working"],
+    ["Pulse working", [], P({ state: "working" }), "working", "working"],
+    ["Pulse caught_up", R("idle"), P({ state: "caught_up" }), "quiet", "0 of 1 agent · quiet"],
+    ["status field: each of the five", [], P({ status: "waiting_on_you", fleet_status: "working", active_count: 1, roster_count: 3 }), "waiting_on_you", "1 of 3 agents · waiting on you"],
+    ["status field beats the old word", [], P({ status: "stalled", state: "moving", active_count: 0, roster_count: 4 }), "stalled", "0 of 4 agents · stalled"],
+    ["status null is not observed", R("idle"), P({ status: null, state: "caught_up" }), "unknown", "—"],
+    ["blocked role", R("blocked"), [], "stalled", "0 of 1 agent · stalled"],
+    ["error role", R("error"), [], "stalled", "0 of 1 agent · stalled"],
+    ["bare-shell role", R("shell", { app: "bash" }), [], "down", "0 of 1 agent · down"],
+    ["task lane that left is done, not down", R("offline", { role_kind: "task" }), [], "quiet", "0 of 1 agent · quiet"],
+    ["idle role holding a ticket", R("idle", { ticket_meta: { ticket: "A-1" } }), [], "quiet", "0 of 1 agent · quiet"],
+    ["working role", R("working", { display_label: "Docs lane" }), [], "working", "1 of 1 agent · working"],
   ];
-  for (const [name, fleet, pulse, now, key, text, meta] of cases) {
-    const data = { fleet, pulse, incident_watch: null };
-    vm.runInContext(`lastSystemData = ${JSON.stringify(data)}`, ctx);
-    const html = ctx.renderLiveSegment(data, scopes);
-    const card = html.slice(html.indexOf('id="sys-team-alpha"')).split('<div class="team-row ')[0];
-    const sheet = ctx.renderFocusSheetHtml("alpha", data);
-    assert.match(card, new RegExp(`<b>${now === "?" ? "\\?" : now}</b> NOW`), `${name}: NOW`);
-    const [, k, t] = card.match(/focus-line-k">([A-Z ]+)<\/span><span class="focus-line-t">([^<]*)</) || [];
-    assert.equal(k, key, `${name}: line 4 key`);
-    assert.match(t, text, `${name}: line 4 text`);
-    assert.match(sheet.match(/<div class="fsh-meta">([^<]*)</)[1], meta, `${name}: sheet summary`);
-    if (key !== "ALL CLEAR") assert.doesNotMatch(card + sheet, /ALL CLEAR|All clear|data-focus-state="clear"/, `${name}: never clear`);
-    if (now === "?") assert.match(sheet, /RUNNING NOW \(\?\)/, `${name}: the sheet keeps it unknown`);
-    if (now === "1") assert.match(sheet, /RUNNING NOW \(1\)[\s\S]*Docs lane/, `${name}: the sheet lists it`);
+  for (const [name, fleet, pulse, key, line] of cases) {
+    const html = ctx.renderLiveSegment(live({ fleet, pulse }), scopes);
+    assert.ok(rowsOf(html).includes(`alpha:${key}`), `${name}: ${rowsOf(html)}`);
+    assert.equal(lineOf(html, "alpha"), line, `${name}: line`);
+    assert.match(rowOf(html, "alpha"), new RegExp(`team-status-mark is-${core.teamStatus({ status: key }).tone}"`), `${name}: mark`);
+    assert.doesNotMatch(html, RETIRED, `${name}: no retired word`);
   }
 });
 
@@ -392,13 +401,18 @@ test("PWA Live: labels, letters and role names are escaped (no XSS)", () => {
   const evil = "<img src=x onerror=alert(1)>";
   const ctx = loadPwa({ workspaces: [{ id: "studio", label: evil, letter: "S" }] });
   const fleet = [role("studio", "studio-orchestrator", "working", { role_kind: "orchestrator", display_label: evil, team_label: evil,
-    ticket_meta: { ticket: evil, ticket_url: "javascript:alert(1)", pr: evil, pr_url: "javascript:alert(1)" } })];
-  const pulse = [{ owner: "studio", state: "waiting_on_you", team_label: evil, outcome_line: evil, blocking_code: "S1" }];
-  const data = { fleet, pulse, incident_watch: null, tiles: [{ id: "pool-x", group: "capacity", label: evil, pct: 5, detail: evil }] };
-  const html = ctx.renderLiveSegment(data, scopes) + ctx.teamRolesHtml("studio", data);
+    ticket_meta: { ticket: evil, ticket_url: "javascript:alert(1)", pr: evil, pr_url: "javascript:alert(1)" } }),
+  role("studio", evil, "idle", { display_label: evil })];
+  const pulse = [{ owner: "studio", state: "waiting_on_you", team_label: evil, outcome_line: evil, blocking_code: "S1", blocking_subject: evil,
+    priority: { text: evil, set_at: evil, age_seconds: 60 } }];
+  const data = live({ fleet, pulse, tiles: [{ id: "pool-x", group: "capacity", label: evil, pct: 5, detail: evil }] });
+  const closed = ctx.renderLiveSegment(data, scopes);
+  vm.runInContext('openSystemTiles.add("team:studio"); openSystemTiles.add("quiet:studio")', ctx);
+  const html = closed + ctx.renderLiveSegment(data, scopes);
   assert.doesNotMatch(html, /<img/);
   assert.doesNotMatch(html, /href="javascript:/);
   assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.ok((html.match(/&lt;img src=x onerror=alert\(1\)&gt;/g) || []).length >= 6, "name, aria-label, priority, card subject, role label and ticket all escape");
   ctx.businessPulse = pulse;
   vm.runInContext("businessPulse = globalThis.businessPulse", ctx);
   const strip = ctx.renderQuietPulseStrip();
@@ -418,6 +432,8 @@ test("D248 PWA openSystemTiles toggle ignores missing or malformed keys", () => 
   assert.equal(vm.runInContext("openSystemTiles.size", ctx), 0);
   ctx.toggleSystemTile(el("local:disk-0"));
   assert.equal(vm.runInContext('openSystemTiles.has("local:disk-0")', ctx), true, "Machine tile keys still toggle");
+  ctx.toggleSystemTile(el("quiet:studio"));
+  assert.equal(vm.runInContext('openSystemTiles.has("quiet:studio")', ctx), true, "a team's N quiet fold has its own key");
 });
 
 test("D248 PWA quiet strip: calm (priority + active teams), never a hidden working team", () => {

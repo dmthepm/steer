@@ -17,12 +17,12 @@ substituting the host-updates command. Enable the opt-in patch-check Playbook fo
 weekly review. Its preflight skips with zero tokens only when evidence is at most
 30 minutes old, security updates and failed units are zero, and reboot is false.
 Peer reachability never proves remote patch status. Choose one scheduler owner for
-built-in presets; external runners with independent claims can duplicate wakes.
+built-in Playbooks; external runners with independent claims can duplicate wakes.
 
 ## Blocked agents and quota
 
 Recommend alerts plus one idle recovery agent; it is opt-in, so ask first.
-Alerts only (no rescuer) and off (Blocked agents preset left off) are the
+Alerts only (no rescuer) and off (Blocked agents playbook left off) are the
 alternatives. Once chosen and after `steer init`, name the rescuers with
 `steer recovery set ops-recovery ops-fallback`: exact local `hc` terminal names,
 in order. It replaces only `runtime.rescuers`, keeps every other config key,
@@ -49,13 +49,13 @@ address and identity, or a same-name replacement terminal created after the
 request was confirmed delivered; a failed or ambiguous send admits no replacement,
 and list state alone never closes a rescue. An unavailable rescuer, an out-of-account agent listed by local
 HC, or an expired attempt produces the operator's existing living alert. With
-`runtime.rescuers` empty (alerts only), the preset alerts the operator after the threshold.
+`runtime.rescuers` empty (alerts only), the playbook alerts the operator after the threshold.
 
 Use `runtime.agent_blocked_seconds` to adjust the 300-second threshold
 (60–86400). Sampling gaps over three minutes restart the sustained timer, and
 missing or unknown observations never count as a clear.
 
-The server's quota watch runs independently of the Blocked agents preset. It
+The server's quota watch runs independently of the Blocked agents playbook. It
 uses the local collector caches and the existing Antigravity CLI probe. Each
 pool and window gets a watch alert at 5% remaining, an urgent escalation below
 1%, and an exhausted update at zero or a provider limit. Sign-out alerts go

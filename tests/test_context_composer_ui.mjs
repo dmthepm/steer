@@ -47,7 +47,7 @@ function load(workspaces = WS, extra = {}) {
     ownerName: (o) => labels[o] || o,
     parkedActionItems: [], waitingItems: [], snoozedItems: [], allItems: [], activeOwner: "all", sortDir: "newest",
     CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/, DUMP_SUBJECT_SENTINEL: "operator-dump", UNDO_WINDOW_MS: 6000, UNDO_WINDOW_SECONDS: 6,
-    catchupButtonHtml: () => "", triggerHaptic() {},
+    triggerHaptic() {},
     postDump: async (payload) => { log.dumps.push(payload); return { status: "routed", undo_codes: ["OS1"], undo_token: "tok" }; },
     showUndoToast: (summary, onUndo, ms) => { log.undos.push({ summary, onUndo, ms }); return 1; },
     // A Retry's 6s window before it is sent is tests/test_deferred_undo_actions.mjs; here the window closes at once.
@@ -164,13 +164,13 @@ test("composer send carries a validated context_ref to the dock's owner with the
   assert.equal(log.undos[0].ms, 6000);
 });
 
-test("Live triggers: vitals rows, alert pills, setup slots and Teams Ask… carry kind / id in data-* only", () => {
+test("Live triggers: vitals rows, alert pills and setup slots carry kind / id in data-* only", () => {
   const sys = read("static/js/system.js");
   const setup = read("static/js/setup_rows.js");
   assert.match(sys, /<button class="vital is-\$\{[^}]+\}(?:\$\{[^}]+\})?" type="button" data-ctx-kind="tile"/);
   assert.match(sys, /data-ctx-kind="needs"/);
-  // A team is asked from its Focus Sheet: "Steer <team>" raises the composer aimed at that team.
-  assert.match(read("static/js/focus_sheet.js"), /openContextComposer\(\{ kind: "team", id: own \}/);
+  // Live Teams rows carry no composer trigger: a team is asked from the Home composer's team chips.
+  assert.doesNotMatch(read("static/js/teams.js"), /data-ctx-kind|openContextComposer/);
   assert.match(setup, /data-ctx-kind="setup"/);
   for (const f of ["static/js/settings.js"]) {
     if (fs.existsSync(path.join(ROOT, f))) assert.doesNotMatch(read(f), /data-ctx-kind/, "Settings stays untouched");

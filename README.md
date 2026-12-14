@@ -17,7 +17,7 @@ python3 deck_pwa.py --demo
 # Wait for "Steer demo ready", then open http://127.0.0.1:8787 and answer a sample card
 ```
 
-Demo mode binds to loopback (`127.0.0.1`) only and runs on a throwaway SQLite database. It opens with sample cards, Pipeline Rail teams, a Clean Reader article, and simulated agent acks, so you can tap through the sample flows without wiring up an agent.
+Demo mode binds to loopback (`127.0.0.1`) only and runs on a throwaway SQLite database. It opens with sample cards, live Teams, a Clean Reader article, and simulated agent acks, so you can tap through the sample flows without wiring up an agent.
 
 <img src="docs/screenshots/demo-deck-dither.png" alt="Decision Deck: an A/B/C decision card with a recommended option" width="320">
 
@@ -27,10 +27,10 @@ When an agent reaches a judgment call, it sends one short card to your phone. Yo
 
 | Live Teams | Detail & Reply Dock | Clean Reader |
 | :---: | :---: | :---: |
-| ![Live Teams: Fleet Quota bar and per-team Pipeline Rails](docs/screenshots/demo-live-teams.png) | ![Card Detail with draft-reply quotes and the reply dock open](docs/screenshots/demo-detail-dock.png) | ![Clean Reader open on a sample article](docs/screenshots/demo-reader.png) |
+| ![Live Teams: the Fleet Quota bar over one list of teams, each with a status mark, its agents and your priority](docs/screenshots/demo-live-teams.png) | ![Card Detail with draft-reply quotes and the reply dock open](docs/screenshots/demo-detail-dock.png) | ![Clean Reader open on a sample article](docs/screenshots/demo-reader.png) |
 
 - **Short cards and one reply dock.** Four card types: Decision (`A/B/C`), Action (numbered steps with 1-tap Copy), FYI, and living Alerts that update in place. `Steer…`, `Reply`, and `Follow-up` share one bottom composer. A 6-second `Undo` and `Refine…` catch mistaken taps.
-- **Live Teams and the Pipeline Rail.** The `System` pill opens `Activity | Live | Playbooks`. Each team shows a quiet `DONE → NOW → NEXT` rail, and a stalled queue reads `0 now · 3 waiting` without adding another status card. Tap a team for its Live Focus Sheet. Coding-agent quota rolls up into one bar, and undelivered replies appear inline with 1-tap `Retry` / `Dismiss`.
+- **Live Teams in five words.** The `System` pill opens `Activity | Live | Playbooks`. Live lists every team, worst first, in one of five states: `waiting on you`, `down`, `stalled`, `working`, `quiet`, each with its own mark, and a dash when nothing fresh is known. A row reads `2 of 7 agents · waiting on you` over the one line of priority you typed for that team. Tap it for the cards it is waiting on you for, the roles at work, and `Edit priority`. Coding-agent quota rolls up into one bar, and undelivered replies appear inline with 1-tap `Retry` / `Dismiss`.
 - **Calm when caught up.** An empty deck shows whatever mix you pick in Settings: Balance cards that nudge you away from the screen, articles from your own RSS/Atom feeds rendered in the Clean Reader (tap to read, `↗` for the original), or private photos kept on your server.
 - **Reviews that escalate.** Cards show a deterministic model mark (`claude`, `codex`, `gemini`, `agy`), the model and its reasoning-effort tag (such as `Opus 5.5 [High]`), and one of five mono intent icons. `2nd opinion` escalates to `Stress-test`. Buttons such as `Show visual`, `Fix & resend`, and `Steer routine` call the owning agent's local skills directly.
 - **Three themes.** Dither (the default, shown above), Kyoto, and Paper, each in light or dark. The app icon is **Heading Sweep**.

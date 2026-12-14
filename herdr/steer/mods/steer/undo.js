@@ -40,7 +40,7 @@ export function makeUndoEntry(kind, fields = {}) {
   if (kind === "preset") {
     const presetId = typeof fields.presetId === "string" ? fields.presetId : "";
     const patch = presetPatchBody(fields.patch);
-    const label = String(fields.label || "").trim() || "Preset updated";
+    const label = String(fields.label || "").trim() || "Playbook updated";
     return PRESET_ID_RE.test(presetId) && patch ? { kind, code: presetId, presetId, patch, label } : null;
   }
   if (kind === "delivery") {
