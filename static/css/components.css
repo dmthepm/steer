@@ -20,10 +20,10 @@ body {
 html, body { min-height: 100vh; }
 @media (display-mode: standalone), (display-mode: fullscreen) {
   html, body { min-height: 100vh; }
-  .detail-page { height: 100vh; }
-  /* Zoom can trigger the keyboard heuristic too. Keep the tabs within the
-     visible screen even when there is no composer to pin the sheet. */
-  .sys-page { max-height: var(--vv-height, 100%); }
+  /* Cap every fixed sheet (Detail, System, Routine, Reader) to the measured visible viewport so bottom bars
+     (.ctx-dock, .reply-dock, .sys-seg-bar) never clip below the screen when standalone 100vh exceeds
+     visualViewport.height or during page zoom. */
+  .detail-page { height: 100vh; max-height: var(--vv-height, 100%); }
 }
 
 /* Calm, light cold-start skeleton. Never hide the shell into a blank void or expose a

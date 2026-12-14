@@ -828,6 +828,70 @@ test("System tabs remain tappable across the keyboard threshold and real page zo
   assert.deepEqual(p.errors(), []);
 });
 
+test("Card Detail System composer stays visible and tappable when standalone 100vh exceeds viewport or zooms", async t => {
+  const why = skipReason();
+  if (why) return t.skip(why);
+  const { page } = await launch(t, ROOT, { standalone: true });
+  const p = await page();
+  await p.evaluate(`(() => {
+    openDetail(allItems[0].code);
+    document.getElementById("detailPage").getAnimations().forEach(a => a.finish());
+    const btn = document.querySelector("#detailPage .nav-sys");
+    if (!btn) throw new Error("missing Detail System button");
+    btn.click();
+    const dock = document.querySelector("#detailPage .ctx-dock");
+    if (!dock) throw new Error("missing Detail ctx-dock");
+    dock.getAnimations().forEach(a => a.finish());
+  })()`);
+  const checkDock = async label => {
+    const res = await p.evaluate(`(() => {
+      const sheet = document.getElementById("detailPage");
+      const dock = sheet.querySelector(".ctx-dock");
+      const ids = ["ctxInput", "ctxSend"];
+      const controls = [
+        ...ids.map(id => [id, document.getElementById(id)]),
+        ["attach", dock.querySelector(".attach-circle")],
+      ];
+      const checks = controls.map(([name, el]) => {
+        const r = el.getBoundingClientRect();
+        const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+        const hit = cx >= 0 && cx < visualViewport.width && cy >= 0 && cy < visualViewport.height
+          && (el.contains(document.elementFromPoint(cx, cy)) || document.elementFromPoint(cx, cy)?.contains(el));
+        return { name, top: Math.round(r.top), bottom: Math.round(r.bottom), height: Math.round(r.height), hit };
+      });
+      return {
+        vvHeight: visualViewport.height,
+        sheetBottom: Math.round(sheet.getBoundingClientRect().bottom),
+        dockBottom: Math.round(dock.getBoundingClientRect().bottom),
+        checks,
+      };
+    })()`);
+    assert.ok(res.dockBottom <= res.vvHeight + 1, `${label}: dock clipped below viewport: ${JSON.stringify(res)}`);
+    for (const c of res.checks) {
+      assert.ok(c.bottom <= res.vvHeight + 1 && c.hit, `${label}: ${c.name} not visible/hittable: ${JSON.stringify(res)}`);
+    }
+  };
+  await checkDock("normal");
+  // Model standalone WebKit reporting 100vh one 59px status inset taller than visualViewport.height.
+  await p.evaluate(`document.getElementById("detailPage").style.height = "calc(100vh + 59px)"`);
+  await checkDock("100vh + 59px");
+  await p.evaluate(`document.getElementById("detailPage").style.height = ""`);
+  for (const height of [785, 783]) {
+    await p.evaluate(`Object.defineProperty(visualViewport, "height", { configurable: true, value: ${height} });
+      visualViewport.dispatchEvent(new Event("resize"))`);
+    await checkDock("vvHeight " + height);
+  }
+  await p.evaluate(`delete visualViewport.height; visualViewport.dispatchEvent(new Event("resize"))`);
+  for (const scale of [1.07, 1.08]) {
+    await p.cdp("Emulation.setPageScaleFactor", { pageScaleFactor: scale });
+    await p.waitFor(`Math.abs(visualViewport.scale - ${scale}) < 0.001 &&
+      parseFloat(document.documentElement.style.getPropertyValue("--vv-height")) === Math.round(visualViewport.height)`);
+    await checkDock("zoom " + scale);
+  }
+  await p.cdp("Emulation.setPageScaleFactor", { pageScaleFactor: 1 });
+  assert.deepEqual(p.errors(), []);
+});
+
 test("standalone Home composer and System tabs stay on screen through Send, bell and banner", async t => {
   const why = skipReason();
   if (why) return t.skip(why);
