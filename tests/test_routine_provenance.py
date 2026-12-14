@@ -25,13 +25,11 @@ import steer_config
 class RoutineProvenanceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="steer-routine-prov-")
+        self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.db_path = self.root / "desk.db"
         self.now = [dt.datetime(2026, 12, 8, 18, 0, tzinfo=dt.timezone.utc)]
         self.clock = lambda: self.now[0]
-
-    def tearDown(self) -> None:
-        self.tmp.cleanup()
 
     def test_idempotent_db_migration_adds_routine_id_without_affecting_existing_rows(self) -> None:
         # Seed a legacy DB missing `items.routine_id`
@@ -245,6 +243,7 @@ class RoutineProvenanceTests(unittest.TestCase):
             dry_run_deliveries=True,
             now_fn=self.clock,
         )
+        self.addCleanup(app.close)
         d = desk_d.DeskDaemon(db_path=self.db_path, now_fn=self.clock)
         try:
             open_pb = d.create_item(
@@ -285,7 +284,8 @@ class RoutineProvenanceTests(unittest.TestCase):
         finally:
             d.close()
 
-        state = app.get_state()
+        with mock.patch.object(deck_pwa.system_status, "get_cached_pulse", return_value=[]):
+            state = app.get_state()
         by_code = {it["code"]: it for it in state["items"]}
         self.assertEqual(by_code[open_pb["code"]]["routine_id"], "release-notes")
         self.assertEqual(by_code[open_pb["code"]]["routine_ref"], {"owner": "ops", "id": "release-notes"})
@@ -308,7 +308,9 @@ class RoutineProvenanceTests(unittest.TestCase):
         demo_mode.seed_demo_workspace(self.db_path, self.root / "assets", self.root / "bd" / "deck.json")
         cfg = steer_config.load_steer_config(use_starter_only=True)
         app = deck_pwa.DeckApp(db_path=self.db_path, demo_mode=True, config=cfg, now_fn=self.clock)
-        state = app.get_state()
+        self.addCleanup(app.close)
+        with mock.patch.object(deck_pwa.system_status, "get_cached_pulse", return_value=[]):
+            state = app.get_state()
         sys_snap = demo_mode.build_demo_system_status(cfg, self.clock)
         live_routines = {(r["owner"], r["id"]) for r in sys_snap["routines"]}
 

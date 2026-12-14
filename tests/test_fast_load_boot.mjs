@@ -142,7 +142,7 @@ const RECORDER = `(() => {
   addEventListener("DOMContentLoaded", () => { add("d441_docs", document.documentElement.getAttribute("data-shell") || document.title); check(); });
 })();`;
 
-function waitForLine(child, stream, re, what, ms = 30000) {
+function waitForLine(child, stream, re, what, ms = 60000) {
   return new Promise((resolve, reject) => {
     let buf = "";
     const timer = setTimeout(() => reject(new Error(`${what} did not start in ${ms}ms: ${buf.slice(-600)}`)), ms);

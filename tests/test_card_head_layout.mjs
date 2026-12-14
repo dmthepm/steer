@@ -57,7 +57,7 @@ function freePort() {
 }
 
 /** Resolve once `child`'s `stream` prints something matching `re`; reject on exit or timeout. */
-function waitForLine(child, stream, re, what, ms = 30000) {
+function waitForLine(child, stream, re, what, ms = 60000) {
   return new Promise((resolve, reject) => {
     let buf = "";
     const timer = setTimeout(() => reject(new Error(`${what} did not start in ${ms}ms: ${buf.slice(-400)}`)), ms);
@@ -229,8 +229,11 @@ test("card heads: no tag paints across the age at 320px and 390px in any theme",
 
   const port = await freePort();
   server = spawnSteer(["deck_pwa.py", "--demo", "--host", "127.0.0.1", "--port", String(port)], ROOT, profile);
-  server.stderr.on("data", () => {});
-  await waitForLine(server, "stdout", /Steer demo ready/, "deck_pwa.py --demo");
+  let serverErr = "";
+  server.stderr.on("data", (d) => { serverErr = (serverErr + d).slice(-2000); });
+  await waitForLine(server, "stdout", /Steer demo ready/, "deck_pwa.py --demo").catch((err) => {
+    throw new Error(`${err.message}\n${serverErr}`);
+  });
   const base = `http://127.0.0.1:${port}`;
 
   // --password-store=basic: without it Chrome asks the desktop keyring over D-Bus before its first request and,

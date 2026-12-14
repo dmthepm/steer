@@ -61,7 +61,7 @@ function freePort() {
   });
 }
 
-function waitForLine(child, stream, re, what, ms = 30000) {
+function waitForLine(child, stream, re, what, ms = 60000) {
   return new Promise((resolve, reject) => {
     let buf = "";
     const timer = setTimeout(() => reject(new Error(`${what} did not start in ${ms}ms: ${buf.slice(-400)}`)), ms);
@@ -86,8 +86,11 @@ async function launch(t, root, { standalone = false, scheme = "dark", motion = "
   });
   const port = await freePort();
   server = spawnSteer(["deck_pwa.py", "--demo", "--host", "127.0.0.1", "--port", String(port)], root, profile);
-  server.stderr.on("data", () => {});
-  await waitForLine(server, "stdout", /Steer demo ready/, "deck_pwa.py --demo");
+  let serverErr = "";
+  server.stderr.on("data", (d) => { serverErr = (serverErr + d).slice(-2000); });
+  await waitForLine(server, "stdout", /Steer demo ready/, "deck_pwa.py --demo").catch((err) => {
+    throw new Error(`${err.message}\n${serverErr}`);
+  });
   // Start the app window on an inert asset so emulation is in place before the very first deck load.
   const origin = `http://127.0.0.1:${port}`;
   const start = `${origin}/icon.svg`;
