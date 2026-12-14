@@ -34,7 +34,11 @@ from steer_validate import (
     MAX_SNAPSHOT_BYTES,
     PREFLIGHT_FIXES,
     card_kind,
+    MAX_INLINE_MEDIA_ITEMS,
+    MAX_INLINE_MEDIA_TOTAL_BYTES,
+    decode_inline_media,
     decode_inline_raster_image,
+    decode_inline_video,
     is_project_link,
     missing_linear_project_link,
     parse_card_options,
@@ -682,23 +686,54 @@ def ingest_business_card_drops(
                 if isinstance(raw_diag, str) and raw_diag.strip() and len(raw_diag.encode("utf-8")) <= MAX_DIAGRAM_BYTES:
                     diagrams.append((ext, raw_diag))
                     break
-        # Support native inline raster images (image_b64 + image_mime strictly PNG/JPEG/WebP <= 3 MiB).
-        inline_raster: Optional[Tuple[str, bytes]] = None
+        # Support native inline raster images (image_b64 + image_mime <= 3 MiB), videos (video_b64 + video_mime
+        # <= 5.5 MiB), and multi-attachment inline_media (1..4 images/videos totaling <= 5.5 MiB).
+        inline_media_blobs: List[Tuple[str, str, bytes]] = []
         if card.get("image_b64") is not None or card.get("image_mime") is not None:
             try:
-                inline_raster = decode_inline_raster_image(card)
+                res_img = decode_inline_raster_image(card)
             except ValueError as exc:
                 _bounce(
                     "preflight:invalid-image",
                     f"invalid-image: {exc}. Use skill steer-visual / steer-card — fix & re-drop: {PREFLIGHT_FIXES['invalid-image']}.",
                 )
                 return
+            if res_img is not None:
+                inline_media_blobs.append(("img", res_img[0], res_img[1]))
+        if card.get("video_b64") is not None or card.get("video_mime") is not None:
+            try:
+                res_vid = decode_inline_video(card)
+            except ValueError as exc:
+                _bounce(
+                    "preflight:invalid-video",
+                    f"invalid-video: {exc}. Use skill steer-card — fix & re-drop: {PREFLIGHT_FIXES['invalid-video']}.",
+                )
+                return
+            if res_vid is not None:
+                inline_media_blobs.append(("vid", res_vid[0], res_vid[1]))
+        if card.get("inline_media") is not None:
+            try:
+                for m_idx, (m_ext, m_raw) in enumerate(decode_inline_media(card)):
+                    inline_media_blobs.append((f"m{m_idx}", m_ext, m_raw))
+            except ValueError as exc:
+                _bounce(
+                    "preflight:invalid-inline-media",
+                    f"invalid-inline-media: {exc}. Use skill steer-card — fix & re-drop: {PREFLIGHT_FIXES['invalid-inline-media']}.",
+                )
+                return
+        if len(inline_media_blobs) > MAX_INLINE_MEDIA_ITEMS or sum(len(b) for _, _, b in inline_media_blobs) > MAX_INLINE_MEDIA_TOTAL_BYTES:
+            _bounce(
+                "preflight:invalid-inline-media",
+                f"invalid-inline-media: combined inline media exceeds {MAX_INLINE_MEDIA_ITEMS} items or {MAX_INLINE_MEDIA_TOTAL_BYTES} bytes. "
+                f"Fix & re-drop: {PREFLIGHT_FIXES['invalid-inline-media']}.",
+            )
+            return
         subj = (str(card.get("subject") or "").strip() or str(card.get("title") or "").strip())[:120]
         body_txt = str(card.get("body") or "")
         ctx_txt = str(card.get("context") or "")
         options, _ = parse_card_options(card.get("options"))
         # Deterministic pre-flight: bounce malformed cards before they reach the deck.
-        problem = preflight_card_problem(card, subj, options, bool(safe_media or diagrams or inline_raster))
+        problem = preflight_card_problem(card, subj, options, bool(safe_media or diagrams or inline_media_blobs))
         if problem is not None:
             _bounce(f"preflight:{problem}", f"{problem}. Use skill steer-card — fix & re-drop: {PREFLIGHT_FIXES[problem]}.")
             return
@@ -808,19 +843,20 @@ def ingest_business_card_drops(
         effort = desk_d.normalize_effort(card.get("effort"))
         drop_state["writing"] = True
         written_diag_paths: List[Path] = []
+        committed = False
         stem = re.sub(r"[^A-Za-z0-9_-]", "-", meta_file.stem)[:48] or "media"
-        if inline_raster is not None:
-            r_ext, r_bytes = inline_raster
-            dest_img = _write_media_bytes_atomic(DEFAULT_MEDIA_DIR, f"{stem}-img{r_ext}", r_bytes)
-            written_diag_paths.append(dest_img)
-            safe_media.append(str(dest_img))
-        for ext, raw_diag in diagrams:
-            dest = _write_media_bytes_atomic(DEFAULT_MEDIA_DIR, f"{stem}-diagram{ext}", raw_diag.encode("utf-8"))
-            written_diag_paths.append(dest)
-            safe_media.append(str(dest))
+        attempt_id = secrets.token_hex(4)
         # NULL records rejected attribution. The migration default is empty for legacy cards.
         rejected_model = not (provider or model) and any(card.get(key) for key in ("provider", "model"))
         try:
+            for tag, r_ext, r_bytes in inline_media_blobs:
+                dest_media = _write_media_bytes_atomic(DEFAULT_MEDIA_DIR, f"{stem}-{attempt_id}-{tag}{r_ext}", r_bytes)
+                written_diag_paths.append(dest_media)
+                safe_media.append(str(dest_media))
+            for ext, raw_diag in diagrams:
+                dest = _write_media_bytes_atomic(DEFAULT_MEDIA_DIR, f"{stem}-{attempt_id}-diagram{ext}", raw_diag.encode("utf-8"))
+                written_diag_paths.append(dest)
+                safe_media.append(str(dest))
             res = daemon.create_item(
                 owner=owner,
                 target_agent=target_agent,
@@ -847,19 +883,10 @@ def ingest_business_card_drops(
                 reply_to=reply_to_norm,
                 enforce_project_link=True,
             )
+            committed = True
         except desk_d.MissingProjectLink:
-            for dpath in written_diag_paths:
-                try:
-                    dpath.unlink(missing_ok=True)
-                except OSError:
-                    pass
             _bounce(*missing_project_bounce)
         except ValueError as exc:
-            for dpath in written_diag_paths:
-                try:
-                    dpath.unlink(missing_ok=True)
-                except OSError:
-                    pass
             err_txt = str(exc)
             safe_reason = (
                 "credential-like material detected"
@@ -875,6 +902,13 @@ def ingest_business_card_drops(
         else:
             created.append(res)
             _finish_drop(res["code"])
+        finally:
+            if not committed:
+                for dpath in written_diag_paths:
+                    try:
+                        dpath.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     for meta_file in sorted(inbox_dir.glob("*.json")):
         drop_state.clear()

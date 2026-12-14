@@ -63,15 +63,30 @@ def code_meta_key_sql(prefix: str, code_col: str = "items.code") -> str:
         f"THEN '{prefix}' || UPPER({code_col}) END)"
     )
 
-# ---- Native raster images (image_b64 + image_mime) ----
+# ---- Native raster images & inline videos (image_b64 / video_b64 / inline_media) ----
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 JPEG_SIG = b"\xff\xd8\xff"
+WEBM_SIG = b"\x1a\x45\xdf\xa3"
 MAX_INLINE_IMAGE_BYTES = 3 * 1024 * 1024
+# Fits cleanly inside the 8 MiB business gate JSON envelope after base64 (~7.69 MiB) with headroom for text/context.
+MAX_INLINE_VIDEO_BYTES = 5 * 1024 * 1024 + 512 * 1024
+MAX_INLINE_MEDIA_ITEMS = 4
+MAX_INLINE_MEDIA_TOTAL_BYTES = MAX_INLINE_VIDEO_BYTES
 ALLOWED_INLINE_IMAGE_MIMES: Dict[str, str] = {
     "image/png": ".png",
     "image/jpeg": ".jpg",
     "image/webp": ".webp",
+}
+ALLOWED_INLINE_VIDEO_MIMES: Dict[str, str] = {
+    "video/mp4": ".mp4",
+    "video/quicktime": ".mov",
+    "video/webm": ".webm",
+    "video/x-m4v": ".m4v",
+}
+ALLOWED_INLINE_MEDIA_MIMES: Dict[str, str] = {
+    **ALLOWED_INLINE_IMAGE_MIMES,
+    **ALLOWED_INLINE_VIDEO_MIMES,
 }
 
 # ---- Card pre-flight (strictly linear O(N) regexes) ----
@@ -188,8 +203,13 @@ PREFLIGHT_FIXES = {
     "\\ud800); write plain UTF-8 text",
     "invalid-image": "image_b64/image_mime must be a valid base64-encoded PNG, JPEG, or WebP raster <= 3 MiB "
     "with matching magic bytes (never SVG or HTML)",
+    "invalid-video": "video_b64/video_mime must be a valid base64-encoded MP4, MOV, WebM, or M4V video <= 5.5 MiB "
+    "with matching container magic bytes",
+    "invalid-inline-media": "inline_media must be a list of 1..4 objects {mime, data_b64} (PNG/JPEG/WebP/MP4/MOV/WebM/M4V) "
+    "with matching magic bytes and combined decoded size <= 5.5 MiB",
     "unrendered-media": "Steer cannot render image_base64/png_base64/jpg_base64/image/images/attachments/diagram: "
-    "send native raster images via 'image_b64'+'image_mime' or gate-verified files listed in 'media', or diagrams via 'diagram_svg'/'diagram_html'",
+    "send images via 'image_b64'+'image_mime', videos via 'video_b64'+'video_mime', multi-media via 'inline_media' "
+    "or gate-verified files listed in 'media', or diagrams via 'diagram_svg'/'diagram_html'",
 }
 
 # ---- Credential & URL screening (deterministic, 0 tokens, runs before any routing) ----
@@ -821,6 +841,122 @@ def decode_inline_raster_image(card: Dict[str, Any]) -> Optional[Tuple[str, byte
     if problem:
         raise ValueError(problem)
     return ext, raw
+
+
+def _valid_ftyp_box(raw: bytes) -> bool:
+    if len(raw) < 12 or raw[4:8] != b"ftyp":
+        return False
+    box_size = int.from_bytes(raw[0:4], "big")
+    if box_size not in (0, 1) and not (12 <= box_size <= len(raw)):
+        return False
+    return all(32 <= b <= 126 for b in raw[8:12])
+
+
+def video_magic_problem(raw: bytes, mime: str) -> Optional[str]:
+    """Verify container magic header matches declared video MIME type."""
+    if mime in ("video/mp4", "video/x-m4v"):
+        if not _valid_ftyp_box(raw):
+            return "MP4/M4V ISO BMFF ftyp header mismatch"
+        return None
+    if mime == "video/quicktime":
+        if _valid_ftyp_box(raw):
+            return None
+        if len(raw) >= 12 and raw[4:8] in (b"moov", b"mdat", b"wide", b"free"):
+            box_size = int.from_bytes(raw[0:4], "big")
+            if box_size in (0, 1) or box_size >= 8:
+                return None
+        return "QuickTime MOV container header mismatch"
+    if mime == "video/webm":
+        if len(raw) < 4 or raw[:4] != WEBM_SIG:
+            return "WebM EBML header mismatch"
+        return None
+    return f"unsupported video_mime {mime!r}; allowed: video/mp4, video/quicktime, video/webm, video/x-m4v"
+
+
+def decode_inline_video(card: Dict[str, Any]) -> Optional[Tuple[str, bytes]]:
+    """Validate optional native video_b64 + video_mime fields (MP4/MOV/WebM/M4V <= 5.5 MiB, magic bytes)."""
+    raw_b64 = card.get("video_b64")
+    raw_mime = card.get("video_mime")
+    if raw_b64 is None and raw_mime is None:
+        return None
+    if not isinstance(raw_b64, str) or not raw_b64.strip() or not isinstance(raw_mime, str) or not raw_mime.strip():
+        raise ValueError("video_b64 and video_mime must both be non-empty strings")
+    mime = raw_mime.strip().lower()
+    ext = ALLOWED_INLINE_VIDEO_MIMES.get(mime)
+    if not ext:
+        raise ValueError(f"unsupported video_mime {mime!r}; allowed: video/mp4, video/quicktime, video/webm, video/x-m4v")
+    b64_clean = "".join(raw_b64.split())
+    max_b64_len = ((MAX_INLINE_VIDEO_BYTES + 2) // 3) * 4
+    if not b64_clean or len(b64_clean) > max_b64_len:
+        raise ValueError(f"video_b64 exceeds {MAX_INLINE_VIDEO_BYTES} byte decoded cap")
+    try:
+        raw = base64.b64decode(b64_clean, validate=True)
+    except (ValueError, binascii.Error):
+        raise ValueError("video_b64 is not valid base64") from None
+    if not raw or len(raw) > MAX_INLINE_VIDEO_BYTES:
+        raise ValueError(f"decoded video size out of bounds (max {MAX_INLINE_VIDEO_BYTES} bytes)")
+    problem = video_magic_problem(raw, mime)
+    if problem:
+        raise ValueError(problem)
+    return ext, raw
+
+
+def decode_inline_media(card: Dict[str, Any]) -> List[Tuple[str, bytes]]:
+    """Validate optional inline_media list ([{mime, data_b64}, ...], 1..4 items, total <= 5.5 MiB)."""
+    items = card.get("inline_media")
+    if items is None:
+        return []
+    if not isinstance(items, list) or not items or len(items) > MAX_INLINE_MEDIA_ITEMS:
+        raise ValueError(f"inline_media must be a non-empty list of at most {MAX_INLINE_MEDIA_ITEMS} items")
+    out: List[Tuple[str, bytes]] = []
+    total_bytes = 0
+    for idx, entry in enumerate(items):
+        if not isinstance(entry, dict) or set(entry) != {"mime", "data_b64"}:
+            raise ValueError(f"inline_media[{idx}] must have exact keys 'mime' and 'data_b64'")
+        raw_mime, raw_b64 = entry["mime"], entry["data_b64"]
+        if not isinstance(raw_mime, str) or not raw_mime.strip() or not isinstance(raw_b64, str) or not raw_b64.strip():
+            raise ValueError(f"inline_media[{idx}] mime and data_b64 must be non-empty strings")
+        mime = raw_mime.strip().lower()
+        ext = ALLOWED_INLINE_MEDIA_MIMES.get(mime)
+        if not ext:
+            raise ValueError(f"inline_media[{idx}] unsupported mime {mime!r}")
+        is_video = mime in ALLOWED_INLINE_VIDEO_MIMES
+        item_cap = MAX_INLINE_VIDEO_BYTES if is_video else MAX_INLINE_IMAGE_BYTES
+        rem_cap = MAX_INLINE_MEDIA_TOTAL_BYTES - total_bytes
+        eff_cap = min(item_cap, rem_cap)
+        b64_clean = "".join(raw_b64.split())
+        if not b64_clean or len(b64_clean) > ((eff_cap + 2) // 3) * 4:
+            raise ValueError(f"inline_media[{idx}] exceeds size cap")
+        try:
+            raw = base64.b64decode(b64_clean, validate=True)
+        except (ValueError, binascii.Error):
+            raise ValueError(f"inline_media[{idx}] is not valid base64") from None
+        if not raw or len(raw) > eff_cap:
+            raise ValueError(f"inline_media[{idx}] decoded size out of bounds")
+        problem = video_magic_problem(raw, mime) if is_video else raster_magic_problem(raw, mime)
+        if problem:
+            raise ValueError(f"inline_media[{idx}] {problem}")
+        total_bytes += len(raw)
+        out.append((ext, raw))
+    return out
+
+
+def decode_all_inline_media(card: Dict[str, Any]) -> List[Tuple[str, bytes]]:
+    """Decode and validate image_b64, video_b64, and inline_media together under the shared 5.5 MiB total cap."""
+    out: List[Tuple[str, bytes]] = []
+    raster = decode_inline_raster_image(card)
+    if raster is not None:
+        out.append(raster)
+    video = decode_inline_video(card)
+    if video is not None:
+        out.append(video)
+    out.extend(decode_inline_media(card))
+    if len(out) > MAX_INLINE_MEDIA_ITEMS:
+        raise ValueError(f"combined inline media exceeds {MAX_INLINE_MEDIA_ITEMS} items")
+    total = sum(len(raw) for _, raw in out)
+    if total > MAX_INLINE_MEDIA_TOTAL_BYTES:
+        raise ValueError(f"combined inline media exceeds {MAX_INLINE_MEDIA_TOTAL_BYTES} byte cap")
+    return out
 
 
 LINEAR_LINK_HOSTS = frozenset({"linear.app"})

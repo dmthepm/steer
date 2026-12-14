@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -430,7 +431,8 @@ THREAD_PATH_RE = re.compile(
 )
 
 
-def item_media_list(item: Dict[str, Any]) -> list[Path]:
+def item_media_slots(item: Dict[str, Any]) -> list[Optional[Path]]:
+    """Stored media slots in stable index order (None for missing, symlinked, or disallowed entries)."""
     paths: list[str] = []
     raw_json = item.get("media_paths_json")
     if raw_json:
@@ -442,15 +444,22 @@ def item_media_list(item: Dict[str, Any]) -> list[Path]:
             pass
     if item.get("media_path") and item["media_path"] not in paths:
         paths.insert(0, item["media_path"])
-    valid: list[Path] = []
+    slots: list[Optional[Path]] = []
     for raw in paths:
         try:
-            p = Path(raw).resolve(strict=True)
-            if p.is_file() and p.suffix.lower() in ALLOWED_MEDIA_EXTS:
-                valid.append(p)
+            cand = Path(raw)
+            st = os.lstat(cand)
+            if stat.S_ISREG(st.st_mode) and cand.suffix.lower() in ALLOWED_MEDIA_EXTS:
+                slots.append(cand)
+            else:
+                slots.append(None)
         except OSError:
-            continue
-    return valid
+            slots.append(None)
+    return slots
+
+
+def item_media_list(item: Dict[str, Any]) -> list[Path]:
+    return [p for p in item_media_slots(item) if p is not None]
 
 
 CATCHUP_ROLLUP_KINDS = frozenset({"notice", "question", "fyi"})
@@ -556,9 +565,10 @@ def serialize_item(
         it["context_total_chars"] = len(raw_ctx)
         it["context_truncated"] = True
         it["context"] = raw_ctx[:max_context_chars]
-    valid_media = item_media_list(it)
-    it["media_count"] = len(valid_media)
-    it["has_media"] = len(valid_media) > 0
+    slots = item_media_slots(it)
+    valid_entries = [(idx, p) for idx, p in enumerate(slots) if p is not None]
+    it["media_count"] = len(valid_entries)
+    it["has_media"] = len(valid_entries) > 0
     it["media_items"] = [
         {
             "url": f"/media/{it['id']}/{idx}",
@@ -569,7 +579,7 @@ def serialize_item(
             # The client converts SVG to PNG for Copy, Share and long-press (D82).
             **({"svg": True} if p.suffix.lower() == ".svg" else {}),
         }
-        for idx, p in enumerate(valid_media)
+        for idx, p in valid_entries
     ]
     try:
         parsed_links = json.loads(it.get("links_json") or "[]")

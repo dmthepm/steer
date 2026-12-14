@@ -1861,9 +1861,9 @@ class DeckApp:
             ).fetchone()
             if not row:
                 return None
-            valid = self._item_media_list(dict(row))
-            if 0 <= index < len(valid):
-                return valid[index]
+            slots = deck_views.item_media_slots(dict(row))
+            if 0 <= index < len(slots):
+                return slots[index]
             return None
         finally:
             d.close()
@@ -2068,6 +2068,168 @@ def make_handler(app: DeckApp):
 
         def _config_js(self) -> bytes:
             return static_assets.boot_config_js(demo_mode=app.demo_mode)
+
+        def do_HEAD(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            if not self._check_auth():
+                self.send_response(HTTPStatus.UNAUTHORIZED)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if path.startswith("/media/"):
+                self._serve_media(path, head_only=True)
+                return
+            self.send_response(HTTPStatus.METHOD_NOT_ALLOWED)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def _serve_media(self, path: str, *, head_only: bool = False) -> None:
+            parts = [p for p in path[len("/media/"):].split("/") if p]
+            if not parts or len(parts) > 2 or not all(p.isdigit() for p in parts):
+                if head_only:
+                    self.send_response(HTTPStatus.NOT_FOUND)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
+                return
+            item_id = int(parts[0])
+            idx = int(parts[1]) if len(parts) == 2 else 0
+            media = app.media_file(item_id, idx)
+            if media is None:
+                if head_only:
+                    self.send_response(HTTPStatus.NOT_FOUND)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
+                return
+            ext = media.suffix.lower()
+            ctype = (
+                {
+                    "mp4": "video/mp4",
+                    "mov": "video/quicktime",
+                    "webm": "video/webm",
+                    "m4v": "video/x-m4v",
+                    "svg": "image/svg+xml",
+                    "html": "text/html; charset=utf-8",
+                    "htm": "text/html; charset=utf-8",
+                }.get(ext.lstrip("."))
+                or mimetypes.guess_type(str(media))[0]
+                or "application/octet-stream"
+            )
+            is_download = ext in ALLOWED_UPLOAD_DOC_EXTS | ALLOWED_UPLOAD_TEXT_EXTS
+            if is_download:
+                ctype = "application/octet-stream"
+            is_static_doc = ext in (".html", ".htm", ".svg")
+            html_data: Optional[bytes] = None
+            fd = -1
+            try:
+                open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+                fd = os.open(str(media), open_flags)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError("not a regular file")
+                if ext in (".html", ".htm"):
+                    with os.fdopen(fd, "rb", closefd=False) as mfh:
+                        data = mfh.read()
+                    head_l = data[:200].lstrip().lower()
+                    if not (head_l.startswith(b"<!doctype") or head_l.startswith(b"<html")):
+                        wrapper_head = (
+                            b"<!doctype html><html><head><meta charset='utf-8'>"
+                            b"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                            b"<style>html,body{margin:0;padding:8px;background:#111110;color:#F2F0EC;}</style>"
+                            b"</head><body>"
+                        )
+                        data = wrapper_head + data + b"</body></html>"
+                    html_data = data
+                    total = len(html_data)
+                else:
+                    total = st.st_size
+            except OSError:
+                if fd >= 0:
+                    os.close(fd)
+                if head_only:
+                    self.send_response(HTTPStatus.NOT_FOUND)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
+                return
+
+            try:
+                def _common_headers() -> None:
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    if is_download:
+                        self.send_header("Content-Disposition", "attachment")
+                    if is_static_doc:
+                        self.send_header("Content-Security-Policy", MEDIA_SANDBOX_CSP)
+                        self.send_header("X-Frame-Options", "SAMEORIGIN")
+
+                if head_only:
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(total))
+                    _common_headers()
+                    self.end_headers()
+                    return
+
+                rng = self.headers.get("Range")
+                if rng and rng.startswith("bytes="):
+                    spec = rng[6:].split(",", 1)[0].strip()
+                    s_part, _, e_part = spec.partition("-")
+                    try:
+                        start = int(s_part) if s_part else max(0, total - int(e_part))
+                        end = int(e_part) if (s_part and e_part) else total - 1
+                    except ValueError:
+                        self._send(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE, b"bad range", "text/plain")
+                        return
+                    end = min(end, total - 1)
+                    if start < 0 or start > end or start >= total:
+                        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        self.send_header("Content-Range", f"bytes */{total}")
+                        self.end_headers()
+                        return
+                    want_len = end - start + 1
+                    self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(want_len))
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                    _common_headers()
+                    self.end_headers()
+                    if html_data is not None:
+                        self.wfile.write(html_data[start:end + 1])
+                    else:
+                        os.lseek(fd, start, os.SEEK_SET)
+                        rem = want_len
+                        while rem > 0:
+                            part = os.read(fd, min(rem, 262144))
+                            if not part:
+                                break
+                            self.wfile.write(part)
+                            rem -= len(part)
+                    return
+
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(total))
+                _common_headers()
+                self.end_headers()
+                if html_data is not None:
+                    self.wfile.write(html_data)
+                else:
+                    rem = total
+                    while rem > 0:
+                        buf = os.read(fd, min(rem, 262144))
+                        if not buf:
+                            break
+                        self.wfile.write(buf)
+                        rem -= len(buf)
+            finally:
+                os.close(fd)
 
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
@@ -2358,91 +2520,7 @@ def make_handler(app: DeckApp):
                 self._send_json(HTTPStatus.OK, {"publicKey": app.vapid_public_key()})
                 return
             if path.startswith("/media/"):
-                parts = [p for p in path[len("/media/"):].split("/") if p]
-                if not parts or len(parts) > 2 or not all(p.isdigit() for p in parts):
-                    self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
-                    return
-                item_id = int(parts[0])
-                idx = int(parts[1]) if len(parts) == 2 else 0
-                media = app.media_file(item_id, idx)
-                if media is None:
-                    self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
-                    return
-                ext = media.suffix.lower()
-                ctype = (
-                    {
-                        "mp4": "video/mp4",
-                        "mov": "video/quicktime",
-                        "webm": "video/webm",
-                        "m4v": "video/x-m4v",
-                        "svg": "image/svg+xml",
-                        "html": "text/html; charset=utf-8",
-                        "htm": "text/html; charset=utf-8",
-                    }.get(ext.lstrip("."))
-                    or mimetypes.guess_type(str(media))[0]
-                    or "application/octet-stream"
-                )
-                is_download = ext in ALLOWED_UPLOAD_DOC_EXTS | ALLOWED_UPLOAD_TEXT_EXTS
-                if is_download:
-                    ctype = "application/octet-stream"
-                is_static_doc = ext in (".html", ".htm", ".svg")
-                data = media.read_bytes()
-                if ext in (".html", ".htm"):
-                    head_l = data[:200].lstrip().lower()
-                    if not (head_l.startswith(b"<!doctype") or head_l.startswith(b"<html")):
-                        wrapper_head = (
-                            b"<!doctype html><html><head><meta charset='utf-8'>"
-                            b"<meta name='viewport' content='width=device-width,initial-scale=1'>"
-                            b"<style>html,body{margin:0;padding:8px;background:#111110;color:#F2F0EC;}</style>"
-                            b"</head><body>"
-                        )
-                        data = wrapper_head + data + b"</body></html>"
-                total = len(data)
-                rng = self.headers.get("Range")
-                if rng and rng.startswith("bytes="):
-                    spec = rng[6:].split(",", 1)[0].strip()
-                    s_part, _, e_part = spec.partition("-")
-                    try:
-                        start = int(s_part) if s_part else max(0, total - int(e_part))
-                        end = int(e_part) if (s_part and e_part) else total - 1
-                    except ValueError:
-                        self._send(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE, b"bad range", "text/plain")
-                        return
-                    end = min(end, total - 1)
-                    if start < 0 or start > end or start >= total:
-                        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                        self.send_header("Content-Range", f"bytes */{total}")
-                        self.end_headers()
-                        return
-                    chunk = data[start:end + 1]
-                    self.send_response(HTTPStatus.PARTIAL_CONTENT)
-                    self.send_header("Content-Type", ctype)
-                    self.send_header("Content-Length", str(len(chunk)))
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
-                    self.send_header("Accept-Ranges", "bytes")
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("X-Content-Type-Options", "nosniff")
-                    if is_download:
-                        self.send_header("Content-Disposition", "attachment")
-                    if is_static_doc:
-                        self.send_header("Content-Security-Policy", MEDIA_SANDBOX_CSP)
-                        self.send_header("X-Frame-Options", "SAMEORIGIN")
-                    self.end_headers()
-                    self.wfile.write(chunk)
-                    return
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(total))
-                self.send_header("Accept-Ranges", "bytes")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                if is_download:
-                    self.send_header("Content-Disposition", "attachment")
-                if is_static_doc:
-                    self.send_header("Content-Security-Policy", MEDIA_SANDBOX_CSP)
-                    self.send_header("X-Frame-Options", "SAMEORIGIN")
-                self.end_headers()
-                self.wfile.write(data)
+                self._serve_media(path, head_only=False)
                 return
 
             self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")

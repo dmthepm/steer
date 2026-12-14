@@ -84,7 +84,12 @@ from steer_validate import (
     code_meta_key_sql,
     context_budget_problem,
     credential_like_with_urls,
+    MAX_INLINE_MEDIA_ITEMS,
+    MAX_INLINE_MEDIA_TOTAL_BYTES,
+    MAX_INLINE_VIDEO_BYTES,
+    decode_inline_media,
     decode_inline_raster_image,
+    decode_inline_video,
     link_path_kind,
     missing_linear_project_link,
     parse_card_options,
@@ -92,6 +97,7 @@ from steer_validate import (
     raster_magic_problem,
     screen_link_url,
     validate_action_meta,
+    video_magic_problem,
 )
 
 try:
@@ -121,6 +127,9 @@ SNAPSHOT_FILENAME = "steer-cards.json"
 MAX_CONTEXT_FILE_BYTES = 256 * 1024
 MAX_DIAGRAM_BYTES = 6 * 1024 * 1024
 MAX_RASTER_ATTACH_BYTES = 3 * 1024 * 1024
+MAX_VIDEO_ATTACH_BYTES = MAX_INLINE_VIDEO_BYTES
+MAX_LOCAL_VIDEO_ATTACH_BYTES = 25 * 1024 * 1024
+MAX_GATE_CARD_JSON_BYTES = 8 * 1024 * 1024
 MAX_PNG_VERIFY_BYTES = 25 * 1024 * 1024
 BODY_SCANNABLE_TARGET = 320
 MAX_FOLD_REASON_CHARS = 240
@@ -129,6 +138,8 @@ MAX_ACK_TITLE_CHARS = 80
 MAX_DONE_PROOF_CHARS = 280
 
 ALLOWED_VISUAL_EXTS = frozenset({".svg", ".html", ".png", ".jpg", ".jpeg", ".webp"})
+ALLOWED_VIDEO_EXTS = frozenset({".mp4", ".mov", ".webm", ".m4v"})
+ALLOWED_ATTACH_EXTS = ALLOWED_VISUAL_EXTS | ALLOWED_VIDEO_EXTS
 SNAPSHOT_BUSINESS_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 TARGET_AGENT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
@@ -611,11 +622,36 @@ def validate_card_payload(
         except ValueError as exc:
             errors.append(f"invalid-action-meta: {exc}")
 
+    inline_media_count = 0
+    inline_media_bytes = 0
     if card.get("image_b64") is not None or card.get("image_mime") is not None:
         try:
-            decode_inline_raster_image(card)
+            res_img = decode_inline_raster_image(card)
+            if res_img is not None:
+                inline_media_count += 1
+                inline_media_bytes += len(res_img[1])
         except ValueError as exc:
             errors.append(f"invalid-image: {exc}: {PREFLIGHT_FIXES['invalid-image']}")
+
+    if card.get("video_b64") is not None or card.get("video_mime") is not None:
+        try:
+            res_vid = decode_inline_video(card)
+            if res_vid is not None:
+                inline_media_count += 1
+                inline_media_bytes += len(res_vid[1])
+        except ValueError as exc:
+            errors.append(f"invalid-video: {exc}: {PREFLIGHT_FIXES['invalid-video']}")
+
+    if card.get("inline_media") is not None:
+        try:
+            res_list = decode_inline_media(card)
+            inline_media_count += len(res_list)
+            inline_media_bytes += sum(len(b) for _, b in res_list)
+        except ValueError as exc:
+            errors.append(f"invalid-inline-media: {exc}: {PREFLIGHT_FIXES['invalid-inline-media']}")
+
+    if inline_media_count > MAX_INLINE_MEDIA_ITEMS or inline_media_bytes > MAX_INLINE_MEDIA_TOTAL_BYTES:
+        errors.append(f"invalid-inline-media: combined inline media exceeds {MAX_INLINE_MEDIA_ITEMS} items or {MAX_INLINE_MEDIA_TOTAL_BYTES} bytes: {PREFLIGHT_FIXES['invalid-inline-media']}")
 
     options, _ = parse_card_options(card.get("options"))
     for opt in options:
@@ -648,7 +684,19 @@ def validate_card_payload(
                     if cr:
                         errors.append(f"credential-detected (link label): {cr}")
 
-    problem = preflight_card_problem(card, subject, options, has_media or bool(card.get("diagram_svg") or card.get("diagram_html") or card.get("image_b64")))
+    problem = preflight_card_problem(
+        card,
+        subject,
+        options,
+        has_media
+        or bool(
+            card.get("diagram_svg")
+            or card.get("diagram_html")
+            or card.get("image_b64")
+            or card.get("video_b64")
+            or card.get("inline_media")
+        ),
+    )
     if problem is not None:
         errors.append(f"{problem}: {PREFLIGHT_FIXES[problem]}")
 
@@ -1112,14 +1160,14 @@ def render_visual_html(
 
 # ---- Attachments ----
 
-def prepare_attachment(path: Path) -> Dict[str, Any]:
+def prepare_attachment(path: Path, *, local: bool = False) -> Dict[str, Any]:
     """Validate and package an attachment safely (O_NOFOLLOW | O_NONBLOCK, S_ISREG, type & size checks)."""
     p = Path(path)
     ext = p.suffix.lower()
     if ext in FORBIDDEN_ATTACHMENT_EXTS:
         raise SteerError(f"disallowed attachment type {ext!r}: put prose in context or render a 390px visual")
-    if ext not in ALLOWED_VISUAL_EXTS:
-        raise SteerError(f"unsupported attachment type {ext!r}: allowed {', '.join(sorted(ALLOWED_VISUAL_EXTS))}")
+    if ext not in ALLOWED_ATTACH_EXTS:
+        raise SteerError(f"unsupported attachment type {ext!r}: allowed {', '.join(sorted(ALLOWED_ATTACH_EXTS))}")
 
     if ext in (".svg", ".html"):
         raw = read_regular_file_safe(p, MAX_DIAGRAM_BYTES, allow_empty=False)
@@ -1131,7 +1179,29 @@ def prepare_attachment(path: Path) -> Dict[str, Any]:
         if not lint["ok"]:
             raise SteerError(f"attachment {p.name} failed visual lint: " + "; ".join(lint["errors"]))
         field = "diagram_svg" if ext == ".svg" else "diagram_html"
-        return {"kind": "diagram", "field": field, "content": text, "path": str(p.resolve(strict=True))}
+        return {"kind": "diagram", "field": field, "content": text, "size": len(raw), "path": str(p.resolve(strict=True))}
+
+    if ext in ALLOWED_VIDEO_EXTS:
+        cap = MAX_LOCAL_VIDEO_ATTACH_BYTES if local else MAX_VIDEO_ATTACH_BYTES
+        raw = read_regular_file_safe(p, cap, allow_empty=False)
+        mime = {
+            ".mp4": "video/mp4",
+            ".mov": "video/quicktime",
+            ".webm": "video/webm",
+            ".m4v": "video/x-m4v",
+        }[ext]
+        magic_problem = video_magic_problem(raw, mime)
+        if magic_problem:
+            raise SteerError(f"{p.name} failed {ext.lstrip('.').upper()} magic header check ({magic_problem})")
+        b64 = "" if (local and len(raw) > MAX_VIDEO_ATTACH_BYTES) else base64.b64encode(raw).decode("ascii")
+        return {
+            "kind": "video",
+            "field": "video_b64",
+            "mime": mime,
+            "content": b64,
+            "size": len(raw),
+            "path": str(p.resolve(strict=True)),
+        }
 
     # Native raster image (.png, .jpg, .jpeg, .webp) — never wrap in diagram_html!
     raw = read_regular_file_safe(p, MAX_RASTER_ATTACH_BYTES, allow_empty=False)
@@ -1146,6 +1216,7 @@ def prepare_attachment(path: Path) -> Dict[str, Any]:
         "field": "image_b64",
         "mime": mime,
         "content": b64,
+        "size": len(raw),
         "path": str(p.resolve(strict=True)),
     }
 
@@ -1170,6 +1241,11 @@ def send_via_business_gate(
     tmp_name = f"steer-card-{secrets.token_hex(6)}.json"
     tmp_file = tmp_dir / tmp_name
     payload = (json.dumps(card, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    if len(payload) > MAX_GATE_CARD_JSON_BYTES:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise SteerError(
+            f"encoded card JSON is {len(payload)} bytes (exceeds {MAX_GATE_CARD_JSON_BYTES} byte business gate cap)"
+        )
     try:
         w_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
         fd = os.open(tmp_file, w_flags, 0o600)
@@ -2400,19 +2476,61 @@ def handle_ask_or_notice(
 
     raw_media_paths: List[str] = []
     if args.attach:
-        if len(args.attach) > 1 and caller_biz is not None:
-            raise SteerError("business gate drops support at most 1 --attach visual per card")
+        if caller_biz is not None and len(args.attach) > MAX_INLINE_MEDIA_ITEMS:
+            raise SteerError(f"business gate drops support at most {MAX_INLINE_MEDIA_ITEMS} --attach items per card")
+        binary_atts: List[Dict[str, Any]] = []
         for att_path in args.attach:
-            att = prepare_attachment(Path(att_path))
+            att = prepare_attachment(Path(att_path), local=(caller_biz is None))
             raw_media_paths.append(att["path"])
-            if att["field"] not in card:
-                card[att["field"]] = att["content"]
-                if att.get("mime"):
-                    card["image_mime"] = att["mime"]
+            if att["kind"] == "diagram":
+                if att["field"] in card:
+                    if caller_biz is not None or args.out or not args.send:
+                        raise SteerError(f"at most one {att['field']} attachment per card")
+                else:
+                    card[att["field"]] = att["content"]
+            else:
+                binary_atts.append(att)
+        if binary_atts:
+            inline_candidates = [a for a in binary_atts if a["content"]]
+            total_inline = sum(a["size"] for a in inline_candidates)
+            if caller_biz is not None and total_inline > MAX_INLINE_MEDIA_TOTAL_BYTES:
+                raise SteerError(
+                    f"attached images/videos total {total_inline} bytes (business gate cap is {MAX_INLINE_MEDIA_TOTAL_BYTES} bytes)"
+                )
+            can_inline_all = (
+                len(inline_candidates) == len(binary_atts)
+                and len(inline_candidates) <= MAX_INLINE_MEDIA_ITEMS
+                and total_inline <= MAX_INLINE_MEDIA_TOTAL_BYTES
+            )
+            if not can_inline_all and (args.out or not args.send):
+                raise SteerError(
+                    f"cannot export attachments exceeding inline JSON cap ({MAX_INLINE_MEDIA_TOTAL_BYTES} bytes / "
+                    f"{MAX_INLINE_MEDIA_ITEMS} items) via --out/--dry-run; use --send to attach local files up to "
+                    f"{MAX_LOCAL_VIDEO_ATTACH_BYTES} bytes directly"
+                )
+            if caller_biz is not None or can_inline_all:
+                if len(inline_candidates) == 1:
+                    only = inline_candidates[0]
+                    card[only["field"]] = only["content"]
+                    if only["kind"] == "raster":
+                        card["image_mime"] = only["mime"]
+                    else:
+                        card["video_mime"] = only["mime"]
+                elif len(inline_candidates) > 1:
+                    card["inline_media"] = [
+                        {"mime": a["mime"], "data_b64": a["content"]} for a in inline_candidates
+                    ]
 
     errors, warnings = validate_card_payload(card, has_media=bool(raw_media_paths), caller_biz=caller_biz)
     if errors:
         raise SteerError("pre-flight failed: " + "; ".join(errors))
+
+    if caller_biz is not None:
+        encoded_len = len((json.dumps(card, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        if encoded_len > MAX_GATE_CARD_JSON_BYTES:
+            raise SteerError(
+                f"encoded card JSON is {encoded_len} bytes (exceeds {MAX_GATE_CARD_JSON_BYTES} byte business gate cap)"
+            )
 
     if args.out:
         write_regular_file_atomic(Path(args.out), (json.dumps(card, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
@@ -3758,7 +3876,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--parent", default=None, help="Parent card code for thread linking")
         sp.add_argument("--closes", action="append", default=[], help="Comma-separated or repeatable same-owner codes to fold")
         sp.add_argument("--link", action="append", default=[], help="Link 'Label=https://...' or 'Label|https://...' (repeatable)")
-        sp.add_argument("--attach", action="append", default=[], help="Visual attachment (.svg, .html, .png, .jpg, .webp)")
+        sp.add_argument("--attach", action="append", default=[], help="Visual or video attachment (.svg, .html, .png, .jpg, .webp, .mp4, .mov, .webm, .m4v)")
         sp.add_argument("--target-agent", default=None, help="Target agent inside your workspace namespace")
         sp.add_argument("--urgency", default="normal", choices=("normal", "urgent", "routine"))
         sp.add_argument("--owner", action=OwnerSelector, default=None, help="Owner (operator UID only)")
