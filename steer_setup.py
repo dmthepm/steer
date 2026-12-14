@@ -2229,8 +2229,32 @@ def phase_herdr(env: Env) -> List[Dict[str, str]]:
     if not env.which("hc"):
         out.append(check("hc", "fail", "Herdr (hc) not found: replies cannot reach agents", "install Herdr (hc) and put it on PATH"))
         return out
-    rc, _ = env.run_quiet(["hc", "server", "status"])
-    out.append(check("hc.server", "pass" if rc == 0 else "fail", "hc server running" if rc == 0 else "hc server not running", "hc server start"))
+    rc, status_out = env.run_quiet(["hc", "server", "status", "--json"])
+    if rc != 0:
+        out.append(check("hc.server", "fail", "hc server not running", "hc server start"))
+    else:
+        keeps_after_logout: Optional[bool] = None
+        linger_user = ""
+        try:
+            st_obj = json.loads(status_out)
+            if isinstance(st_obj, dict):
+                raw_keep = st_obj.get("keeps_running_after_logout")
+                if isinstance(raw_keep, bool):
+                    keeps_after_logout = raw_keep
+                raw_user = st_obj.get("logout_linger_user")
+                if isinstance(raw_user, str) and re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", raw_user):
+                    linger_user = raw_user
+        except (TypeError, ValueError):
+            pass
+        if keeps_after_logout is False:
+            target = linger_user or "<user>"
+            out.append(check("hc.server", "warn",
+                             "hc server running, but Herdr reports it stops after logout (keeps_running_after_logout=false)",
+                             f"enable linger if you want agents to survive logout: sudo loginctl enable-linger {target}"))
+        elif keeps_after_logout is True:
+            out.append(check("hc.server", "pass", "hc server running (survives logout; cold-boot startup is managed by the host)"))
+        else:
+            out.append(check("hc.server", "pass", "hc server running (logout persistence unknown)"))
     cfg, err = load_config_for_doctor(env)
     if cfg is None:
         out.append(check("hc.orchestrators", "fail", f"no readable config ({err})", "steer init"))

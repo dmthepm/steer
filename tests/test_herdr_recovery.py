@@ -678,9 +678,25 @@ class DoctorTests(_Umask022, SetupTestBase):
                 mock.patch("subprocess.run", side_effect=AssertionError("a subprocess")):
             row = _by_id(herdr_recovery.doctor_checks(self.env), "hc.recovery.ops-steward")
         self.assertEqual((row["status"], row["detail"], row["fix"]),
-                         ("warn", "unverified: " + herdr_recovery.CODEX_UNVERIFIED, herdr_recovery.fix_line("ops-steward")))
+                         ("warn", "unverified: " + herdr_recovery.CODEX_UNVERIFIED,
+                          herdr_recovery.doctor_fix_line("ops-steward", herdr_recovery.CODEX_UNVERIFIED, helper="yes")))
+        self.assertNotIn("steer init --herdr-recovery", row["fix"])
         self.assertEqual(sorted(p.name for p in codex.iterdir()), before)  # the account is untouched
         self.assertFalse(hasattr(herdr_recovery, "codex_ready") or hasattr(herdr_recovery, "codex_hooks_list"))
+
+    def test_targeted_doctor_fix_lines_avoid_noisy_reinstall_hints(self):
+        self.assertNotIn(
+            "steer init --herdr-recovery",
+            herdr_recovery.doctor_fix_line("ops-orchestrator", "agy readiness is not modelled", helper="yes"),
+        )
+        self.assertNotIn(
+            "steer init --herdr-recovery",
+            herdr_recovery.doctor_fix_line("ops-recovery", "no resume record", helper="yes"),
+        )
+        self.assertIn(
+            "steer init --herdr-recovery",
+            herdr_recovery.doctor_fix_line("ops-recovery", "no resume record", helper="absent"),
+        )
 
     def test_a_pass_requires_the_installed_helper(self):
         """Security HOLD r7 (HS625, aca2d5c7): with the installed helper removed, a trusted Claude role still passed

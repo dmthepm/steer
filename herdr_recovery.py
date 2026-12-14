@@ -50,6 +50,18 @@ def fix_line(name: str) -> str:
             "claude --continue (codex resume --last, agy --continue)")
 
 
+def doctor_fix_line(name: str, why: str, *, helper: str) -> str:
+    """Targeted doctor hint for an unverified kept terminal — avoids suggesting steer init --herdr-recovery when it cannot help."""
+    shown = name if NAME_RE.fullmatch(name or "") else "that terminal"
+    if why.endswith("readiness is not modelled"):
+        return "no action needed: Steer does not model this CLI's resume readiness yet"
+    if why == CODEX_UNVERIFIED:
+        return "expected: Codex hook readiness cannot be proven read-only; keep a host boot fallback if unattended startup is required"
+    if helper == "yes" and why == "no resume record":
+        return f"hook is installed; start a fresh session in {shown} (claude --continue / codex resume --last) so it emits a resume record"
+    return fix_line(name)
+
+
 def _error(message: str, *, reason: str = "", target: str = "") -> Exception:
     import steer_setup
     exc = steer_setup.SetupError("herdr recovery: " + message)
@@ -1101,9 +1113,10 @@ def doctor_checks(env: Any) -> List[Dict[str, str]]:
             # Describe the record core would resume and the settings layer that runs its hook.
             program, account = record_identity(argv, home)
             var = ACCOUNT_VARS[program] if account else ""
-            out.append(check(f"hc.recovery.{name}", "pass", f"kept and registered: a reboot resumes {program}"
-                             + (f" ({var})" if var else "") + f"; hook in {layer}"))
+            out.append(check(f"hc.recovery.{name}", "pass", f"kept and registered: resumes {program}"
+                             + (f" ({var})" if var else "") + f"; hook in {layer} (once Core starts)"))
         else:
             # Anything not proven is unverified, never a pass.
-            out.append(check(f"hc.recovery.{name}", "warn", f"unverified: {why}", fix_line(name)))
+            out.append(check(f"hc.recovery.{name}", "warn", f"unverified: {why}",
+                             doctor_fix_line(name, why, helper=helper)))
     return out

@@ -896,6 +896,35 @@ class DoctorExposePhoneHerdrTests(SetupTestBase):
         self.assertEqual(_by_id(checks, "hc.shop")["status"], "fail")
         self.assertIn("foreground agent", _by_id(checks, "hc.shop")["fix"])
 
+    def test_hc_server_reuses_herdr_keeps_running_after_logout_status(self) -> None:
+        self.init(workspace=["ops:Ops:ops-orchestrator"])
+        for payload, want_status, want_substr in (
+            (json.dumps({"keeps_running_after_logout": True, "logout_linger_user": "alice"}), "pass", "survives logout"),
+            (json.dumps({"keeps_running_after_logout": False, "logout_linger_user": "alice"}), "warn", "stops after logout"),
+            (json.dumps({"keeps_running_after_logout": None}), "pass", "logout persistence unknown"),
+            ("running", "pass", "logout persistence unknown"),
+        ):
+            with self.subTest(payload=payload):
+                def run(argv, _p=payload, **_k):
+                    if argv[:3] == ["hc", "server", "status"]:
+                        return _proc(0, _p)
+                    return _proc(1)
+                row = _by_id(steer_setup.phase_herdr(self.make_env(run=run)), "hc.server")
+                self.assertEqual(row["status"], want_status)
+                self.assertIn(want_substr, row["detail"])
+                if want_status == "warn":
+                    self.assertIn("loginctl enable-linger alice", row["fix"])
+
+    def test_multi_user_reference_doc_exists_and_is_linked(self) -> None:
+        ref = ROOT / "skills/steer-setup/references/multi-user.md"
+        self.assertTrue(ref.is_file())
+        text = ref.read_text(encoding="utf-8")
+        self.assertIn("hc-boot.service", text)
+        self.assertIn("gate-policy.json", text)
+        self.assertIn("hc-platform-gate", text)
+        self.assertIn("multi-user.md", (ROOT / "skills/steer-setup/references/topology.md").read_text(encoding="utf-8"))
+        self.assertIn("multi-user.md", (ROOT / "skills/steer-setup/references/herdr.md").read_text(encoding="utf-8"))
+
     def test_herdr_core_skill_check_is_informational(self) -> None:
         self.init(workspace=["ops:Ops:ops-orchestrator"])
         env = self.make_env()
