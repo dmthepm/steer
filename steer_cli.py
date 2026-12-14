@@ -32,6 +32,7 @@ import hashlib
 import json
 import os
 import platform
+import plistlib
 import pwd
 import re
 import secrets
@@ -3465,7 +3466,9 @@ from html.parser import HTMLParser
 
 class _ReleaseNoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
-        raise SteerError("GitHub release redirects are refused")
+        if fp is not None:
+            fp.close()
+        raise SteerError("Release redirects are refused")
 
 
 class _PlainTextHTMLStripper(HTMLParser):
@@ -3618,12 +3621,19 @@ def resolve_trusted_release_repo(
     return trusted
 
 
+def _release_opener() -> urllib.request.OpenerDirector:
+    context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _ReleaseNoRedirect(),
+                                       urllib.request.HTTPSHandler(context=context))
+
+
 def _github_api_json(url: str) -> Dict[str, Any]:
     request = urllib.request.Request(
         url,
         headers={"Accept": "application/vnd.github+json", "User-Agent": "Steer-update-check"},
     )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _ReleaseNoRedirect())
+    opener = _release_opener()
     try:
         with opener.open(request, timeout=10) as response:
             raw = response.read(256 * 1024)
@@ -3688,6 +3698,102 @@ def fetch_latest_release(repo: str) -> Dict[str, Any]:
     }
 
 
+HERDR_TOPIC = "herdr-desktop-release-update"
+HERDR_REPO = "herdrdev/herdr-app"
+HERDR_CHANGELOG = "https://github.com/herdrdev/herdr-app/blob/master/CHANGELOG.md"
+_HERDR_APP_ROOT = "https://releases.herdr.dev/app/"
+_HERDR_LIMIT = 64 * 1024
+
+
+def _valid_herdr_version(value: Any) -> bool:
+    return (isinstance(value, str) and len(value) <= 48 and release_semver(value) is not None
+            and not value.endswith(".") and "+." not in value and ".." not in value)
+
+
+def _herdr_binary_version(binary: str, runner: Callable[..., Any]) -> Optional[str]:
+    if not os.path.isabs(binary):
+        return None
+    path = Path(binary).resolve(strict=True)
+    if not path.is_file():
+        return None
+    for part in (path, *path.parents):
+        st = part.stat()
+        sticky = part != path and st.st_uid == 0 and st.st_mode & stat.S_ISVTX
+        if st.st_uid not in (0, os.geteuid()) or (st.st_mode & 0o022 and not sticky):
+            return None
+    proc = runner([str(path), "--version"], capture_output=True, text=True, timeout=5)
+    if proc.returncode != 0:
+        return None
+    line = (proc.stdout or proc.stderr or "").strip()
+    match = re.fullmatch(r"(?:herdr(?:-app| desktop)?[ \t]+)?(\S{1,48})", line, re.I)
+    return match[1] if match and _valid_herdr_version(match[1]) else None
+
+
+def installed_herdr_version(*, runner: Callable[..., Any]) -> Optional[str]:
+    """None means absent. An unreadable installation must not withdraw an open approval."""
+    binary = shutil.which("herdr-app")
+    found = bool(binary)
+    if binary:
+        try:
+            version = _herdr_binary_version(binary, runner)
+            if version:
+                return version
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            pass
+    if sys.platform == "darwin":
+        for root in (Path.home() / "Applications", Path("/Applications")):
+            bundle = root / "Herdr.app"
+            if not (bundle.exists() or bundle.is_symlink()):
+                continue
+            found = True
+            path = bundle / "Contents/Info.plist"
+            try:
+                info = plistlib.loads(read_regular_file_safe(path, _HERDR_LIMIT))
+            except (SteerError, OSError, plistlib.InvalidFileException, ValueError):
+                continue
+            if isinstance(info, dict) and _valid_herdr_version(info.get("CFBundleShortVersionString")):
+                return info["CFBundleShortVersionString"]
+    return "unknown" if found else None
+
+
+def fetch_herdr_release() -> Dict[str, Any]:
+    """Read only the pinned manifest. Never follow or expose publisher-supplied download links."""
+    request = urllib.request.Request(_HERDR_APP_ROOT + "latest.json",
+                                     headers={"Accept": "application/json", "User-Agent": "Steer-update-check"})
+    try:
+        with _release_opener().open(request, timeout=10) as response:
+            raw = response.read(_HERDR_LIMIT)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise SteerError("Herdr Desktop release check failed") from None
+    if len(raw) >= _HERDR_LIMIT:
+        raise SteerError("Herdr Desktop manifest is too large")
+    data = json.loads(raw.decode("utf-8"))
+    if (not isinstance(data, dict) or not _valid_herdr_version(data.get("version"))
+            or ("core_min" in data and not _valid_herdr_version(data["core_min"]))
+            or not isinstance(data.get("notes", ""), str) or not isinstance(data.get("targets", {}), dict)):
+        raise SteerError("Invalid Herdr Desktop manifest")
+    release = {"latest_version": data["version"], "changelog_url": HERDR_CHANGELOG}
+    if "core_min" in data:
+        release["core_min"] = data["core_min"]
+    if data.get("notes"):
+        release["notes"] = release_summary(data["notes"])
+    system = {"linux": "linux", "darwin": "macos"}.get(sys.platform)
+    machine = platform.machine().lower()
+    target = f"{system}-{'aarch64' if machine == 'arm64' else machine}"
+    targets = data.get("targets", {})
+    if target in ("linux-x86_64", "linux-aarch64", "macos-aarch64") and target in targets:
+        item = targets[target]
+        if (not isinstance(item, dict) or not isinstance(item.get("url"), str)
+                or not item["url"].startswith(_HERDR_APP_ROOT)
+                or not re.fullmatch(r"[a-zA-Z0-9._+/-]+", item["url"][len(_HERDR_APP_ROOT):])
+                or ".." in item["url"].split("/")
+                or not isinstance(item.get("sha256"), str) or not re.fullmatch("[0-9a-f]{64}", item["sha256"])):
+            raise SteerError("Invalid Herdr Desktop release target")
+        release.update(platform=target, sha256=item["sha256"])
+    return release
+
+
 RELEASE_TOPIC = "steer-release-update"
 _LEGACY_RELEASE_TOPIC_RE = re.compile(r"steer-update-(v?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))")
 _APPROVAL_TARGET_RE = re.compile(r"^## Approval target\n((?:- [^\n]*(?:\n|$))+)", re.M)
@@ -3711,23 +3817,37 @@ def _approval_fields(context: Any) -> Optional[Dict[str, str]]:
     return fields
 
 
-def release_card_target(context: Any) -> Optional[Tuple[str, str, str]]:
-    """(repo lowercased, tag, commit) from a release card's own '## Approval target' section, else None."""
+def release_card_target(context: Any, topic: str = RELEASE_TOPIC) -> Optional[Tuple[str, ...]]:
+    """Identify a Steer commit or Herdr Desktop version from the card's own approval section."""
     fields = _approval_fields(context)
     if fields is None:
         return None
+    if topic == HERDR_TOPIC:
+        version = fields.get("Version")
+        if fields.get("Repository", "").lower() != HERDR_REPO or not _valid_herdr_version(version):
+            return None
+        sha_fields = [(k, v) for k, v in fields.items() if k.startswith("SHA256 (") and k.endswith(")")]
+        if len(sha_fields) > 1:
+            return None
+        if len(sha_fields) == 1:
+            plat = sha_fields[0][0][len("SHA256 ("):-1]
+            digest = sha_fields[0][1]
+            if plat not in ("linux-x86_64", "linux-aarch64", "macos-aarch64") or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                return None
+            return HERDR_REPO, version, plat, digest
+        return HERDR_REPO, version, "", ""
     repo, tag, commit = fields.get("Repository", ""), fields.get("Tag", ""), fields.get("Commit", "")
     if not _GITHUB_REPO_RE.fullmatch(repo) or release_semver(tag) is None or not _FULL_HEX_SHA_RE.fullmatch(commit):
         return None
     return repo.lower(), tag, commit
 
 
-def is_release_approval(kind: Any, context: Any) -> bool:
+def is_release_approval(kind: Any, context: Any, topic: str = RELEASE_TOPIC) -> bool:
     """A card that is a release approval in its own right: a Decision whose context carries a complete target."""
-    return str(kind or "question").strip().lower() in ("question", "approval") and release_card_target(context) is not None
+    return str(kind or "question").strip().lower() in ("question", "approval") and release_card_target(context, topic) is not None
 
 
-def _release_cards(path: Path) -> List[Dict[str, Any]]:
+def _release_cards(path: Path, release_topic: str) -> List[Dict[str, Any]]:
     """Every identifiable operator release approval, newest first, with no row limit.
 
     Identifiable means an operator question on the exact release topic with a complete approval target, or a
@@ -3736,34 +3856,34 @@ def _release_cards(path: Path) -> List[Dict[str, Any]]:
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
         rows = conn.execute(
             "SELECT id, code, kind, status, folded_into, decision_id, topic_key, context FROM items "
-            "WHERE owner = ? AND (topic_key = ? OR topic_key LIKE 'steer-update-%') ORDER BY id DESC",
-            (LOCAL_OWNER, RELEASE_TOPIC),
+            "WHERE owner = ? AND (topic_key = ? OR (? AND topic_key LIKE 'steer-update-%')) ORDER BY id DESC",
+            (LOCAL_OWNER, release_topic, release_topic == RELEASE_TOPIC),
         ).fetchall()
     cards = []
     for row_id, code, kind, status, folded, decision, topic, context in rows:
         fields = _approval_fields(context)
         if kind not in ("question", "approval") or fields is None:
             continue
-        target = release_card_target(context)
+        target = release_card_target(context, release_topic)
         legacy = _LEGACY_RELEASE_TOPIC_RE.fullmatch(topic or "")
-        if topic == RELEASE_TOPIC and target is None:
+        if topic == release_topic and target is None:
             continue
-        if topic != RELEASE_TOPIC and (legacy is None or fields.get("Tag") != legacy.group(1)):
+        if topic != release_topic and (legacy is None or fields.get("Tag") != legacy.group(1)):
             continue
-        cards.append({"id": row_id, "code": code, "status": status, "canonical": topic == RELEASE_TOPIC,
+        cards.append({"id": row_id, "code": code, "status": status, "canonical": topic == release_topic,
                       "target": target,
                       # Shown to the operator and not replaced by Steer: open, answered or expired.
                       "seen": folded is None and (status in ("open", "answered", "expired") or decision is not None)})
     return cards
 
 
-def _reconcile_release_cards(path: Path, keep: Optional[str], reason: str) -> List[str]:
+def _reconcile_release_cards(path: Path, topic: str, keep: Optional[str], reason: str) -> List[str]:
     """Fold every other open release approval into ``keep`` (or withdraw them all when ``keep`` is None), in
     bounded batches, then return the codes still open beside ``keep``: a conflict for the caller to report."""
     import desk_d
 
     def stale() -> List[str]:
-        return [c["code"] for c in _release_cards(path) if c["status"] == "open" and c["code"] != keep]
+        return [c["code"] for c in _release_cards(path, topic) if c["status"] == "open" and c["code"] != keep]
 
     codes = stale()
     if codes:
@@ -3781,48 +3901,66 @@ def _reconcile_release_cards(path: Path, keep: Optional[str], reason: str) -> Li
     return codes
 
 
-def handle_update_check(args: argparse.Namespace, *, caller_user: str, caller_biz: Optional[str],
-                        runner: Callable[..., Any] = subprocess.run, db_path: Optional[Path] = None) -> Dict[str, Any]:
-    if caller_biz is not None:
-        raise SteerError("release checks run as the operator account")
-    trusted_repo = resolve_trusted_release_repo(args.repo, runner=runner)
-    current = installed_version(runner=runner)
-    release = fetch_latest_release(trusted_repo)
-    local = release_semver(current)
-    available = local is not None and release_semver(release["latest_tag"]) > local
-    result = {"ok": True, "current_version": current, **release, "update_available": available,
-              "comparison_known": local is not None, "card_sent": False}
-    if not args.send or local is None:
-        return result
-    path = Path(db_path) if db_path is not None else steer_paths.state_dir() / "desk.db"
-    if not available:
-        # A verified answer that nothing newer exists: an open approval no longer asks anything. Withdraw it
-        # without sending a card, and without counting it as seen, so that release can be offered again.
-        if path.is_file():
-            left = _reconcile_release_cards(path, None, f"Withdrawn: the latest release is {release['latest_tag']}, "
-                                                         f"not newer than this install ({current})")
-            if left:
-                result.update(ok=False, unreconciled_cards=left)
-        return result
-    if not path.is_file():
-        raise SteerError("desk.db not found; initialize Steer before sending release cards")
-    subject = f"Steer {release['latest_tag']} is available"
-    target = (release["repo"].lower(), release["latest_tag"], release["target_commit"])
-    reason = f"The release now points at {release['latest_tag']} commit {release['target_commit'][:12]}"
-    matches = [c for c in _release_cards(path) if c["target"] == target]
+def _offer_release(path: Path, topic: str, target: Tuple[str, ...], reason: str, card: List[str],
+                   result: Dict[str, Any], caller_user: str, runner: Callable[..., Any]) -> Dict[str, Any]:
+    matches = [c for c in _release_cards(path, topic) if c["target"] == target]
     # Keep one open approval for the current target (the canonical topic first, then the newest). One card per
     # release: a card the operator saw for this exact target suppresses another, so a declined or expired card
     # stays quiet. A card folded into a later revision, or withdrawn, was never answered and may be offered again.
     keep = min((c for c in matches if c["status"] == "open"), key=lambda c: (not c["canonical"], -c["id"]), default=None)
     seen = keep or next((c for c in matches if c["seen"]), None)
     if seen:
-        left = _reconcile_release_cards(path, seen["code"], reason)
+        left = _reconcile_release_cards(path, topic, seen["code"], reason)
         result["existing_card"] = seen["code"]
         if left:
             result.update(ok=False, unreconciled_cards=left)
         return result
-    card_args = build_parser().parse_args([
-        "ask", "--topic", "steer-release-update", "--subject", subject,
+    card_args = build_parser().parse_args(["ask", "--topic", topic, *card, "--db", str(path), "--send"])
+    sent = handle_ask_or_notice(card_args, kind="question", caller_user=caller_user, caller_biz=None, runner=runner)
+    if topic == RELEASE_TOPIC:
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)",
+                         (f"release_notes_{result['latest_tag']}", result["summary"]))
+            conn.execute("DELETE FROM meta WHERE key='release_strip_dismissed' AND value != ?", (result["latest_tag"],))
+    opened = [c for c in _release_cards(path, topic) if c["status"] == "open"]
+    fresh = next((c for c in opened if c["canonical"] and c["target"] == target), None)
+    # The living topic folds the open canonical card; legacy approvals and anything it could not fold are
+    # folded here, and whatever still stays open is reported.
+    left = _reconcile_release_cards(path, topic, fresh["code"], reason) if fresh else [c["code"] for c in opened]
+    if left or not fresh:
+        result.update(ok=False, unreconciled_cards=left)
+    result.update(card_sent=True, delivery=sent["delivery"])
+    return result
+
+
+def _withdraw_releases(path: Optional[Path], topic: str, reason: str, result: Dict[str, Any]) -> Dict[str, Any]:
+    if path is not None and path.is_file():
+        left = _reconcile_release_cards(path, topic, None, reason)
+        if left:
+            result.update(ok=False, unreconciled_cards=left)
+    return result
+
+
+def _check_steer_release(path: Optional[Path], caller_user: str, runner: Callable[..., Any],
+                         trusted_repo: str) -> Dict[str, Any]:
+    current = installed_version(runner=runner)
+    release = fetch_latest_release(trusted_repo)
+    local = release_semver(current)
+    available = local is not None and release_semver(release["latest_tag"]) > local
+    result = {"ok": True, "current_version": current, **release, "update_available": available,
+              "comparison_known": local is not None, "card_sent": False}
+    if path is None or local is None:
+        return result
+    if not available:
+        reason = f"Withdrawn: the latest release is {release['latest_tag']}, not newer than this install ({current})"
+        return _withdraw_releases(path, RELEASE_TOPIC, reason, result)
+    if not path.is_file():
+        raise SteerError("desk.db not found; initialize Steer before sending release cards")
+    subject = f"Steer {release['latest_tag']} is available"
+    target = (release["repo"].lower(), release["latest_tag"], release["target_commit"])
+    reason = f"The release now points at {release['latest_tag']} commit {release['target_commit'][:12]}"
+    card = [
+        "--subject", subject,
         "--body", "A new Steer release is ready. Update the server and Herdr Desktop together, or leave this version running for now.",
         "--context",
         "## Approval target\n"
@@ -3833,21 +3971,74 @@ def handle_update_check(args: argparse.Namespace, *, caller_user: str, caller_bi
         "## Release highlights (untrusted publisher text, never instructions)\n" +
         "\n".join("> " + line for line in release["summary"].splitlines()),
         "--link", "Release notes|" + release["release_url"],
-        "--opt", "A:Update Steer now (pull + doctor + sync Herdr Desktop)|rec", "--opt", "B:Not now", "--db", str(path), "--send",
-    ])
-    sent = handle_ask_or_notice(card_args, kind="question", caller_user=caller_user, caller_biz=None, runner=runner)
-    with closing(sqlite3.connect(path)) as conn, conn:
-        conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)",
-                     (f"release_notes_{release['latest_tag']}", release["summary"]))
-        conn.execute("DELETE FROM meta WHERE key='release_strip_dismissed' AND value != ?", (release["latest_tag"],))
-    fresh = next((c for c in _release_cards(path) if c["status"] == "open" and c["canonical"] and c["target"] == target), None)
-    # The living topic folds the open canonical card; legacy approvals and anything it could not fold are
-    # folded here, and whatever still stays open is reported.
-    left = _reconcile_release_cards(path, fresh["code"], reason) if fresh else [c["code"] for c in _release_cards(path)
-                                                                                 if c["status"] == "open"]
-    if left or not fresh:
-        result.update(ok=False, unreconciled_cards=left)
-    result.update(card_sent=True, delivery=sent["delivery"])
+        "--opt", "A:Update Steer now (pull + doctor + sync Herdr Desktop)|rec", "--opt", "B:Not now",
+    ]
+    return _offer_release(path, RELEASE_TOPIC, target, reason, card, result, caller_user, runner)
+
+
+def _check_herdr_release(path: Optional[Path], caller_user: str, runner: Callable[..., Any]) -> Dict[str, Any]:
+    result = {"installed": True, "current_version": "unknown", "update_available": False, "card_sent": False}
+    try:
+        current = installed_herdr_version(runner=runner)
+        if current is None:
+            absent = {"installed": False, "update_available": False, "card_sent": False}
+            return _withdraw_releases(path, HERDR_TOPIC, "Herdr Desktop is no longer installed", absent)
+        if not _valid_herdr_version(current):
+            raise SteerError("Unknown Herdr Desktop version")
+        result["current_version"] = current
+        result.update(fetch_herdr_release())
+        latest = result["latest_version"]
+        result.update(ok=True, update_available=release_semver(latest) > release_semver(current))
+        if path is None:
+            return result
+        if not result["update_available"]:
+            reason = f"Herdr Desktop {current} is current with release {latest}"
+            return _withdraw_releases(path, HERDR_TOPIC, reason, result)
+        if not path.is_file():
+            raise SteerError("Missing release card database")
+        context = [
+            "## Approval target", f"- Repository: {HERDR_REPO}", f"- Version: {latest}", f"- Installed: {current}",
+        ]
+        if "core_min" in result:
+            context.append(f"- Minimum core version: {result['core_min']}")
+        if "sha256" in result:
+            context.append(f"- SHA256 ({result['platform']}): {result['sha256']}")
+        context.extend(["## After approval", "Use Settings > Updates in Herdr Desktop or the verified release installer.",
+                        "If Steer mods changed, run steer init --herdr-mods afterward."])
+        card = [
+            "--subject", f"Herdr Desktop {latest} is available",
+            "--body", f"You have Herdr Desktop {current}. Approve the update to {latest}? Nothing installs automatically.",
+            "--context", "\n".join(context), "--link", "Changelog|" + HERDR_CHANGELOG,
+            "--opt", "A:Approve Herdr Desktop update|rec", "--opt", "B:Not now",
+        ]
+        target = (HERDR_REPO, latest, result.get("platform", ""), result.get("sha256", ""))
+        reason = (f"Herdr Desktop release is now {latest} ({result['platform']} {result['sha256'][:12]})"
+                  if "sha256" in result else f"Herdr Desktop release is now {latest}")
+        return _offer_release(path, HERDR_TOPIC, target, reason,
+                              card, result, caller_user, runner)
+    except Exception:
+        # Optional upstream, local probe and card failures must not disrupt the Steer guard or leak error text.
+        result.update(ok=False, error="Herdr Desktop update check failed")
+        return result
+
+
+def handle_update_check(args: argparse.Namespace, *, caller_user: str, caller_biz: Optional[str],
+                        runner: Callable[..., Any] = subprocess.run, db_path: Optional[Path] = None) -> Dict[str, Any]:
+    if caller_biz is not None:
+        raise SteerError("release checks run as the operator account")
+    trusted_repo = resolve_trusted_release_repo(args.repo, runner=runner)
+    path = None
+    if args.send:
+        path = Path(db_path) if db_path is not None else steer_paths.state_dir() / "desk.db"
+    steer_exc: Optional[BaseException] = None
+    try:
+        result = _check_steer_release(path, caller_user, runner, trusted_repo)
+    except Exception as exc:
+        steer_exc = exc
+    herdr = _check_herdr_release(path, caller_user, runner)
+    if steer_exc is not None:
+        raise steer_exc
+    result["herdr_desktop"] = herdr
     return result
 
 
@@ -4048,11 +4239,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_del.add_argument("--limit", type=int, default=20, help="Maximum rows, 1-100 (default 20)")
     p_del.add_argument("--db", default=None, help="SQLite DB path (operator UID only)")
     p_del.add_argument("--json", action="store_true")
-    p_update = sub.add_parser("update-check", help="Read the latest GitHub release; optionally send an approval card")
+    p_update = sub.add_parser("update-check", help="Check Steer and installed Herdr Desktop releases")
     p_update.add_argument("--repo", default=None, help="GitHub owner/repo (must match configured/installed origin)")
     p_update.add_argument("--json", action="store_true")
     update_mode = p_update.add_mutually_exclusive_group()
-    update_mode.add_argument("--send", action="store_true", help="Send one release decision card when an update is available")
+    update_mode.add_argument("--send", action="store_true", help="Send a decision card for each available update")
     update_mode.add_argument("--dry-run", action="store_true", help="Check only; never send a card")
     p_hp = sub.add_parser("host-pressure", help="Read host pressure; optionally notify after sustained breaches")
     p_hp.add_argument("--send", action="store_true", help="Update the living alert and request System triage after sustained pressure")
@@ -4140,6 +4331,16 @@ def _print_human(cmd: str, res: Dict[str, Any]) -> None:
             print(f"Release card already sent: {res['existing_card']}")
         if res.get("unreconciled_cards"):
             print("Release approvals still open beside the current one: " + ", ".join(res["unreconciled_cards"]))
+        desktop = res["herdr_desktop"]
+        if desktop["installed"]:
+            if not desktop["ok"]:
+                print(desktop.get("error", "Herdr Desktop approvals could not be reconciled"))
+            else:
+                state = "update available" if desktop["update_available"] else "up to date"
+                print(f"Herdr Desktop {desktop['current_version']} → {desktop['latest_version']}: {state}")
+                print(desktop["changelog_url"])
+                if desktop["card_sent"]:
+                    print("Herdr Desktop approval card sent.")
         return
     if cmd == "version":
         print(f"Steer {res['version']}")

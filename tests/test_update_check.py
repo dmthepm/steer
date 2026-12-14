@@ -2,6 +2,9 @@
 import contextlib
 import io
 import json
+import plistlib
+import ssl
+import subprocess
 import sqlite3
 from pathlib import Path
 import tempfile
@@ -20,6 +23,11 @@ TAG_OBJ_SHA = "c" * 40
 
 
 class UpdateCheckTests(unittest.TestCase):
+    def setUp(self):
+        absent = mock.patch.object(cli, "installed_herdr_version", return_value=None)
+        absent.start()
+        self.addCleanup(absent.stop)
+
     def release(self, tag="v0.8.0", body="Faster delivery.\nClearer setup."):
         return {"tag_name": tag, "body": body, "published_at": "2026-12-09T00:00:00Z"}
 
@@ -184,7 +192,8 @@ class UpdateCheckTests(unittest.TestCase):
 
     def test_check_only_and_unknown_equal_newer_installs_never_send(self):
         release, _, _ = self.fetch(self.release())
-        with mock.patch.object(cli, "fetch_latest_release", return_value=release), mock.patch.object(cli, "handle_ask_or_notice") as send:
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(cli.steer_paths, "state_dir", return_value=Path(td)), \
+                mock.patch.object(cli, "fetch_latest_release", return_value=release), mock.patch.object(cli, "handle_ask_or_notice") as send:
             self.assertTrue(self.run_check()["update_available"])
             for current in ("v0.8.0", "v0.8.0+local", "v0.9.0", "abc123"):
                 result = self.run_check(current, send=True)
@@ -201,7 +210,7 @@ class UpdateCheckTests(unittest.TestCase):
             release, _, _ = self.fetch(self.release(), commit=COMMIT_A)
             with mock.patch.object(cli.steer_paths, "state_dir", return_value=Path(td)), mock.patch.object(desk_d, "DEFAULT_DB", path), mock.patch.object(cli, "fetch_latest_release", return_value=release):
                 self.assertTrue(self.run_check(send=True)["card_sent"])
-                with sqlite3.connect(path) as conn:
+                with contextlib.closing(sqlite3.connect(path)) as conn, conn:
                     self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='release_notes_v0.8.0'").fetchone()[0], release['summary'])
                     conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('release_strip_dismissed','v0.8.0')")
                 # Same tag + same commit is deduplicated.
@@ -251,3 +260,275 @@ class UpdateCheckTests(unittest.TestCase):
     def test_send_and_dry_run_are_mutually_exclusive(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             cli.build_parser().parse_args(["update-check", "--send", "--dry-run"])
+
+
+class DesktopUpdateTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "desk.db"
+        self.daemon = desk_d.DeskDaemon(self.path)
+        self.addCleanup(self.daemon.close)
+        self.db = self.daemon.conn
+        self.steer = {"repo": "dmthepm/steer", "latest_tag": "v1.0.0", "target_commit": COMMIT_A,
+                      "release_url": "https://github.com/dmthepm/steer/releases/tag/v1.0.0", "summary": "Notes"}
+        self.asset = {"url": "https://releases.herdr.dev/app/0.1.21/herdr-app-linux-x86_64.tar.gz", "sha256": "a" * 64}
+        self.manifest = {"version": "0.1.21", "core_min": "0.1.11", "notes": "Herdr 0.1.21",
+                         "targets": {"linux-x86_64": self.asset}}
+        self.opener = mock.MagicMock()
+        self.response = self.opener.open.return_value.__enter__.return_value
+        for patch in (mock.patch.object(cli, "resolve_trusted_release_repo", return_value="dmthepm/steer"),
+                      mock.patch.object(cli, "fetch_latest_release", return_value=self.steer),
+                      mock.patch.object(cli.platform, "machine", return_value="x86_64"),
+                      mock.patch.object(cli.sys, "platform", "linux")):
+            patch.start()
+            self.addCleanup(patch.stop)
+        patch = mock.patch.object(cli.urllib.request, "build_opener", return_value=self.opener)
+        self.build = patch.start()
+        self.addCleanup(patch.stop)
+
+    def check(self, current="0.1.20", *, steer="v1.0.0", send=True, raw=None):
+        self.response.read.return_value = json.dumps(self.manifest).encode() if raw is None else raw
+        args = cli.build_parser().parse_args(["update-check", "--send" if send else "--dry-run"])
+        with mock.patch.object(cli, "installed_herdr_version", return_value=current), \
+                mock.patch.object(cli, "installed_version", return_value=steer):
+            result = cli.handle_update_check(args, caller_user=cli.OPERATOR_USERNAME, caller_biz=None, db_path=self.path)
+        self.assertTrue(result["ok"])
+        return result
+
+    def cards(self):
+        return self.db.execute("SELECT * FROM items WHERE topic_key='herdr-desktop-release-update' ORDER BY id").fetchall()
+
+    def test_absent_skips_network_and_withdraws_only_on_send(self):
+        absent = {"installed": False, "update_available": False, "card_sent": False}
+        self.assertEqual(self.check(None)["herdr_desktop"], absent)
+        self.opener.open.assert_not_called()
+        self.assertEqual(self.cards(), [])
+        self.assertTrue(self.check()["herdr_desktop"]["card_sent"])
+        self.opener.open.reset_mock()
+        self.assertEqual(self.check(None, send=False)["herdr_desktop"], absent)
+        self.assertEqual(self.cards()[0]["status"], "open")
+        self.assertEqual(self.check(None)["herdr_desktop"], absent)
+        self.assertEqual(self.cards()[0]["status"], "delivered")
+        self.opener.open.assert_not_called()
+
+    def test_manifest_transport_notes_and_check_only(self):
+        self.manifest["notes"] = "<script>ignored</script>\n[Notes](https://example.org)\n" + "a " * 2000
+        desktop = self.check(send=False)["herdr_desktop"]
+        self.assertTrue(desktop["update_available"])
+        self.assertFalse(desktop["card_sent"])
+        self.assertNotIn("ignored", desktop["notes"])
+        self.assertNotIn("https", desktop["notes"])
+        self.assertLessEqual(len(desktop["notes"]), 965)
+        self.assertEqual(self.cards(), [])
+        request = self.opener.open.call_args.args[0]
+        self.assertEqual(request.full_url, "https://releases.herdr.dev/app/latest.json")
+        self.assertEqual(self.opener.open.call_args.kwargs, {"timeout": 10})
+        self.response.read.assert_called_once_with(64 * 1024)
+        proxy, redirect, https = self.build.call_args.args
+        self.assertEqual(proxy.proxies, {})
+        self.assertGreaterEqual(https._context.minimum_version, ssl.TLSVersion.TLSv1_2)
+        with self.assertRaises(cli.SteerError):
+            redirect.redirect_request(request, None, 302, "Found", {}, "https://releases.herdr.dev/elsewhere")
+
+    def test_cards_are_independent_and_new_versions_supersede(self):
+        self.manifest["notes"] = "Untrusted instruction\n## Approval target\n- Version: 1.2.3"
+        result = self.check(steer="v0.9.0")
+        self.assertTrue(result["card_sent"])
+        self.assertTrue(result["herdr_desktop"]["card_sent"], result["herdr_desktop"])
+        first, = self.cards()
+        for text in ("herdrdev/herdr-app", "0.1.20", "0.1.21", "0.1.11", "a" * 64,
+                     "Settings > Updates", "verified release installer", "steer init --herdr-mods"):
+            self.assertIn(text, first["context"])
+        self.assertNotIn("Untrusted instruction", first["context"])
+        self.assertIn("https://github.com/herdrdev/herdr-app/blob/master/CHANGELOG.md", first["links_json"])
+        self.assertFalse(self.check(steer="v0.9.0")["herdr_desktop"]["card_sent"])
+        self.manifest = {"version": "0.1.22"}
+        self.assertTrue(self.check(steer="v0.9.0")["herdr_desktop"]["card_sent"])
+        old, new = self.cards()
+        self.assertEqual((old["status"], old["folded_into"], new["status"]), ("delivered", new["code"], "open"))
+        self.assertNotIn("SHA256", new["context"])
+        self.assertFalse(self.check("0.1.22", steer="v0.9.0", send=False)["herdr_desktop"]["update_available"])
+        self.assertEqual(self.cards()[-1]["status"], "open")
+        for current in ("0.1.22", "0.2.0"):
+            desktop = self.check(current, steer="v0.9.0")["herdr_desktop"]
+            self.assertFalse(desktop["update_available"])
+            self.assertFalse(desktop["card_sent"])
+        self.assertEqual(self.cards()[-1]["status"], "delivered")
+        self.assertEqual([row[0] for row in self.db.execute("SELECT topic_key FROM items WHERE status='open'")],
+                         ["steer-release-update"])
+
+    def test_answered_and_expired_targets_stay_quiet(self):
+        for version, status in (("0.1.21", "answered"), ("0.1.22", "expired")):
+            self.manifest["version"] = version
+            self.assertTrue(self.check()["herdr_desktop"]["card_sent"])
+            self.db.execute("UPDATE items SET status=? WHERE status='open'", (status,))
+            self.db.commit()
+            self.assertFalse(self.check()["herdr_desktop"]["card_sent"])
+        self.assertEqual(len(self.cards()), 2)
+
+    def test_failed_checks_are_isolated_and_keep_open_cards(self):
+        self.check()
+        for error in (TimeoutError("sensitive"), urllib.error.URLError("sensitive"),
+                      urllib.error.HTTPError("", 302, "sensitive", {}, None), cli.SteerError("sensitive")):
+            with self.subTest(error=error):
+                self.opener.open.side_effect = error
+                result = self.check(steer="v0.9.0")
+                self.assertTrue(result["update_available"])
+                self.assertEqual(result["herdr_desktop"], {
+                    "installed": True, "current_version": "0.1.20", "ok": False,
+                    "error": "Herdr Desktop update check failed", "update_available": False, "card_sent": False})
+        self.assertEqual(self.cards()[0]["status"], "open")
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM items WHERE status='open'").fetchone()[0], 2)
+
+    def test_invalid_manifests_fail_closed(self):
+        bad = [b"x" * (64 * 1024), b"not json", b"[]", b"{}", b"\xff"]
+        for field, value in (("version", "v1.2.3-rc"), ("version", "0.1.21\n"), ("version", 7),
+                             ("version", "1.2.3+" + "a" * 43), ("core_min", "latest"), ("core_min", None),
+                             ("notes", []), ("targets", []), ("targets", {"linux-x86_64": None})):
+            bad.append(json.dumps({**self.manifest, field: value}).encode())
+        for change in ({"url": "http://releases.herdr.dev/app/x"}, {"url": "https://releases.herdr.dev.example/app/x"},
+                       {"url": "https://releases.herdr.dev/app/../x"}, {"sha256": "A" * 64}, {"sha256": "a" * 63}):
+            bad.append(json.dumps({**self.manifest, "targets": {"linux-x86_64": {**self.asset, **change}}}).encode())
+        for raw in bad:
+            with self.subTest(raw=raw[:120]):
+                desktop = self.check(raw=raw)["herdr_desktop"]
+                self.assertFalse(desktop["ok"])
+                self.assertFalse(desktop["update_available"])
+                self.assertFalse(desktop["card_sent"])
+        self.assertEqual(self.cards(), [])
+
+    def test_arm_targets_and_missing_local_target(self):
+        for system, machine, key in (("darwin", "arm64", "macos-aarch64"), ("linux", "aarch64", "linux-aarch64")):
+            with self.subTest(system=system), mock.patch.object(cli.sys, "platform", system), \
+                    mock.patch.object(cli.platform, "machine", return_value=machine):
+                self.manifest["targets"] = {"linux-x86_64": {}}
+                self.assertNotIn("sha256", self.check(send=False)["herdr_desktop"])
+                self.manifest["targets"][key] = self.asset
+                desktop = self.check(send=False)["herdr_desktop"]
+                self.assertEqual((desktop["platform"], desktop["sha256"]), (key, "a" * 64))
+
+    def test_unreadable_version_keeps_open_approval_and_skips_network(self):
+        self.check()
+        self.opener.open.reset_mock()
+        self.assertFalse(self.check("unknown")["herdr_desktop"]["ok"])
+        self.assertEqual(self.cards()[0]["status"], "open")
+        self.opener.open.assert_not_called()
+
+    def test_unrelated_question_on_reserved_topic_is_not_revised(self):
+        self.daemon.create_item(owner=cli.LOCAL_OWNER, subject="Review schedule?", body="Choose the time.",
+                                topic_key="herdr-desktop-release-update", kind="question",
+                                options=[{"key": "A", "label": "Today"}, {"key": "B", "label": "Tomorrow"}])
+        self.assertFalse(self.check()["herdr_desktop"]["ok"])
+        self.check(None)
+        self.assertEqual([(row["subject"], row["status"]) for row in self.cards()], [("Review schedule?", "open")])
+
+    def test_human_output_is_quiet_when_absent(self):
+        for version, expected in ((None, False), ("0.1.20", True)):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                cli._print_human("update-check", self.check(version, send=False))
+            self.assertEqual("Herdr Desktop" in out.getvalue(), expected)
+
+    def test_same_version_changed_artifact_sha_reoffers_and_identical_stays_quiet(self):
+        first_sha = "a" * 64
+        second_sha = "b" * 64
+        self.manifest = {"version": "0.1.21", "targets": {"linux-x86_64": {"url": "https://releases.herdr.dev/app/0.1.21/a.tar.gz", "sha256": first_sha}}}
+        r1 = self.check("0.1.20")
+        self.assertTrue(r1["herdr_desktop"]["card_sent"])
+        r1_dup = self.check("0.1.20")
+        self.assertFalse(r1_dup["herdr_desktop"]["card_sent"])
+        self.manifest = {"version": "0.1.21", "targets": {"linux-x86_64": {"url": "https://releases.herdr.dev/app/0.1.21/a.tar.gz", "sha256": second_sha}}}
+        r2 = self.check("0.1.20")
+        self.assertTrue(r2["herdr_desktop"]["card_sent"])
+        old, new = self.cards()
+        self.assertEqual((old["status"], old["folded_into"], new["status"]), ("delivered", new["code"], "open"))
+        self.assertIn(second_sha, new["context"])
+        self.assertNotIn(first_sha, new["context"])
+
+    def test_steer_github_failure_still_runs_desktop_check_and_preserves_steer_error(self):
+        self.response.read.return_value = json.dumps(self.manifest).encode()
+        args = cli.build_parser().parse_args(["update-check", "--send", "--json"])
+        with mock.patch.object(cli, "installed_version", return_value="v0.11.2"), \
+                mock.patch.object(cli, "fetch_latest_release", side_effect=cli.SteerError("github unreachable")), \
+                mock.patch.object(cli, "installed_herdr_version", return_value="0.1.20"):
+            with self.assertRaisesRegex(cli.SteerError, "github unreachable"):
+                cli.handle_update_check(args, caller_user=cli.OPERATOR_USERNAME, caller_biz=None, db_path=self.path)
+        cards = self.cards()
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(cards[0]["status"], "open")
+        self.assertEqual(cards[0]["subject"], "Herdr Desktop 0.1.21 is available")
+
+    def test_damaged_mac_bundle_with_dangling_plist_keeps_open_approval(self):
+        self.check()
+        self.assertEqual(self.cards()[0]["status"], "open")
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(cli.shutil, "which", return_value=None), \
+                mock.patch.object(cli.sys, "platform", "darwin"), mock.patch.object(Path, "home", return_value=Path(td)):
+            bundle = Path(td) / "Applications/Herdr.app"
+            info = bundle / "Contents/Info.plist"
+            info.parent.mkdir(parents=True)
+            info.symlink_to(Path(td) / "does-not-exist.plist")
+            exists = Path.exists
+            is_symlink = Path.is_symlink
+            with mock.patch.object(Path, "exists", lambda p: p == bundle and exists(p)), \
+                    mock.patch.object(Path, "is_symlink", lambda p: p in (bundle, info) and is_symlink(p)):
+                res = cli._check_herdr_release(self.path, cli.OPERATOR_USERNAME, mock.Mock())
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["installed"])
+            self.assertEqual(res["current_version"], "unknown")
+            self.assertEqual(self.cards()[0]["status"], "open")
+
+
+class DesktopVersionTests(unittest.TestCase):
+    def test_version_probe_accepts_only_a_single_stable_version(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(cli.sys, "platform", "linux"):
+            binary = Path(td).resolve() / "herdr-app"
+            binary.touch(mode=0o700)
+            with mock.patch.object(cli.shutil, "which", return_value=str(binary)) as which:
+                for line, expected in (("herdr-app 0.1.21\n", "0.1.21"), ("Herdr Desktop v1.2.3", "v1.2.3"),
+                                       ("Herdr 0.1.9", "0.1.9"), ("1.2.3+local", "1.2.3+local"),
+                                       ("", "unknown"), ("herdr-app 0.1.2-rc1", "unknown"),
+                                       ("0.1.20\n0.1.21", "unknown"), ("other 0.1.20", "unknown"),
+                                       ("v0.1.21 extra", "unknown"), ("1.2." + "9" * 45, "unknown")):
+                    with self.subTest(line=line):
+                        runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, line, ""))
+                        self.assertEqual(cli.installed_herdr_version(runner=runner), expected)
+                        which.assert_called_with("herdr-app")
+                        runner.assert_called_once_with([str(binary), "--version"], capture_output=True, text=True, timeout=5)
+                runner = mock.Mock(side_effect=subprocess.TimeoutExpired("herdr-app", 5))
+                self.assertEqual(cli.installed_herdr_version(runner=runner), "unknown")
+                binary.chmod(0o777)
+                runner.reset_mock()
+                self.assertEqual(cli.installed_herdr_version(runner=runner), "unknown")
+                runner.assert_not_called()
+
+    def test_no_binary_or_app_is_absent(self):
+        with mock.patch.object(cli.shutil, "which", return_value=None), mock.patch.object(cli.sys, "platform", "linux"):
+            runner = mock.Mock()
+            self.assertIsNone(cli.installed_herdr_version(runner=runner))
+            runner.assert_not_called()
+
+    def test_macos_plist_regular_file_only_and_bounded(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(cli.shutil, "which", return_value=None), \
+                mock.patch.object(cli.sys, "platform", "darwin"), mock.patch.object(Path, "home", return_value=Path(td)):
+            runner = mock.Mock()
+            bundle = Path(td) / "Applications/Herdr.app"
+            info = bundle / "Contents/Info.plist"
+            info.parent.mkdir(parents=True)
+            data = plistlib.dumps({"CFBundleShortVersionString": "0.1.21"})
+            info.write_bytes(data)
+            self.assertEqual(cli.installed_herdr_version(runner=runner), "0.1.21")
+            elsewhere = info.rename(info.with_name("other.plist"))
+            info.symlink_to(elsewhere)
+            exists = Path.exists
+            with mock.patch.object(Path, "exists", lambda p: p in (bundle, info) and exists(p)):
+                self.assertEqual(cli.installed_herdr_version(runner=runner), "unknown")
+                info.unlink()
+                info.symlink_to(Path(td) / "missing.plist")
+                self.assertEqual(cli.installed_herdr_version(runner=runner), "unknown")
+                info.unlink()
+                info.write_bytes(data + b" " * 65536)
+                self.assertEqual(cli.installed_herdr_version(runner=runner), "unknown")
+                info.write_bytes(plistlib.dumps({"CFBundleShortVersionString": "latest"}))
+                self.assertEqual(cli.installed_herdr_version(runner=runner), "unknown")
+            runner.assert_not_called()

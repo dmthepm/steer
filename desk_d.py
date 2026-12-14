@@ -195,8 +195,8 @@ class TopicCollisionError(ValueError):
     """A new card would revise or fold an open card on a reserved topic that is not the same kind of card."""
 
 
-# The living topic of Steer's own release approval card (steer update-check --send).
-RELEASE_TOPIC_KEY = "steer-release-update"
+# Each release topic may revise only its own approval cards.
+RELEASE_TOPIC_KEYS = frozenset({"steer-release-update", "herdr-desktop-release-update"})
 
 
 class UndoConflictError(ValueError):
@@ -2512,6 +2512,11 @@ class DeskDaemon:
                 self.conn.execute("COMMIT")
                 return dict(presets[preset_id])
             presets[preset_id] = {**presets[preset_id], **clean, "updated_at": iso_utc(now)}
+            # Preserve a missing timestamp for a disabled or corrupt guard. Writing null here
+            # would turn a fail-closed read into an untouched default on the next read.
+            for guard in steer_presets.GUARDS_ON_BY_DEFAULT:
+                if not presets[guard]["enabled"] and presets[guard]["updated_at"] is None:
+                    del presets[guard]["updated_at"]
             self.conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                 (steer_presets.ROUTINE_PRESETS_META_KEY, json.dumps(presets, sort_keys=True)),
@@ -3249,14 +3254,14 @@ class DeskDaemon:
                     """,
                     (owner, clean_topic_key),
                 ).fetchone()
-                if existing_live is not None and clean_topic_key == RELEASE_TOPIC_KEY:
+                if existing_live is not None and clean_topic_key in RELEASE_TOPIC_KEYS:
                     # Release approvals revise or fold only each other. Any other card on this topic is
                     # someone's open question: refuse the collision here, in the same transaction, untouched.
                     from steer_cli import is_release_approval
-                    if not (is_release_approval(kind, context)
-                            and is_release_approval(existing_live["kind"], existing_live["context"])):
+                    if not (is_release_approval(kind, context, clean_topic_key)
+                            and is_release_approval(existing_live["kind"], existing_live["context"], clean_topic_key)):
                         raise TopicCollisionError(
-                            f"topic {RELEASE_TOPIC_KEY} already holds open card {existing_live['code']}, "
+                            f"topic {clean_topic_key} already holds open card {existing_live['code']}, "
                             "which is not a release approval of the same kind; nothing was changed")
                 if existing_live is not None:
                     existing_kind = str(existing_live["kind"] or "question").strip().lower()

@@ -109,6 +109,7 @@ def resolve_routine_presets(stored: Any) -> Dict[str, Dict[str, Any]]:
     map for every allowlisted preset, failing closed on malformed persisted data without raising.
 
     - Absent row (``stored is None``) or absent preset/field: uses that preset's shipped default.
+    - An explicit null timestamp marks an untouched guard snapshot. A missing timestamp has no such meaning.
     - Corrupt top-level row or malformed preset entry (non-dict, non-bool ``enabled``, non-str or unknown
       ``slot`` including unhashable JSON types like ``[]``/``{}``): forces ``enabled=False`` (aligned with
       the scheduler's fail-closed skip) and safe default slot so reads and authenticated PUT repair never crash.
@@ -147,11 +148,21 @@ def resolve_routine_presets(stored: Any) -> Dict[str, Dict[str, Any]]:
                 entry["slot"] = slot_val
             else:
                 malformed = True
+        ts = got.get("updated_at")
+        if ts is not None:
+            try:
+                if not isinstance(ts, str) or len(ts) != 20:
+                    raise ValueError
+                dt.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ")
+            except ValueError:
+                malformed = True
+            else:
+                entry["updated_at"] = ts
+        elif "updated_at" in got and pid in GUARDS_ON_BY_DEFAULT:
+            # Saving another preset also saved the old shipped default for this untouched guard.
+            entry["enabled"] = spec["default_enabled"]
         if malformed:
             entry["enabled"] = False
-        ts = got.get("updated_at")
-        if isinstance(ts, str) and len(ts) <= 40:
-            entry["updated_at"] = ts
         out[pid] = entry
     return out
 

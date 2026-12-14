@@ -1,5 +1,6 @@
 """Release updates are on by default for a new install; a stored choice wins; one card per release."""
 import datetime as dt
+import json
 import re
 import sqlite3
 from contextlib import closing
@@ -43,6 +44,45 @@ def target_context(tag, commit, repo="dmthepm/steer"):
 
 
 class DefaultTests(unittest.TestCase):
+    def test_untouched_snapshot_inherits_new_default_only_for_release_guard(self):
+        snapshot = json.dumps({
+            "stale-queue-sweep": {"enabled": True, "slot": "fri_1700", "updated_at": "2026-12-01T00:00:00Z"},
+            "release-updates": {"enabled": False, "slot": "mon_0800", "updated_at": None},
+            "evenings-back": {"enabled": False, "slot": "sun_1730", "updated_at": None},
+        })
+        got = steer_presets.resolve_routine_presets(snapshot)
+        self.assertEqual(got["release-updates"], {"enabled": True, "slot": "mon_0800", "updated_at": None})
+        self.assertTrue(got["stale-queue-sweep"]["enabled"])
+        self.assertFalse(got["evenings-back"]["enabled"])
+
+    def test_invalid_or_missing_timestamp_cannot_become_an_untouched_snapshot_on_save(self):
+        for entry in ({"enabled": False}, {"enabled": "yes", "updated_at": None},
+                      {"enabled": False, "slot": [], "updated_at": None},
+                      *({"enabled": True, "updated_at": ts} for ts in
+                        (1, False, {}, [], "", "bogus", "2026-02-30T00:00:00Z"))):
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as td, \
+                    closing(desk_d.DeskDaemon(Path(td) / "desk.db")) as daemon:
+                daemon.conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('routine_presets',?)",
+                                    (json.dumps({"release-updates": entry}),))
+                daemon.conn.commit()
+                self.assertFalse(daemon.get_routine_presets()["release-updates"]["enabled"])
+                daemon.set_routine_preset("stale-queue-sweep", {"enabled": True})
+                self.assertFalse(daemon.get_routine_presets()["release-updates"]["enabled"])
+
+    def test_upgrade_then_unrelated_edits_preserve_default_and_later_opt_out(self):
+        with tempfile.TemporaryDirectory() as td, closing(desk_d.DeskDaemon(Path(td) / "desk.db")) as daemon:
+            daemon.conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('routine_presets',?)",
+                                (json.dumps({"release-updates": {"enabled": False, "slot": "mon_0800",
+                                                                 "updated_at": None}}),))
+            daemon.conn.commit()
+            daemon.set_routine_preset("stale-queue-sweep", {"enabled": True})
+            self.assertTrue(daemon.get_routine_presets()["release-updates"]["enabled"])
+            off = daemon.set_routine_preset("release-updates", {"enabled": False})
+            self.assertFalse(off["enabled"])
+            self.assertIsNotNone(desk_d.parse_iso(off["updated_at"]))
+            daemon.set_routine_preset("stale-queue-sweep", {"enabled": False})
+            self.assertEqual(daemon.get_routine_presets()["release-updates"], off)
+
     def test_empty_store_turns_on_release_updates_only(self):
         for stored in (None, "{}", {"evenings-back": {"enabled": False}}):
             with self.subTest(stored=stored):
@@ -53,7 +93,8 @@ class DefaultTests(unittest.TestCase):
                         self.assertIs(got[pid]["enabled"], False, pid)
 
     def test_stored_choice_wins_and_corrupt_row_fails_closed(self):
-        off = steer_presets.resolve_routine_presets({"release-updates": {"enabled": False, "updated_at": "2026-12-01T00:00:00Z"}})
+        off = steer_presets.resolve_routine_presets({"release-updates": {
+            "enabled": False, "slot": "mon_0800", "updated_at": "2026-12-01T00:00:00Z"}})
         self.assertIs(off["release-updates"]["enabled"], False)
         self.assertIs(steer_presets.resolve_routine_presets({"release-updates": {"enabled": True}})["release-updates"]["enabled"], True)
         for corrupt in ("not json", "[]", {"release-updates": "on"}, {"release-updates": {"enabled": "yes"}}):
@@ -89,6 +130,9 @@ class FirstRunTests(unittest.TestCase):
             patcher = mock.patch.object(target, value, return_value=self.root if value == "state_dir" else "dmthepm/steer")
             patcher.start()
             self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(cli, "installed_herdr_version", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         patcher = mock.patch.object(desk_d, "DEFAULT_DB", self.path)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -301,6 +345,14 @@ class FirstRunTests(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as conn, conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM items").fetchone()[0], 0)
 
+    def test_desktop_outage_does_not_fail_daily_guard_or_suppress_steer(self):
+        with mock.patch.object(cli, "installed_herdr_version", return_value="0.1.20"), \
+                mock.patch.object(cli, "fetch_herdr_release", side_effect=TimeoutError) as fetch:
+            self.assertEqual(self.tick(DAY)["runs"][0]["last_result"], "checked")
+            self.assertEqual(self.tick(DAY + 60)["runs"], [])
+            fetch.assert_called_once()
+        self.assertEqual(len(self.cards()), 1)
+
     def test_stored_off_stays_off(self):
         daemon = desk_d.DeskDaemon(self.path)
         try:
@@ -314,6 +366,7 @@ class FirstRunTests(unittest.TestCase):
 
 
 class OddPathTests(unittest.TestCase):
+    @mock.patch.object(cli, "installed_herdr_version", new=lambda **kwargs: None)
     def test_reads_and_folds_use_the_same_db_when_the_path_has_hash_and_question_mark(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
