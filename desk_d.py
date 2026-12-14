@@ -110,6 +110,18 @@ DEFAULT_PWA_SENDER = f"{OWNER_NAME.lower()}-pwa"
 DUMP_SUBJECT_SENTINEL = f"{OWNER_NAME.lower()}-dump"
 WORKSPACE_LABELS: Dict[str, str] = {ws["id"]: ws["label"] for ws in _STEER_CFG["workspaces"]}
 
+
+def workspace_label(owner: Any) -> str:
+    """Display label for a workspace id, honoring WORKSPACE_LABELS and active Steer config."""
+    raw = str(owner or "").strip()
+    if not raw:
+        return ""
+    key = raw.lower()
+    lbl = str(WORKSPACE_LABELS.get(key) or "").strip()
+    if lbl:
+        return lbl
+    return steer_config.workspace_label(raw)
+
 SCHEMA_VERSION = "2"
 DEFAULT_DB = steer_paths.state_dir() / "desk.db"
 
@@ -1382,8 +1394,8 @@ def humanize_alert_role(role: str, owner: str = "") -> str:
     """Turn a role slug like 'product-proj-code-quality' into 'Code Quality'."""
     raw = CONTROL_CHAR_RE.sub("", str(role or "")).strip().lower()
     if not raw:
-        return owner.title() if owner else "Team"
-    biz_label = WORKSPACE_LABELS.get(owner, owner.replace("-", " ").title() if owner else "")
+        return workspace_label(owner) if owner else "Team"
+    biz_label = workspace_label(owner) if owner else ""
     if owner and raw == f"{owner}-orchestrator":
         return f"{biz_label} Orchestrator"
     slug = raw
@@ -8738,7 +8750,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 import webpush
                 res["push"] = webpush.notify_all(
                     daemon.conn,
-                    f"{args.owner.title()} · {res['code']}",
+                    f"{workspace_label(args.owner)} · {res['code']}",
                     args.subject or args.body[:140],
                     code=res["code"],
                     urgency=args.urgency,

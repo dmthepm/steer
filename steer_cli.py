@@ -1500,9 +1500,10 @@ def push_new_local_card(
     if not getattr(webpush, "CRYPTO_AVAILABLE", False):
         return {"skipped": "push disabled (cryptography not installed)"}
     ev = event_key or (f"{code}:urgent" if str(urgency).lower() == "urgent" else f"{code}:new")
+    title = _steer_config.workspace_label(owner) or str(owner or "").title()
     try:
         return webpush.notify_all(
-            daemon.conn, owner.title(), str(subject or "")[:140], code=code, event_key=ev, urgency=urgency,
+            daemon.conn, title, str(subject or "")[:140], code=code, event_key=ev, urgency=urgency,
         )
     except Exception as exc:
         return {"error": scrub_remote_secret(exc)[:160]}

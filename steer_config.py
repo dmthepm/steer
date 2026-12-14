@@ -745,6 +745,21 @@ def get_config(*, reload: bool = False) -> Dict[str, Any]:
     return _ACTIVE_CONFIG
 
 
+def workspace_label(owner: Any, config: Optional[Dict[str, Any]] = None) -> str:
+    """Configured display label for a workspace id, falling back to title-casing unknown ids."""
+    raw = str(owner or "").strip()
+    if not raw:
+        return ""
+    key = raw.lower()
+    cfg = config if isinstance(config, dict) else get_config()
+    for ws in cfg.get("workspaces") or ():
+        if isinstance(ws, dict) and str(ws.get("id") or "").strip().lower() == key:
+            lbl = str(ws.get("label") or "").strip()
+            if lbl:
+                return lbl
+    return raw.replace("-", " ").title()
+
+
 # ---- Operator theme palettes (canonical source: shared/design-tokens.json; identical built-in fallback).
 # One copy shared by desk_d.py and steer_cli.py (both import it from here). HS328: three curated themes; the CSS
 # (static/css/tokens.css + themes.css) carries the same values, pinned by tests/test_theme_tokens.py.

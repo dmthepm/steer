@@ -1265,7 +1265,7 @@ def run_tick(
         in_app_deferred = 0
         quiet_held = 0
         for it in new_items:
-            owner_lbl = it["owner"].title()
+            owner_lbl = desk_d.workspace_label(it["owner"])
             is_woken = it["code"] in woken_codes
             is_alert_update = it["code"] in breakdown_push_by_code
             is_topic_urgent_update = it["code"] in updated_urgent_topic_codes and it["code"] in before_codes
