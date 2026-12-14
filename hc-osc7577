@@ -98,7 +98,9 @@ def account_dir(kind, value, home=None):
 
 def account_prefix(kind, environ=None, home=None):
     """The `/usr/bin/env VAR=dir` prefix for this hook's own account, or [] for the default account.
-    A set but non-allowlisted value raises: a record without it would resume the wrong account."""
+    A set but non-allowlisted value raises: a record without it would resume the wrong account.
+    The account is read from this hook's own environment, inherited from the CLI that started it, never from
+    /proc/<pid>/environ: a CLI that sets PR_SET_DUMPABLE=0 hides that file even from its own user."""
     var = ACCOUNT_VARS.get(kind)
     value = (os.environ if environ is None else environ).get(var) if var else None
     if not value:
@@ -298,6 +300,34 @@ def _ancestor_identity(cli_pid, proc_root):
     raise ValueError('CLI is no longer an ancestor')
 
 
+def _controlling_pty(cli_pid, proc_root):
+    """(pts index, device number) of the CLI's controlling terminal, from the tty_nr field of its stat."""
+    fields = (proc_root / str(cli_pid) / 'stat').read_text().rsplit(')', 1)[1].split()
+    tty_nr = int(fields[4])
+    major, minor = (tty_nr >> 8) & 0xfff, (tty_nr & 0xff) | ((tty_nr >> 12) & 0xfff00)
+    if not 136 <= major <= 143:  # Unix98 PTY slaves only
+        raise ValueError('CLI has no controlling PTY')
+    return ((major - 136) << 20) | minor, os.makedev(major, minor)
+
+
+def _open_controlling_pty(cli_pid, proc_root, pts_fd, identity):
+    """The CLI's own controlling PTY, for a CLI whose fd links the kernel hides. A process that sets
+    PR_SET_DUMPABLE=0 (Codex 0.177.3) answers EACCES for /proc/<pid>/fd, exe and environ even to its own user, while
+    stat stays readable. The device the kernel reports there must be the one opened, owned by this user."""
+    index, device = _controlling_pty(cli_pid, proc_root)
+    fd = os.open(str(index), os.O_WRONLY | os.O_NOCTTY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=pts_fd)
+    try:
+        opened = os.fstat(fd)
+        if (not stat.S_ISCHR(opened.st_mode) or opened.st_uid != os.getuid() or opened.st_rdev != device
+                or _controlling_pty(cli_pid, proc_root) != (index, device)
+                or _ancestor_identity(cli_pid, proc_root) != identity):
+            raise ValueError('PTY or CLI identity changed')
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _open_cli_pty(cli_pid, proc_root=Path('/proc')):
     try:
         return os.open('/dev/tty', os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
@@ -316,10 +346,15 @@ def _open_cli_pty(cli_pid, proc_root=Path('/proc')):
             metadata = os.fstat(pts_fd)
             if metadata.st_uid != 0 or metadata.st_mode & 0o022:
                 raise ValueError('unsafe PTY directory')
+        hidden = False
         for fd_num in (1, 2, 0):
             source = proc_root / str(cli_pid) / 'fd' / str(fd_num)
             try:
-                target = os.readlink(source)
+                try:
+                    target = os.readlink(source)
+                except PermissionError:
+                    hidden = True
+                    raise
                 if not re.fullmatch(r'/dev/pts/[0-9]+', target):
                     continue
                 fd = os.open(target.rsplit('/', 1)[1], os.O_WRONLY | os.O_NOCTTY |
@@ -340,6 +375,8 @@ def _open_cli_pty(cli_pid, proc_root=Path('/proc')):
                     raise
             except (OSError, ValueError):
                 continue
+        if hidden:
+            return _open_controlling_pty(cli_pid, proc_root, pts_fd, identity)
         raise ValueError('no safe CLI PTY')
     finally:
         os.close(pts_fd)

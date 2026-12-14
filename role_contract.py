@@ -1,0 +1,520 @@
+"""The role contract: one stable directory per standing role, holding role.md and checkpoint.md.
+
+A standing role outlives any one session, vendor or reboot. Its directory carries the two files a fresh session
+needs to pick the work up where it stood:
+
+- ``role.md`` (about 40 lines, no vendor instructions): role ID, workspace, mandate, authority limits, definition
+  of done, idle check and escalation owner. An optional ``Work window`` turns the silent wake on (role_wake.py).
+- ``checkpoint.md`` (one fixed name, never dated, replaced atomically on progress, handoff and before compaction):
+  task ID, last verified result and its evidence, progress time, next action, blocker card or pause-until, and
+  when the next check is due. A heartbeat never advances the progress time.
+
+Every vendor gets the same generated instruction (LAUNCH_PROMPT). `steer doctor --phase roles` checks the files, the
+identity, the wake schedule and the launch binding. Steer defines the contract; Herdr owns the process. Stdlib only.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import os
+import re
+import stat
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
+
+ROLES_ENV = "STEER_ROLES_DIR"
+ROLE_FILE = "role.md"
+CHECKPOINT_FILE = "checkpoint.md"
+ROLE_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")  # an hc terminal name
+MAX_BYTES = 64 * 1024
+MAX_ROLES = 64
+ROLE_LINE_BUDGET = 60
+LAUNCH_PROMPT = ("You are {role}. Read role.md, then checkpoint.md. Verify the last result before continuing the "
+                 "next action. Respect recorded blockers and authority limits.")
+WAKE_PROMPT = "Resume from checkpoint.md. Verify the next action or record when to check again."
+ROLE_FIELDS = ("role", "workspace", "mandate", "authority limits", "definition of done", "idle check",
+               "escalation owner")
+CHECKPOINT_FIELDS = ("role", "task", "last verified result", "evidence", "progress", "next action", "next check due")
+NO_VALUE = frozenset({"", "none", "-", "n/a", "idle"})
+CARD_CODE_RE = re.compile(r"[A-Z]{1,3}[1-9][0-9]{0,4}")
+# Silent wake defaults (minutes), each adjustable per role with `- Wake: check 15m, stall 60m, recover 15m, acked 30m`.
+WAKE_DEFAULTS = {"check": 15, "stall": 60, "recover": 15, "acked": 30}
+WAKE_BOUNDS = {"check": (5, 120), "stall": (15, 1440), "recover": (5, 240), "acked": (5, 480)}
+_DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_DAY_SETS = {"daily": range(7), "always": range(7), "weekdays": range(5), "weekends": (5, 6)}
+_FIELD_RE = re.compile(r"^\s*(?:[-*]\s+)?([A-Za-z][A-Za-z -]{0,31}):\s*(.*)$")
+_HEADING_RE = re.compile(r"^\s*#{2,6}\s+(.+?)\s*#*\s*$")
+_DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+_FILE = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+
+
+class RoleError(ValueError):
+    """A fixed, safe reason: never file content or a local path."""
+
+
+def roles_root(home: Optional[Path] = None, environ: Optional[Dict[str, str]] = None) -> Path:
+    """Where this account keeps its role directories: $STEER_ROLES_DIR, else ~/.config/steer/roles."""
+    override = (os.environ if environ is None else environ).get(ROLES_ENV)
+    if override and os.path.isabs(override):
+        return Path(override)
+    return (Path.home() if home is None else Path(home)) / ".config/steer/roles"
+
+
+def launch_prompt(role_id: str) -> str:
+    """The one instruction every vendor's session starts from."""
+    if not isinstance(role_id, str) or not ROLE_ID_RE.fullmatch(role_id):
+        raise RoleError("invalid role id")
+    return LAUNCH_PROMPT.format(role=role_id)
+
+
+def parse_fields(text: str) -> Dict[str, str]:
+    """Fields of a contract file, lowercased by name. A field is a `- Name: value` line above the first `##`
+    heading, or a `## Name` heading whose value is the text under it. The first one of a name wins."""
+    fields: Dict[str, str] = {}
+    section: Optional[str] = None
+    body: List[str] = []
+
+    def close() -> None:
+        if section is not None:
+            fields.setdefault(section, " ".join(part for part in body if part))
+
+    for line in text.splitlines():
+        heading = _HEADING_RE.match(line)
+        if heading:
+            close()
+            section, body = " ".join(heading.group(1).lower().split()), []
+            continue
+        if section is not None:
+            body.append(line.strip().lstrip("-* ").strip())
+            continue
+        field = _FIELD_RE.match(line)
+        if field:
+            fields.setdefault(" ".join(field.group(1).lower().split()), field.group(2).strip())
+    close()
+    return fields
+
+
+def parse_stamp(value: Any) -> Optional[float]:
+    """An ISO-8601 time with a zone as a timestamp, else None."""
+    if not isinstance(value, str) or not value.strip() or value.strip().lower() in NO_VALUE:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.timestamp() if parsed.tzinfo is not None else None
+
+
+def parse_window(value: Any) -> Optional[Dict[str, Any]]:
+    """`<days> HH:MM-HH:MM [zone]` as {"days", "start", "end", "zone"} (minutes of the day; zone None means the
+    operator's). Days are daily, weekdays, weekends, or names and ranges such as mon-fri or mon,wed,sat. The end may
+    be 24:00, and a window whose end is not after its start runs past midnight. None when absent, `off` or
+    malformed."""
+    words = str(value or "").strip().lower().split()
+    if words in (["always"], ["daily"]):
+        words = [words[0], "00:00-24:00"]
+    if not 2 <= len(words) <= 3:
+        return None
+    days: set = set()
+    for part in words[0].split(","):
+        if part in _DAY_SETS:
+            days.update(_DAY_SETS[part])
+            continue
+        first, _, last = part.partition("-")
+        if first not in _DAYS or (last and last not in _DAYS):
+            return None
+        a, b = _DAYS.index(first), _DAYS.index(last or first)
+        days.update(range(a, b + 1) if a <= b else (*range(a, 7), *range(0, b + 1)))
+    span = re.fullmatch(r"([0-2]?[0-9]):([0-5][0-9])-([0-2]?[0-9]):([0-5][0-9])", words[1])
+    if not span:
+        return None
+    start, end = int(span.group(1)) * 60 + int(span.group(2)), int(span.group(3)) * 60 + int(span.group(4))
+    if start >= 1440 or end > 1440:
+        return None
+    zone = None
+    if len(words) == 3:
+        zone = str(value).strip().split()[2]
+        try:
+            ZoneInfo(zone)
+        except Exception:
+            return None
+    return {"days": sorted(days), "start": start, "end": end, "zone": zone}
+
+
+def in_window(window: Dict[str, Any], now: float, default_zone: str = "UTC") -> bool:
+    """Is `now` inside the role's work window? A window past midnight belongs to the day it started on."""
+    try:
+        zone = ZoneInfo(window["zone"] or default_zone)
+    except Exception:
+        zone = dt.timezone.utc
+    local = dt.datetime.fromtimestamp(now, zone)
+    minute, start, end = local.hour * 60 + local.minute, window["start"], window["end"]
+    if start < end:
+        return local.weekday() in window["days"] and start <= minute < end
+    if minute >= start:
+        return local.weekday() in window["days"]
+    return minute < end and (local.weekday() - 1) % 7 in window["days"]
+
+
+def window_label(window: Dict[str, Any]) -> str:
+    days = window["days"]
+    name = {(0, 1, 2, 3, 4, 5, 6): "daily", (0, 1, 2, 3, 4): "weekdays", (5, 6): "weekends"}.get(
+        tuple(days), ",".join(_DAYS[d] for d in days))
+    clock = lambda m: f"{m // 60:02d}:{m % 60:02d}"  # noqa: E731
+    return f"{name} {clock(window['start'])}-{clock(window['end'])}" + (f" {window['zone']}" if window["zone"] else "")
+
+
+def parse_wake(value: Any) -> Optional[Dict[str, int]]:
+    """The ladder's minutes for one role: WAKE_DEFAULTS with any `name Nm` parts applied. None when malformed."""
+    out = dict(WAKE_DEFAULTS)
+    for part in (p.strip() for p in str(value or "").lower().split(",")):
+        if not part:
+            continue
+        match = re.fullmatch(r"(check|stall|recover|acked)\s+([0-9]{1,4})\s*m(?:in)?", part)
+        if not match:
+            return None
+        low, high = WAKE_BOUNDS[match.group(1)]
+        if not low <= int(match.group(2)) <= high:
+            return None
+        out[match.group(1)] = int(match.group(2))
+    return out
+
+
+def _private_group(gid: int, uid: int) -> bool:
+    """Is this the account's own primary group with nobody else in it? Group-writable is then no wider than the
+    owner (the usual result of umask 002 with per-user groups)."""
+    try:
+        import grp
+        import pwd
+
+        user = pwd.getpwuid(uid)
+        return user.pw_gid == gid and set(grp.getgrgid(gid).gr_mem) <= {user.pw_name}
+    except (ImportError, KeyError):
+        return False
+
+
+def _custody(fd: int, uid: int, *, directory: bool) -> os.stat_result:
+    info = os.fstat(fd)
+    kind = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+    if not kind:
+        raise RoleError("not a directory" if directory else "not a regular file")
+    if info.st_uid != uid:
+        raise RoleError("not owned by this account")
+    if info.st_mode & 0o002 or (info.st_mode & 0o020 and not _private_group(info.st_gid, uid)):
+        raise RoleError("writable by group or others")
+    return info
+
+
+def _open_dir(path: Path, uid: int, dir_fd: Optional[int] = None) -> int:
+    try:
+        fd = os.open(path if dir_fd is None else path.name, _DIR, **({} if dir_fd is None else {"dir_fd": dir_fd}))
+    except FileNotFoundError:
+        raise RoleError("missing") from None
+    except OSError:
+        raise RoleError("a symlink, not a directory, or unreadable") from None
+    try:
+        _custody(fd, uid, directory=True)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_file(dir_fd: int, name: str, uid: int) -> Tuple[str, float]:
+    """(text, mtime) of our own bounded regular file in a directory already held open."""
+    try:
+        fd = os.open(name, _FILE, dir_fd=dir_fd)
+    except FileNotFoundError:
+        raise RoleError("missing") from None
+    except OSError:
+        raise RoleError("a symlink or unreadable") from None
+    with os.fdopen(fd, "rb") as stream:
+        info = _custody(stream.fileno(), uid, directory=False)
+        raw = stream.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise RoleError(f"larger than {MAX_BYTES} bytes")
+    try:
+        return raw.decode("utf-8"), info.st_mtime
+    except UnicodeDecodeError:
+        raise RoleError("not UTF-8") from None
+
+
+def read_role(root: Path, role_id: str, uid: Optional[int] = None) -> Dict[str, Any]:
+    """One role as {"id", "dir", "problems", "role", "checkpoint", ...}. Never raises for a broken role: every
+    reason a session could not trust the handoff is a line in "problems", and such a role is never woken or launched.
+
+    Parsed for the ladder: workspace, window (None: wake off), wake (minutes), task ("" for an empty queue),
+    progress and next_check_due and pause_until (timestamps or None), blocker (card code or ""), digest (changes
+    whenever checkpoint.md is replaced), mtime."""
+    uid = os.getuid() if uid is None else uid
+    out: Dict[str, Any] = {"id": role_id, "dir": Path(root) / role_id, "problems": [], "role": {}, "checkpoint": {},
+                           "workspace": "", "window": None, "wake": dict(WAKE_DEFAULTS), "task": "", "progress": None,
+                           "next_check_due": None, "pause_until": None, "blocker": "", "digest": "", "mtime": None,
+                           "extra_checkpoints": [], "role_lines": 0}
+    problems: List[str] = out["problems"]
+    if not ROLE_ID_RE.fullmatch(role_id):
+        problems.append("the directory name is not a valid role ID (lowercase letters, digits and hyphens, 32 at most)")
+        return out
+    try:
+        root_fd = _open_dir(Path(root), uid)
+    except RoleError as exc:
+        problems.append(f"the roles directory is {exc}")
+        return out
+    try:
+        try:
+            role_fd = _open_dir(Path(role_id), uid, root_fd)
+        except RoleError as exc:
+            problems.append(f"its directory is {exc}")
+            return out
+        try:
+            for name, key, required in ((ROLE_FILE, "role", ROLE_FIELDS), (CHECKPOINT_FILE, "checkpoint", CHECKPOINT_FIELDS)):
+                try:
+                    text, mtime = _read_file(role_fd, name, uid)
+                except RoleError as exc:
+                    problems.append(f"{name} is {exc}")
+                    continue
+                fields = out[key] = parse_fields(text)
+                if key == "role":
+                    out["role_lines"] = len(text.splitlines())
+                else:
+                    out["digest"], out["mtime"] = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16], mtime
+                missing = [f for f in required if not fields.get(f, "").strip()]
+                if missing:
+                    problems.append(f"{name} is missing {', '.join(missing)}")
+                named = fields.get("role", "").strip()
+                if named and named != role_id:
+                    problems.append(f"{name} names another role")
+            try:
+                out["extra_checkpoints"] = sorted(
+                    n for n in os.listdir(role_fd)
+                    if n != CHECKPOINT_FILE and n.lower().startswith("checkpoint") and n.lower().endswith(".md"))[:8]
+            except OSError:
+                pass
+        finally:
+            os.close(role_fd)
+    finally:
+        os.close(root_fd)
+    role, checkpoint = out["role"], out["checkpoint"]
+    out["workspace"] = role.get("workspace", "").strip()
+    window = role.get("work window", "").strip()
+    if window and window.lower() != "off":
+        out["window"] = parse_window(window)
+        if out["window"] is None:
+            problems.append("role.md has a work window Steer cannot read")
+    wake = parse_wake(role.get("wake", ""))
+    if wake is None:
+        problems.append("role.md has wake settings Steer cannot read")
+    else:
+        out["wake"] = wake
+    task = checkpoint.get("task", "").strip()
+    out["task"] = "" if task.lower() in NO_VALUE else task
+    for field, key in (("progress", "progress"), ("next check due", "next_check_due"), ("pause until", "pause_until")):
+        raw = checkpoint.get(field, "").strip()
+        out[key] = parse_stamp(raw)
+        if raw and raw.lower() not in NO_VALUE and out[key] is None:
+            problems.append(f"checkpoint.md has a {field} time that is not ISO-8601 with a zone")
+    blocker = checkpoint.get("blocker", "").strip().upper()
+    out["blocker"] = blocker if CARD_CODE_RE.fullmatch(blocker) else ""
+    return out
+
+
+def list_role_ids(root: Path, uid: Optional[int] = None) -> List[str]:
+    """Directory names under the roles root (at most MAX_ROLES), sorted. RoleError when the root is missing or unsafe."""
+    fd = _open_dir(Path(root), os.getuid() if uid is None else uid)
+    try:
+        names = sorted(n for n in os.listdir(fd) if not n.startswith("."))
+    finally:
+        os.close(fd)
+    out = []
+    for name in names:
+        try:
+            if stat.S_ISDIR(os.lstat(Path(root) / name).st_mode):
+                out.append(name)
+        except OSError:
+            continue
+    return out[:MAX_ROLES]
+
+
+def load_roles(root: Path, uid: Optional[int] = None) -> List[Dict[str, Any]]:
+    """Every role under the root, broken ones included (see read_role). [] when there is no usable root."""
+    try:
+        return [read_role(root, name, uid) for name in list_role_ids(root, uid)]
+    except RoleError:
+        return []
+
+
+def launch(root: Path, role_id: str, uid: Optional[int] = None) -> Dict[str, Any]:
+    """What a start, reboot, context reload or approved model swap injects: the same role directory and the one
+    generated instruction, whatever the vendor. A missing or mismatched handoff stops the launch instead."""
+    role = read_role(root, role_id, uid)
+    if role["problems"]:
+        raise RoleError(f"Check {role_id} handoff")
+    return {"role": role_id, "dir": str(role["dir"]), "files": [ROLE_FILE, CHECKPOINT_FILE],
+            "prompt": launch_prompt(role_id)}
+
+
+def render_checkpoint(role_id: str, *, task: str = "none", result: str, evidence: str, progress: str,
+                      next_action: str, next_check_due: str, blocker: str = "none", pause_until: str = "none") -> str:
+    """checkpoint.md in the contract's shape. Values are single lines."""
+    rows = (("Role", role_id), ("Task", task), ("Last verified result", result), ("Evidence", evidence),
+            ("Progress", progress), ("Next action", next_action), ("Blocker", blocker), ("Pause until", pause_until),
+            ("Next check due", next_check_due))
+    return f"# Checkpoint: {role_id}\n\n" + "".join(f"- {name}: {' '.join(str(value).split())}\n" for name, value in rows)
+
+
+def write_checkpoint(role_dir: Path, text: str) -> None:
+    """Replace checkpoint.md atomically: a reader sees the old handoff or the new one, never half of either."""
+    role_dir = Path(role_dir)
+    tmp = role_dir / f".{CHECKPOINT_FILE}.{os.getpid()}.{os.urandom(4).hex()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, role_dir / CHECKPOINT_FILE)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
+# ---- steer doctor --phase roles ----
+
+WAKE_GUARD = "agent-blocked"  # the Playbook whose every-minute tick drives the wake ladder
+SETUP_FIX = "see the steer-workspaces skill, Role contract"
+
+
+def standing_names(cfg: Optional[Dict[str, Any]], boot_roles: Any) -> List[str]:
+    """Standing roles this account already runs: each workspace orchestrator it serves, configured rescuers, and
+    enabled hc-boot roles."""
+    cfg = cfg or {}
+    runtime = cfg.get("runtime") or {}
+    served = [w for w in cfg.get("workspaces", []) if isinstance(w, dict)
+              and (runtime.get("single_user") or w.get("id") == cfg.get("local_owner"))]
+    names = [str(w.get("orchestrator") or "") for w in served] + [str(n) for n in runtime.get("rescuers") or ()]
+    names += sorted(str(n) for n in boot_roles or ())
+    return [n for n in dict.fromkeys(names) if ROLE_ID_RE.fullmatch(n)]
+
+
+def _boot_roles(env: Any) -> Dict[str, Dict[str, Any]]:
+    import herdr_recovery
+
+    try:
+        fd = os.open(env.paths.home, _DIR)
+    except OSError:
+        return {}
+    try:
+        return herdr_recovery._boot_roles(fd, env.uid)
+    finally:
+        os.close(fd)
+
+
+def _wake_guard_enabled(env: Any) -> Optional[bool]:
+    """Is the Playbook that drives the ladder switched on? None when the database cannot say."""
+    import contextlib
+    import sqlite3
+
+    import steer_presets
+
+    try:
+        with contextlib.closing(sqlite3.connect(env.paths.db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
+            conn.execute("SELECT 1 FROM meta LIMIT 1")
+            return bool(steer_presets.read_stored_presets(conn)[WAKE_GUARD]["enabled"])
+    except (OSError, sqlite3.Error, KeyError):
+        return None
+
+
+def _launch_check(check: Any, role_id: str, boot: Dict[str, Dict[str, Any]], agents: Optional[Dict[str, Any]],
+                  home: Path) -> Dict[str, Any]:
+    import herdr_recovery
+
+    cid = f"role.{role_id}.launch"
+    manifest = boot.get(role_id)
+    if manifest is not None:
+        env = manifest.get("env") if isinstance(manifest.get("env"), dict) else {}
+        launched = herdr_recovery._launch(manifest.get("argv"), env, home)
+        if launched is None:
+            return check(cid, "warn", "its hc-boot role does not launch a supported agent CLI",
+                         "point the hc-boot role at claude, codex or agy")
+        kind, account, _ = launched
+        var = herdr_recovery.ACCOUNT_VARS.get(kind) if account else None
+        return check(cid, "pass", f"hc-boot launches {kind}" + (f" ({var})" if var else ""))
+    if agents is None:
+        return check(cid, "warn", "unverified: no hc-boot role, and hc could not list terminals", "check hc ls, then rerun")
+    live = agents.get(role_id)
+    if isinstance(live, dict) and live.get("state") not in (None, "unknown"):
+        return check(cid, "pass", f"live hc terminal ({live.get('app') or 'agent'}); no hc-boot role")
+    return check(cid, "warn", "no launch binding: no hc-boot role and no live hc terminal with this name",
+                 f"start it under this exact name (hc run --bg --name {role_id} <agent>), or add it to hc-boot")
+
+
+def doctor_checks(env: Any) -> List[Dict[str, Any]]:
+    """roles (the directory), then per role: role.<id> (both files readable, complete and naming this role),
+    role.<id>.wake (an enabled wake schedule) and role.<id>.launch (a launch binding; its JSON row carries the
+    generated prompt). A standing role without a directory is a warning. Nothing set up at all is a quiet pass:
+    the contract is optional. Read only."""
+    import steer_guards
+    import steer_setup
+
+    check = steer_setup.check
+    root = roles_root(env.paths.home, env.environ)
+    shown = env.paths.show(root)
+    try:
+        names = list_role_ids(root, env.uid)
+    except RoleError as exc:
+        if str(exc) == "missing":
+            return [check("roles", "pass", f"role contract not set up (optional): no {shown}")]
+        return [check("roles", "fail", f"{shown} is {exc}", f"make it your own directory: chmod go-w {shown}")]
+    cfg, _ = steer_setup.load_config_for_doctor(env)
+    boot = _boot_roles(env)
+    try:
+        agents = steer_guards.agent_states(cfg or {}, details=True)
+    except (OSError, ValueError):
+        agents = None
+    workspaces = {str(w.get("id")) for w in (cfg or {}).get("workspaces", []) if isinstance(w, dict)}
+    guard = _wake_guard_enabled(env)
+    out = [check("roles", "pass", f"{len(names)} role{'' if len(names) == 1 else 's'} under {shown}")]
+    for name in names:
+        role = read_role(root, name, env.uid)
+        cid = f"role.{name}" if ROLE_ID_RE.fullmatch(name) else "role.unnamed"
+        problems = list(role["problems"])
+        if not problems and cfg is not None and role["workspace"] not in workspaces:
+            problems.append("role.md names a workspace that is not in the Steer config")
+        if problems:
+            out.append(check(cid, "fail", f"Check {name if cid != 'role.unnamed' else 'this role'} handoff: "
+                             + "; ".join(problems), f"fix {ROLE_FILE} and {CHECKPOINT_FILE} in its directory ({SETUP_FIX})"))
+            continue
+        notes = []
+        if role["extra_checkpoints"]:
+            notes.append(f"{len(role['extra_checkpoints'])} other checkpoint file(s) beside the one fixed {CHECKPOINT_FILE}")
+        if role["role_lines"] > ROLE_LINE_BUDGET:
+            notes.append(f"{ROLE_FILE} is {role['role_lines']} lines (keep it near 40)")
+        task = role["task"] or "empty queue"
+        if notes:
+            out.append(check(cid, "warn", f"handoff readable ({task}), but " + "; ".join(notes),
+                             f"keep one {CHECKPOINT_FILE}, replaced in place, and a short {ROLE_FILE}"))
+        else:
+            out.append(check(cid, "pass", f"handoff ready: {ROLE_FILE} and {CHECKPOINT_FILE} name this role ({task})"))
+        if role["window"] is None:
+            out.append(check(f"{cid}.wake", "warn", "wake schedule off: role.md has no work window, so a stalled session is never woken",
+                             "add a line such as `- Work window: weekdays 09:00-18:00` to role.md"))
+        elif guard is not True:
+            out.append(check(f"{cid}.wake", "warn",
+                             ("the Blocked agents Playbook is off, so no wake is sent" if guard is False
+                              else "unverified: the Steer database could not say whether the wake runs"),
+                             "turn on Blocked agents under System > Playbooks > Built-in playbooks"))
+        else:
+            wake = role["wake"]
+            out.append(check(f"{cid}.wake", "pass", f"wake on: {window_label(role['window'])}, checked every "
+                             f"{wake['check']}m, silent wake after {wake['stall']}m idle"))
+        row = _launch_check(check, name, boot, agents, env.paths.home)
+        row["prompt"] = launch_prompt(name)
+        out.append(row)
+    for name in standing_names(cfg, boot):
+        if name not in names:
+            out.append(check(f"role.{name}", "warn", "standing role without a role directory: a restart resumes without a handoff",
+                             f"create {shown}/{name} with {ROLE_FILE} and {CHECKPOINT_FILE} ({SETUP_FIX})"))
+    return out

@@ -76,6 +76,10 @@ PRESET_SPECS: tuple = (
     {"id": "patch-check", "title": "Review local OS patches",
      "subtitle": "Skips only with fresh clean local evidence", "default_enabled": False,
      "default_slot": "mon_0800", "skill": "patch-check", "preflight": ("host-updates", "--json")},
+    {"id": "product-council", "title": "Review the week for one thing to remove",
+     "subtitle": "Sends a card only to propose a removal", "default_enabled": False,
+     "default_slot": "sun_1900", "skill": "product-council",
+     "preflight": ("product-council-stats", "--days", "7", "--preflight")},
 )
 
 SLOTS_BY_ID: Dict[str, Dict[str, str]] = {s["id"]: s for s in PRESET_SLOTS}
@@ -353,6 +357,15 @@ def _evening_status(s: Dict[str, Any]) -> tuple:
     return f"{_plural(n, 'evening push', 'evening pushes')} in 7d", False
 
 
+def _council_status(s: Dict[str, Any]) -> tuple:
+    if not s["has_signal"]:
+        return "No dumps or wake failures this week, so it would skip", True
+    parts = [_plural(s["dump_count"], "dump")] if s["dump_count"] else []
+    if s["wake_failures"]:
+        parts.append(_plural(s["wake_failures"], "wake failure"))
+    return f"{' and '.join(parts)} in {s['days']}d to review", False
+
+
 def _stale_status(s: Dict[str, Any]) -> tuple:
     n = s["stale_count"]
     if not n:
@@ -393,6 +406,7 @@ def build_preset_views(conn: sqlite3.Connection, *, now_ts: Optional[float] = No
                                                                   now_ts=now), _balance_status),
         "evenings-back": (lambda: desk_d.evening_push_stats(conn, days=7, now_ts=now), _evening_status),
         "stale-queue-sweep": (lambda: desk_d.stale_queue_stats(conn, days=7, now_ts=now), _stale_status),
+        "product-council": (lambda: desk_d.product_council_stats(conn, days=7, now_ts=now), _council_status),
     }
     for row in rows:
         probe, summarize = probes[row["id"]]

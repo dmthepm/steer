@@ -2089,6 +2089,8 @@ def _scheduled_wake_runner(decision_id: Any) -> Optional[Tuple[Any, str, str]]:
         import preset_runner as module
     elif parts[1] == "playbook":
         import user_playbooks as module
+    elif parts[1] == "role":
+        import role_wake as module  # the silent wake for a stalled standing role
     else:
         return None
     return module, parts[2], parts[3]
@@ -3171,6 +3173,7 @@ class DeskDaemon:
         reply_to: Optional[str] = None,
         enforce_project_link: bool = False,
         fallback_project_links: Optional[List[Dict[str, str]]] = None,
+        keep_open: bool = False,
     ) -> Dict[str, Any]:
         if owner not in OWNERS:
             raise ValueError(f"unknown owner: {owner!r}")
@@ -3563,6 +3566,9 @@ class DeskDaemon:
                 replaced_parent = self._take_over_parent_in_tx(owner, given_parent, assigned_code, kind, created, parent_mode)
                 if replaced_parent:
                     folded_codes.append(replaced_parent)
+            if reply_parent is None and given_parent and not keep_open:
+                folded_codes.extend(self._fold_followup_thread_in_tx(
+                    owner, given_parent, assigned_code, kind, created, tuple(folded_codes)))
             if reply_parent is None:
                 self._consume_catchup_exec_in_tx(
                     owner=owner,
@@ -3638,6 +3644,53 @@ class DeskDaemon:
             elif mode == "replace":
                 self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')", (f"dismissed_waiting:{pcode}",))
         return None
+
+    def _fold_followup_thread_in_tx(
+        self, owner: str, parent_code: str, child_code: str, child_kind: str, now_str: str, skip: Collection[str],
+    ) -> List[str]:
+        """One thread, one card, across a follow-up dump. The operator sends a dump, then a second thought on it (a
+        follow-up dump, whose own parent is the first). An agent that answers the first with one card and the
+        follow-up with another, under a new topic, would leave two open cards for one conversation. So a new card
+        whose explicit --parent is a follow-up dump folds this workspace's earlier cards that are still open and
+        unanswered on that dump's own parent into itself; returns the codes it folded.
+
+        Only a dump that itself has a parent counts: cards that fan out under a question or a first dump stay side
+        by side. A notice folds only notices (it never removes a question or action the operator must answer), a
+        snoozed card stays where the operator put it, and Alerts are never touched. `--keep-open` skips this.
+        Codes are matched exactly as create_item stores them (uppercase), inside this workspace only."""
+        if child_kind == "dump":
+            return []
+        try:
+            prow = resolve_item_row(self.conn, parent_code)
+        except AmbiguousCardCode:
+            return []
+        if prow is None or prow["owner"] != owner or prow["kind"] != "dump":
+            return []
+        thread = str(prow["parent_code"] or "").strip().upper()
+        if not CARD_CODE_RE.fullmatch(thread):
+            return []
+        earlier = self.conn.execute(
+            """
+            SELECT code, kind FROM items
+            WHERE owner = ? AND parent_code = ? AND code != ?
+              AND kind != 'dump' AND status = 'open' AND decision_id IS NULL AND resolved_at IS NULL
+              AND snoozed_until IS NULL AND alert_key IS NULL
+            ORDER BY id LIMIT ?
+            """,
+            (owner, thread, str(child_code).upper(), FOLD_MAX_CODES),
+        ).fetchall()
+        folded: List[str] = []
+        for row in earlier:
+            code = str(row["code"]).upper()
+            if code in skip or (child_kind == "notice" and row["kind"] != "notice"):
+                continue
+            ok_fold, _ = self._fold_open_unanswered_in_tx(
+                owner=owner, target_code=code, into_code=child_code, now_str=now_str,
+                reason="Replaced by a card on the follow-up",
+            )
+            if ok_fold:
+                folded.append(code)
+        return folded
 
     def upsert_alert_item(
         self,
@@ -8501,7 +8554,7 @@ def evening_push_stats(
     }
 
 
-READ_ONLY_STATS_COMMANDS = ("evening-stats", "balance-deck-stats", "stale-queue-stats")
+READ_ONLY_STATS_COMMANDS = ("evening-stats", "balance-deck-stats", "stale-queue-stats", "product-council-stats")
 BALANCE_FRESH_MIN_CARDS = 12
 BALANCE_FRESH_MAX_AGE_DAYS = 30
 
@@ -8663,6 +8716,53 @@ def stale_queue_stats(
     }
 
 
+PRODUCT_COUNCIL_DUMP_LIMIT = 30
+
+
+def product_council_stats(conn: sqlite3.Connection, *, days: int = 7, now_ts: Optional[float] = None) -> Dict[str, Any]:
+    """Read-only week signal for the Product Council preflight. Never writes.
+
+    - dumps: what the operator typed into Steer in the window (newest first, capped at 30, subjects trimmed to 80
+      characters), with a count per workspace. A follow-up dump carries the dump it continues in `parent`.
+    - wake_failures: silent role wakes in the window that brought no progress (recovery was needed, or failed
+      too), with every ladder event counted per role in `wake_events`.
+    Commits are not in this database: the skill reads them from each repo. `has_signal` is false when the week
+    has neither a dump nor a wake failure, and the Playbook then skips without waking anyone.
+    """
+    import role_wake
+
+    days = _stats_days(days)
+    now = dt.datetime.now(dt.timezone.utc).timestamp() if now_ts is None else float(now_ts)
+    cutoff = iso_utc(dt.datetime.fromtimestamp(now - days * 86400.0, dt.timezone.utc))
+    try:
+        rows = conn.execute(
+            "SELECT code, owner, SUBSTR(subject, 1, 80), created_at, parent_code FROM items "
+            "WHERE kind = 'dump' AND created_at > ? ORDER BY created_at DESC, id DESC", (cutoff,)).fetchall()
+    except sqlite3.Error:
+        rows = []
+    by_workspace: Dict[str, int] = {}
+    for row in rows:
+        by_workspace[str(row[1])] = by_workspace.get(str(row[1]), 0) + 1
+    events: Dict[str, Dict[str, int]] = {}
+    for entry in role_wake.read_log(conn):
+        at, role, event = entry.get("at"), entry.get("role"), entry.get("event")
+        if isinstance(at, (int, float)) and 0 <= now - at <= days * 86400.0 and isinstance(role, str) and isinstance(event, str):
+            events.setdefault(role, {})[event] = events.setdefault(role, {}).get(event, 0) + 1
+    failures = sum(n for per_role in events.values() for event, n in per_role.items() if event in role_wake.FAILURE_EVENTS)
+    return {
+        "days": days,
+        "cutoff": cutoff,
+        "dump_count": len(rows),
+        "dumps_by_workspace": dict(sorted(by_workspace.items())),
+        "dumps": [{"code": str(code), "owner": str(owner), "subject": str(subject or ""), "created_at": str(created),
+                   "parent": str(parent) if parent else None}
+                  for code, owner, subject, created, parent in rows[:PRODUCT_COUNCIL_DUMP_LIMIT]],
+        "wake_failures": failures,
+        "wake_events": {role: dict(sorted(per_role.items())) for role, per_role in sorted(events.items())},
+        "has_signal": bool(rows) or failures > 0,
+    }
+
+
 def build_cli() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="desk-d", description="SQLite Desk daemon & CLI")
     p.add_argument("--db", type=Path, default=DEFAULT_DB, help="SQLite DB path")
@@ -8711,6 +8811,9 @@ def build_cli() -> argparse.ArgumentParser:
     p_sq = sub.add_parser("stale-queue-stats", help="Read-only count of open, snoozed and waiting cards untouched N days")
     p_sq.add_argument("--days", type=int, default=7)
     p_sq.add_argument("--preflight", action="store_true", help="Exit 10 when nothing is stale")
+    p_pc = sub.add_parser("product-council-stats", help="Read-only week of operator dumps and silent-wake failures")
+    p_pc.add_argument("--days", type=int, default=7)
+    p_pc.add_argument("--preflight", action="store_true", help="Exit 10 when the week has neither")
     return p
 
 
@@ -8749,6 +8852,10 @@ def _stats_cli(args: argparse.Namespace) -> int:
         deck = args.deck if args.deck is not None else Path(args.db).parent / "balance-deck" / "deck.json"
         return _read_only_stats_cli(
             args, lambda conn: balance_deck_stats(conn, days=args.days, deck_path=deck), lambda res: not res["needs_curate"],
+        )
+    if args.cmd == "product-council-stats":
+        return _read_only_stats_cli(
+            args, lambda conn: product_council_stats(conn, days=args.days), lambda res: not res["has_signal"],
         )
     return _read_only_stats_cli(
         args, lambda conn: stale_queue_stats(conn, days=args.days), lambda res: res["stale_count"] == 0,

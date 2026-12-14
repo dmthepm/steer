@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
 import pty
+import re
+import select
 import shlex
 import shutil
 import subprocess
@@ -230,6 +233,17 @@ mode = sys.argv[1] if len(sys.argv) > 1 else "sleep"
 if mode.startswith("child:"):
     _, exe, background = mode.split(":")
     subprocess.Popen([exe, sys.argv[0]], process_group=0 if background == "1" else None)
+if mode in ("hidden", "hidden-hook"):
+    # What Codex 0.177.3 does: the kernel then hides exe, cwd, environ and fd from the process's own user.
+    import ctypes
+    ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE = 0
+    if mode == "hidden-hook":
+        # The start hook as a CLI runs it: a child in its own session (no controlling terminal), payload on stdin.
+        python, hook, payload = sys.argv[3:6]
+        subprocess.run([python, hook, "--hook", "codex"], input=payload.encode(), start_new_session=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       env={"PATH": "/usr/bin:/bin", "OSC7577_TOKEN": "token"})
+    open(sys.argv[2], "w").close()
 time.sleep(120)
 """
 
@@ -335,6 +349,39 @@ class DoctorTests(_Umask022, SetupTestBase):
         self.owners[key] = {"pid": pid, "start": start}
         return dict(self.owners[key])
 
+    def hidden_owner(self, mode="hidden", extra=(), kind="codex"):
+        """A live terminal root named `kind` that set PR_SET_DUMPABLE=0, as Codex 0.177.3 does: ({"pid", "start"},
+        pty master fd). Skips where the kernel still shows such a process to this user (root, CAP_SYS_PTRACE)."""
+        exe = self.program(kind)
+        marker = self.bindir / f"marker-{len(os.listdir(self.bindir))}"
+        env = {"PATH": "/usr/bin:/bin", "PYTHONHOME": f"{sys.base_prefix}:{sys.base_exec_prefix}",
+               "LD_LIBRARY_PATH": str(Path(sys.base_exec_prefix) / "lib")}
+        pid, fd = pty.fork()
+        if pid == 0:
+            try:
+                os.execve(exe, [exe, str(self.script), mode, str(marker), *extra], env)
+            finally:
+                os._exit(127)
+
+        def stop():
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+            os.close(fd)
+
+        self.addCleanup(stop)
+        deadline = time.monotonic() + 15
+        while not marker.exists():
+            if time.monotonic() > deadline:
+                self.fail("the hidden fixture never started")
+            time.sleep(0.02)
+        try:
+            os.readlink(f"/proc/{pid}/exe")
+        except PermissionError:
+            pass
+        else:
+            self.skipTest("this kernel or user can read a non-dumpable process")
+        return {"pid": pid, "start": herdr_recovery._process(Path("/proc"), pid, os.getuid())[0]}, fd
+
     def term(self, name, records=(), keep=True, launch=None, root=None):
         """records: [(argv, owner)], one resume word each, in order. A bare argv list means a default-account owner
         of that CLI. The terminal root is the last owner unless given (a real terminal's root is its agent)."""
@@ -367,6 +414,97 @@ class DoctorTests(_Umask022, SetupTestBase):
     def accept(self):
         validator = herdr_recovery.hook_validator(herdr_recovery.hook_bytes())
         return lambda argv: validator["accepted_record"](argv, str(self.home))
+
+    def test_a_codex_that_hides_its_executable_and_environment_is_still_identified(self):
+        """F529: Codex 0.177.3 sets PR_SET_DUMPABLE=0, so /proc/<pid>/exe and environ answer EACCES to the same user.
+        The program then comes from argv[0] and comm together, and the account from the record the hook emitted."""
+        owner, _ = self.hidden_owner()
+        proc, pid, uid = Path("/proc"), owner["pid"], os.getuid()
+        for name in ("exe", "cwd"):
+            with self.assertRaises(PermissionError):
+                os.readlink(proc / str(pid) / name)
+        with self.assertRaises(PermissionError):
+            (proc / str(pid) / "environ").read_bytes()
+        self.assertEqual((proc / str(pid)).stat().st_uid, uid, "the process directory still proves it is ours")
+        self.assertEqual(herdr_recovery.exe_program(proc, pid), "codex")
+        with self.assertRaises(PermissionError):
+            herdr_recovery.process_identity(proc, pid, uid, self.home)  # no record: the account is not guessed
+        self.assertEqual(herdr_recovery.process_identity(proc, pid, uid, self.home, pid, hidden_account=None),
+                         ("codex", None))
+        record = ["codex", "resume", SESSION, "--model", "gpt"]
+        term = self.term("ops-codex", [(record, owner)], launch=["codex"])
+        self.assertEqual(herdr_recovery.registered(term, self.accept(), self.home, uid, proc), record)
+        self.assertEqual(herdr_recovery.verdict(term, self.accept(), self.home, uid, proc, helper="yes"),
+                         (None, None, herdr_recovery.CODEX_UNVERIFIED), "still never a pass: hc-boot keeps Codex")
+        # Every custody rule holds: another CLI's record, a launch that names another account, and a record that
+        # is not the hook's exact shape are all refused.
+        other = str(self.home / ".codex-b")
+        os.mkdir(other, 0o700)
+        refused = [
+            self.term("x", [(["claude", "--resume", SESSION], owner)], launch=["claude"]),
+            self.term("x", [(record, owner)], launch=[herdr_recovery.ENV, "CODEX_HOME=" + other, "codex"]),
+            self.term("x", [(["codex", "resume", SESSION, "--evil"], owner)], launch=["codex"]),
+        ]
+        for case in refused:
+            self.assertIsNone(herdr_recovery.registered(case, self.accept(), self.home, uid, proc))
+        with self.assertRaises(ValueError):
+            herdr_recovery.process_identity(proc, pid, uid + 1, self.home)
+
+    def test_a_hidden_process_is_named_only_when_argv0_and_comm_agree_on_a_native_cli(self):
+        root = self.bindir / "proc"
+        cases = [("/opt/codex/bin/codex", "codex", "codex", "codex"), ("codex", "python3", None, None),
+                 ("/usr/bin/node", "node", "node", None), ("/bin/bash", "bash", "bash", None),
+                 ("/usr/bin/antigravity", "antigravity", "antigravity", "agy"), ("", "codex", None, None)]
+        real_readlink = os.readlink
+
+        def readlink(path, *args, **kwargs):
+            if str(path).startswith(str(root)):
+                raise PermissionError(13, "Permission denied")
+            return real_readlink(path, *args, **kwargs)
+
+        for pid, (argv0, comm, name, program) in enumerate(cases, 100):
+            (root / str(pid)).mkdir(parents=True)
+            (root / str(pid) / "cmdline").write_bytes(argv0.encode() + b"\0resume\0")
+            (root / str(pid) / "comm").write_text(comm + "\n")
+            with self.subTest(argv0=argv0, comm=comm), mock.patch("os.readlink", readlink):
+                self.assertEqual(herdr_recovery._exe_name(root, pid), name)
+                self.assertEqual(herdr_recovery.exe_program(root, pid), program)
+
+    def test_the_hook_reports_from_a_cli_that_hides_its_fd_links(self):
+        """F529 end to end: the real hook, run as the child of a PR_SET_DUMPABLE=0 `codex` with no controlling
+        terminal of its own, still writes its signed resume frame to that CLI's PTY."""
+        payload = json.dumps({"hook_event_name": "SessionStart", "session_id": SESSION, "cwd": str(self.work)})
+        hook = herdr_recovery._HERE / herdr_recovery.HOOK_NAME
+        owner, master = self.hidden_owner("hidden-hook", extra=(os.path.realpath(sys.executable), str(hook), payload))
+        with self.assertRaises(PermissionError):
+            os.readlink(f"/proc/{owner['pid']}/fd/1")
+        data, deadline = b"", time.monotonic() + 5
+        while b"\x1b\\" not in data and time.monotonic() < deadline:
+            if select.select([master], [], [], 0.2)[0]:
+                data += os.read(master, 8192)
+        frame = re.search(rb"\x1b\]7577;pid=(\d+):time=\d+:argv=([A-Za-z0-9+/=,]+):cwd=[A-Za-z0-9+/=]+:mac=[0-9a-f]{64}\x1b\\", data)
+        self.assertIsNotNone(frame, data)
+        self.assertEqual(int(frame.group(1)), owner["pid"])
+        self.assertEqual([base64.b64decode(word).decode() for word in frame.group(2).split(b",")],
+                         ["codex", "resume", SESSION])
+
+    def test_the_hook_takes_its_account_from_its_own_environment(self):
+        hook = herdr_recovery.hook_validator(herdr_recovery.hook_bytes())
+        account = str(self.home / ".codex-work")
+        os.mkdir(account, 0o700)
+        root = self.bindir / "proc"
+        (root / "41").mkdir(parents=True)  # a CLI whose exe, environ and fd do not exist to read: only cmdline and stat
+        (root / "41" / "cmdline").write_bytes(b"/opt/codex/bin/codex\0--model\0gpt\0")
+        (root / "41" / "stat").write_text("41 (codex) S 1 41 41 34816 41 0 0")
+        self.assertEqual(hook["find_cli"]("codex", 41, root), (41, ["/opt/codex/bin/codex", "--model", "gpt"]))
+        argv = hook["record_argv"](["/opt/codex/bin/codex", "--model", "gpt"], "codex", SESSION,
+                                   {"CODEX_HOME": account}, str(self.home))
+        self.assertEqual(argv, [herdr_recovery.ENV, "CODEX_HOME=" + account, "codex", "resume", SESSION, "--model", "gpt"])
+        self.assertTrue(hook["accepted_record"](argv, str(self.home)))
+        self.assertEqual(hook["_controlling_pty"](41, root), (0, os.makedev(136, 0)))
+        (root / "41" / "stat").write_text("41 (codex) S 1 41 41 1025 41 0 0")  # /dev/tty1: not a PTY
+        with self.assertRaises(ValueError):
+            hook["_controlling_pty"](41, root)
 
     def test_kept_terminals_pass_when_registered_and_warn_with_the_fix_otherwise(self):
         self.registry(self.term("ops-orchestrator", ["claude", "--resume", SESSION, "--model", "opus"]),

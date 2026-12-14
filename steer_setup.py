@@ -55,7 +55,7 @@ SYSTEMD_SYNC_SERVICE = "steer-sync.service"
 SYSTEMD_SYNC_TIMER = "steer-sync.timer"
 LAUNCHD_DECK_LABEL = "local.steer.deck"
 LAUNCHD_SYNC_LABEL = "local.steer.sync"
-PHASES = ("preflight", "core", "service", "expose", "phone", "herdr", "remote", "alerts")
+PHASES = ("preflight", "core", "service", "expose", "phone", "herdr", "remote", "alerts", "roles")
 # Opt-in and read-only: never part of `--phase all`, because drift in agent tools is not a broken Steer setup.
 AGENTS_PHASE = "agents"
 STATUSES = ("pass", "warn", "fail", "human")
@@ -79,10 +79,10 @@ SHARED_RELEASE_CLI_FILES = (
     "steer", "steer_cli.py", "steer_config.py", "steer_paths.py", "steer_setup.py", "steer_validate.py", "steer_quota.py",
     "host_updates.py", "boxes_state.py", "focus_state.py", "sqlite_backup.py", "preset_runner.py", "user_playbooks.py", "steer_presets.py", "steer_guards.py",
     "agent_currency.py", "steer_manual.py", "workspace_retire.py", "steer_recovery.py", "release-notes.json", "herdr_recovery.py", "hc-osc7577",
-    "host_pressure.py", "steer_readiness.py", "hc_transport.py",
+    "host_pressure.py", "steer_readiness.py", "hc_transport.py", "role_contract.py", "role_wake.py",
 )
 SHARED_RELEASE_SKILLS = (
-    "steer-card", "steer-visual", "steer-setup", "steer-workspaces", "balance-deck-curate", "evenings-back", "stale-queue-sweep", "curate-reading-mix", "patch-check", "catch-up", "promise-check",
+    "steer-card", "steer-visual", "steer-setup", "steer-workspaces", "balance-deck-curate", "evenings-back", "stale-queue-sweep", "curate-reading-mix", "patch-check", "product-council", "catch-up", "promise-check",
 )
 SHARED_RELEASE_CONTENT_ROOTS = SHARED_RELEASE_CLI_FILES + ("steer.profile.json", "shared", "skills")
 MAX_RELEASE_FILE_BYTES = 8 * 1024 * 1024
@@ -1546,41 +1546,6 @@ def load_config_for_doctor(env: Env) -> Tuple[Optional[Dict[str, Any]], str]:
         return None, str(exc)
 
 
-def check_focus_freshness(env: Env, cfg: Dict[str, Any]) -> List[Dict[str, str]]:
-    import focus_state
-
-    entries = focus_state.load_focus_state(env.paths.state_dir, cfg=cfg)
-    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=24)
-    stale = set()
-    for owner, entry in entries.items():
-        try:
-            updated = dt.datetime.fromisoformat(entry.get("updated_at", "").replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        if updated.tzinfo is not None and updated < cutoff:
-            stale.add(owner)
-    if not stale:
-        return []
-
-    # Load the same config as the diagnosed service, including for a custom state directory.
-    probe = (
-        "import json, system_status as status; "
-        "print(json.dumps(sorted({a['owner'] for a in status.working_fleet(status.collect_fleet())})))"
-    )
-    try:
-        result = env.run([sys.executable, "-c", probe], cwd=_HERE, stdin=subprocess.DEVNULL,
-                         capture_output=True, text=True, timeout=20,
-                         env={**env.environ, "STEER_CONFIG": str(env.paths.config)})
-        active = json.loads(result.stdout) if result.returncode == 0 else []
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return []
-    if not isinstance(active, list):
-        return []
-    return [check(f"focus.{owner}", "warn", "Focus was last updated over 24h ago and agents are working",
-                  "review the goal and queue, then use steer focus set if they changed")
-            for owner in sorted(stale.intersection(owner for owner in active if isinstance(owner, str)))]
-
-
 RESCUER_FIXES = {
     "missing": "start an idle agent in an hc terminal with exactly this name (hc ls), or steer recovery set <idle hc terminal>",
     "state": "let it finish or restart it so hc shows it idle, or steer recovery set <idle hc terminal>",
@@ -1670,7 +1635,6 @@ def phase_core(env: Env, *, expect: Optional[Sequence[str]] = None) -> List[Dict
         ws = cfg["workspaces"]
         names = ", ".join(f"{w['id']}→{w['orchestrator']}" for w in ws)
         out.append(check("workspaces", "pass", f"{len(ws)}: {names}"))
-        out.extend(check_focus_freshness(env, cfg))
     else:
         out.append(check("workspaces", "fail", "no readable config", "steer init --workspace id:Label:orchestrator"))
     sync = check_skills_sync(env)
@@ -2869,6 +2833,10 @@ def run_doctor(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
             results[ph] = phase_remote(env)
         elif ph == "alerts":
             results[ph] = phase_alerts(env)
+        elif ph == "roles":
+            import role_contract
+
+            results[ph] = role_contract.doctor_checks(env)
     counts = {s: 0 for s in STATUSES}
     for checks in results.values():
         for c in checks:

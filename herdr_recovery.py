@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 _HERE = Path(__file__).resolve().parent
 HOOK_NAME = "hc-osc7577"
 # The reviewed hook (pinned like --herdr-skill). A different file is never installed or run.
-HOOK_SHA256 = "d9c1b8092668dd699a521cf8f3cb37e2f74f737a08056e79cf7fe829398f6d63"
+HOOK_SHA256 = "9eabd57f2b93c032b03035a2f48c54e157fe7f4768b49509b4c76df2d5a93c54"
 MAX_CONFIG_BYTES = 256 * 1024
 MAX_REGISTRY_BYTES = 8 * 1024 * 1024
 ACCOUNT_DIR = {"claude": re.compile(r"\.claude(-[a-z0-9]{1,32})?\Z"), "codex": re.compile(r"\.codex(-[a-z0-9]{1,32})?\Z")}
@@ -504,11 +504,39 @@ def _pgroups(proc_root: Path, pid: int) -> Tuple[int, int]:
     return int(fields[2]), int(fields[5])
 
 
+def _hidden_name(proc_root: Path, pid: int) -> Optional[str]:
+    """The program name of a process whose executable the kernel hides from its own user: the basename of argv[0],
+    only when the kernel's own name for the process (comm, at most 15 characters) agrees with it. None otherwise.
+
+    A process that sets PR_SET_DUMPABLE=0 (Codex 0.177.3 does) answers EACCES for /proc/<pid>/exe, cwd, environ and
+    fd even to the same user, while cmdline, comm and stat stay readable. Both names can be set by the process
+    itself, so this is weaker evidence than the executable: it is read only after that EACCES, and callers still
+    require the process to be ours and the name to be an allowlisted CLI."""
+    words = _proc_words(proc_root, pid, "cmdline")
+    name = Path(words[0]).name if words and words[0] else ""
+    comm = _proc_words(proc_root, pid, "comm")[0].rstrip("\n")
+    return name if name and comm == name[:15] else None
+
+
+def _exe_name(proc_root: Path, pid: int) -> Optional[str]:
+    """The basename of a live process's executable; for a process that hides it (EACCES), _hidden_name."""
+    try:
+        exe = os.readlink(proc_root / str(pid) / "exe")
+    except PermissionError:
+        return _hidden_name(proc_root, pid)
+    return Path(exe[: -len(" (deleted)")] if exe.endswith(" (deleted)") else exe).name
+
+
 def exe_program(proc_root: Path, pid: int) -> Optional[str]:
     """The CLI a live process actually runs, from its executable: claude, codex, agy/antigravity (native builds,
     including Claude's versions/<n> layout), or a node/bun executable whose first argument is the npm entry file of
-    Claude Code or Codex, resolved against that process's own cwd."""
-    exe = os.readlink(proc_root / str(pid) / "exe")
+    Claude Code or Codex, resolved against that process's own cwd. A process that hides its executable (EACCES) is
+    named by _hidden_name instead, and then only as a native CLI: a launcher's script cannot be resolved without
+    its cwd, which the kernel hides too."""
+    try:
+        exe = os.readlink(proc_root / str(pid) / "exe")
+    except PermissionError:
+        return PROGRAMS.get(_hidden_name(proc_root, pid) or "")
     if exe.endswith(" (deleted)"):  # upgraded in place while running: still that program
         exe = exe[: -len(" (deleted)")]
     path = Path(exe)
@@ -532,16 +560,20 @@ def _children(proc_root: Path, pid: int) -> List[int]:
         return []
 
 
-def process_identity(proc_root: Path, pid: int, uid: int, home: Path,
-                     root_pid: Optional[int] = None) -> Optional[Tuple[str, Optional[str]]]:
+_NO_ACCOUNT: Any = object()
+
+
+def process_identity(proc_root: Path, pid: int, uid: int, home: Path, root_pid: Optional[int] = None, *,
+                     hidden_account: Any = _NO_ACCOUNT) -> Optional[Tuple[str, Optional[str]]]:
     """(cli, account) of the agent a live process of ours really runs, or None. The program comes from the executable,
     never from argument text; a shell counts only through a live agent child. With root_pid, the agent must be in that
     terminal's foreground process group. The account is that process's own account variable (nothing else is read
-    out or kept)."""
+    out or kept). When the agent hides its environment from its own user (EACCES, see _hidden_name), the account is
+    hidden_account when the caller gives one, else the PermissionError stands."""
     if (proc_root / str(pid)).stat().st_uid != uid:
         raise ValueError("foreign process")
     agent, kind = pid, exe_program(proc_root, pid)
-    if kind is None and Path(os.readlink(proc_root / str(pid) / "exe")).name in SHELLS:
+    if kind is None and _exe_name(proc_root, pid) in SHELLS:
         for child in _children(proc_root, pid):
             if (proc_root / str(child)).stat().st_uid == uid:
                 kind = exe_program(proc_root, child)
@@ -555,7 +587,13 @@ def process_identity(proc_root: Path, pid: int, uid: int, home: Path,
     var = ACCOUNT_VARS.get(kind)
     value = None
     if var:
-        for word in _proc_words(proc_root, agent, "environ"):
+        try:
+            words = _proc_words(proc_root, agent, "environ")
+        except PermissionError:
+            if hidden_account is _NO_ACCOUNT:
+                raise
+            return kind, hidden_account
+        for word in words:
             key, equal, val = word.partition("=")
             if equal and key == var:
                 value = val
@@ -869,7 +907,11 @@ def chosen_record(term: Any, accept: Any, home: Path, uid: int, proc_root: Path,
     if record.get("gone_since") is not None or _process(proc_root, owner["pid"], uid)[0] != owner["start"]:
         raise Unverified("the record core would resume has no live owner")
     expected, _ = expected_identity(term, role, home)
-    actual = process_identity(proc_root, owner["pid"], uid, home, root["pid"])
+    # An owner that hides its environment (PR_SET_DUMPABLE=0) cannot show its account. The record can: it is exactly
+    # what hc-osc7577 emits, and the hook takes the account from the environment it inherited from that owner. A
+    # launch argv or manifest role that names another account still refuses the record below.
+    actual = process_identity(proc_root, owner["pid"], uid, home, root["pid"],
+                              hidden_account=record_identity(argv, home)[1])
     want = expected if expected is not None else actual
     if want is None or record_identity(argv, home) != want or actual != want:
         raise Unverified("the record core would resume is not this terminal's agent and account")

@@ -104,9 +104,9 @@ class DefaultTests(unittest.TestCase):
     def test_weekly_preset_defaults_are_unchanged(self):
         got = steer_presets.resolve_routine_presets(None)
         self.assertEqual({pid: got[pid]["enabled"] for pid in ("balance-deck-curate", "evenings-back", "stale-queue-sweep",
-                                                              "curate-reading-mix", "patch-check")},
+                                                              "curate-reading-mix", "patch-check", "product-council")},
                          {"balance-deck-curate": True, "evenings-back": True, "stale-queue-sweep": False,
-                          "curate-reading-mix": False, "patch-check": False})
+                          "curate-reading-mix": False, "patch-check": False, "product-council": False})
 
     def test_demo_never_starts_the_guard_timer(self):
         with mock.patch.object(demo_mode, "run_demo_cli", return_value=0) as demo, \

@@ -117,4 +117,4 @@ Doctor enforces these; keep them true while you work.
 - At least one real monitor runs `steer alert` on a schedule, or the human chose to skip alerts. `steer doctor --all` stays a broad audit, where skipped phases may read `HUMAN` or `FAIL`.
 
 Card syntax and writing rules live in the `steer-card` skill; charts and diagrams in `steer-visual`.
-Operator-only CLI (`steer done`, remote `--remote` lookups, the shared-release check, the `steer doctor --phase agents` version report) lives in [references/operator-cli.md](references/operator-cli.md).
+Operator-only CLI (`steer done`, remote `--remote` lookups, the shared-release check, the `steer doctor --phase agents` version report) lives in [references/operator-cli.md](references/operator-cli.md). Role handoffs (`--phase roles`): [steer-workspaces](../steer-workspaces/SKILL.md).

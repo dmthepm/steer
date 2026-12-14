@@ -110,6 +110,7 @@ Install `steer-card` and `steer-visual` for agents sending cards, `steer-setup` 
 | [`stale-queue-sweep`](skills/stale-queue-sweep/SKILL.md) | Routine | Bundles cards untouched for 7+ days into one cleanup approval |
 | [`catch-up`](skills/catch-up/SKILL.md) | Routine | Rolls up a workspace's open cards, quota, host vitals, alerts and Playbook outcomes on request |
 | [`patch-check`](skills/patch-check/SKILL.md) | Routine | Reviews local patch evidence and asks for one maintenance decision when needed |
+| [`product-council`](skills/product-council/SKILL.md) | Routine | Reads the week's dumps, commits and wake failures and proposes one removal, only when there is one |
 | [`promise-check`](skills/promise-check/SKILL.md) | Routine | Audits the last 24 hours of a workspace's dumps and replies against shipped evidence |
 
 Design tokens and the shared view model live in [`docs/DESIGN.md`](docs/DESIGN.md) and `shared/`.

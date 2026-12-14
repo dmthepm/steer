@@ -60,6 +60,7 @@ if ISOLATE_AGENTS:
     os.environ["STEER_TEST_ISOLATION"] = "1"
     os.environ.pop("DESK_ROUTER_CMD", None)
     os.environ.pop("STEER_PLAYBOOKS_PATH", None)
+    os.environ.pop("STEER_ROLES_DIR", None)
     sys.addaudithook(_deny_agent_exec)
 
 

@@ -82,6 +82,8 @@ def preflight(pid, conn, db_path, now):
         return 0 if desk_d.evening_push_stats(conn, days=7, now_ts=now)["evening_pushes"] > 0 else 10
     if pid == "stale-queue-sweep":
         return 0 if desk_d.stale_queue_stats(conn, days=7, now_ts=now)["stale_count"] > 0 else 10
+    if pid == "product-council":
+        return 0 if desk_d.product_council_stats(conn, days=7, now_ts=now)["has_signal"] else 10
     if pid == "balance-deck-curate":
         stats = desk_d.balance_deck_stats(conn, days=7, now_ts=now,
                                         deck_path=Path(db_path).parent / "balance-deck/deck.json")
@@ -120,6 +122,8 @@ def execute(spec, conn, db_path, config, now, dry_run):
         import steer_guards
         status = steer_guards.check_agent_blocked(config, db_path=db_path, now=now)
         steer_guards.check_roles_down(config, db_path=db_path, now=now)
+        import role_wake
+        role_wake.check(config, db_path=db_path, now=now)  # a no-op until a role directory exists
         return status
     if pid == "host-pressure":
         if not dry_run:

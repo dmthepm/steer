@@ -30,7 +30,7 @@ MAX_ROUTINE_SKILL_LINES = 120
 MAX_SKILL_BYTES = 12 * 1024
 SKILL_BYTE_CAPS = {"steer-card": 8 * 1024}
 VERSION_NUMBER_RE = re.compile(r"(?<![\w.])v?\d+\.\d+\.\d+(?!\.?\d)|(?<![\w.])v\d+\.\d+(?![\w.])")  # 127.0.0.1 is an address
-EXPECTED_ROUTINE_SKILLS = ("balance-deck-curate", "evenings-back", "stale-queue-sweep")
+EXPECTED_ROUTINE_SKILLS = ("balance-deck-curate", "evenings-back", "stale-queue-sweep", "product-council")
 
 # Explicit, small allowlist for verified prose/placeholder snippets that start with `steer `
 # inside backticks (never used to silence real flag or verb drift).

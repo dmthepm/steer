@@ -54,7 +54,7 @@ def write_deck(path: Path, cards: int = 12, updated_days_ago: float = 1.0) -> No
 
 class RegistryTests(unittest.TestCase):
     def test_exact_presets_and_slots_in_display_order(self) -> None:
-        self.assertEqual(steer_presets.PRESET_IDS, ("balance-deck-curate", "evenings-back", "stale-queue-sweep", "curate-reading-mix", "patch-check", "agent-blocked", "host-pressure", "release-updates", "agent-currency", "off-host-watchdog"))
+        self.assertEqual(steer_presets.PRESET_IDS, ("balance-deck-curate", "evenings-back", "stale-queue-sweep", "curate-reading-mix", "patch-check", "product-council", "agent-blocked", "host-pressure", "release-updates", "agent-currency", "off-host-watchdog"))
         self.assertEqual(steer_presets.SLOT_IDS, ("sun_1730", "sun_1800", "sun_1900", "mon_0800", "fri_1700", "sat_1000"))
         self.assertEqual([(s["cron"], s["label"]) for s in steer_presets.PRESET_SLOTS], [
             ("30 17 * * 0", "Sun 5:30 PM"), ("0 18 * * 0", "Sun 6:00 PM"), ("0 19 * * 0", "Sun 7:00 PM"),
@@ -69,6 +69,7 @@ class RegistryTests(unittest.TestCase):
                          ("Bundle cards untouched for a week", "Bundles items untouched 7+ days for cleanup"))
         self.assertEqual([(s["default_enabled"], s["default_slot"], s["skill"]) for s in steer_presets.WEEKLY_SPECS], [
             (True, "sun_1800", "balance-deck-curate"), (True, "sun_1730", "evenings-back"), (False, "mon_0800", "stale-queue-sweep"), (False, "sun_1900", "curate-reading-mix"), (False, "mon_0800", "patch-check"),
+            (False, "sun_1900", "product-council"),
         ])
         self.assertEqual([s["preflight"] for s in steer_presets.WEEKLY_SPECS], [
             ("balance-deck-stats", "--preflight"),
@@ -76,6 +77,7 @@ class RegistryTests(unittest.TestCase):
             ("stale-queue-stats", "--days", "7", "--preflight"),
             ("reading-mix", "--preflight"),
             ("host-updates", "--json"),
+            ("product-council-stats", "--days", "7", "--preflight"),
         ])
         self.assertEqual(steer_presets.ROUTINE_PRESETS_META_KEY, "routine_presets")
 
@@ -468,7 +470,7 @@ class PresetHttpTests(unittest.TestCase):
         status, body = self.req("PUT", path, {"enabled": True})
         self.assertEqual(status, 200)
         self.assertEqual((body["preset"]["id"], body["preset"]["enabled"], body["preset"]["slot"]), ("stale-queue-sweep", True, "mon_0800"))
-        self.assertEqual(len(body["presets"]), 10)
+        self.assertEqual(len(body["presets"]), 11)
         self.assertEqual(len(body["slots"]), 6)
         status, body = self.req("PUT", path, {"slot": "sat_1000"})
         self.assertEqual((body["preset"]["slot_label"], body["preset"]["schedule"]), ("Sat 10:00 AM", "0 10 * * 6"))
@@ -580,7 +582,7 @@ class DemoPresetTests(unittest.TestCase):
 class BundledSkillTests(unittest.TestCase):
     def test_three_portable_skills(self) -> None:
         for slug, preflight in (("balance-deck-curate", "balance-deck-stats"), ("evenings-back", "evening-stats"),
-                                ("stale-queue-sweep", "stale-queue-stats")):
+                                ("stale-queue-sweep", "stale-queue-stats"), ("product-council", "product-council-stats")):
             text = (ROOT / "skills" / slug / "SKILL.md").read_text(encoding="utf-8")
             self.assertTrue(text.startswith(f"---\nname: {slug}\n"), slug)
             self.assertIn(f"desk_d.py {preflight}", text)
@@ -605,8 +607,12 @@ class BundledSkillTests(unittest.TestCase):
         sweep = (ROOT / "skills/stale-queue-sweep/SKILL.md").read_text(encoding="utf-8")
         self.assertIn("Nothing changes until you tap A", sweep)
         self.assertIn("one card per run", sweep)
-        for slug in ("evenings-back", "stale-queue-sweep"):
+        for slug in ("evenings-back", "stale-queue-sweep", "product-council"):
             self.assertIn(slug, __import__("steer_setup").SHARED_RELEASE_SKILLS)
+        council = (ROOT / "skills/product-council/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("zero cards", council)
+        self.assertIn("stop and send nothing", council)
+        self.assertIn("at most one card per run", council)
 
 
 if __name__ == "__main__":

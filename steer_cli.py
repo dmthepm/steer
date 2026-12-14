@@ -602,6 +602,9 @@ def validate_card_payload(
         if not isinstance(cc, list) or any(not isinstance(c, str) or not CARD_CODE_RE.fullmatch(c.strip().upper()) for c in cc):
             errors.append("invalid-closes-codes: closes_codes must be a list of valid card codes")
 
+    if card.get("keep_open") is not None and type(card.get("keep_open")) is not bool:
+        errors.append("invalid-keep-open: keep_open must be true or false")
+
     if card.get("target_agent") is not None:
         ta = str(card.get("target_agent") or "").strip().lower()
         if caller_biz:
@@ -1576,6 +1579,7 @@ def send_via_local_desk(
             effort=card.get("effort"),
             routine_id=card.get("routine_id"),
             reply_to=card.get("reply_to"),
+            keep_open=card.get("keep_open") is True,
         )
         out: Dict[str, Any] = {"sent": True, "transport": "local-db", "result": res}
         if not res.get("updated"):
@@ -2471,6 +2475,8 @@ def handle_ask_or_notice(
         card["reply_to"] = reply_to
     if closes_codes:
         card["closes_codes"] = closes_codes
+    if getattr(args, "keep_open", False):
+        card["keep_open"] = True
     if links:
         card["links"] = links
     if args.target_agent:
@@ -4067,6 +4073,8 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--routine", default=None, help="Playbook/routine slug that spawned this card (^[a-z0-9][a-z0-9._-]{0,63}$)")
         sp.add_argument("--parent", default=None, help="Parent card code for thread linking")
         sp.add_argument("--closes", action="append", default=[], help="Comma-separated or repeatable same-owner codes to fold")
+        sp.add_argument("--keep-open", action="store_true",
+                        help="With --parent on a follow-up dump: leave the earlier open card on that thread beside this one (default: it folds into this card)")
         sp.add_argument("--link", action="append", default=[], help="Link 'Label=https://...' or 'Label|https://...' (repeatable)")
         sp.add_argument("--attach", action="append", default=[], help="Visual or video attachment (.svg, .html, .png, .jpg, .webp, .mp4, .mov, .webm, .m4v)")
         sp.add_argument("--target-agent", default=None, help="Target agent inside your workspace namespace")

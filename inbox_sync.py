@@ -882,6 +882,7 @@ def ingest_business_card_drops(
                 routine_id=clean_routine_id,
                 reply_to=reply_to_norm,
                 enforce_project_link=True,
+                keep_open=card.get("keep_open") is True,
             )
             committed = True
         except desk_d.MissingProjectLink:
