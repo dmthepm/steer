@@ -2494,3 +2494,66 @@ test('Needs you: desktop accordion, named audit vs bulk, overflow and incident d
   assert.equal(byId(tree, 'sys-needs-audit-btn'), null);
   await mod.close(cx);
 });
+
+test("V04-21. Mission Deck clears off-list detail on view switch and offers Close + Esc for shelf cards", async () => {
+  h.reset();
+  setStage("triage");
+  const parked = {
+    code: "P433",
+    owner: "ops",
+    kind: "action",
+    status: "open",
+    parked: true,
+    subject: "Run maintenance window",
+    body: "Tap Done when ready.",
+    created_at: new Date().toISOString(),
+  };
+  let parkedList = [parked];
+  const { mod, cx } = await bootMod("mission", {
+    config: { workspaces: [{ id: "ops", label: "Ops" }] },
+    items: [],
+    parked_actions: parkedList,
+  }, {
+    routes: (method, p) => (method === "GET" && p.startsWith("/api/state")
+      ? { body: { config: { workspaces: [{ id: "ops", label: "Ops" }] }, items: [], parked_actions: parkedList } }
+      : null),
+  });
+  mod.missionWidth = 1000;
+
+  // 1. Open parked action in Actions view, then switch back to empty Deck -> clears stale off-list detail.
+  mod.setMissionView("actions", cx);
+  mod.openDetail("P433", cx);
+  await cx.flush();
+  assert.equal(mod.detailCode, "P433");
+  mod.setMissionView("deck", cx);
+  assert.equal(mod.detailCode, null, "switching back to Deck clears parked detail outside the Deck filter");
+
+  // 2. Open parked action directly from Deck shelf / jumpToMyActions -> Close button dismisses it back to empty state.
+  mod.jumpToMyActions(cx);
+  await cx.flush();
+  assert.equal(mod.detailCode, "P433");
+  let tree = mod.render(cx);
+  const closeBtn = byId(tree, "steer-detail-back");
+  assert.ok(closeBtn, "off-list detail in Mission split view renders a Close control");
+  assert.match(texts(closeBtn), /Close/);
+  click(tree, "steer-detail-back", cx);
+  assert.equal(mod.detailCode, null, "clicking Close dismisses off-list detail");
+
+  // 3. Pressing Escape on an off-list detail in Mission split view closes it before handing focus to terminal.
+  mod.openDetail("P433", cx);
+  await cx.flush();
+  h.runCalls = [];
+  assert.equal(mod.handleEscape(cx), true);
+  assert.equal(mod.detailCode, null, "1st Esc closes off-list detail in Mission view");
+  assert.deepEqual(h.runCalls, [], "1st Esc does not jump away to terminal");
+
+  // 4. External fold/retire removes the card from server state -> next refresh drops detail automatically.
+  mod.openDetail("P433", cx);
+  await cx.flush();
+  assert.equal(mod.detailCode, "P433");
+  parkedList = [];
+  mod.refresh(cx);
+  await cx.flush();
+  assert.equal(mod.detailCode, null, "refresh drops detail when its card leaves open/parked state");
+  await mod.close(cx);
+});

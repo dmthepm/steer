@@ -1168,7 +1168,7 @@ export function detailSysButton(v, t, item, workspaces = []) {
     .child(div().text_size(typeScale().sub).font_bold().text_color(t.muted).child(">_"));
 }
 
-export function renderDetailView(v, t, item, { workspaces = [], isParked = false, embedded = false, pad = 16, containerW = 0 } = {}) {
+export function renderDetailView(v, t, item, { workspaces = [], isParked = false, embedded = false, closeable = false, pad = 16, containerW = 0 } = {}) {
   const sc = semanticColors(t);
   const code = item.code;
   const alert = isAlertItem(item);
@@ -1217,11 +1217,11 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
         .items_center()
         .justify_between()
         .child(
-          embedded
+          embedded && !closeable
             ? div()
             : actionButton(t, {
               id: "steer-detail-back",
-              label: "← Back to deck",
+              label: embedded ? "× Close" : "← Back to deck",
               variant: "secondary",
               onClick: (_e, cx) => v.closeDetail(cx),
             }),

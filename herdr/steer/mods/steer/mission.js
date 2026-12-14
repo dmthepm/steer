@@ -1528,7 +1528,8 @@ function renderDeckView(v, t, sc) {
   if (item) {
     const isParked = Boolean(item.parked || parkedCodes.has(item.code));
     const containerW = Number(v.missionWidth) > 0 ? v.missionWidth - railW - SPLITTER_PX : 0;
-    canvas.child(renderDetailView(v, t, item, { workspaces: v.workspaces, isParked, embedded: true, containerW }));
+    const offList = Boolean(v.detailCode && !list.some((row) => row?.code === item.code));
+    canvas.child(renderDetailView(v, t, item, { workspaces: v.workspaces, isParked, embedded: true, closeable: offList, containerW }));
   } else if (!v.hasLoadedOnce && v.loading) {
     canvas.child(renderColdStartSkeleton(t, 2));
   } else if (actionsOnly) {

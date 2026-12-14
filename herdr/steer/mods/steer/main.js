@@ -638,9 +638,9 @@ export default class SteerMod extends View {
     if (this.role === "mission") this.compactDrillOpen = false;
     if (this.role === "mission" && (view === "actions" || view === "deck")) {
       this.selectedIdx = 0;
-      if (view === "actions" && this.detailCode) {
-        const actions = actionFocusItems(this.items, this.parkedActions, { owner: this.activeOwner, sortDir: null });
-        if (!actions.some((a) => a.code === this.detailCode)) this.closeDetail(cx);
+      if (this.detailCode) {
+        const list = this.visibleItems();
+        if (!list.some((a) => a.code === this.detailCode)) this.closeDetail(cx);
       }
     }
     if (view === "activity") {
@@ -789,7 +789,12 @@ export default class SteerMod extends View {
       this.exitCompactDrill(cx);
       return true;
     }
-    if (this.detailCode && this.role !== "mission") return this.closeDetail(cx), true;
+    if (this.detailCode) {
+      if (this.role !== "mission") return this.closeDetail(cx), true;
+      const offList = this.missionView === "activity"
+        || !this.visibleItems().some((row) => row?.code === this.detailCode);
+      if (offList) return this.closeDetail(cx), true;
+    }
     const systemShown = this.role === "mission" ? this.missionView === "playbooks" : this.drawerTab === "system";
     if (this.system.inspector && systemShown) return closeRoutineInspector(this, cx), true;
     // Top-level Esc hands keyboard focus straight back to the terminal.
@@ -812,6 +817,13 @@ export default class SteerMod extends View {
       try {
         const state = await api.getState({ deckRev: this.balanceDeck.rev });
         if (this.closed) return;
+        const inMissionQueue = this.role === "mission" && (this.missionView === "deck" || this.missionView === "actions");
+        const detailWasVisible = Boolean(
+          inMissionQueue && this.detailCode && (
+            this.visibleItems().some((i) => i.code === this.detailCode)
+            || this.parkedActions.some((i) => i.code === this.detailCode)
+          )
+        );
         this.applyState(state);
         this.error = "";
         this.syncOffline = false;
@@ -824,6 +836,18 @@ export default class SteerMod extends View {
           : this.items;
         if (this.activeOwner !== "all" && !pool.some((i) => i.owner === this.activeOwner)) {
           this.activeOwner = "all";
+        }
+        if (
+          detailWasVisible
+          && this.role === "mission"
+          && (this.missionView === "deck" || this.missionView === "actions")
+          && this.detailCode
+          && !this.isFollowUpOccupied(this.detailCode)
+          && this.replyOpenCode !== this.detailCode
+          && !this.visibleItems().some((i) => i.code === this.detailCode)
+          && !this.parkedActions.some((i) => i.code === this.detailCode)
+        ) {
+          this.closeDetail(cx);
         }
         this.selectedIdx = Math.max(0, Math.min(this.selectedIdx, this.visibleItems().length - 1));
         this.updateBadge();
