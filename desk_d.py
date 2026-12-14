@@ -8591,6 +8591,7 @@ def stale_queue_stats(
               AND json_valid(m.value) AND COALESCE(json_extract(m.value, '$.done'), 0) = 0
               AND NOT EXISTS (SELECT 1 FROM meta d WHERE d.key IN
                     ({code_meta_key_sql('dismissed_waiting:', 'i.code')}, {code_meta_key_sql('waiting_closed_by:', 'i.code')}))
+              AND NOT EXISTS (SELECT 1 FROM items child WHERE {WAITING_TAKEOVER_SQL})
               AND COALESCE(json_extract(m.value, '$.at'), i.updated_at, i.resolved_at, i.created_at) <= ?
             ORDER BY touched ASC
             """,

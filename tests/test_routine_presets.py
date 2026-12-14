@@ -290,6 +290,36 @@ class StaleQueueStatsTests(StatsBase):
         self.assertEqual(out["items"][0]["age_days"], 10)
         self.assertEqual(desk_d.stale_queue_stats(self.d.conn, days=14)["stale_count"], 0)
 
+    def test_stale_waiting_excludes_cards_taken_over_by_non_notice_child_or_topic(self) -> None:
+        taken_child = self.card(touched_days_ago=11)
+        taken_topic = self.card(touched_days_ago=11)
+        notice_only = self.card(touched_days_ago=11)
+        self.d.conn.execute("UPDATE items SET topic_key = 'tax:plan' WHERE code = ?", (taken_topic,))
+        for code in (taken_child, taken_topic, notice_only):
+            self.d.conn.execute(
+                "UPDATE items SET status = 'delivered', resolved_at = ? WHERE code = ?",
+                (iso_days_ago(11), code),
+            )
+            self.d.conn.execute(
+                "INSERT INTO meta(key, value) VALUES (?, ?)",
+                (f"waiting_ack:{code}", json.dumps({"status": "working", "at": iso_days_ago(10.5), "done": False})),
+            )
+        self.d.conn.commit()
+        # Non-notice child supersedes taken_child; non-notice newer topic card supersedes taken_topic;
+        # notice child does NOT supersede notice_only (matches Working / WAITING_TAKEOVER_SQL).
+        c1 = self.card(touched_days_ago=10, kind="question")
+        c2 = self.card(touched_days_ago=10, kind="question")
+        c3 = self.card(touched_days_ago=10, kind="notice")
+        self.d.conn.execute("UPDATE items SET parent_code = ?, status = 'delivered' WHERE code = ?", (taken_child, c1))
+        self.d.conn.execute("UPDATE items SET topic_key = 'tax:plan', status = 'delivered' WHERE code = ?", (c2,))
+        self.d.conn.execute("UPDATE items SET parent_code = ?, status = 'delivered' WHERE code = ?", (notice_only, c3))
+        self.d.conn.commit()
+        out = desk_d.stale_queue_stats(self.d.conn, days=7)
+        codes = [i["code"] for i in out["items"]]
+        self.assertNotIn(taken_child, codes)
+        self.assertNotIn(taken_topic, codes)
+        self.assertIn(notice_only, codes)
+
 
 class MetaPersistenceTests(StatsBase):
     def test_defaults_set_and_exact_meta_shape(self) -> None:
