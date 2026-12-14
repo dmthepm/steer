@@ -3530,57 +3530,56 @@ def collect_snapshot(
     if db_path and Path(db_path).is_file():
         try:
             now_ts = time.time()
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
-            for st, cnt in conn.execute("SELECT status, COUNT(*) FROM deliveries WHERE status IN ('queued','held','failed') GROUP BY status"):
-                queue[st] = cnt
-            try:
-                queue["stale_queued"] = conn.execute(
-                    "SELECT COUNT(*) FROM deliveries WHERE status = 'queued' AND julianday(created_at) < julianday(?, 'unixepoch') - 10.0/1440",
-                    (now_ts,),
-                ).fetchone()[0]
-            except sqlite3.Error:
-                pass
-            try:
-                queue["stale_sending"] = _count_stale_sending_deliveries(conn, now_ts=now_ts)
-            except sqlite3.Error:
-                queue["stale_sending"] = 0
-            try:
-                has_items = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='items'"
-                ).fetchone()
-                if has_items:
-                    for own, cnt in conn.execute(
-                        "SELECT owner, COUNT(*) FROM items WHERE status = 'open' GROUP BY owner"
-                    ):
-                        k = str(own or "")  # as stored: a retired `Ops` is never counted into today's `ops`
-                        if k:
-                            steer_counts[k] = int(cnt or 0)
-            except sqlite3.Error:
-                steer_counts = {}
-            has_push = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='push_deliveries'"
-            ).fetchone()
-            if has_push:
-                for st, cnt in conn.execute("SELECT state, COUNT(*) FROM push_deliveries WHERE state IN ('uncertain','failed') GROUP BY state"):
-                    if st == "uncertain":
-                        queue["push_uncertain"] = cnt
-                    elif st == "failed":
-                        queue["push_failed"] = cnt
-            has_att = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachment_deliveries'"
-            ).fetchone()
-            if has_att:
-                for st, cnt in conn.execute("SELECT status, COUNT(*) FROM attachment_deliveries WHERE status IN ('uncertain','failed') GROUP BY status"):
-                    if st == "uncertain":
-                        queue["att_uncertain"] = cnt
-                    elif st == "failed":
-                        queue["att_failed"] = cnt
-            if queue["held"] or queue["failed"] or queue["stale_sending"]:
+            with closing(sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=3.0)) as conn:
+                for st, cnt in conn.execute("SELECT status, COUNT(*) FROM deliveries WHERE status IN ('queued','held','failed') GROUP BY status"):
+                    queue[st] = cnt
                 try:
-                    held_rows = load_held_deliveries(conn, now_ts=now_ts)
+                    queue["stale_queued"] = conn.execute(
+                        "SELECT COUNT(*) FROM deliveries WHERE status = 'queued' AND julianday(created_at) < julianday(?, 'unixepoch') - 10.0/1440",
+                        (now_ts,),
+                    ).fetchone()[0]
                 except sqlite3.Error:
-                    held_rows = []  # an older schema never hides the counts above
-            conn.close()
+                    pass
+                try:
+                    queue["stale_sending"] = _count_stale_sending_deliveries(conn, now_ts=now_ts)
+                except sqlite3.Error:
+                    queue["stale_sending"] = 0
+                try:
+                    has_items = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='items'"
+                    ).fetchone()
+                    if has_items:
+                        for own, cnt in conn.execute(
+                            "SELECT owner, COUNT(*) FROM items WHERE status = 'open' GROUP BY owner"
+                        ):
+                            k = str(own or "")  # as stored: a retired `Ops` is never counted into today's `ops`
+                            if k:
+                                steer_counts[k] = int(cnt or 0)
+                except sqlite3.Error:
+                    steer_counts = {}
+                has_push = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='push_deliveries'"
+                ).fetchone()
+                if has_push:
+                    for st, cnt in conn.execute("SELECT state, COUNT(*) FROM push_deliveries WHERE state IN ('uncertain','failed') GROUP BY state"):
+                        if st == "uncertain":
+                            queue["push_uncertain"] = cnt
+                        elif st == "failed":
+                            queue["push_failed"] = cnt
+                has_att = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachment_deliveries'"
+                ).fetchone()
+                if has_att:
+                    for st, cnt in conn.execute("SELECT status, COUNT(*) FROM attachment_deliveries WHERE status IN ('uncertain','failed') GROUP BY status"):
+                        if st == "uncertain":
+                            queue["att_uncertain"] = cnt
+                        elif st == "failed":
+                            queue["att_failed"] = cnt
+                if queue["held"] or queue["failed"] or queue["stale_sending"]:
+                    try:
+                        held_rows = load_held_deliveries(conn, now_ts=now_ts)
+                    except sqlite3.Error:
+                        held_rows = []  # an older schema never hides the counts above
         except sqlite3.Error:
             pass
     snap["queue"] = queue

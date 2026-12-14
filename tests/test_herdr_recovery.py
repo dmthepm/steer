@@ -883,6 +883,93 @@ class DoctorTests(_Umask022, SetupTestBase):
         self.assertIn("herdr.recovery", ids)
         self.assertIn("hc.recovery.ops-orchestrator", ids)
 
+    def test_doctor_warns_with_chmod_hint_when_uninstalled_dirs_are_group_writable(self):
+        for rel in (".claude", ".codex"):
+            d = self.home / rel
+            d.mkdir(exist_ok=True)
+            os.chmod(d, 0o775)
+            self.addCleanup(os.chmod, d, 0o755)
+        row = _by_id(herdr_recovery.doctor_checks(self.env), "herdr.recovery")
+        self.assertEqual(row["status"], "warn")
+        self.assertIn("~/.claude unsafe (group/world-writable)", row["detail"])
+        self.assertIn("~/.codex unsafe (group/world-writable)", row["detail"])
+        self.assertIn("optional unless you want reboot recovery", row["fix"])
+        self.assertIn("chmod go-w ~/.claude ~/.codex", row["fix"])
+        with self.assertRaises(steer_setup.SetupError):
+            herdr_recovery.install(self.env)
+        self.assertFalse((self.home / ".local/bin/hc-osc7577").exists())
+
+    def test_doctor_warns_naming_writable_hook_file_when_dir_is_tight(self):
+        cdir = self.home / ".claude"
+        cdir.mkdir(exist_ok=True)
+        os.chmod(cdir, 0o755)
+        settings = cdir / "settings.json"
+        settings.write_text("{}")
+        os.chmod(settings, 0o664)
+        self.addCleanup(os.chmod, settings, 0o600)
+        row = _by_id(herdr_recovery.doctor_checks(self.env), "herdr.recovery")
+        self.assertEqual(row["status"], "warn")
+        self.assertIn("~/.claude unsafe (~/.claude/settings.json: group/world-writable)", row["detail"])
+        self.assertIn("chmod go-w ~/.claude/settings.json", row["fix"])
+
+    def test_doctor_fails_with_safe_reason_when_installed_profile_becomes_unsafe(self):
+        herdr_recovery.install(self.env)
+        codex_dir = self.home / ".codex"
+        os.chmod(codex_dir, 0o775)
+        self.addCleanup(os.chmod, codex_dir, 0o755)
+        row = _by_id(herdr_recovery.doctor_checks(self.env), "herdr.recovery")
+        self.assertEqual(row["status"], "fail")
+        self.assertIn("~/.codex unsafe (group/world-writable)", row["detail"])
+        self.assertIn("chmod go-w ~/.codex", row["fix"])
+        self.assertIn("rerun steer init --herdr-recovery", row["fix"])
+        os.chmod(codex_dir, 0o755)
+        settings = self.home / ".claude/settings.json"
+        settings.write_text("{SECRET_MARKER_NEVER_LEAK")
+        row = _by_id(herdr_recovery.doctor_checks(self.env), "herdr.recovery")
+        self.assertEqual(row["status"], "fail")
+        self.assertIn("~/.claude unsafe (~/.claude/settings.json: invalid JSON)", row["detail"])
+        self.assertNotIn("SECRET_MARKER_NEVER_LEAK", row["detail"] + row["fix"])
+        self.assertIn("inspect and fix the unsafe paths above", row["fix"])
+
+    def test_doctor_fails_when_installed_helper_and_profiles_all_become_unsafe(self):
+        herdr_recovery.install(self.env)
+        helper = self.home / ".local/bin/hc-osc7577"
+        targets = [helper, self.home / ".claude", self.home / ".codex", self.home / ".gemini/config"]
+        for p in targets:
+            os.chmod(p, 0o775)
+            self.addCleanup(os.chmod, p, 0o755)
+        row = _by_id(herdr_recovery.doctor_checks(self.env), "herdr.recovery")
+        self.assertEqual(row["status"], "fail")
+        self.assertIn("recovery hook unusable:", row["detail"])
+        self.assertIn("~/.local/bin/hc-osc7577 unsafe (group/world-writable)", row["detail"])
+        self.assertNotIn("optional", row["fix"])
+        self.assertIn("chmod go-w", row["fix"])
+
+    def test_doctor_fails_on_present_writable_helper_even_without_profile_hooks(self):
+        bindir = self.home / ".local/bin"
+        bindir.mkdir(parents=True, exist_ok=True)
+        helper = bindir / "hc-osc7577"
+        helper.write_bytes(herdr_recovery.hook_bytes(ROOT))
+        os.chmod(helper, 0o775)
+        self.addCleanup(os.chmod, helper, 0o755)
+        row = _by_id(herdr_recovery.doctor_checks(self.env), "herdr.recovery")
+        self.assertEqual(row["status"], "fail")
+        self.assertIn("~/.local/bin/hc-osc7577 unsafe (group/world-writable)", row["detail"])
+        self.assertNotIn("optional", row["fix"])
+
+    def test_doctor_warns_when_uninstalled_account_has_disable_all_hooks(self):
+        cdir = self.home / ".claude"
+        cdir.mkdir(exist_ok=True)
+        os.chmod(cdir, 0o700)
+        settings = cdir / "settings.json"
+        settings.write_text(json.dumps({"disableAllHooks": True}))
+        os.chmod(settings, 0o600)
+        row = _by_id(herdr_recovery.doctor_checks(self.env), "herdr.recovery")
+        self.assertEqual(row["status"], "warn")
+        self.assertIn("recovery hook not installed (hooks disabled)", row["detail"])
+        self.assertIn("disableAllHooks", row["detail"])
+        self.assertIn("optional unless you want reboot recovery", row["fix"])
+
 
 class BareShellAlertTests(unittest.TestCase):
     def test_bare_shell_orchestrator_alert_carries_the_fix_line(self):

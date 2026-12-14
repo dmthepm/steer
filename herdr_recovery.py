@@ -50,9 +50,12 @@ def fix_line(name: str) -> str:
             "claude --continue (codex resume --last, agy --continue)")
 
 
-def _error(message: str) -> Exception:
+def _error(message: str, *, reason: str = "", target: str = "") -> Exception:
     import steer_setup
-    return steer_setup.SetupError("herdr recovery: " + message)
+    exc = steer_setup.SetupError("herdr recovery: " + message)
+    exc.recovery_reason = reason
+    exc.recovery_target = target
+    return exc
 
 
 def hook_bytes(repo_dir: Path = _HERE) -> bytes:
@@ -165,8 +168,15 @@ def config_targets(home: Path) -> List[Tuple[str, str]]:
 
 def _custody(fd: int, shown: str, uid: int) -> None:
     st = os.fstat(fd)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or st.st_mode & 0o022:
-        raise _error(f"{shown} must be your own directory, not group- or world-writable (chmod go-w); nothing installed")
+    if not stat.S_ISDIR(st.st_mode):
+        raise _error(f"{shown} must be your own directory, not group- or world-writable (chmod go-w); nothing installed",
+                     reason="not a directory", target=shown)
+    if st.st_uid != uid:
+        raise _error(f"{shown} must be your own directory, not group- or world-writable (chmod go-w); nothing installed",
+                     reason="wrong owner", target=shown)
+    if st.st_mode & 0o022:
+        raise _error(f"{shown} must be your own directory, not group- or world-writable (chmod go-w); nothing installed",
+                     reason="group/world-writable", target=shown)
 
 
 def _walk(home_fd: int, rel: str, uid: int, *, create: bool) -> Optional[int]:
@@ -189,7 +199,8 @@ def _walk(home_fd: int, rel: str, uid: int, *, create: bool) -> Optional[int]:
                     pass
                 nfd = os.open(part, _DIR, dir_fd=fd)
             except OSError as exc:
-                raise _error(f"{shown} is a symlink, not a directory, or unreadable ({exc.strerror}); nothing installed") from None
+                raise _error(f"{shown} is a symlink, not a directory, or unreadable ({exc.strerror}); nothing installed",
+                             reason="symlink or unreadable", target=shown) from None
             os.close(fd)
             fd = nfd
             _custody(fd, shown, uid)
@@ -206,15 +217,26 @@ def _read_mode(dfd: int, name: str, shown: str, uid: int, cap: int = MAX_CONFIG_
     except FileNotFoundError:
         return None, 0
     except OSError as exc:
-        raise _error(f"cannot read {shown} ({exc.strerror}); nothing installed") from None
+        raise _error(f"cannot read {shown} ({exc.strerror}); nothing installed",
+                     reason="symlink or unreadable", target=shown) from None
     with os.fdopen(fd, "rb") as fh:
         st = os.fstat(fh.fileno())
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_mode & 0o022 or st.st_size > cap:
+        if not stat.S_ISREG(st.st_mode):
             raise _error(f"{shown} must be your own regular file, not group- or world-writable (chmod go-w); "
-                         "nothing installed")
+                         "nothing installed", reason="not a regular file", target=shown)
+        if st.st_uid != uid:
+            raise _error(f"{shown} must be your own regular file, not group- or world-writable (chmod go-w); "
+                         "nothing installed", reason="wrong owner", target=shown)
+        if st.st_mode & 0o022:
+            raise _error(f"{shown} must be your own regular file, not group- or world-writable (chmod go-w); "
+                         "nothing installed", reason="group/world-writable", target=shown)
+        if st.st_size > cap:
+            raise _error(f"{shown} is larger than {cap} bytes; nothing installed",
+                         reason="file too large", target=shown)
         body = fh.read(cap + 1)
     if len(body) > cap:
-        raise _error(f"{shown} is larger than {cap} bytes; nothing installed")
+        raise _error(f"{shown} is larger than {cap} bytes; nothing installed",
+                     reason="file too large", target=shown)
     return body, stat.S_IMODE(st.st_mode)
 
 
@@ -307,50 +329,85 @@ def install(env: Any) -> List[Dict[str, str]]:
 # ---- doctor ----
 
 
-def _hook_state(home_fd: int, home: Path, kind: str, rel: str, uid: int) -> str:
-    """yes, no, stale-clear, absent (that CLI is not set up under this account) or unsafe. Read through the same
-    no-follow walk as init, nonblocking and bounded."""
+def _unsafe_info(exc: Exception, scope: str, default_target: str) -> Tuple[str, Optional[str]]:
+    """Safe, fixed reason suffix and optional chmod go-w target for an unsafe hook or helper check."""
+    reason = getattr(exc, "recovery_reason", "")
+    target = getattr(exc, "recovery_target", "") or default_target
+    if not reason:
+        if isinstance(exc, (UnicodeDecodeError, json.JSONDecodeError)):
+            reason = "invalid JSON"
+        elif isinstance(exc, (AttributeError, TypeError, ValueError)):
+            reason = "unexpected hook format"
+        else:
+            reason = "unreadable"
+    chmod_target = target if reason == "group/world-writable" else None
+    note = f"{reason}" if target == scope else f"{target}: {reason}"
+    return f" ({note})", chmod_target
+
+
+def _hook_state_detail(home_fd: int, home: Path, kind: str, rel: str, uid: int) -> Tuple[str, str, Optional[str]]:
+    """(state, unsafe_note, chmod_target). Reads through the same no-follow walk as init, nonblocking and bounded."""
+    scope = f"~/{rel}"
+    file_target = f"{scope}/{HOOK_FILE[kind]}"
     try:
         dfd = _walk(home_fd, rel, uid, create=False)
         if dfd is None:
-            return "absent"
+            return "absent", "", None
         try:
-            raw = _read(dfd, HOOK_FILE[kind], f"~/{rel}/{HOOK_FILE[kind]}", uid)
+            raw = _read(dfd, HOOK_FILE[kind], file_target, uid)
         finally:
             os.close(dfd)
         data = json.loads(raw.decode("utf-8")) if raw is not None else {}
+        if not isinstance(data, dict):
+            raise ValueError("root not object")
         command = hook_command(home, kind)
         if kind == "agy":
             want = merge_hooks({}, "agy", command)["hc-native-recovery"]
-            return "yes" if data.get("hc-native-recovery") == want else "no"
+            return ("yes" if data.get("hc-native-recovery") == want else "no"), "", None
         hooks = data.get("hooks", {})
+        if not isinstance(hooks, dict):
+            raise ValueError("hooks not object")
         if stale_clear(hooks, command):
-            return "stale-clear"
+            return "stale-clear", "", None
+        has_hook = unconditional_start(hooks.get("SessionStart"), command)
         if kind in ("claude", "codex") and profile_off(kind, home, home / rel):
-            return "hooks-disabled"  # the operator's setting: reported, never changed
-        return "yes" if unconditional_start(hooks.get("SessionStart"), command) else "no"
-    except Exception:  # noqa: BLE001  (SetupError from the walk, OSError, JSON and shape errors: all unusable)
-        return "unsafe"
+            return ("installed-disabled" if has_hook else "uninstalled-disabled"), "", None  # never changed by Steer
+        return ("yes" if has_hook else "no"), "", None
+    except Exception as exc:  # noqa: BLE001  (SetupError from the walk, OSError, JSON and shape errors: all unusable)
+        note, chmod_target = _unsafe_info(exc, scope, file_target)
+        return "unsafe", note, chmod_target
+
+
+def _hook_state(home_fd: int, home: Path, kind: str, rel: str, uid: int) -> str:
+    """yes, no, stale-clear, absent (that CLI is not set up under this account) or unsafe."""
+    return _hook_state_detail(home_fd, home, kind, rel, uid)[0]
+
+
+def _helper_state_detail(home_fd: int, uid: int, body: bytes) -> Tuple[str, str, Optional[str]]:
+    """(state, unsafe_note, chmod_target) for ~/.local/bin/hc-osc7577."""
+    scope = "~/.local/bin/" + HOOK_NAME
+    try:
+        dfd = _walk(home_fd, ".local/bin", uid, create=False)
+        if dfd is None:
+            return "absent", "", None
+        try:
+            raw, mode = _read_mode(dfd, HOOK_NAME, scope, uid)
+        finally:
+            os.close(dfd)
+    except Exception as exc:  # noqa: BLE001  (SetupError from the walk or the read, OSError)
+        note, chmod_target = _unsafe_info(exc, scope, scope)
+        return "unsafe", note, chmod_target
+    if raw is None:
+        return "absent", "", None
+    if raw != body:
+        return "stale", "", None
+    return ("yes" if mode == 0o755 else "not-executable"), "", None
 
 
 def _helper_state(home_fd: int, uid: int, body: bytes) -> str:
     """yes when ~/.local/bin/hc-osc7577 is our regular 0755 file with the pinned bytes; else absent, not-executable,
     stale (other bytes) or unsafe."""
-    try:
-        dfd = _walk(home_fd, ".local/bin", uid, create=False)
-        if dfd is None:
-            return "absent"
-        try:
-            raw, mode = _read_mode(dfd, HOOK_NAME, "~/.local/bin/" + HOOK_NAME, uid)
-        finally:
-            os.close(dfd)
-    except Exception:  # noqa: BLE001  (SetupError from the walk or the read, OSError)
-        return "unsafe"
-    if raw is None:
-        return "absent"
-    if raw != body:
-        return "stale"
-    return "yes" if mode == 0o755 else "not-executable"
+    return _helper_state_detail(home_fd, uid, body)[0]
 
 
 def _process(proc_root: Path, pid: Any, uid: int) -> Tuple[int, int]:
@@ -952,26 +1009,79 @@ def doctor_checks(env: Any) -> List[Dict[str, str]]:
         os.close(home_fd)
         return [check("herdr.recovery", "warn", f"cannot check the recovery hook: {exc}", "chmod go-w ~")]
     try:
-        helper = _helper_state(home_fd, env.uid, body)
-        states = {f"~/{rel}": _hook_state(home_fd, home, kind, rel, env.uid) for kind, rel in config_targets(home)}
+        helper, helper_note, helper_chmod = _helper_state_detail(home_fd, env.uid, body)
+        state_rows = {f"~/{rel}": _hook_state_detail(home_fd, home, kind, rel, env.uid) for kind, rel in config_targets(home)}
         roles = _boot_roles(home_fd, env.uid)
     finally:
         os.close(home_fd)
-    broken = ([f"~/.local/bin/{HOOK_NAME} {helper}"] if helper in ("not-executable", "stale", "unsafe") else []) + \
-        [f"{d} {s}" for d, s in states.items() if s in ("stale-clear", "unsafe")]
-    disabled = {d: profile_off("claude" if d.startswith("~/.claude") else "codex", home, home / d[2:]) or "unknown"
-                for d, s in states.items() if s == "hooks-disabled"}
+    states = {d: row[0] for d, row in state_rows.items()}
+    # An unsafe helper or ~/.local/bin cannot prove absence, so only a confirmed absent helper with no installed
+    # hooks qualifies for the optional uninstalled warning.
+    installed = (helper != "absent") or any(
+        s in ("yes", "stale-clear", "installed-disabled") for s in states.values()
+    )
+    broken: List[str] = []
+    writable_paths: List[str] = []
+    has_unsafe = False
+    has_non_writable_unsafe = False
+    if helper in ("not-executable", "stale", "unsafe"):
+        broken.append(f"~/.local/bin/{HOOK_NAME} {helper}{helper_note}")
+        if helper == "unsafe":
+            has_unsafe = True
+            if helper_chmod:
+                writable_paths.append(helper_chmod)
+            else:
+                has_non_writable_unsafe = True
+    for d, (s, note, chmod_target) in state_rows.items():
+        if s in ("stale-clear", "unsafe"):
+            broken.append(f"{d} {s}{note}")
+            if s == "unsafe":
+                has_unsafe = True
+                if chmod_target:
+                    if chmod_target not in writable_paths:
+                        writable_paths.append(chmod_target)
+                else:
+                    has_non_writable_unsafe = True
+    disabled_installed = {
+        d: profile_off("claude" if d.startswith("~/.claude") else "codex", home, home / d[2:]) or "unknown"
+        for d, s in states.items() if s == "installed-disabled"
+    }
+    disabled_uninstalled = {
+        d: profile_off("claude" if d.startswith("~/.claude") else "codex", home, home / d[2:]) or "unknown"
+        for d, s in states.items() if s == "uninstalled-disabled"
+    }
     gaps = (["~/.local/bin (helper absent)"] if helper == "absent" else []) + [d for d, s in states.items() if s == "no"]
-    if disabled and not broken:
-        where = "; ".join(f"{d}: {why}" for d, why in disabled.items())
+    if disabled_installed and not broken:
+        where = "; ".join(f"{d}: {why}" for d, why in disabled_installed.items())
         out = [check("herdr.recovery", "fail", f"hooks will not run: {where}",
                      "change that setting (Steer never does), then restart each affected agent with its launch flags "
                      "plus claude --continue (codex resume --last)")]
     elif broken:
-        # Installed but unusable: a 0600 or altered helper never runs, a stale --clear wipes the record at shutdown.
-        out = [check("herdr.recovery", "fail", "recovery hook unusable: " + ", ".join(broken), "steer init --herdr-recovery")]
-    elif gaps:
-        out = [check("herdr.recovery", "warn", f"recovery hook missing in {', '.join(gaps)}: kept agents come back as a "
+        if not has_unsafe:
+            fix = "steer init --herdr-recovery"
+        elif writable_paths and not has_non_writable_unsafe:
+            paths = " ".join(writable_paths)
+            if installed:
+                fix = f"verify ownership, run chmod go-w {paths}, then rerun steer init --herdr-recovery"
+            else:
+                fix = f"optional unless you want reboot recovery: verify ownership, run chmod go-w {paths}, then steer init --herdr-recovery"
+        else:
+            if installed:
+                fix = "inspect and fix the unsafe paths above (Steer never auto-fixes permissions, symlinks, or invalid JSON), then rerun steer init --herdr-recovery"
+            else:
+                fix = "optional unless you want reboot recovery: inspect and fix the unsafe paths above (Steer never auto-fixes permissions, symlinks, or invalid JSON)"
+        if installed:
+            # Installed or helper-custody-unsafe: a 0600/altered/unsafe helper or broken installed hook fails doctor.
+            out = [check("herdr.recovery", "fail", "recovery hook unusable: " + ", ".join(broken), fix)]
+        else:
+            out = [check("herdr.recovery", "warn", "recovery hook not installed (unsafe paths): " + ", ".join(broken), fix)]
+    elif disabled_uninstalled and not installed:
+        where = "; ".join(f"{d}: {why}" for d, why in disabled_uninstalled.items())
+        out = [check("herdr.recovery", "warn", f"recovery hook not installed (hooks disabled): {where}",
+                     "optional unless you want reboot recovery: enable hooks in that CLI setting if desired, then steer init --herdr-recovery")]
+    elif gaps or disabled_uninstalled:
+        missing = gaps + [f"{d} (hooks disabled)" for d in disabled_uninstalled]
+        out = [check("herdr.recovery", "warn", f"recovery hook missing in {', '.join(missing)}: kept agents come back as a "
                      "shell after a reboot", "steer init --herdr-recovery")]
     else:
         out = [check("herdr.recovery", "pass", "recovery hook in " + ", ".join(d for d, s in states.items() if s == "yes"))]

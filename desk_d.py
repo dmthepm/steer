@@ -1895,30 +1895,34 @@ def open_db(db_path: Path = DEFAULT_DB) -> sqlite3.Connection:
     except OSError:
         pass
     conn = sqlite3.connect(str(db_path), timeout=30.0)
-    conn.row_factory = sqlite3.Row
-    # 1. Tables only: every column current, no indexes (see TABLES_SQL / INDEXES_SQL).
-    conn.executescript(TABLES_SQL)
-    # 2. Table rebuilds for old CHECK constraints (they copy shared columns only).
-    _migrate_items_kind_check_if_needed(conn)
-    _migrate_deliveries_status_check_if_needed(conn)
-    _migrate_feed_votes(conn)
-    # 3. Additive columns for databases created by older releases.
-    cols_by_table: Dict[str, set] = {}
-    for table, column, decl in ADDITIVE_COLUMNS:
-        if table not in cols_by_table:
-            cols_by_table[table] = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-        if column not in cols_by_table[table]:
-            try:
-                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
-            except sqlite3.OperationalError as exc:
-                if str(exc) != f"duplicate column name: {column}":
-                    raise
-            cols_by_table[table].add(column)
-    # 4. Indexes last, once every column they name exists.
-    conn.executescript(INDEXES_SQL)
-    conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
-    conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)", (OWED_SINCE_META_KEY, iso_utc()))
-    conn.commit()
+    try:
+        conn.row_factory = sqlite3.Row
+        # 1. Tables only: every column current, no indexes (see TABLES_SQL / INDEXES_SQL).
+        conn.executescript(TABLES_SQL)
+        # 2. Table rebuilds for old CHECK constraints (they copy shared columns only).
+        _migrate_items_kind_check_if_needed(conn)
+        _migrate_deliveries_status_check_if_needed(conn)
+        _migrate_feed_votes(conn)
+        # 3. Additive columns for databases created by older releases.
+        cols_by_table: Dict[str, set] = {}
+        for table, column, decl in ADDITIVE_COLUMNS:
+            if table not in cols_by_table:
+                cols_by_table[table] = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if column not in cols_by_table[table]:
+                try:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+                except sqlite3.OperationalError as exc:
+                    if str(exc) != f"duplicate column name: {column}":
+                        raise
+                cols_by_table[table].add(column)
+        # 4. Indexes last, once every column they name exists.
+        conn.executescript(INDEXES_SQL)
+        conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
+        conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)", (OWED_SINCE_META_KEY, iso_utc()))
+        conn.commit()
+    except BaseException:
+        conn.close()
+        raise
     try:
         os.chmod(db_path, 0o600)
     except OSError:
@@ -1952,13 +1956,17 @@ def connect_db(
     # mode=rw: a missing DB is an error here, never a silently created empty file.
     uri = Path(db_path).resolve().as_uri() + "?mode=rw"
     conn = sqlite3.connect(uri, uri=True, timeout=busy_ms / 1000.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
-    conn.execute("PRAGMA foreign_keys = ON")
-    if read_only:
-        conn.execute("PRAGMA query_only = ON")
-    else:
-        conn.execute(f"PRAGMA synchronous = {synchronous}")
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
+        conn.execute("PRAGMA foreign_keys = ON")
+        if read_only:
+            conn.execute("PRAGMA query_only = ON")
+        else:
+            conn.execute(f"PRAGMA synchronous = {synchronous}")
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -2380,10 +2388,14 @@ class DeskDaemon:
         self.db_path = Path(db_path)
         # A caller-supplied connect_db() connection skips the per-open schema/migration pass.
         self.conn = conn if conn is not None else open_db(self.db_path)
-        self.read_only = bool(self.conn.execute("PRAGMA query_only").fetchone()[0])
-        self.transport = transport or HCTransport()
-        self.brain_dump_router = brain_dump_router or default_cli_brain_dump_router
-        self.now_fn = now_fn
+        try:
+            self.read_only = bool(self.conn.execute("PRAGMA query_only").fetchone()[0])
+            self.transport = transport or HCTransport()
+            self.brain_dump_router = brain_dump_router or default_cli_brain_dump_router
+            self.now_fn = now_fn
+        except BaseException:
+            self.conn.close()
+            raise
 
     def close(self) -> None:
         self.conn.close()
