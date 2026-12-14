@@ -875,7 +875,11 @@ class SharedReleaseClosureTests(unittest.TestCase):
             home.mkdir(mode=0o700)
             for name in files:
                 shutil.copy2(ROOT / name, release / name)
-            env = {"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8",
+            clean_path = os.pathsep.join(
+                d for d in os.environ.get("PATH", "/usr/bin:/bin").split(os.pathsep)
+                if d and not (Path(d) / "hc").exists()
+            ) or "/usr/bin:/bin"
+            env = {"HOME": str(home), "PATH": clean_path, "LANG": "C.UTF-8",
                    "STEER_TEST_ISOLATION": "1"}
 
             def steer(*argv):
@@ -924,6 +928,20 @@ class SharedReleaseClosureTests(unittest.TestCase):
                     self.assertEqual(rows["agents.recovery"]["status"], "warn")
                     self.assertIn(reason, rows["agents.recovery.ops-recovery"]["detail"],
                                   "the rescuer gets its own diagnostic row from the listing")
+
+    def test_stored_presets_problem_flags_malformed_updated_at(self):
+        slot = steer_presets.SPECS_BY_ID["release-updates"]["default_slot"]
+        self.assertIsNone(steer_presets.stored_presets_problem(
+            json.dumps({"release-updates": {"enabled": False, "slot": slot, "updated_at": None}})))
+        self.assertIsNone(steer_presets.stored_presets_problem(
+            json.dumps({"release-updates": {"enabled": False, "slot": slot, "updated_at": "2026-12-14T00:00:00Z"}})))
+        self.assertIsNone(steer_presets.stored_presets_problem(
+            json.dumps({"release-updates": {"enabled": False, "slot": slot}})))
+        for bad in ("yesterday", 123, "2026-12-14T00:00:00+00:00"):
+            problem = steer_presets.stored_presets_problem(
+                json.dumps({"release-updates": {"enabled": True, "slot": slot, "updated_at": bad}}))
+            self.assertIsNotNone(problem, repr(bad))
+            self.assertIn("updated_at", problem)
 
 if __name__ == "__main__":
     unittest.main()

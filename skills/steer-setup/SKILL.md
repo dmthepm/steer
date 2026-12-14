@@ -31,7 +31,7 @@ For Host pressure profiles, Playbooks guard toggles, and which guards wake Syste
 
 For automatic subscription usage bars, Claude statusline capture, and enabled Playbooks, follow [references/native-collectors.md](references/native-collectors.md) after core setup.
 
-For stuck agents, recommend alerts plus one idle recovery agent (opt-in): after `steer init`, run `steer recovery set NAME` and turn on the Blocked agents Playbook ([the blocked-agent guard](references/day-2.md#blocked-agents-and-quota)). Alerts only (`steer recovery clear` empties the list) and off are the alternatives. For backup-age and timer-overdue Watches, consistent SQLite backups, local patch collection, blocked-agent alerts, and recovery/resource boundaries, use [references/day-2.md](references/day-2.md). For an opt-in Reading Mix fetch timer or LaunchAgent, use [references/reading-fetch.md](references/reading-fetch.md).
+For stuck agents, offer A) alerts plus one idle recovery agent *(recommended)*, B) alerts only, or C) off (opt-in: `steer recovery set NAME`, Blocked agents Playbook; `steer recovery clear` for B; [details](references/day-2.md#blocked-agents-and-quota)). For backup-age and timer-overdue Watches, consistent SQLite backups, local patch collection, blocked-agent alerts, and recovery/resource boundaries, use [references/day-2.md](references/day-2.md). For an opt-in Reading Mix fetch timer or LaunchAgent, use [references/reading-fetch.md](references/reading-fetch.md).
 
 For custom schedules, argv preflights, validation and run receipts, use [references/playbooks.md](references/playbooks.md).
 

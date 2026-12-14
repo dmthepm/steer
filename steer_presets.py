@@ -104,6 +104,16 @@ def _default_entry(spec: Dict[str, Any]) -> Dict[str, Any]:
     return {"enabled": spec["default_enabled"], "slot": spec["default_slot"], "updated_at": None}
 
 
+def _is_valid_updated_at(ts: Any) -> bool:
+    if not isinstance(ts, str) or len(ts) != 20:
+        return False
+    try:
+        dt.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return False
+    return True
+
+
 def resolve_routine_presets(stored: Any) -> Dict[str, Dict[str, Any]]:
     """Read the stored meta value (JSON text or dict) into the full ``{id: {enabled, slot, updated_at}}``
     map for every allowlisted preset, failing closed on malformed persisted data without raising.
@@ -150,14 +160,10 @@ def resolve_routine_presets(stored: Any) -> Dict[str, Dict[str, Any]]:
                 malformed = True
         ts = got.get("updated_at")
         if ts is not None:
-            try:
-                if not isinstance(ts, str) or len(ts) != 20:
-                    raise ValueError
-                dt.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ")
-            except ValueError:
-                malformed = True
-            else:
+            if _is_valid_updated_at(ts):
                 entry["updated_at"] = ts
+            else:
+                malformed = True
         elif "updated_at" in got and pid in GUARDS_ON_BY_DEFAULT:
             # Saving another preset also saved the old shipped default for this untouched guard.
             entry["enabled"] = spec["default_enabled"]
@@ -214,6 +220,8 @@ def stored_presets_problem(stored: Any) -> Optional[str]:
             return f"settings for {pid} have a malformed enabled flag"
         if "slot" in got and not (isinstance(got["slot"], str) and got["slot"] in SLOTS_BY_ID):
             return f"settings for {pid} name an unknown slot"
+        if got.get("updated_at") is not None and not _is_valid_updated_at(got["updated_at"]):
+            return f"settings for {pid} have a malformed updated_at timestamp"
     return None
 
 
