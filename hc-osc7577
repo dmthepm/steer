@@ -29,7 +29,7 @@ VALUES = {
 FLAGS = {
     'claude': {'--dangerously-skip-permissions', '--allow-dangerously-skip-permissions',
                '--disable-slash-commands', '--ide', '--chrome', '--no-chrome'},
-    'codex': {'--dangerously-bypass-approvals-and-sandbox', '--full-auto', '--no-daemon',
+    'codex': {'--dangerously-bypass-approvals-and-sandbox', '--no-daemon',
               '--no-alt-screen', '--search', '--oss', '--approve-for-me'},
     'agy': {'--dangerously-skip-permissions'},
 }

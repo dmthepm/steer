@@ -27,7 +27,7 @@ class PushWorkspaceLabelTests(unittest.TestCase):
             ]
         }
         self.assertEqual(steer_config.workspace_label("northstar", cfg), "North Star")
-        self.assertEqual(steer_config.workspace_label("NORTHSTAR", cfg), "North Star")
+        self.assertEqual(steer_config.workspace_label("NORTHSTAR", cfg), "Northstar")
         self.assertEqual(steer_config.workspace_label("ops", cfg), "System")
         self.assertEqual(steer_config.workspace_label("westcoast", cfg), "WestCoast")
         self.assertEqual(steer_config.workspace_label("new-team", cfg), "New Team")

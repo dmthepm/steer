@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 _HERE = Path(__file__).resolve().parent
 HOOK_NAME = "hc-osc7577"
 # The reviewed hook (pinned like --herdr-skill). A different file is never installed or run.
-HOOK_SHA256 = "9eabd57f2b93c032b03035a2f48c54e157fe7f4768b49509b4c76df2d5a93c54"
+HOOK_SHA256 = "17064aa943a2e7b32e3182ddd22e3277f6766a1f41633ed6934aca434cf1a84f"
 MAX_CONFIG_BYTES = 256 * 1024
 MAX_REGISTRY_BYTES = 8 * 1024 * 1024
 ACCOUNT_DIR = {"claude": re.compile(r"\.claude(-[a-z0-9]{1,32})?\Z"), "codex": re.compile(r"\.codex(-[a-z0-9]{1,32})?\Z")}

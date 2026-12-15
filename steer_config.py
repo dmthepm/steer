@@ -750,10 +750,9 @@ def workspace_label(owner: Any, config: Optional[Dict[str, Any]] = None) -> str:
     raw = str(owner or "").strip()
     if not raw:
         return ""
-    key = raw.lower()
     cfg = config if isinstance(config, dict) else get_config()
     for ws in cfg.get("workspaces") or ():
-        if isinstance(ws, dict) and str(ws.get("id") or "").strip().lower() == key:
+        if isinstance(ws, dict) and ws.get("id") == raw:
             lbl = str(ws.get("label") or "").strip()
             if lbl:
                 return lbl

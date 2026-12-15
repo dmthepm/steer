@@ -37,7 +37,7 @@ Recommend one recovery agent per account; it is opt-in, set with `steer recovery
 
 Live > Teams is drawn from evidence, never from a report. A team reads `waiting on you` while it has any open Decision or Action card, otherwise `down`, `stalled`, `working` or `quiet` from Herdr role state, and a dash when nothing fresh is known. The one priority line under a team is the operator's: they type it in Steer. No agent sets it, and no card should ask for it.
 
-`steer focus` still records a workspace's goal and queue for `steer focus show`, the workspace snapshot and `steer doctor`; Live > Teams no longer draws it. If your workspace keeps one, the orchestrator owns it. Each set replaces the whole entry; PMs and lanes report changes to their orchestrator so competing writers do not overwrite its queue.
+`steer focus` still records a workspace's goal and queue for `steer focus show` and the workspace snapshot; Live > Teams no longer draws it. If your workspace keeps one, the orchestrator owns it. Each set replaces the whole entry; PMs and lanes report changes to their orchestrator so competing writers do not overwrite its queue.
 
 ```bash
 steer focus set --headline "Release checkout" --summary "Verification underway" --running "Verify checkout|5m|Codex" --queued "Review rollout" --shipped "Prepare release" --jobs-cap 2 --dry-run --json
