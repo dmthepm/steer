@@ -1042,6 +1042,44 @@ class VisualThemeTests(unittest.TestCase):
             self.assertEqual(rc, 0, f"{good!r}: {err}")
             self.assertEqual(json.loads(out)["card"]["status"], good)
 
+    def test_done_and_ack_done_reject_in_progress_work_but_allow_shipped_proof(self) -> None:
+        import steer_validate
+
+        for bad, expected in (
+            ("Locked tonight's plan: #2120 is finishing CI; #2119 is building in Slot 1.", "active-build-or-ci"),
+            ("Tests are still running in CI right now.", "active-build-or-ci"),
+            ("Fix is in progress and not yet merged.", "in-progress"),
+            ("On it, will follow up once deploy lands.", "kickoff-only"),
+            ("Kicked off the build and queued the follow-up.", "kickoff-only"),
+        ):
+            reasons = steer_validate.done_in_progress_problems(bad)
+            self.assertIn(expected, reasons, f"{bad!r} -> {reasons}")
+            rc, _, err = self._cli(["done", "PS12", "--proof", bad])
+            self.assertEqual(rc, 1, f"expected steer done refusal for {bad!r}")
+            self.assertIn("still in progress", err)
+            self.assertIn("--until", err)
+
+        for bad_ack in (
+            "On it, will follow up once checks pass.",
+            "Fix is in progress.",
+        ):
+            rc, _, err = self._cli(["ack", "PS12", bad_ack, "--done", "--dry-run"])
+            self.assertEqual(rc, 1, f"expected steer ack --done refusal for {bad_ack!r}")
+            self.assertIn("still in progress", err)
+
+        for good in (
+            "PR #2103 merged & live on prod (50b0c23e, deploy/prod-smoke green, S2 PASS).",
+            "Posted your approval on the issue and notified the team.",
+            "Recorded your pricing decision on the tracker issue.",
+            "Support inbox signed in; health check green (12 rows).",
+            "Budgets saved and verified live in the dashboard.",
+            "Rehearsal done (cold-boot PASS, 0 bare shells); follow-up checks moved to the next card.",
+        ):
+            self.assertEqual(steer_validate.done_in_progress_problems(good), [], good)
+            rc, out, err = self._cli(["ack", "PS12", "Shipped and verified live.", "--done", "--dry-run", "--json"])
+            self.assertEqual(rc, 0, err)
+            self.assertTrue(json.loads(out)["card"]["done"])
+
 
 class BuriedHumanActionTipTests(unittest.TestCase):
     """Advisory pre-flight tip: a hands-on step for the operator belongs on an Action card."""

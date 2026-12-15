@@ -545,7 +545,29 @@ class OperatorThemeTests(unittest.TestCase):
         self.assertNotIn("[--done]", hint)
         self.assertIn('steer ack PS12 "<plain 1-line update>" --send', hint)
         self.assertIn("plain English", hint)
+        self.assertIn("--until <time>", hint)
         self.assertIn("use --done only when finished", hint)
+        self.assertIn("never on plan/kickoff", hint)
+
+    def test_ack_item_refuses_in_progress_proof_and_done_status(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = desk_d.DeskDaemon(Path(td) / "desk.db")
+            try:
+                card = d.create_item(owner="ops", target_agent="ops-orchestrator", kind="question",
+                                     subject="Ship tonight's plan?", body="Ready to start.")
+                code = card["code"]
+                d.conn.execute("UPDATE items SET status='delivered', reply_text='steer: A' WHERE code=?", (code,))
+                d.conn.commit()
+                with self.assertRaisesRegex(ValueError, "still in progress"):
+                    d.ack_item(owner="ops", code=code,
+                               proof="Locked tonight's plan; #2120 is finishing CI and #2119 is building in Slot 1.")
+                with self.assertRaisesRegex(ValueError, "still in progress"):
+                    d.ack_item(owner="ops", code=code, status_text="On it, will follow up soon.", done=True)
+                # Regular non-done progress ack is still allowed.
+                res = d.ack_item(owner="ops", code=code, status_text="On it, build is running.")
+                self.assertFalse(res.get("done"))
+            finally:
+                d.close()
 
     def test_reply_hint_leads_with_the_ack_command(self) -> None:
         hint = desk_d.format_steer_reply_hint("PS12")

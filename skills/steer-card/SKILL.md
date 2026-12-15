@@ -55,11 +55,11 @@ Ack as soon as you pick a card up: the operator's Working row shows `No update y
 
 **Close rule:** every card the operator replied to ends with `steer done <CODE> --proof "<what shipped, where to check>"` or a card sent with `--closes <CODE>`. A notice never closes it, even with `--parent`. For a wait: `steer ack <CODE> "<next step> by <time>" --until <time> --send`; past it, the row reads late and you get one nudge.
 
-- **Plain English only (enforced):** one or two short sentences someone can scan on a phone in a second. No commit hashes, source file names, code syntax, test ratios or lane and terminal ids.
+- **Plain English only (enforced):** 1–2 short sentences scannable on a phone. No SHAs, filenames, code syntax, test counts or lane/terminal ids.
   - *Bad:* `Lane 1 done (0b2bbbc, 97/97 tests, bare:true); starting Lane 2.`
   - *Good:* `Cleaned up desktop colors and card borders. Now fixing how it resizes on smaller laptop screens.`
-- **While work or worker lanes are running:** re-ack as milestones advance; the row stays in Working.
-- **Closing:** only when completely finished; commit ids and links are welcome in `--proof`, written once. A close is refused while the card still waits on the operator. `steer ack <CODE> "..." --done` closes with no evidence. Never close on an "On it" ack.
+- **While work, PRs, CI or lanes run:** keep it in Working with `steer ack ... --until <time>`; re-ack at milestones.
+- **Closing:** only after promised work ships; SHAs/links are welcome in `--proof`. Refused while waiting on the operator or if `--proof` describes active work. Locking a plan or starting builds is never `steer done`. `steer ack ... --done` closes without evidence.
 - Acknowledging a Thought Dump: add `--title` with a five or six word title.
 
 ## 4. Writing

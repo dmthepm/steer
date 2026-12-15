@@ -94,6 +94,7 @@ from steer_validate import (
     code_meta_key_sql,
     credential_like,
     credential_like_with_urls,
+    done_in_progress_problems,
     fenced_block_lang,
     fenced_block_limit,
     is_project_link,
@@ -1335,9 +1336,9 @@ def format_steer_reply_hint(code: str, *, owner: Optional[str] = None, include_o
     ack_cmd += owner_flag
     # ACK first: the cheapest useful move is a live progress line on the Working row, before any reply card.
     return (
-        f"ACK: {ack_cmd} (plain English, max 140 chars, no SHAs/jargon; use --done only when finished). "
+        f"ACK: {ack_cmd} (plain English, max 140 chars, no SHAs/jargon; add --until <time> while work/PRs/lanes are running; use --done only when finished). "
         f"Steer reply: steer ask|action|notice --parent {c} --topic <slug> --send{owner_flag} (add --closes for bundled items). "
-        f'Owed until closed: steer done {c} --proof "<what shipped, where to check>"{owner_flag} or a card with --closes {c}.'
+        f'Owed until finished (never on plan/kickoff): steer done {c} --proof "<what shipped, where to check>"{owner_flag} or a card with --closes {c}.'
     )
 
 
@@ -2822,6 +2823,12 @@ class DeskDaemon:
         if len(clean_proof) > ACK_MAX_PROOF_CHARS:
             raise ValueError("ack proof exceeds max length")
         if clean_proof:
+            in_progress = done_in_progress_problems(clean_proof)
+            if in_progress:
+                raise ValueError(
+                    f"ack proof describes work still in progress ({', '.join(in_progress)}); "
+                    "keep it in Working with --until and close only after the work finishes"
+                )
             done = True
 
         raw_sender = str(sender or "")
@@ -2848,6 +2855,13 @@ class DeskDaemon:
         clean_status = re.sub(r" {2,}", " ", clean_status)
         if len(clean_status) > ACK_MAX_STATUS_CHARS:
             raise ValueError("ack status exceeds max length")
+        if done and clean_status and not clean_proof:
+            in_progress = done_in_progress_problems(clean_status)
+            if in_progress:
+                raise ValueError(
+                    f"ack --done describes work still in progress ({', '.join(in_progress)}); "
+                    "keep it in Working with --until and close only after the work finishes"
+                )
 
         raw_title = str(title or "")
         if CONTROL_CHAR_RE.search(raw_title):

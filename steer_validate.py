@@ -1135,6 +1135,45 @@ def ack_plain_language_problems(text: str) -> List[str]:
     return reasons
 
 
+# ---- Premature close guard (`steer done --proof` / `steer ack --done`) ----
+
+_DONE_ACTIVE_BUILD_RE = re.compile(
+    r"\b(?:is|are|still|currently)\s+(?:building|compiling|running|executing|deploying|testing|finishing|rendering|"
+    r"syncing|investigating|working\s+on|waiting\s+(?:on|for))\b"
+    r"|\b(?:finishing|running|waiting\s+(?:on|for))\s+(?:ci|tests?|build|checks?|deploy|greptile|review|merge|slot)\b"
+    r"|\bbuilding\s+in\s+(?:slot|lane)\b",
+    re.IGNORECASE,
+)
+_DONE_IN_PROGRESS_RE = re.compile(
+    r"\b(?:in\s+progress|in[- ]flight|underway|work\s+in\s+progress|wip|"
+    r"still\s+in\s+(?:ci|review|progress|flight)|"
+    r"not\s+(?:yet\s+)?(?:done|finished|merged|shipped|landed))\b",
+    re.IGNORECASE,
+)
+_DONE_KICKOFF_ONLY_RE = re.compile(
+    r"\b(?:on\s+it|getting\s+started|starting\s+(?:now|work|on|build|lane)|"
+    r"kicked\s+off|kicking\s+off|dispatched\s+(?:lane|build|worker|agent)|"
+    r"queued\s+(?:for|to\s+run|behind)|"
+    r"will\s+(?:follow\s+up|report\s+back|update\s+when|close\s+when|ship\s+next|land\s+next))\b",
+    re.IGNORECASE,
+)
+
+
+def done_in_progress_problems(text: str) -> List[str]:
+    """Return short reason tags when a `steer done` proof or `--done` ack describes work still in progress."""
+    clean = re.sub(r"https?://\S+", " ", str(text or "")).strip()
+    if not clean:
+        return []
+    reasons: List[str] = []
+    if _DONE_ACTIVE_BUILD_RE.search(clean):
+        reasons.append("active-build-or-ci")
+    if _DONE_IN_PROGRESS_RE.search(clean):
+        reasons.append("in-progress")
+    if _DONE_KICKOFF_ONLY_RE.search(clean):
+        reasons.append("kickoff-only")
+    return reasons
+
+
 
 # ---- `steer ack <CODE> "..." --until <time>`: a wait with a due time ----
 

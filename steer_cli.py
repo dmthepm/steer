@@ -81,6 +81,7 @@ from steer_validate import (
     ack_plain_language_problems,
     buried_human_action_tip,
     card_kind,
+    done_in_progress_problems,
     parse_wait_until,
     code_meta_key_sql,
     context_budget_problem,
@@ -2796,6 +2797,14 @@ def handle_ack(
     done = bool(getattr(args, "done", False))
     if not status and not done and not title:
         raise SteerError("ack requires a status message, --title, or --done")
+    if done and status:
+        in_progress = done_in_progress_problems(status)
+        if in_progress:
+            raise SteerError(
+                f"ack --done describes work still in progress ({', '.join(in_progress)}). "
+                f'Keep the row in Working with: steer ack {code} "<next step> by <time>" --until "<time>" --send '
+                "— close it with `steer done` only after the promised work actually finishes."
+            )
     until = ""
     if getattr(args, "until", None) is not None:
         if done:
@@ -3330,6 +3339,13 @@ def handle_done_proof(
     cred = credential_like_with_urls(proof)
     if cred:
         raise SteerError(f"credential-detected in proof: {cred}")
+    in_progress = done_in_progress_problems(proof)
+    if in_progress:
+        raise SteerError(
+            f"proof describes work still in progress ({', '.join(in_progress)}). "
+            f'Keep the row in Working with: steer ack {code} "<next step> by <time>" --until "<time>" --send '
+            "— run `steer done` only after the promised work actually finishes."
+        )
     card: Dict[str, Any] = {"action": "ack", "code": code, "status": "", "done": True, "proof": proof}
     _stamp_provider(card)
     if caller_biz is not None:
