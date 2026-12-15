@@ -615,7 +615,8 @@ function renderDeck() {
   const caughtUp = prevCount !== null && prevCount > 0 && allItems.length === 0;
   if (caughtUp) {
     const dp = document.getElementById("detailPage");
-    if ((dp && dp.classList.contains("open")) || (typeof isActivityPageOpen === "function" && isActivityPageOpen())) {
+    if ((dp && dp.classList.contains("open")) || (typeof isYouPageOpen === "function" && isYouPageOpen())
+      || (typeof isFleetPageOpen === "function" && isFleetPageOpen())) {
       _pendingFocusBalanceQuote = true;
     } else {
       _pendingFocusBalanceQuote = false;

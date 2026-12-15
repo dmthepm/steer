@@ -645,10 +645,12 @@ test("DC-3. One nav row: the standalone dock header is one job row; the bare dra
   const header = byId(tree, "steer-dock-header");
   assert.ok(header, "standalone dock: one job row");
   assert.ok(byId(header, "steer-dump-btn"), "standalone dock keeps its Dump");
-  assert.ok(byId(header, "steer-settings-btn"), "standalone dock keeps its gear");
+  assert.ok(byId(header, "steer-you-btn"), "standalone dock: You where the gear was");
+  assert.equal(byId(header, "steer-settings-btn"), null, "no gear");
   assert.equal(/\bSteer\b/.test(texts(header)), false, "no title row (the dock tab already says Steer)");
   assert.equal(byId(tree, "steer-drawer-tabs"), null, "no second mini-tab row");
-  for (const job of ["deck", "activity", "live", "playbooks"]) assert.ok(byId(header, `steer-dock-job-${job}`), `${job} job`);
+  for (const job of ["deck", "agents", "machine"]) assert.ok(byId(header, `steer-dock-job-${job}`), `${job} job`);
+  for (const gone of ["activity", "live", "playbooks"]) assert.equal(byId(header, `steer-dock-job-${gone}`), null, `no ${gone} job`);
   assert.equal(byId(header, "steer-dock-job-terminals"), null, "no Terminals outside the Steer layout");
   assert.equal(texts(tree).match(/\bDeck\b/g).length, 1, "Deck appears once");
   // Width budget at the default 14px terminal font (0.58em per glyph estimate): fits the 360px dock.
@@ -661,31 +663,36 @@ test("DC-3. One nav row: the standalone dock header is one job row; the bare dra
     if (w >= 360) assert.ok(need <= w, `dock row needs ~${Math.round(need)}px at ${w}px`);
     if (need > w) assert.equal(jobs.props.overflow_x_scroll, true, `${w}px: a row that cannot fit scrolls, never overlaps`);
   }
-  // A job click switches the dock's view; the gear opens Setup and closes it again.
-  byId(tree, "steer-dock-job-live").handlers.click({}, full.cx);
+  // A job click switches the dock's view; You opens Later, its Settings chip opens Setup, You again leaves.
+  byId(tree, "steer-dock-job-machine").handlers.click({}, full.cx);
   tree = full.mod.render(full.cx);
-  assert.equal(full.mod.drawerTab, "system");
-  assert.equal(full.mod.system.segment, "live");
-  assert.equal(byId(tree, "steer-dock-job-live").props.bg, THEME.background, "Live filled");
-  assert.equal(byId(tree, "sys-seg-bar"), null, "no bottom Live | Playbooks bar");
-  byId(tree, "steer-settings-btn").handlers.click({}, full.cx);
-  assert.equal(full.mod.showSetup, true);
+  assert.equal(full.mod.drawerTab, "machine");
+  assert.equal(full.mod.system.segment, "machine");
+  assert.equal(byId(tree, "steer-dock-job-machine").props.bg, THEME.background, "Machine filled");
+  assert.equal(byId(tree, "sys-seg-bar"), null, "no bottom tab bar");
+  byId(tree, "steer-you-btn").handlers.click({}, full.cx);
+  assert.deepEqual([full.mod.drawerTab, full.mod.showSetup], ["you", false]);
   tree = full.mod.render(full.cx);
-  byId(tree, "steer-settings-btn").handlers.click({}, full.cx);
-  assert.equal(full.mod.showSetup, false, "gear closes Setup again");
+  assert.ok(byId(tree, "activity-pane-later"), "You opens on Later");
+  byId(tree, "activity-seg-settings").handlers.click({}, full.cx);
+  assert.equal(full.mod.showSetup, true, "You › Settings is the setup view");
+  tree = full.mod.render(full.cx);
+  assert.equal(byId(tree, "steer-you-btn").props.bg, THEME.background, "You filled while Settings shows");
+  byId(tree, "steer-you-btn").handlers.click({}, full.cx);
+  assert.deepEqual([full.mod.drawerTab, full.mod.showSetup], ["deck", false], "You again returns to the Deck");
   await full.mod.close(full.cx);
 
   const bare = await bootDrawer({ role: "drawer", bare: true });
   assert.equal(bare.mod.bare, true);
   tree = bare.mod.render(bare.cx);
-  for (const id of ["steer-dock-header", "steer-drawer-bar", "steer-drawer-tabs", "steer-dump-btn", "steer-settings-btn", "steer-refresh-btn", "sys-seg-bar"]) {
+  for (const id of ["steer-dock-header", "steer-drawer-bar", "steer-drawer-tabs", "steer-dump-btn", "steer-you-btn", "steer-refresh-btn", "sys-seg-bar"]) {
     assert.equal(byId(tree, id), null, `bare drawer: no #${id} (the top bar owns navigation)`);
   }
   assert.equal(/\bopen\b/.test(texts(tree)), false, "no duplicate N open count");
-  // It shows whichever job the bar picked: a nav to Playbooks swaps the content, still chrome-less.
+  // It shows whichever job the bar picked: an older Playbooks nav lands on Machine, still chrome-less.
   bare.mod.setMissionView("playbooks", bare.cx);
   tree = bare.mod.render(bare.cx);
-  assert.equal(bare.mod.currentJob(), "playbooks");
+  assert.equal(bare.mod.currentJob(), "machine");
   assert.equal(byId(tree, "sys-seg-bar"), null);
   await bare.mod.close(bare.cx);
 });

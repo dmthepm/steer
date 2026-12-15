@@ -178,21 +178,30 @@ header {
 }
 .bell-btn:active { transform: scale(0.92); }
 .bell-btn.on { color: var(--approve); border-color: var(--accent-line); background: var(--accent-tint); }
-.sys-btn {
-  height: 30px; border: 1px solid var(--border); background: var(--pill);
-  color: var(--ink); border-radius: 999px; display: inline-flex; align-items: center;
-  gap: 6px; padding: 0 11px; font: inherit; font-size: 12px; font-weight: 600;
+/* The two doors: `You` and `Fleet`. Labels never change; only You's count and Fleet's dot do. Fixed 30px pills
+   sit where the one System pill sat, so Home gains 0px and the header never wraps at 390px. */
+.header-right:has(.door-btn) { gap: 6px; }
+.door-btn {
+  position: relative; height: 30px; min-width: 44px; border: 1px solid var(--border); background: var(--pill);
+  color: var(--ink); border-radius: 999px; display: inline-flex; align-items: center; justify-content: center;
+  gap: 6px; padding: 0 12px; font: inherit; font-size: 12.5px; font-weight: 650; white-space: nowrap;
   cursor: pointer; transition: transform 0.1s ease, border-color 0.14s ease;
 }
-.sys-btn:active { transform: scale(0.94); }
-.sys-dot {
-  width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex-shrink: 0;
+/* 44px hit area around the 30px pill without growing the header (the 6px gap splits between the two). */
+.door-btn::before { content: ""; position: absolute; inset: -7px -3px; }
+.door-btn:active { transform: scale(0.94); }
+.door-btn:focus-visible { outline: 2px solid var(--approve); outline-offset: 2px; }
+.door-count {
+  min-width: 18px; height: 18px; margin-right: -5px; padding: 0 5px; border-radius: var(--r-pill);
+  background: var(--accent-tint); color: var(--approve); display: inline-grid; place-items: center;
+  font-size: 11px; font-weight: 700; font-variant-numeric: lining-nums tabular-nums;
 }
-.sys-btn.is-warn { border-color: var(--warn); }
-.sys-btn.is-warn .sys-dot { background: var(--warn); }
-/* Agents working: the pill reads `■ 3 working` on an accent hairline (non-text mark; the label stays --ink). */
-.sys-btn.is-working { border-color: color-mix(in srgb, var(--ok) 72%, transparent); background: color-mix(in srgb, var(--ok) 8%, var(--pill)); }
-#sysBtnLabel { font-variant-numeric: lining-nums tabular-nums; white-space: nowrap; }
+.door-count[hidden] { display: none; }
+.door-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex-shrink: 0; }
+#fleetBtn.is-warn { border-color: var(--warn); }
+#fleetBtn.is-warn .door-dot { background: var(--warn); }
+#fleetBtn.is-crit { border-color: color-mix(in srgb, var(--urgent-bar) 55%, transparent); }
+#fleetBtn.is-crit .door-dot { background: var(--urgent-bar); }
 /* System full-page view */
 .sys-card {
   background: var(--card); border: 1px solid var(--border); border-radius: var(--r-sys);
@@ -2475,20 +2484,12 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 .quiet-team .daily-pulse-row { flex: 1; min-width: 0; }
 
 /* ---- header [bell nudge] [● System], System sheet = Activity | Live | Playbooks + ⚙ ↻, tile grid, Settings sheet ---- */
-.gear-btn {
-  width: 30px; height: 30px; border: 1px solid var(--border); background: var(--pill);
-  color: var(--muted); border-radius: 999px; display: grid; place-items: center; padding: 0;
-  cursor: pointer; position: relative; transition: color 0.14s ease, transform 0.1s ease;
-}
 /* 44px hit area around the 30px glyph without growing the header. */
-.gear-btn::before, .bell-nudge::before, .sys-btn::before { content: ""; position: absolute; inset: -7px -3px; }
-.sys-btn, .bell-nudge { position: relative; }
-.gear-btn:active { transform: scale(0.92); color: var(--ink); }
+.bell-nudge::before { content: ""; position: absolute; inset: -7px -3px; }
+.bell-nudge { position: relative; }
 .bell-btn[hidden] { display: none; }
 .bell-nudge { color: var(--muted); border-style: dashed; }
 .bell-nudge.is-failed { color: var(--alert-watch-ink); border-color: var(--alert-watch-bar); border-style: solid; }
-.sys-btn.is-crit { border-color: color-mix(in srgb, var(--urgent-bar) 55%, transparent); }
-.sys-btn.is-crit .sys-dot { background: var(--urgent-bar); }
 
 .sys-strip {
   display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
@@ -2537,7 +2538,7 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
   border-top: 1px solid var(--border); background: var(--bg);
 }
 .sys-seg {
-  max-width: 420px; margin: 0 auto; display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px;
+  max-width: 420px; margin: 0 auto; display: grid; grid-template-columns: repeat(2, 1fr); gap: 2px;
   padding: 2px; border-radius: 12px; background: var(--pill); border: 1px solid var(--border);
 }
 .sys-seg-btn {
@@ -3145,7 +3146,8 @@ div.vitals-col:active { background: transparent; }
 .fix-text.is-ctx:focus-visible { outline: 2px solid var(--approve); outline-offset: 2px; }
 
 /* One hairline list. Row faces disclose; actions inside name their scope. */
-.needs-card { margin-bottom: var(--space-5); border: 1px solid var(--border); border-radius: var(--r-sys); background: var(--card); overflow: hidden; }
+.needs-card { margin-bottom: var(--space-5); scroll-margin-top: var(--space-3); border: 1px solid var(--border); border-radius: var(--r-sys); background: var(--card); overflow: hidden; }
+.vitals-band + .needs-card { margin-top: var(--space-4); }
 .needs-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 48px; padding: 4px 12px; font-size: 11px; font-weight: 700; color: var(--muted); font-variant-numeric: lining-nums tabular-nums; }
 .needs-header .fix-btn { margin-left: auto; }
 .needs-row { border-top: 1px solid var(--border); }
@@ -3283,10 +3285,11 @@ div.vitals-col:active { background: transparent; }
 .set-kv { display: flex; justify-content: space-between; gap: 12px; padding: 6px 0; font-size: 13.5px; color: var(--muted); }
 .set-kv-v { color: var(--ink); font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
 @media (prefers-reduced-motion: reduce) {
-  .set-switch, .set-switch-knob, .sys-seg-btn, .tile { transition: none; }
+  .set-switch, .set-switch-knob, .sys-seg-btn, .tile, .door-btn, .fleet-alert { transition: none; }
+  .door-btn:active, .fleet-alert:active { transform: none; }
 }
 
-/* ---- Calm layers. Header = one System pill · Home = deck (+ a quiet shortcut at Queue Zero) · System › Activity ---- */
+/* ---- Calm layers. Header = two doors (You · Fleet) · Home = deck (+ a quiet Working shortcut at Queue Zero) ---- */
 
 .home-activity-pill {
   display: flex; align-items: center; gap: var(--space-2); width: fit-content; max-width: 100%;
@@ -3296,7 +3299,7 @@ div.vitals-col:active { background: transparent; }
   cursor: pointer; transition: background 0.12s ease, transform 0.1s ease;
 }
 .home-activity-pill[hidden] { display: none; }
-/* With cards open the header pill carries the count; the in-flow shortcut belongs to the Balance Deck only. */
+/* The in-flow Working shortcut (→ Fleet › Agents) belongs to the Balance Deck only. */
 #deck:not(:has(> .empty)) + .home-activity-pill { display: none; }
 .home-activity-pill:active { transform: scale(0.97); background: var(--surface); }
 .home-activity-pill.is-working { border-color: var(--accent-line); background: var(--accent-wash); }
@@ -3306,11 +3309,8 @@ div.vitals-col:active { background: transparent; }
 .hap-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hap-chev { font-size: 15px; line-height: 1; opacity: 0.7; }
 
-/* System › Activity: Working · Later · History are top filter chips (the Playbooks .pb-filter rhythm), never a
-   second tab bar; the sheet's bottom bar is the only one. */
-.act-chips { display: flex; gap: 8px; margin: var(--space-1) 0 var(--space-5); }
-.act-chip { display: inline-flex; align-items: center; gap: 6px; }
-.act-chip[aria-pressed="true"] .act-seg-count { color: var(--on-approve); background: color-mix(in srgb, var(--on-approve) 18%, transparent); }
+/* You: Later on top (its own heading and count), then History › and Settings › rows. One level: History is a
+   subview with Back, Settings a sheet above. Fleet's bottom bar (Agents | Machine) is the only tab row. */
 .act-seg-count {
   min-width: 18px; height: 18px; padding: 0 5px; border-radius: var(--r-pill); background: var(--pill);
   display: inline-grid; place-items: center; font-size: 11px; font-weight: 700; color: var(--muted);
@@ -3326,8 +3326,64 @@ div.vitals-col:active { background: transparent; }
   font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted);
 }
 .act-sec-h[hidden] { display: none; }
-/* Later shows section headers only when both buckets are present. */
-#actPaneLater:not(.is-mixed) .act-sec-h { display: none; }
+/* Later shows its bucket headers only when both buckets are present. */
+#actPaneLater:not(.is-mixed) .act-section .act-sec-h { display: none; }
+.you-sec-h { margin-top: var(--space-1); }
+.you-sec-h .act-sec-count:empty { display: none; }
+#actPaneLater .act-empty { padding: 28px 12px; }
+.you-rows {
+  margin-top: var(--space-sec-top); display: flex; flex-direction: column; overflow: hidden;
+  background: var(--card); border: 1px solid var(--border); border-radius: var(--r-sys);
+}
+.you-row {
+  display: flex; align-items: center; gap: 12px; width: 100%; min-height: 60px; padding: 11px 14px;
+  border: 0; background: transparent; color: var(--ink); font: inherit; text-align: left; cursor: pointer;
+}
+.you-row + .you-row { border-top: 1px solid var(--border); }
+.you-row:active { background: var(--accent-wash); }
+.you-row:focus-visible { outline: 2px solid var(--approve); outline-offset: -2px; border-radius: var(--r-sys); }
+.you-row-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.you-row-title { font-size: 15px; font-weight: 650; }
+.you-row-sub {
+  font-size: 12.5px; color: var(--muted); font-variant-numeric: lining-nums tabular-nums;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.you-row-chev { font-size: 18px; line-height: 1; color: var(--muted); }
+
+/* Fleet › Agents: one card per workspace. The head is the team row; its requests in flight ride below it. */
+.agents-list > .agents-h { margin-top: var(--space-1); }
+.agents-h-flight { text-transform: none; letter-spacing: 0; font-weight: 600; font-size: 12px; font-variant-numeric: lining-nums tabular-nums; }
+.agents-card + .agents-card, .agents-card + .wait-group, .agents-list > .sys-sec-h + .wait-group { margin-top: var(--space-4); }
+.agents-card .team-row { border-bottom: 0; }
+.agents-card-h {
+  display: flex; align-items: center; gap: 9px; min-height: 52px; padding: 10px 14px; min-width: 0;
+}
+.agents-card-line { font-size: 12.5px; color: var(--muted); font-variant-numeric: lining-nums tabular-nums; }
+.agents-flight { border-top: 1px solid var(--border); }
+.agents-flight-h {
+  display: flex; align-items: center; gap: var(--space-2); padding: 10px 14px 2px;
+  font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted);
+}
+.agents-flight .drawer-item.wait-row:last-child { border-bottom: none; }
+.agents-loading { padding: 8px 2px; }
+/* While anything alerts: one line at the top of Agents that opens Machine. */
+.fleet-alert {
+  display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; margin: var(--space-1) 0 var(--space-2);
+  padding: 10px 14px; border: 1px solid var(--alert-watch-bar); border-radius: var(--r-sys);
+  background: color-mix(in srgb, var(--alert-watch-bar) 8%, var(--card)); color: var(--ink);
+  font: inherit; font-size: 13.5px; font-weight: 600; text-align: left; cursor: pointer;
+  transition: transform 0.1s ease;
+}
+.fleet-alert.is-crit { border-color: var(--urgent-bar); background: color-mix(in srgb, var(--urgent-bar) 8%, var(--card)); }
+.fleet-alert:active { transform: scale(0.99); }
+.fleet-alert:focus-visible { outline: 2px solid var(--approve); outline-offset: 2px; }
+.fleet-alert-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--alert-watch-bar); flex-shrink: 0; }
+.fleet-alert.is-crit .fleet-alert-dot { background: var(--urgent-bar); }
+.fleet-alert-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: lining-nums tabular-nums; }
+.fleet-alert-cta { flex-shrink: 0; font-size: 12.5px; color: var(--muted); }
+/* Machine › Playbooks: the last section, under the infra footer. */
+.pb-section { margin-top: var(--space-sec-top); }
+.pb-section > .sys-sec-h { margin-top: 0; }
 .act-sec-count {
   min-width: 20px; height: 18px; padding: 0 6px; border-radius: var(--r-pill); background: var(--pill);
   display: inline-grid; place-items: center; font-size: 11px; letter-spacing: 0; color: var(--ink);
@@ -3563,7 +3619,7 @@ html[data-theme="dither"] .infra-foot .tile-dot { border-radius: 0; }
 html[data-theme="dither"] .routine-kind.is-ondemand { border-color: var(--dither); }
 
 html[data-theme="dither"] .brand-status-dot,
-html[data-theme="dither"] .sys-dot,
+html[data-theme="dither"] .door-dot,
 html[data-theme="dither"] .tile-dot,
 html[data-theme="dither"] .pulse-dot,
 html[data-theme="dither"] .hap-dot,
@@ -3573,8 +3629,9 @@ html[data-theme="dither"] .wait-reply-h::before,
 html[data-theme="dither"] .live-dot { width: 6px; height: 6px; border-radius: 0; }
 html[data-theme="dither"] .brand-status-dot,
 html[data-theme="dither"] .brand-status.is-clear .brand-status-dot { background: var(--dither); }
-/* The one Home pill: a square mark while calm or counting, a round one only when something alerts. */
-html[data-theme="dither"] .sys-btn.is-warn .sys-dot { border-radius: 50%; }
+/* The Fleet door: a square mark while calm, a round one only when something alerts. */
+html[data-theme="dither"] #fleetBtn.is-warn .door-dot,
+html[data-theme="dither"] #fleetBtn.is-crit .door-dot { border-radius: 50%; }
 html[data-theme="dither"] .live-dot { box-shadow: none; }
 html[data-theme="dither"] .routine-step::before { left: 1px; width: 7px; height: 7px; margin-top: 1px; border-radius: 0; }
 html[data-theme="dither"] .pulse-dot,

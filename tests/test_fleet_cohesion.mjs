@@ -6,6 +6,9 @@ import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
+// Fleet, both tabs: Agents (alert line, one card per workspace) then Machine (band, Needs you, infra, Playbooks).
+const fleetHtml = (ctx, data) => ctx.agentsSegmentHtml(data) + ctx.renderMachineSegment(data);
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SHARED = path.join(ROOT, "shared/steer_core.js");
 const MIRROR = path.join(ROOT, "herdr/steer/mods/steer/steer_core.js");
@@ -225,9 +228,10 @@ const RETIRED = /RUNNING NOW|QUEUED NEXT|SHIPPED TODAY|ALL CLEAR|All clear|\bSTA
 
 test("PWA Live: ONE hairline Teams list, one row per team, worst status first; no rails, no Live Roles card", () => {
   const ctx = loadPwa();
-  const html = ctx.renderLiveSegment(live(), scopes);
+  const html = fleetHtml(ctx, live(), scopes);
   assert.match(html, /id="sysTeams"[\s\S]*<span>Teams · 3 active<\/span>/);
-  assert.equal((html.match(/class="team-list"/g) || []).length, 1, "one list, not Active + Standby sections");
+  assert.equal((html.match(/class="agents-list"/g) || []).length, 1, "one list, not Active + Standby sections");
+  assert.equal((html.match(/<section class="team-list agents-card"/g) || []).length, 5, "one card per workspace");
   assert.deepEqual(rowsOf(html), ["product:working", "shop:working", "studio:working", "ops:quiet", "personal:quiet"], "status rank, then name");
   assert.equal((html.match(/<div class="team-row is-/g) || []).length, 5, "every team is the same row");
   assert.equal((html.match(/<button class="team-face" type="button" data-tile-key="team:[a-z]+" aria-expanded="false"/g) || []).length, 5, "the whole face is the disclosure");
@@ -247,7 +251,7 @@ test("PWA Live: a row opens in place: the roles that are down, stalled or workin
   const ctx = loadPwa();
   const data = live();
   vm.runInContext('openSystemTiles.add("team:studio"); openSystemTiles.add("team:shop")', ctx);
-  let html = ctx.renderLiveSegment(data, scopes);
+  let html = fleetHtml(ctx, data, scopes);
   const studio = rowOf(html, "studio");
   assert.match(studio, /<button class="team-face" type="button" data-tile-key="team:studio" aria-expanded="true" aria-controls="sys-team-body-studio" aria-label="Studio: 1 of 2 agents · working"/);
   assert.match(studio, /<div class="team-body" id="sys-team-body-studio">/);
@@ -259,7 +263,7 @@ test("PWA Live: a row opens in place: the roles that are down, stalled or workin
   assert.deepEqual(shop, ["shop-catalog:down", "shop-orchestrator:working"]);
   assert.doesNotMatch(rowOf(html, "product"), /team-body/, "the others stay closed");
   ctx.toggleSystemTile({ dataset: { tileKey: "quiet:studio" } });
-  html = ctx.renderLiveSegment(data, scopes);
+  html = fleetHtml(ctx, data, scopes);
   assert.match(rowOf(html, "studio"), /data-tile-key="quiet:studio" aria-expanded="true"[\s\S]*<div class="team-roles is-quiet"><div class="team-role is-quiet" data-agent-name="studio-orchestrator"[\s\S]*team-role-state">quiet</);
   assert.doesNotMatch(html, /fsh-|idle \/ ready|state-pill|ROLES \(/, "no sheet, no idle drawer, no state pills");
 });
@@ -269,12 +273,12 @@ test("PWA Live: a row opens in place: the roles that are down, stalled or workin
 test("PWA Live: a configured team that reports nothing still gets its row, as a dash", () => {
   const roster = [{ id: "ops", label: "System", kind: "system" }, { id: "product", label: "Product" }];
   const ctx = loadPwa({ workspaces: roster, pulseTeams: {} });
-  let html = ctx.renderLiveSegment(live({ fleet: [role("ops", "ops-orchestrator", "idle", { role_kind: "orchestrator" })], pulse: [] }), scopes);
+  let html = fleetHtml(ctx, live({ fleet: [role("ops", "ops-orchestrator", "idle", { role_kind: "orchestrator" })], pulse: [] }), scopes);
   assert.deepEqual(rowsOf(html), ["ops:quiet", "product:unknown"]);
   assert.equal(lineOf(html, "product"), "—");
   assert.match(rowOf(html, "product"), /<span class="team-status-mark is-unknown" aria-hidden="true"><\/span>/);
   assert.doesNotMatch(html, /sys-empty/, "a team has reported, so no setup hint");
-  html = ctx.renderLiveSegment(live({ fleet: [], pulse: [] }), scopes);
+  html = fleetHtml(ctx, live({ fleet: [], pulse: [] }), scopes);
   assert.deepEqual(rowsOf(html), [], "nobody has reported: the setup hint stands in for the list");
   assert.match(html, /<div class="sys-empty">No agents reported yet\.<\/div>/);
   assert.doesNotMatch(html, /team-list|sysTeams|ALL CLEAR|>quiet</);
@@ -291,7 +295,7 @@ test("PWA Live: silent, blocked, down, idle and working teams each read their ow
     role("shop", "shop-catalog", "idle"), role("personal", "personal-notes", "working", { display_label: "Notes lane" }),
   ], pulse: [] });
   vm.runInContext('for (const o of ["product", "studio", "shop", "personal", "quiet"]) openSystemTiles.add("team:" + o)', ctx);
-  const html = ctx.renderLiveSegment(data, scopes);
+  const html = fleetHtml(ctx, data, scopes);
   assert.deepEqual(rowsOf(html), ["studio:down", "product:stalled", "personal:working", "shop:quiet", "quiet:unknown", "ops:unknown"],
     "worst first; the System team (ops) sorts by its name like every other team");
   assert.deepEqual(["quiet", "product", "studio", "shop", "personal"].map((own) => lineOf(html, own)),
@@ -335,7 +339,7 @@ test("PWA Live: every Pulse state and role state reaches the row as one of the f
     ["working role", R("working", { display_label: "Docs lane" }), [], "working", "1 of 1 agent · working"],
   ];
   for (const [name, fleet, pulse, key, line] of cases) {
-    const html = ctx.renderLiveSegment(live({ fleet, pulse }), scopes);
+    const html = fleetHtml(ctx, live({ fleet, pulse }), scopes);
     assert.ok(rowsOf(html).includes(`alpha:${key}`), `${name}: ${rowsOf(html)}`);
     assert.equal(lineOf(html, "alpha"), line, `${name}: line`);
     assert.match(rowOf(html, "alpha"), new RegExp(`team-status-mark is-${core.teamStatus({ status: key }).tone}"`), `${name}: mark`);
@@ -346,10 +350,13 @@ test("PWA Live: every Pulse state and role state reaches the row as one of the f
 test("PWA Live: Needs you appears only while alerting and carries fleet + machine alerts", () => {
   const ctx = loadPwa();
   const alerting = { fleet: [{ text: "Blocked: Ops QA", level: "warn" }], machine: [{ text: "Disk / at 91%", level: "warn" }], levelFleet: "warn", levelMachine: "warn", level: "warn", levelLive: "warn", levelPlaybooks: "ok" };
-  const html = ctx.renderLiveSegment({ fleet: FLEET, pulse: PULSE, incident_watch: null, alerts: ["Blocked: Ops QA", "Disk / at 91%"] }, alerting);
+  const html = fleetHtml(ctx, { fleet: FLEET, pulse: PULSE, incident_watch: null, alerts: ["Blocked: Ops QA", "Disk / at 91%"] }, alerting);
   assert.match(html, /id="sysNeedsYou"[\s\S]*NEEDS YOU · 2/);
   assert.match(html, /Blocked: Ops QA[\s\S]*Disk \/ at 91%/);
-  assert.ok(html.indexOf("sysNeedsYou") < html.indexOf("sysTeams"), "Needs you sits above Teams");
+  // Agents leads with one line that opens Machine; Needs you (every alert, every action) lives on Machine.
+  assert.ok(html.indexOf('id="fleetAlertLine"') < html.indexOf("sysTeams"), "the alert line sits above Teams");
+  assert.match(html, /<span class="fleet-alert-text">2 alerts · (Blocked: Ops QA|Disk \/ at 91%)<\/span>/);
+  assert.doesNotMatch(ctx.agentsSegmentHtml({ fleet: FLEET, pulse: PULSE, incident_watch: null, alerts: ["Blocked: Ops QA", "Disk / at 91%"] }), /sysNeedsYou/);
 });
 
 test("PWA Live: vitals band (quota + Mem / Disk / Swap / Load) expands full tiles; infra footer folds when calm", () => {
@@ -365,7 +372,7 @@ test("PWA Live: vitals band (quota + Mem / Disk / Swap / Load) expands full tile
     { id: "push", group: "service", label: "Push", value: "OK", level: "ok" },
   ];
   const data = { fleet: [], pulse: [], tiles, incident_watch: null, collected_at: new Date().toISOString() };
-  let html = ctx.renderLiveSegment(data, scopes);
+  let html = fleetHtml(ctx, data, scopes);
   assert.match(html, /<section class="vitals-band" id="sysVitalsBand"/);
   assert.match(html, /data-tile-key="band:capacity" aria-expanded="false"[\s\S]*vitals-big">71%<[\s\S]*class="tile-pace" style="left:60\.0%"[\s\S]*vitals-sub">Primary Pool · 2d left</);
   const vitals = [...html.matchAll(/vital-k">([A-Za-z]+)<\/span><span class="vital-v">([0-9%]+)</g)].map((m) => `${m[1]} ${m[2]}`);
@@ -378,12 +385,12 @@ test("PWA Live: vitals band (quota + Mem / Disk / Swap / Load) expands full tile
   assert.match(html, /<section class="infra-foot is-ok" id="sysInfra"[\s\S]*infra-text">Watchers · service ok</);
   assert.match(html, /data-tile-key="band:infra" aria-expanded="false"/);
   vm.runInContext('openSystemTiles.add("band:host"); openSystemTiles.add("band:capacity")', ctx);
-  html = ctx.renderLiveSegment(data, scopes);
+  html = fleetHtml(ctx, data, scopes);
   assert.match(html, /<section class="tile-group" id="sysPoolsCard" data-tile-group="capacity">/);
   assert.match(html, /<section class="tile-group" id="sysVitalsCard" data-tile-group="host">[\s\S]*Pressure/);
   // A loud infra tile opens the footer by itself and names itself; folding it uses its own key.
   const loud = { ...data, tiles: [...tiles.slice(0, 6), { id: "push", group: "service", label: "Push", value: "2 uncertain", detail: "2 uncertain", level: "warn" }] };
-  html = ctx.renderLiveSegment(loud, scopes);
+  html = fleetHtml(ctx, loud, scopes);
   assert.match(html, /class="infra-foot is-warn is-open"[\s\S]*data-tile-key="band:infra-fold" aria-expanded="true"[\s\S]*infra-text">Push 2 uncertain</);
   assert.match(html, /id="sysInfraBody"/);
 });
@@ -398,20 +405,20 @@ test("PWA Live: multi-pool Fleet Quota rollup shows combined bar + peak subline 
     { id: "memory", group: "host", label: "Memory", value: "13 / 32 GB", pct: 42, level: "ok" },
   ];
   const data = { fleet: [], pulse: [], tiles: multiTiles, incident_watch: null };
-  let html = ctx.renderLiveSegment(data, scopes);
+  let html = fleetHtml(ctx, data, scopes);
   // Collapsed band: single combined 52% bar in warn tone (Codex 81% never hidden) + peak & stale subline.
   assert.match(html, /vitals-quota is-warn"[^>]*data-tile-key="band:capacity" aria-expanded="false"[\s\S]*vitals-big">51\.6%<[\s\S]*width:51\.6%[\s\S]*class="tile-pace" style="left:60\.0%"[\s\S]*vitals-sub">3 pools · Codex 81% · 1 stale</);
   assert.doesNotMatch(html, /sysPoolsCard/, "individual pools stay folded until Quota is tapped");
   // Tap Quota -> expands full Capacity section with all 4 independent pools.
   vm.runInContext('openSystemTiles.add("band:capacity")', ctx);
-  html = ctx.renderLiveSegment(data, scopes);
+  html = fleetHtml(ctx, data, scopes);
   assert.match(html, /<section class="tile-group" id="sysPoolsCard" data-tile-group="capacity">[\s\S]*sys-sec-count">4</);
   for (const label of ["Claude · Primary", "Codex", "AGY", "Jev"]) {
     assert.ok(html.includes(label), `expanded Capacity lists ${label}`);
   }
   // All-stale pools fail closed to unknown / Stale with no meter bar.
   vm.runInContext('openSystemTiles.clear()', ctx);
-  const staleHtml = ctx.renderLiveSegment({
+  const staleHtml = fleetHtml(ctx, {
     fleet: [], pulse: [], incident_watch: null,
     tiles: [
       { id: "pool-a", group: "capacity", label: "Alpha", value: "50%", pct: 50, level: "ok", stale: true, detail: "stale 20m" },
@@ -428,10 +435,10 @@ test("PWA Live: multi-pool Fleet Quota rollup shows combined bar + peak subline 
     { id: "pool-budget", group: "capacity", label: "Monthly API", value: "0%", pct: 0, level: "ok", pool_kind: "spend_cap" },
     { id: "memory", group: "host", label: "Memory", value: "13 / 32 GB", pct: 42, level: "ok" },
   ];
-  let spendHtml = ctx.renderLiveSegment({ fleet: [], pulse: [], tiles: spendTiles, incident_watch: null }, scopes);
+  let spendHtml = fleetHtml(ctx, { fleet: [], pulse: [], tiles: spendTiles, incident_watch: null }, scopes);
   assert.match(spendHtml, /vitals-big">50%<[\s\S]*vitals-sub">2 pools · Claude · Primary 60%</);
   vm.runInContext('openSystemTiles.add("band:capacity")', ctx);
-  spendHtml = ctx.renderLiveSegment({ fleet: [], pulse: [], tiles: spendTiles, incident_watch: null }, scopes);
+  spendHtml = fleetHtml(ctx, { fleet: [], pulse: [], tiles: spendTiles, incident_watch: null }, scopes);
   assert.match(spendHtml, /id="sysPoolsCard"[\s\S]*sys-sec-count">3<[\s\S]*Monthly API/);
 });
 
@@ -444,9 +451,9 @@ test("PWA Live: labels, letters and role names are escaped (no XSS)", () => {
   const pulse = [{ owner: "studio", state: "waiting_on_you", team_label: evil, outcome_line: evil, blocking_code: "S1", blocking_subject: evil,
     priority: { text: evil, set_at: evil, age_seconds: 60 } }];
   const data = live({ fleet, pulse, tiles: [{ id: "pool-x", group: "capacity", label: evil, pct: 5, detail: evil }] });
-  const closed = ctx.renderLiveSegment(data, scopes);
+  const closed = fleetHtml(ctx, data, scopes);
   vm.runInContext('openSystemTiles.add("team:studio"); openSystemTiles.add("quiet:studio")', ctx);
-  const html = closed + ctx.renderLiveSegment(data, scopes);
+  const html = closed + fleetHtml(ctx, data, scopes);
   assert.doesNotMatch(html, /<img/);
   assert.doesNotMatch(html, /href="javascript:/);
   assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
@@ -562,7 +569,7 @@ test("core HS622: hostReadingAge is stale past 120s, on a failed fetch, or witho
 
 test("PWA Live HS622: each host state paints as approved (healthy, busy, Mem Stalled, Disk Stalled, no PSI)", () => {
   const ctx = loadPwa();
-  const paint = (tiles, extra = {}) => ctx.renderLiveSegment({ fleet: [], pulse: [], tiles, incident_watch: null, collected_at: nowIso(30), ...extra }, scopes);
+  const paint = (tiles, extra = {}) => fleetHtml(ctx, { fleet: [], pulse: [], tiles, incident_watch: null, collected_at: nowIso(30), ...extra }, scopes);
   const healthy = hostRows(paint(HOST_STATES.healthy));
   assert.deepEqual(healthy.map((r) => r.row), ["Mem 41%", "Disk 61%", "Swap 4%", "Load 0.2×"]);
   assert.match(healthy[3].bar, /tile-fill" style="width:20%"/);
@@ -593,7 +600,7 @@ test("PWA Live shows the triggering full stall and keeps nearly full swap amber"
     { id: "swap", group: "host", label: "Swap", value: "98.9%", pct: 98.9, level: "warn", detail: "mild stall" },
   ];
   vm.runInContext('openSystemTiles.add("band:host"); openSystemTiles.add("local:pressure")', ctx);
-  const html = ctx.renderLiveSegment({ tiles, collected_at: nowIso() }, scopes);
+  const html = fleetHtml(ctx, { tiles, collected_at: nowIso() }, scopes);
   assert.deepEqual(hostRows(html).map(r => [r.row, r.cls]), [["Swap 99%", "is-warn"]]);
   assert.match(html, /tile-value">1\.9%<[\s\S]*width:1\.9%[\s\S]*Full stall · early/);
   assert.match(html, /full avg60: 1\.9% · some avg60: 2\.1%[\s\S]*host-pressure/);
@@ -603,22 +610,22 @@ test("PWA Live shows the triggering full stall and keeps nearly full swap amber"
 test("PWA Live HS622: a stale or failed reading blanks the host rows, names its age, and blanks expanded Host tiles", () => {
   const ctx = loadPwa();
   const data = { fleet: [], pulse: [], tiles: HOST_STATES.stalled, incident_watch: null, collected_at: nowIso(240) };
-  let html = ctx.renderLiveSegment(data, scopes);
+  let html = fleetHtml(ctx, data, scopes);
   assert.deepEqual(hostRows(html).map((r) => [r.row, r.cls, r.bar]), ["Mem", "Disk", "Swap", "Load"].map((l) => [`${l} —`, "is-unknown", ""]));
   assert.match(html, /<span class="vitals-host-end"><span class="vitals-host-age">4m old<\/span><span class="vitals-host-chev"/);
   assert.match(html, /aria-label="Host: no fresh reading, 4m old\. Show host"/);
   assert.doesNotMatch(html, /Stalled|2\.9×|100%/, "no old numbers on show");
   vm.runInContext('openSystemTiles.add("band:host")', ctx);
-  html = ctx.renderLiveSegment(data, scopes);
+  html = fleetHtml(ctx, data, scopes);
   const card = html.slice(html.indexOf('id="sysVitalsCard"'));
   assert.doesNotMatch(card.slice(0, card.indexOf("</section>")), /28\.1|tile-fill|is-crit/, "expanded Host tiles keep no old numbers either");
   // A fetch that fails right after a fresh answer blanks too; the next answer restores the rows.
   vm.runInContext("openSystemTiles.delete('band:host'); systemFetchFailed = true", ctx);
-  html = ctx.renderLiveSegment({ ...data, collected_at: nowIso(30) }, scopes);
+  html = fleetHtml(ctx, { ...data, collected_at: nowIso(30) }, scopes);
   assert.match(html, /vitals-host-age">30s old</);
   assert.ok(hostRows(html).every((r) => r.row.endsWith("—")));
   vm.runInContext("systemFetchFailed = false", ctx);
-  html = ctx.renderLiveSegment({ ...data, collected_at: nowIso(30) }, scopes);
+  html = fleetHtml(ctx, { ...data, collected_at: nowIso(30) }, scopes);
   assert.deepEqual(hostRows(html).map((r) => r.row), ["Mem Stalled", "Disk 61%", "Swap 100%", "Load 2.9×"]);
 });
 
@@ -627,8 +634,8 @@ test("PWA HS622: a failed or answered background poll repaints the open Live ban
   const band = { outerHTML: "" };
   const page = { classList: { contains: (c) => c === "open" } };
   ctx.document.getElementById = (id) => ({ sysVitalsBand: band, sysPage: page }[id] || null);
-  ctx.updateSystemPill = () => {};
-  vm.runInContext("systemSegment = 'live'", ctx);
+  ctx.updateDoors = () => {};
+  vm.runInContext("systemSegment = 'machine'", ctx);
   ctx.lastSystemData = undefined;
   vm.runInContext(`lastSystemData = { fleet: [], pulse: [], incident_watch: null, collected_at: new Date().toISOString(), tiles: ${JSON.stringify(HOST_STATES.busy)} }`, ctx);
   ctx.fetch = async () => { throw new Error("offline"); };
@@ -650,12 +657,12 @@ test("PWA HS622 security recheck: a held poll that never answers still blanks th
   const band = { outerHTML: "", dataset: { hostAge: "" }, contains: () => false };
   const page = { classList: { contains: (c) => c === "open" } };
   ctx.document.getElementById = (id) => ({ sysVitalsBand: band, sysPage: page }[id] || null);
-  ctx.updateSystemPill = () => {};
+  ctx.updateDoors = () => {};
   const intervals = [];
   ctx.setInterval = (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; };
   ctx.clearInterval = (id) => { intervals[id - 1].cleared = true; };
   const t0 = Date.parse("2026-12-11T17:00:00Z");
-  vm.runInContext(`systemSegment = "live"; Date.now = () => ${t0};
+  vm.runInContext(`systemSegment = "machine"; Date.now = () => ${t0};
     lastSystemData = { fleet: [], pulse: [], incident_watch: null, collected_at: new Date(${t0}).toISOString(), tiles: ${JSON.stringify(HOST_STATES.stalled)} };`, ctx);
   // The background poll is held: it never resolves, so neither repaint branch of refreshSystemDot ever runs.
   ctx.fetch = () => new Promise(() => {});

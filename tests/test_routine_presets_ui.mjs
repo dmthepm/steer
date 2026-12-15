@@ -113,7 +113,7 @@ const preset = (env, id) => env.ctx.presetViews().find((p) => p.id === id);
 test("Steer presets section renders title, subtitle, schedule lines, live status and switches", () => {
   const { ctx } = loadPwa();
   const data = vm.runInContext("lastSystemData", ctx);
-  const sec = ctx.renderPlaybooksSegment({ ...data, tiles: [] });
+  const sec = ctx.renderPlaybooksSection({ ...data, tiles: [] });
   assert.ok(sec.indexOf("preset-sec") > sec.indexOf("pb-filters"), "presets pin right under the filter toggles, even with no runner routines");
   assert.match(sec, /routine-group-name">Built-in playbooks<\/span><span class="routine-group-meta">· 2 on · 1 off</);
   assert.match(sec, /Built into Steer\. Silent unless something changed\./);

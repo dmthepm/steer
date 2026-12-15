@@ -47,10 +47,14 @@
         <button class="bell-btn bell-nudge" id="pushBtn" type="button" aria-label="Turn on notifications" title="Turn on notifications" onclick="togglePush()" hidden>
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
         </button>
-        <!-- One pill: `● 1 alert` > `■ 3 working` > `■ 2 later` > `■ System`; a tap opens that tab. -->
-        <button class="sys-btn" id="sysBtn" type="button" aria-label="System" onclick="openSystemFromPill()">
-          <span class="sys-dot" id="sysDot"></span>
-          <span id="sysBtnLabel">System</span>
+        <!-- Two doors whose labels never change: You (a count while Later is not empty) and Fleet (an alert dot). -->
+        <button class="door-btn" id="youBtn" type="button" aria-label="You: later, history and settings" onclick="openYouFromDoor()">
+          <span class="door-label">You</span>
+          <span class="door-count" id="youCount" hidden></span>
+        </button>
+        <button class="door-btn" id="fleetBtn" type="button" aria-label="Fleet: agents and machine" onclick="openFleetFromDoor()">
+          <span class="door-label">Fleet</span>
+          <span class="door-dot" id="fleetDot" aria-hidden="true"></span>
         </button>
       </div>
     </header>
@@ -123,35 +127,22 @@
     </div>
   </div>
 
-  <!-- Full-Page Slide-In System View: Activity | Live | Playbooks, with a quiet ⚙ (Settings) beside ↻.
-       It sits under Detail so Back from an Activity row returns here. -->
-  <div class="detail-page sys-page" id="sysPage" aria-hidden="true" data-segment="live">
+  <!-- You: the operator's own things. Later (My Actions + Snoozed) on top, then History › and Settings › rows.
+       History is a subview of this page (Back returns to You); Settings opens its sheet above. It sits under
+       Detail so Back from a row returns here. -->
+  <div class="detail-page sys-page you-page" id="youPage" aria-hidden="true" data-section="later">
     <div class="detail-nav">
-      <button class="nav-back" type="button" onclick="closeSystemPage()">
+      <button class="nav-back" type="button" onclick="youBack()">
         <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
         Back
       </button>
-      <div class="nav-title"><span>System</span></div>
-      <div class="sys-nav-actions">
-        <button class="gear-btn" id="gearBtn" type="button" aria-label="Settings" title="Settings" aria-haspopup="dialog" aria-expanded="false" aria-controls="settingsSheet" onclick="openSettingsSheet()">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-        </button>
-        <button class="nav-snooze nav-refresh" id="sysRefreshBtn" type="button" onclick="refreshSystemManual()"><span class="refresh-ico" aria-hidden="true">↻</span><span class="refresh-lbl">Refresh</span></button>
-      </div>
+      <div class="nav-title"><span id="youTitle">You</span></div>
+      <div class="sys-nav-actions"></div>
     </div>
-    <div class="detail-scroll act-scroll" id="activityScroll" data-segment="activity" hidden>
+    <div class="detail-scroll act-scroll" id="activityScroll" data-section="later">
       <div class="detail-inner">
-        <div class="act-chips" role="group" aria-label="Activity filter">
-          <button class="pb-filter act-chip" type="button" id="actSeg-working" aria-pressed="true" onclick="setActivitySegment('working')"><span>Working</span><span class="act-seg-count" id="actSegCount-working"></span></button>
-          <button class="pb-filter act-chip" type="button" id="actSeg-later" aria-pressed="false" onclick="setActivitySegment('later')"><span>Later</span><span class="act-seg-count" id="actSegCount-later"></span></button>
-          <button class="pb-filter act-chip" type="button" id="actSeg-history" aria-pressed="false" onclick="setActivitySegment('history')"><span>History</span><span class="act-seg-count" id="actSegCount-history"></span></button>
-        </div>
-        <section class="act-pane" data-pane="working" id="actPaneWorking">
-          <div class="act-sec-h" id="waitingHead"><span class="pulse-dot" aria-hidden="true"></span><span id="waitingLabel">Working with agents</span></div>
-          <div class="wait-groups" id="waitingList"></div>
-          <p class="act-empty" id="waitingEmpty">No agents working on anything right now.</p>
-        </section>
-        <section class="act-pane" data-pane="later" id="actPaneLater" hidden>
+        <section class="act-pane you-main" data-pane="later" id="actPaneLater">
+          <div class="act-sec-h you-sec-h"><span>Later</span><span class="act-sec-count" id="laterCount"></span></div>
           <div class="act-section" id="actionsSection" hidden>
             <div class="act-sec-h"><span class="actions-dot" aria-hidden="true"></span><span>My Actions</span><span class="act-sec-count" id="actionsCount">0</span><span class="act-sec-hint">Do anywhere</span></div>
             <div class="wait-group" id="actionsList"></div>
@@ -161,6 +152,16 @@
             <div class="wait-group" id="snoozedList"></div>
           </div>
           <p class="act-empty" id="laterEmpty">Nothing saved for later.</p>
+          <nav class="you-rows" aria-label="Your places">
+            <button class="you-row" type="button" id="youHistoryRow" onclick="openYouHistory()">
+              <span class="you-row-main"><span class="you-row-title">History</span><span class="you-row-sub" id="youHistorySub">Your decisions, by workspace</span></span>
+              <span class="you-row-chev" aria-hidden="true">›</span>
+            </button>
+            <button class="you-row" type="button" id="youSettingsRow" aria-haspopup="dialog" aria-expanded="false" aria-controls="settingsSheet" onclick="openSettingsSheet()">
+              <span class="you-row-main"><span class="you-row-title">Settings</span><span class="you-row-sub">Notifications, quiet hours, appearance, mix</span></span>
+              <span class="you-row-chev" aria-hidden="true">›</span>
+            </button>
+          </nav>
         </section>
         <section class="act-pane" data-pane="history" id="actPaneHistory" hidden>
           <div class="hist-bar">
@@ -179,15 +180,31 @@
         </section>
       </div>
     </div>
-    <div class="detail-scroll sys-scroll" id="sysScroll" data-segment="live"></div>
-    <nav class="sys-seg-bar" id="sysSegBar" aria-label="System sections"></nav>
+  </div>
+
+  <!-- Fleet: one tab row, Agents | Machine, and it always opens on Agents. Agents = one card per workspace
+       (team, priority, agents and its in-flight Working rows); Machine = Alerts, vitals, Host, Watchers and
+       Playbooks. It sits under Detail so Back from a Working row returns here. -->
+  <div class="detail-page sys-page" id="sysPage" aria-hidden="true" data-segment="agents">
+    <div class="detail-nav">
+      <button class="nav-back" type="button" onclick="closeSystemPage()">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+        Back
+      </button>
+      <div class="nav-title"><span>Fleet</span></div>
+      <div class="sys-nav-actions">
+        <button class="nav-snooze nav-refresh" id="sysRefreshBtn" type="button" onclick="refreshSystemManual()"><span class="refresh-ico" aria-hidden="true">↻</span><span class="refresh-lbl">Refresh</span></button>
+      </div>
+    </div>
+    <div class="detail-scroll sys-scroll" id="sysScroll" data-segment="agents"></div>
+    <nav class="sys-seg-bar" id="sysSegBar" aria-label="Fleet sections"></nav>
   </div>
 
   <!-- Full-Page Slide-In Detail View -->
   <div class="detail-page" id="detailPage" aria-hidden="true"></div>
 
 
-  <!-- Routine Inspector (stacks on System → Machine) -->
+  <!-- Routine Inspector (stacks on Fleet › Machine) -->
   <div class="detail-page routine-page" id="routinePage" role="dialog" aria-modal="true" aria-labelledby="routineInspectorTitle" aria-hidden="true"></div>
 
   <!-- Snooze Picker Modal -->
@@ -244,7 +261,7 @@
     </div>
   </div>
 
-  <!-- Settings bottom sheet (gear): Notifications · Appearance · About -->
+  <!-- Settings bottom sheet (You › Settings): Notifications · Appearance · About -->
   <div class="bal-sheet-wrap set-sheet-wrap" id="settingsSheet" hidden aria-hidden="true">
     <div class="bal-backdrop" onclick="closeSettingsSheet()"></div>
     <div class="bal-sheet set-sheet" role="dialog" aria-modal="true" aria-labelledby="settingsTitle" tabindex="-1" id="settingsPanel"

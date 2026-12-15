@@ -1,8 +1,10 @@
-// Live > Teams: one hairline list, the same rows the Herdr desktop draws (core fleetByTeam). A closed row is the
-// status mark, the team, "N of M agents · <status>" and the operator's optional one-line priority; the whole face
-// is one disclosure. Open, it shows the full priority with its inline editor, the cards the team is waiting on the
-// operator for, the roles that are down, stalled or working, and "N quiet" for the rest. Every string from the
-// server or the operator passes through esc(). No rails, no ledger, no Catch me up: that lives in Playbooks.
+// Fleet › Agents: one card per workspace, the same cards the Herdr desktop draws (core fleetByTeam + agentsCards).
+// A card's head is its team row: the status mark, the team, "N of M agents · <status> · <quiet for>" and the
+// operator's optional one-line priority; the whole face is one disclosure. Open, it shows the full priority with
+// its inline editor, the cards the team is waiting on the operator for, the roles that are down, stalled or
+// working, and "N quiet" for the rest. Below the head ride the workspace's requests in flight (the Working rows:
+// open, Nudge, honest Working / Done status, ETA). Every string from the server or the operator passes through
+// esc(). No rails, no ledger, no Catch me up: that lives in Machine › Playbooks.
 
 const TEAM_CHEV = `<svg class="team-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>`;
 
@@ -108,16 +110,63 @@ function teamRowHtml(team) {
     + `</button>${open ? _teamBodyHtml(team) : ""}</div>`;
 }
 
-// Live, part 3. Until any team has reported a role or a Pulse row, the setup hint stands in (as in Herdr).
-function teamsSectionHtml(data) {
-  const { teams, activeCount, reported } = liveTeams(data);
-  if (!teams.length || !reported) {
-    return `<div class="sys-empty">No agents reported yet.</div>${typeof setupRowHtml === "function" ? setupRowHtml("teams") : ""}`;
-  }
-  return `<section class="tile-group" id="sysTeams" data-tile-group="teams">
-      <div class="sys-sec-h"><span>Teams${activeCount ? ` · ${activeCount} active` : ""}</span></div>
-      <div class="team-list">${teams.map(teamRowHtml).join("")}</div>
+// While anything alerts: one line at the top of Agents. A tap opens Machine, where every alert keeps its actions.
+function fleetAlertHtml(data) {
+  const line = window.SteerCore.fleetAlertLine(data);
+  if (!line) return "";
+  return `<button class="fleet-alert is-${esc(line.level)}" type="button" id="fleetAlertLine" onclick="openMachineAlerts()"
+      aria-label="${esc(`${line.text}. Open Machine`)}"><span class="fleet-alert-dot" aria-hidden="true"></span>`
+    + `<span class="fleet-alert-text">${esc(line.text)}</span><span class="fleet-alert-cta" aria-hidden="true">Machine ›</span></button>`;
+}
+
+// A workspace's requests in flight, inside its card (renderWaitingRow is activity.js: one anatomy everywhere).
+function _agentsFlightHtml(card, name) {
+  if (!card.working.length || typeof renderWaitingRow !== "function") return "";
+  const n = card.working.length;
+  return `<div class="agents-flight" role="group" aria-label="${esc(`${name}: ${n} in flight`)}">`
+    + `<div class="agents-flight-h"><span class="pulse-dot" aria-hidden="true"></span><span>In flight</span><span class="act-sec-count">${n}</span></div>`
+    + card.working.map(w => renderWaitingRow(w)).join("") + `</div>`;
+}
+
+function agentsCardHtml(card) {
+  const own = esc(card.owner);
+  const name = card.team ? card.team.teamName : ownerName(card.owner);
+  // A workspace with work in flight but no team row yet: its chip and count stand in for the team head.
+  const head = card.team ? teamRowHtml(card.team)
+    : `<div class="agents-card-h">${ownerChipHtml(card.owner, "wait-group-name")}<span class="agents-card-line">${card.working.length} in flight</span></div>`;
+  return `<section class="team-list agents-card${card.working.length ? " has-flight" : ""}" data-owner="${own}">${head}${_agentsFlightHtml(card, name)}</section>`;
+}
+
+// Paused waits (`steer ack --until`) gather in one Waiting card under the workspaces until they are due.
+function _agentsWaitsHtml(waits) {
+  if (!waits.length || typeof renderWaitingRow !== "function") return "";
+  const shut = typeof collapsedWaitOwners === "function" && collapsedWaitOwners().has(WAITS_GROUP);
+  return `<section class="wait-group is-waits${shut ? " is-collapsed" : ""}" data-owner="${WAITS_GROUP}">
+      <div class="wait-group-h">
+        <button class="wait-group-toggle" type="button" aria-expanded="${!shut}" aria-controls="agentsWaitRows" data-owner="${WAITS_GROUP}" aria-label="Waiting, ${waits.length} waiting" onclick="toggleWaitGroup(this.dataset.owner)">
+          ${WAIT_GROUP_CHEV}<span class="wait-group-name">Waiting</span><span class="wait-group-count">${waits.length}</span>
+        </button>
+      </div>
+      <div class="wait-group-rows" id="agentsWaitRows"${shut ? " hidden" : ""}>${waits.map(w => renderWaitingRow(w, true)).join("")}</div>
     </section>`;
+}
+
+// Fleet › Agents. Working rows paint from /api/state alone; team heads join once /api/system has answered.
+// Until any team has reported a role or a Pulse row, the setup hint stands in (as in Herdr).
+function agentsSegmentHtml(data) {
+  const waiting = Array.isArray(waitingItems) ? waitingItems : [];
+  const live = data ? liveTeams(data) : { teams: [], activeCount: 0, reported: false };
+  const { cards, waits } = window.SteerCore.agentsCards(live.reported ? live.teams : [], waiting, { workspaces: typeof chipWorkspaces === "function" ? chipWorkspaces() : [] });
+  const flight = cards.reduce((n, c) => n + c.working.length, 0) + waits.length;
+  const head = `<div class="sys-sec-h agents-h"><span>Teams${live.activeCount ? ` · ${live.activeCount} active` : ""}</span>${flight ? `<span class="agents-h-flight">${flight} in flight</span>` : ""}</div>`;
+  const alert = data ? fleetAlertHtml(data) : "";
+  if (!live.reported && !cards.length && !waits.length) {
+    // Nothing reported and nothing in flight: the quiet line (with its setup row) stands in for the list.
+    return alert + (data ? `<div class="sys-empty">No agents reported yet.</div>${typeof setupRowHtml === "function" ? setupRowHtml("teams") : ""}`
+      : `<p class="meter-sub agents-loading">Loading teams…</p>`);
+  }
+  return `${alert}<section class="agents-list" id="sysTeams" data-tile-group="teams">${head}`
+    + `${cards.map(agentsCardHtml).join("")}${_agentsWaitsHtml(waits)}</section>`;
 }
 
 // --demo catalog: one sample row per team status (the five words, then a team nothing fresh is known about).

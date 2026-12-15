@@ -239,6 +239,7 @@ document.addEventListener("focusout", () => {
 
 bindEdgeSwipeBack(document.getElementById("detailPage"), closeDetail);
 bindEdgeSwipeBack(document.getElementById("sysPage"), closeSystemPage);
+bindEdgeSwipeBack(document.getElementById("youPage"), youBack);
 bindEdgeSwipeBack(document.getElementById("routinePage"), closeRoutineInspector);
 
 document.addEventListener("visibilitychange", () => {
@@ -261,9 +262,10 @@ window.addEventListener("pageshow", ev => {
   if (typeof syncPendingUndoables === "function") syncPendingUndoables();
   if (ev.persisted) {
     viewEpoch++;
-    if (!isSystemView(getPersistedView())) _hideSystemPage(false);
+    const persisted = getPersistedView();
+    if (!persisted.startsWith("system:")) _hideSystemPage(false);
+    if (!persisted.startsWith("you")) _hideYouPage(false);
     _hideDetailPage();
-    _hideActivityPage();
     _syncBodyOverflow();
     handleForegroundResume({ persisted: true });
   }
@@ -421,17 +423,13 @@ async function bootDeck() {
     const dTheme = (dp.get("demo_theme") || "").trim().toLowerCase();
     if (dTheme) applySteerTheme(dTheme);
     const dView = (dp.get("demo_view") || "").trim().toLowerCase();
-    if (dView === "appearance" || dView === "settings") {
-      openSettingsSheet();
-      const card = document.getElementById(dView === "appearance" ? "sysThemeCard" : "setPushSec");
-      if (card && typeof card.scrollIntoView === "function") card.scrollIntoView({ block: "start" });
-      return;
-    }
-    if (/^(system|live|playbooks|fleet|machine|activity|working|later|history)$/.test(dView)) {
-      const sp = document.getElementById("sysPage");
-      if (sp) sp.style.transition = "none";
-      if (/^(activity|working|later|history)$/.test(dView)) await openActivityPage(dView === "activity" ? "" : dView);
-      else await openSystemPage(true, "", dView === "system" ? "" : dView);
+    // Demo doors: any view doorForView knows (you, history, settings, fleet, agents, machine and older names).
+    const demoDoor = window.SteerCore.doorForView(dView === "appearance" ? "settings" : dView);
+    if (demoDoor.door) {
+      for (const id of ["sysPage", "youPage"]) document.getElementById(id).style.transition = "none";
+      if (demoDoor.door === "fleet") await openSystemPage(true, "", demoDoor.tab);
+      else openYouPage(demoDoor.tab); // "settings" raises its sheet over Later
+      if (demoDoor.tab === "settings") document.getElementById(dView === "appearance" ? "sysThemeCard" : "setPushSec")?.scrollIntoView?.({ block: "start" });
       return;
     }
     if (dView === "detail") {
@@ -463,7 +461,7 @@ async function bootDeck() {
       matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => syncThemePreference(activeThemeKey()));
     } catch (_) {}
   }
-  // Notification target (URL ?card= or SW pending-nav cache) strictly overrides any persisted System view
+  // Notification target (URL ?card= or SW pending-nav cache) strictly overrides any persisted door view
   const rawUrlCard = (new URLSearchParams(location.search).get("card") || "").trim().toUpperCase();
   const pendingCacheCard = await consumePendingNotificationNav();
   const notifCard = CARD_CODE_RE.test(rawUrlCard) ? rawUrlCard : pendingCacheCard;
@@ -475,10 +473,10 @@ async function bootDeck() {
     await focusCard(notifCard, notifEpoch);
     return;
   }
-  // Ordinary reopen without a notification: restore persisted System view if left open
+  // Ordinary reopen without a notification: restore the door (You or Fleet) if it was left open
   const persisted = getPersistedView();
-  if (!userChangedView && bootEpoch === viewEpoch && isSystemView(persisted)) {
-    openSystemPage(false, "", persistedSystemSegment(persisted));
+  if (!userChangedView && bootEpoch === viewEpoch && isDoorView(persisted)) {
+    openDoorView(persisted);
   }
 }
 function renderDemoCatalog() {

@@ -453,9 +453,9 @@ test("RP-2. Playbooks: Steer presets pinned on top + workspace groups as hairlin
   const tree = mod.render(cx);
   mod.render(cx);
   assert.equal(calls.length, before, "render() never fetches");
-  assert.match(texts(byId(tree, "sys-strip")), /^6 playbooks$/, "strip count = presets + routines");
+  assert.match(texts(byId(tree, "sys-playbooks-h")), /^PLAYBOOKS · 6$/, "Machine's Playbooks heading counts presets + routines");
   assert.equal(byId(tree, "sys-tile-local-routine-nightly-review"), null, "routine tiles give way to rows");
-  for (const id of ["sys-tiles-capacity-row-0", "sys-vitals-band", "sys-teams"]) assert.equal(byId(tree, id), null, `#${id} lives in Live`);
+  assert.equal(byId(tree, "sys-teams"), null, "teams live on Agents");
 
   const sec = byId(tree, "sys-presets-sec");
   assert.match(texts(sec.items[0]), /BUILT-IN PLAYBOOKS 2 · 1 on/);
@@ -512,18 +512,16 @@ test("RP-2. Playbooks: Steer presets pinned on top + workspace groups as hairlin
   assert.equal(byId(lt, "sys-presets"), null);
   await legacy.mod.close(legacy.cx);
 
-  // Live never shows routines or presets (vitals + teams + infra only).
+  // Fleet › Agents never shows routines or presets (teams + working only); Machine holds them.
   const live = await bootPlaybooks();
-  live.mod.setMissionView("live", live.cx);
+  live.mod.setMissionView("agents", live.cx);
   const lv = live.mod.render(live.cx);
-  live.mod.system.openTiles.add("band:infra");
-  const lvOpen = live.mod.render(live.cx);
-  for (const tree2 of [lv, lvOpen]) {
-    for (const id of ["sys-routines", "sys-presets", "sys-presets-sec", "sys-tiles-routines", "sys-pb-filters", "sys-routine-group-product"]) {
-      assert.equal(byId(tree2, id), null, `Live has no #${id}`);
-    }
+  for (const id of ["sys-routines", "sys-presets", "sys-presets-sec", "sys-tiles-routines", "sys-pb-filters", "sys-routine-group-product", "sys-vitals-band"]) {
+    assert.equal(byId(lv, id), null, `Agents has no #${id}`);
   }
-  assert.ok(byId(lv, "sys-vitals-band"));
+  live.mod.setMissionView("machine", live.cx);
+  const mv = live.mod.render(live.cx);
+  for (const id of ["sys-vitals-band", "sys-presets", "sys-pb-filters"]) assert.ok(byId(mv, id), `Machine has #${id}`);
   await live.mod.close(live.cx);
 });
 
@@ -894,7 +892,7 @@ test("RP-9. Quick-steer chips reuse the same-owner-only routine prefill flow and
   await mod.close(cx);
 });
 
-test("RP-10. Drawer: rows and inspector run full width inside the drawer and Esc returns to Playbooks", async () => {
+test("RP-10. Drawer: rows and inspector run full width inside the drawer and Esc returns to Machine's Playbooks", async () => {
   h.reset();
   setStage("terminals");
   (function show(n) {
@@ -908,7 +906,7 @@ test("RP-10. Drawer: rows and inspector run full width inside the drawer and Esc
   await cx.flush();
   let tree = mod.render(cx);
   assert.ok(byId(tree, "sys-presets"));
-  assert.equal(byId(tree, "sys-seg-bar"), null, "no bottom Live | Playbooks bar (the top bar picks the job)");
+  assert.equal(byId(tree, "sys-seg-bar"), null, "no bottom tab bar (the top bar picks the job)");
   click(tree, "sys-routine-product-nightly-review", cx);
   await cx.flush();
   tree = mod.render(cx);
@@ -919,9 +917,9 @@ test("RP-10. Drawer: rows and inspector run full width inside the drawer and Esc
   assert.equal(mod.handleEscape(cx), true);
   assert.equal(mod.system.inspector, null);
   click(mod.render(cx), "sys-routine-product-nightly-review", cx);
-  // The top bar's Live job (nav open_view live) moves the drawer and closes the inspector.
-  mod.setMissionView("live", cx);
-  assert.equal(mod.system.inspector, null, "switching to Live closes it");
+  // The top bar's Agents job (nav open_view agents) moves the drawer off Machine and closes the inspector.
+  mod.setMissionView("agents", cx);
+  assert.equal(mod.system.inspector, null, "leaving Machine closes it");
   await mod.close(cx);
 });
 
@@ -961,7 +959,7 @@ function onDemandPayload() {
 test("RP-12. Playbooks groups mix on-demand Catch Up (first, On demand badge) with scheduled rows; filter toggles narrow them", async () => {
   const { mod, cx } = await bootPlaybooks({ payload: onDemandPayload() });
   let tree = mod.render(cx);
-  assert.match(texts(byId(tree, "sys-strip")), /8 playbooks · 2 on demand/);
+  assert.match(texts(byId(tree, "sys-playbooks-h")), /PLAYBOOKS · 8 · 2 ON DEMAND/);
   const product = byId(tree, "sys-routine-group-product");
   assert.deepEqual(product.items.map((n) => n.nodeId), ["sys-routine-product-catch-up", "sys-routine-product-nightly-review", "sys-routine-product-weekly-digest"], "on demand leads its workspace");
   assert.match(texts(byId(tree, "sys-routine-sec-product").items[0]), /PRODUCT 3 playbooks/);

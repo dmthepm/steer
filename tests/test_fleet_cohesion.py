@@ -446,7 +446,7 @@ for (const f of ["ui_helpers.js", "deck.js", "system.js", "teams.js"]) {
 }
 const data = { fleet, pulse, incident_watch: null, collected_at: new RealDate(now * 1000).toISOString() };
 vm.runInContext(`lastSystemData = ${JSON.stringify(data)}; ${JSON.stringify(workspaces.map((w) => "team:" + w.id))}.forEach((k) => openSystemTiles.add(k));`, ctx);
-const html = ctx.renderLiveSegment(data, { fleet: [], machine: [], level: "ok", levelLive: "ok" });
+const html = ctx.agentsSegmentHtml(data);
 const model = Object.fromEntries(core.fleetByTeam(fleet, pulse, { workspaces, nowSec: now, staleAgeSec: null }).teams.map((t) => [t.owner, t]));
 const out = { order: [...html.matchAll(/id="sys-team-([a-z]+)"/g)].map((m) => m[1]), html };
 for (const w of workspaces) {
@@ -463,7 +463,7 @@ console.log(JSON.stringify(out));
 
 class PulseToTeamRowTests(unittest.TestCase):
     """Server evidence to the phone's Teams row, end to end: collect_business_pulse (real), then the PWA's
-    renderLiveSegment over the shared core. Every row reads one of the five words, or a dash."""
+    agentsSegmentHtml (Fleet › Agents) over the shared core. Every row reads one of the five words, or a dash."""
 
     def _render(self, fleet, cards=None):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:

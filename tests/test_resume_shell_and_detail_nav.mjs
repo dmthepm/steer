@@ -4,7 +4,7 @@
 // only ever resumed, and a resumed page keeps the CSS and JS it loaded. The first test serves the demo from a
 // copy of this tree, changes a stylesheet under the open page (an install), then leaves and returns to the
 // app the way a phone does. The page must reload itself onto the new shell: once, and only from the plain
-// deck at rest. It holds under every open surface (System and Activity with a History search included) and
+// deck at rest. It holds under every open surface (Fleet and You with a History search included) and
 // while any dock keeps an unsent draft, blurred or closed: a link chip, a chosen team, a file on a card's
 // reply, or a file picked a moment ago whose read has not ended (it is in no draft yet). A cache that keeps
 // serving the old page gets one reload for that page, whatever the server names next.
@@ -259,8 +259,8 @@ function holdFileReads() {
 
 // What the guard must call each surface while it is up: [name, open, close, the guard's word for it].
 const SURFACES = [
-  ["System", `await openSystemPage(true, "", "live")`, `closeSystemPage()`, "page"],
-  ["Activity", `await openActivityPage("later")`, `closeSystemPage()`, "page"],
+  ["Fleet", `await openSystemPage(true, "", "machine")`, `closeSystemPage()`, "page"],
+  ["You", `openYouPage("later")`, `closeYouPage()`, "page"],
   ["Card Detail", `openDetail(allItems[0].code)`, `closeDetail()`, "page"],
   ["Settings", `openSettingsSheet()`, `closeSettingsSheet()`, "sheet"],
   ["Empty-deck mix", `openMixSheet()`, `closeMixSheet()`, "sheet"],
@@ -361,8 +361,8 @@ test("a page left open across an install reloads onto the new shell on a quiet r
   assert.equal(await comeBack(), "kept", "never reloads while a field has the keyboard");
   await p.evaluate(`document.getElementById("dumpInput").blur()`);
 
-  // System is open on Activity > History with a search typed, the keyboard gone and the list scrolled.
-  await p.evaluate(`openActivityPage("history")`);
+  // You is open on History with a search typed, the keyboard gone and the list scrolled.
+  await p.evaluate(`openYouPage("history")`);
   await p.evaluate(`(() => { toggleHistorySearch(); const i = document.getElementById("histSearchInput");
     i.value = "ship"; i.dispatchEvent(new Event("input", { bubbles: true })); })()`);
   await sleep(700);
@@ -370,11 +370,11 @@ test("a page left open across an install reloads onto the new shell on a quiet r
     const sc = document.getElementById("activityScroll"); sc.querySelector(".detail-inner").style.minHeight = "2400px"; sc.scrollTop = 300;
     return { blurred: document.activeElement !== i, top: sc.scrollTop }; })()`);
   assert.deepEqual(reading, { blurred: true, top: 300 }, "History is being read: search typed, field blurred, list scrolled");
-  assert.equal(await comeBack(), "kept", "never reloads under System (a History search and its place would be lost)");
+  assert.equal(await comeBack(), "kept", "never reloads under You (a History search and its place would be lost)");
   assert.deepEqual(await p.evaluate(`({ q: document.getElementById("histSearchInput").value, top: document.getElementById("activityScroll").scrollTop,
-    open: document.getElementById("sysPage").classList.contains("open") })`), { q: "ship", top: 300, open: true });
-  await p.evaluate(`(() => { clearHistorySearch(false); document.querySelector("#activityScroll .detail-inner").style.minHeight = ""; closeSystemPage(); })()`);
-  await atRest("System closed");
+    open: document.getElementById("youPage").classList.contains("open") })`), { q: "ship", top: 300, open: true });
+  await p.evaluate(`(() => { clearHistorySearch(false); document.querySelector("#activityScroll .detail-inner").style.minHeight = ""; closeYouPage(); })()`);
+  await atRest("You closed");
 
   // A blurred Home draft: a link chip and a chosen team live only in memory. The return must leave them, and
   // Send must post exactly what was drafted, to the team that was chosen.
@@ -659,7 +659,7 @@ function replyHeadBaselines() {
     return y;
   };
   const mid = (el) => { const b = el.getBoundingClientRect(); return (b.top + b.bottom) / 2; };
-  return [...document.querySelectorAll("#waitingList .wait-reply-h")].map((h) => {
+  return [...document.querySelectorAll("#sysScroll .wait-reply-h")].map((h) => {
     const word = h.querySelector(".prov-word");
     const mark = h.querySelector(".prov-mark");
     return {
@@ -682,7 +682,7 @@ test("Working row: every part of the agent's reply head sits on one baseline", a
   let heads = 0;
   for (const theme of ["dither", "kyoto", "paper"]) {
     const p = await page(theme);
-    await p.evaluate(`openActivityPage("working")`);
+    await p.evaluate(`openSystemPage(false, "", "agents")`);
     for (const width of [320, 390]) {
       await p.cdp("Emulation.setDeviceMetricsOverride", { width, height: 844, deviceScaleFactor: 2, mobile: true });
       for (let i = 0; i < 100 && !(await p.evaluate(`window.innerWidth === ${width}`)); i++) await sleep(20);
@@ -726,7 +726,7 @@ function sendSample() {
   document.getElementById("dumpBtn").click();
 }
 
-// Home owns the composer. System > Working owns the tabs, in the sheet's last flex row.
+// Home owns the composer. Fleet owns the Agents | Machine tabs, in the sheet's last flex row.
 // Check the painted controls on each surface, including whether a tap would reach them.
 async function checkBottomControls(notification) {
   const byId = id => document.getElementById(id);
@@ -753,14 +753,14 @@ async function checkBottomControls(notification) {
   check("composerDock");
   check("dumpInput");
   const sheet = byId("sysPage");
-  await openSystemPage(false, "", "activity:working");
+  await openSystemPage(false, "", "agents");
   finish(sheet);
   checkNotice();
   // Chrome normally gives 100vh and the visible screen the same height. Also
   // model WebKit reporting a sheet one status inset taller than the screen.
   for (const height of ["", "calc(100vh + 59px)"]) {
     sheet.style.height = height;
-    for (const id of ["sysSegBar", "sysSeg-activity", "sysSeg-live", "sysSeg-playbooks"]) check(id);
+    for (const id of ["sysSegBar", "sysSeg-agents", "sysSeg-machine"]) check(id);
   }
   sheet.style.height = "";
   closeSystemPage();
@@ -794,12 +794,12 @@ test("pageshow updates the viewport without erasing another tab's Home draft", a
   assert.deepEqual([...empty.errors(), ...writer.errors()], []);
 });
 
-test("System tabs remain tappable across the keyboard threshold and real page zoom", async t => {
+test("Fleet tabs remain tappable across the keyboard threshold and real page zoom", async t => {
   const why = skipReason();
   if (why) return t.skip(why);
   const { page } = await launch(t, ROOT, { standalone: true });
   const p = await page();
-  await p.evaluate('openActivityPage("working")');
+  await p.evaluate('openSystemPage(false, "", "agents")');
   await p.evaluate('document.getElementById("sysPage").getAnimations().forEach(a => a.finish())');
   assert.ok(await p.evaluate(`!document.querySelector("#sysPage .composer-dock, :is(input, textarea):focus")`));
   const checkTabs = async label => {
@@ -813,7 +813,7 @@ test("System tabs remain tappable across the keyboard threshold and real page zo
         }).map(tab => tab.id) };
     })()`);
     assert.ok(Math.abs(result.bottom - result.height) <= 0.5, `${label}: ${JSON.stringify(result)}`);
-    assert.deepEqual(result.hits, ["sysSeg-activity", "sysSeg-live", "sysSeg-playbooks"], label);
+    assert.deepEqual(result.hits, ["sysSeg-agents", "sysSeg-machine"], label);
   };
   for (const scale of [1.07, 1.08]) {
     await p.cdp("Emulation.setPageScaleFactor", { pageScaleFactor: scale });
@@ -895,7 +895,7 @@ test("Card Detail System composer stays visible and tappable when standalone 100
   assert.deepEqual(p.errors(), []);
 });
 
-test("standalone Home composer and System tabs stay on screen through Send, bell and banner", async t => {
+test("standalone Home composer and Fleet tabs stay on screen through Send, bell and banner", async t => {
   const why = skipReason();
   if (why) return t.skip(why);
   for (const scheme of ["dark", "light"]) for (const motion of ["no-preference", "reduce"]) {
@@ -929,7 +929,7 @@ test("standalone Home composer and System tabs stay on screen through Send, bell
 
     // A restored sheet can have a smaller visual viewport before any resize event.
     await p.evaluate(`(async () => {
-      await openActivityPage("working");
+      await openSystemPage(false, "", "agents");
       Object.defineProperty(visualViewport, "height", { value: 785 });
       window.dispatchEvent(new PageTransitionEvent("pageshow"));
     })()`);

@@ -27,29 +27,29 @@
       "words": "steer deck cards queue decisions"
     },
     {
-      "title": "Steer: Open Activity",
-      "command": "steer-tabs.open_activity",
-      "words": "steer activity working teams agents"
+      "title": "Steer: Open Agents (Fleet)",
+      "command": "steer-tabs.open_agents",
+      "words": "steer agents fleet teams working in flight activity priority"
     },
     {
-      "title": "Steer: Open Live",
-      "command": "steer-tabs.open_live",
-      "words": "steer live health pools vitals fleet"
+      "title": "Steer: Open Machine (Fleet)",
+      "command": "steer-tabs.open_machine",
+      "words": "steer machine alerts quota host vitals watchers playbooks routines live"
     },
     {
-      "title": "Steer: Open Playbooks",
-      "command": "steer-tabs.open_playbooks",
-      "words": "steer playbooks routines schedules machine"
+      "title": "Steer: Open You",
+      "command": "steer-tabs.open_you",
+      "words": "steer you later saved snoozed history decisions"
     },
     {
-      "title": "Steer: Open Settings",
+      "title": "Steer: Open You › Settings",
       "command": "steer-tabs.open_settings",
-      "words": "steer settings setup server token"
+      "words": "steer settings setup server token theme"
     },
     {
-      "title": "Steer: Open System (smart landing)",
+      "title": "Steer: Open Fleet (always lands on Agents)",
       "command": "steer-tabs.open_system",
-      "words": "steer system health pools vitals fleet"
+      "words": "steer fleet system agents machine health"
     },
     {
       "title": "Steer: Quick Dump",

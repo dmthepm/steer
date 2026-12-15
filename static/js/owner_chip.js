@@ -59,8 +59,3 @@ function ownerChipHtml(owner, cls = "owner-label", label = ownerName(owner)) {
   const sys = isSystemOwnerPwa(owner);
   return `<span class="${cls}${sys ? " owner-chip is-system" : ""}">${ownerMarkHtml(owner, label)}</span>`;
 }
-
-/** Activity › Working groups: shared core order (System pinned first). */
-function groupWaitingByOwnerPwa(waiting) {
-  return window.SteerCore.groupWaitingByOwner(waiting, { workspaces: chipWorkspaces() });
-}

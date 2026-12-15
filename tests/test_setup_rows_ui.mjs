@@ -9,6 +9,9 @@ import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
+// Fleet, both tabs: Agents (alert line, one card per workspace) then Machine (band, Needs you, infra, Playbooks).
+const fleetHtml = (ctx, data) => ctx.agentsSegmentHtml(data) + ctx.renderMachineSegment(data);
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
 const core = await import(path.join(ROOT, "shared/steer_core.js"));
@@ -159,8 +162,9 @@ test("placement: Needs you, loud tiles, empty Teams / Other boxes / Watchers / P
     ],
   };
   const scopes = core.scopeAlerts(loud);
-  const html = ctx.renderLiveSegment(loud, scopes);
-  assert.deepEqual(fixButtons(html), ["setup:teams", "tile:push", "setup:other_boxes"]);
+  const html = fleetHtml(ctx, loud, scopes);
+  // Agents (Teams setup), then Machine (loud tile, other boxes, then Playbooks' own setup row while none exist).
+  assert.deepEqual(fixButtons(html), ["setup:teams", "tile:push", "setup:other_boxes", "setup:playbooks"]);
   assert.match(html, /No agents reported yet\.<\/div><div class="fix-row" data-fix-row="teams">/, "a lone pinned System row is still 'no agents'");
   assert.match(html, /No other boxes reporting yet\.<\/div><div class="fix-row" data-fix-row="other_boxes">/);
 
@@ -168,6 +172,7 @@ test("placement: Needs you, loud tiles, empty Teams / Other boxes / Watchers / P
   const calm = {
     fleet: [{ owner: "ops", name: "ops-orchestrator", role_kind: "orchestrator", state: "working" }],
     pulse: [], incident_watch: null, machine: { host: "box" },
+    routines: [{ id: "morning-brief", owner: "ops", mode: "routine", schedule: "0 6 * * *", timezone: "UTC", enabled: true, status: "scheduled", kind: "cli_skill" }],
     tiles: [
       { id: "memory", group: "host", source: "local", label: "Memory", value: "21%", pct: 21, level: "ok" },
       { id: "push", group: "watchers", source: "local", label: "Push", value: "ok", level: "ok" },
@@ -175,9 +180,9 @@ test("placement: Needs you, loud tiles, empty Teams / Other boxes / Watchers / P
     ],
   };
   vm.runInContext('openSystemTiles.add("band:infra"); openSystemTiles.add("band:host")', ctx);
-  assert.deepEqual(fixButtons(ctx.renderLiveSegment(calm, core.scopeAlerts(calm))), [], "healthy Live: zero setup / fix chrome");
+  assert.deepEqual(fixButtons(fleetHtml(ctx, calm, core.scopeAlerts(calm))), [], "healthy Live: zero setup / fix chrome");
   const bare = { ...calm, tiles: calm.tiles.filter((t) => t.group === "host") };
-  assert.deepEqual(fixButtons(ctx.renderLiveSegment(bare, core.scopeAlerts(bare))).sort(), ["setup:other_boxes", "setup:watchers"]);
+  assert.deepEqual(fixButtons(fleetHtml(ctx, bare, core.scopeAlerts(bare))).sort(), ["setup:other_boxes", "setup:watchers"]);
 
   // Playbooks: a routine needing care gets one button; a healthy one none; empty → setup row.
   const routines = [
@@ -185,7 +190,7 @@ test("placement: Needs you, loud tiles, empty Teams / Other boxes / Watchers / P
     { id: "morning-brief", owner: "ops", mode: "routine", schedule: "0 6 * * *", timezone: "UTC", enabled: true, status: "scheduled", kind: "cli_skill" },
   ];
   assert.deepEqual(fixButtons(ctx.routineGroupsHtml(routines, Date.now(), { scheduled: false, onDemand: false })), ["routine:nightly-review"]);
-  assert.deepEqual(fixButtons(ctx.renderPlaybooksSegment({ routines: [], routine_presets: [] })), ["setup:playbooks"]);
+  assert.deepEqual(fixButtons(ctx.renderPlaybooksSection({ routines: [], routine_presets: [] })), ["setup:playbooks"]);
   assert.match(read("static/css/components.css"), /\.fix-row\.is-routine \+ \.routine-row \{ border-top: 1px solid var\(--border\); \}/);
 });
 

@@ -400,11 +400,12 @@ function settle(mod, cx, w) {
 }
 
 /**
- * Live > Teams fully open (every row, the quiet folds, the inline priority editor) keeps the hairline
- * grammar at this width: one container, typeScale() text only, every row at least 58px tall.
+ * Fleet › Agents fully open (every team row, the quiet folds, the inline priority editor) keeps the hairline
+ * grammar at this width: one card per workspace, typeScale() text only, every row at least 58px tall.
  */
 function assertTeamsOpen(mod, cx, w, label) {
-  const owners = (byId(settle(mod, cx, w), "sys-teams")?.items || []).map((n) => n.nodeId.replace("sys-team-", ""));
+  const owners = (byId(settle(mod, cx, w), "sys-teams")?.items || [])
+    .filter((n) => /^agents-card-/.test(n.nodeId)).map((n) => n.nodeId.replace("agents-card-", ""));
   assert.ok(owners.length >= 2, `${label}: Teams list rendered`);
   for (const owner of owners) {
     mod.system.openTiles.add(`team:${owner}`);
@@ -522,7 +523,7 @@ function assertBandFits(tree, colW, label) {
   if (value) assert.ok(est(value) <= half - 24, `${label}: quota value fits`);
 }
 
-test("WM-1. Mission Control width × pane matrix: queue header, pills, rail, Detail, Live and Playbooks at every width", async () => {
+test("WM-1. Mission Control width × pane matrix: queue header, pills, rail, Detail, Agents and Machine at every width", async () => {
   const { mod, cx } = await bootMission();
   const { need, count } = fullPillNeed(mod, cx);
   assert.equal(count, 5, "All + 4 workspaces");
@@ -532,7 +533,7 @@ test("WM-1. Mission Control width × pane matrix: queue header, pills, rail, Det
   let prevRail = 0;
   for (const w of MISSION_WIDTHS) {
     const compact = w < mission.COMPACT_MISSION_PX;
-    for (const [view, detail] of [["deck", false], ["deck", true], ["actions", false], ["activity", false], ["live", false], ["playbooks", false]]) {
+    for (const [view, detail] of [["deck", false], ["deck", true], ["actions", false], ["agents", false], ["machine", false]]) {
       const label = `${view}${detail ? "+detail" : ""}@${w}`;
       const tree = await missionRender(mod, cx, w, view, { detail });
       assert.equal(mod.missionWidth, w);
@@ -553,7 +554,11 @@ test("WM-1. Mission Control width × pane matrix: queue header, pills, rail, Det
         const compactId = view === "deck" ? "mission-deck-compact" : "mission-actions-compact";
         assert.equal(Boolean(byId(tree, compactId)), compact, `${label}: single-column only below ${mission.COMPACT_MISSION_PX}px`);
       }
-      if (view === "activity") assert.equal(Boolean(byId(tree, "activity-compact")), compact, `${label}: Activity collapse line`);
+      if (view === "agents") {
+        assert.equal(Boolean(byId(tree, "activity-compact")), compact, `${label}: Agents collapse line`);
+        for (const id of ["sys-vitals-band", "sys-pb-filters", "sys-needs"]) assert.equal(byId(tree, id), null, `${label}: no #${id} on Agents`);
+        assertTeamsOpen(mod, cx, w, label);
+      }
 
       if (view === "deck" && !compact) {
         const rail = byId(tree, "mission-rail").props.w;
@@ -579,14 +584,24 @@ test("WM-1. Mission Control width × pane matrix: queue header, pills, rail, Det
         if (cta) assert.equal(cta.props.px, body.props.px, `${label}: CTA bar aligns with the Detail measure`);
         if (w >= 1280) assert.ok(body.props.px > 16, `${label}: wide Detail is centred, not stretched`);
       }
-      if (view === "live") {
+      if (view === "machine") {
         const grid = byId(tree, "sys-grid");
         const cols = grid ? grid.items.length : 1;
-        assert.equal(cols, w < 520 ? 1 : 2, `${label}: Live columns`);
+        assert.equal(cols, w < 520 ? 1 : 2, `${label}: Machine columns`);
         const colW = (w - 24 - 12 * (cols - 1)) / cols;
-        assert.ok(colW >= MIN_TILE_PX, `${label}: Live column ${colW}px < ${MIN_TILE_PX}`);
+        assert.ok(colW >= MIN_TILE_PX, `${label}: Machine column ${colW}px < ${MIN_TILE_PX}`);
         assertBandFits(tree, colW, label);
-        for (const id of ["sys-routines", "sys-presets", "sys-tiles-routines"]) assert.equal(byId(tree, id), null, `${label}: no #${id} on Live`);
+        assert.equal(byId(tree, "sys-teams"), null, `${label}: teams live on Agents`);
+        // Playbooks: column B when there are two, under the vitals when there is one.
+        if (cols === 2) assert.ok(byId(byId(tree, "sys-col-b"), "sys-playbooks"), `${label}: Playbooks in column B`);
+        assert.ok(byId(tree, "sys-pb-filters"), `${label}: filter toggles`);
+        assert.ok(contentWidth(byId(tree, "sys-pb-filters")) <= colW, `${label}: both filter toggles fit one row`);
+        // This server predates routines[]: Playbooks keeps the read-only Routines tiles, sized by its column.
+        const pbRows = findAll(byId(tree, "sys-playbooks"), (n) => typeof n.nodeId === "string" && /^sys-tiles-.*-row-0$/.test(n.nodeId));
+        assert.ok(pbRows.length, `${label}: routines tile grid rendered`);
+        const pcols = pbRows[0].items.length;
+        const ptileW = (colW - 8 * (pcols - 1)) / pcols;
+        assert.ok(ptileW >= MIN_TILE_PX, `${label}: Playbooks tile ${ptileW}px < ${MIN_TILE_PX}`);
         // Expanded Capacity / Host tiles size their grid by column A, never under the tile floor.
         mod.system.openTiles.add("band:capacity");
         mod.system.openTiles.add("band:host");
@@ -594,25 +609,12 @@ test("WM-1. Mission Control width × pane matrix: queue header, pills, rail, Det
         assert.ok(borderDepth(open) <= 1, `${label}+tiles: border depth ${borderDepth(open)}`);
         assertScaleSizes(open, `${label}+tiles`);
         const rowsOfTiles = findAll(open, (n) => typeof n.nodeId === "string" && /^sys-tiles-.*-row-0$/.test(n.nodeId));
-        assert.ok(rowsOfTiles.length >= 2, `${label}: expanded tile grids`);
+        assert.ok(rowsOfTiles.length >= 3, `${label}: expanded tile grids`);
         const tcols = rowsOfTiles[0].items.length;
         const tileW = (colW - 8 * (tcols - 1)) / tcols;
-        assert.ok(tileW >= MIN_TILE_PX, `${label}: Live tile ${tileW}px < ${MIN_TILE_PX}`);
+        assert.ok(tileW >= MIN_TILE_PX, `${label}: Machine tile ${tileW}px < ${MIN_TILE_PX}`);
         mod.system.openTiles.delete("band:capacity");
         mod.system.openTiles.delete("band:host");
-        assertTeamsOpen(mod, cx, w, label);
-      }
-      if (view === "playbooks") {
-        assert.ok(byId(tree, "sys-pb-filters"), `${label}: filter toggles`);
-        assert.ok(contentWidth(byId(tree, "sys-pb-filters")) <= w - 24, `${label}: both filter toggles fit one row`);
-        // This server predates routines[]: Playbooks keeps the read-only Routines tiles.
-        const rowsOfTiles = findAll(tree, (n) => typeof n.nodeId === "string" && /^sys-tiles-.*-row-0$/.test(n.nodeId));
-        assert.ok(rowsOfTiles.length, `${label}: routines tile grid rendered`);
-        const cols = rowsOfTiles[0].items.length;
-        assert.equal(cols, core.tileGridColumns("mission", w), `${label}: Playbooks tile columns`);
-        const tileW = (w - 24 - 8 * (cols - 1)) / cols;
-        assert.ok(tileW >= MIN_TILE_PX, `${label}: Playbooks tile ${tileW}px < ${MIN_TILE_PX}`);
-        assert.equal(byId(tree, "sys-vitals-band"), null, `${label}: vitals live in Live`);
       }
     }
   }
@@ -700,7 +702,7 @@ test("WM-3. +N overflow: hidden pills open in a tray, the active filter is alway
   await mod.close(cx);
 });
 
-test("WM-4. Drawer widths: Live band + tiles, Playbooks tiles and deck cards at 280..640px", async () => {
+test("WM-4. Drawer widths: Machine band + tiles + Playbooks, Agents team rows and deck cards at 280..640px", async () => {
   h.reset();
   setStage("terminals");
   (function show(n) {
@@ -714,11 +716,11 @@ test("WM-4. Drawer widths: Live band + tiles, Playbooks tiles and deck cards at 
   for (const w of DRAWER_WIDTHS) {
     mod.detailCode = null;
     mod.detailItem = null;
-    mod.drawerTab = "system";
-    mod.system.segment = "playbooks";
+    mod.drawerTab = "machine";
+    mod.system.segment = "machine";
     let tree = settle(mod, cx, w);
     assert.equal(mod.system.width, w, `drawer@${w}: width measured`);
-    let row0 = findAll(tree, (n) => typeof n.nodeId === "string" && /^sys-tiles-.*-row-0$/.test(n.nodeId))[0];
+    let row0 = findAll(byId(tree, "sys-playbooks"), (n) => typeof n.nodeId === "string" && /^sys-tiles-.*-row-0$/.test(n.nodeId))[0];
     let cols = row0.items.length;
     assert.equal(cols, w < 340 ? 1 : 2, `drawer@${w}: Playbooks tile columns`);
     assert.ok((w - 24 - 8 * (cols - 1)) / cols >= MIN_TILE_PX, `drawer@${w}: Playbooks tile width`);
@@ -726,22 +728,21 @@ test("WM-4. Drawer widths: Live band + tiles, Playbooks tiles and deck cards at 
     assertScaleSizes(tree, `drawer-playbooks@${w}`);
     assert.ok(borderDepth(tree) <= 1, `drawer-playbooks@${w}: border depth`);
 
-    mod.system.segment = "live";
-    tree = settle(mod, cx, w);
-    assert.equal(byId(tree, "sys-grid"), null, `drawer@${w}: Live is one column`);
+    assert.equal(byId(tree, "sys-grid"), null, `drawer@${w}: Machine is one column`);
     assertBandFits(tree, w - 24, `drawer@${w}`);
-    assert.equal(byId(tree, "sys-seg-bar"), null, `drawer@${w}: no bottom Live | Playbooks bar`);
+    assert.equal(byId(tree, "sys-seg-bar"), null, `drawer@${w}: no bottom tab bar`);
     mod.system.openTiles.add("band:host");
     tree = settle(mod, cx, w);
     row0 = findAll(tree, (n) => typeof n.nodeId === "string" && /^sys-tiles-.*-row-0$/.test(n.nodeId))[0];
     cols = row0.items.length;
-    assert.equal(cols, w < 340 ? 1 : 2, `drawer@${w}: Live tile columns`);
+    assert.equal(cols, w < 340 ? 1 : 2, `drawer@${w}: Machine tile columns`);
     const tileW = (w - 24 - 8 * (cols - 1)) / cols;
     assert.ok(tileW >= MIN_TILE_PX, `drawer@${w}: tile ${tileW}px < ${MIN_TILE_PX}`);
-    assertScaleSizes(tree, `drawer-live@${w}`);
-    assert.ok(borderDepth(tree) <= 1, `drawer-live@${w}: border depth`);
+    assertScaleSizes(tree, `drawer-machine@${w}`);
+    assert.ok(borderDepth(tree) <= 1, `drawer-machine@${w}: border depth`);
     mod.system.openTiles.delete("band:host");
-    assertTeamsOpen(mod, cx, w, `drawer-live@${w}`);
+    mod.drawerTab = "agents";
+    assertTeamsOpen(mod, cx, w, `drawer-agents@${w}`);
 
     mod.drawerTab = "deck";
     tree = settle(mod, cx, w);
@@ -906,7 +907,7 @@ const ROUTINE_DETAIL = {
   skill_truncated: false,
 };
 
-test("WM-8. Playbooks rows + Routine Inspector at every Mission (340..1680) and drawer (280..640) width", async () => {
+test("WM-8. Machine's Playbooks rows + Routine Inspector at every Mission (340..1680) and drawer (280..640) width", async () => {
   const state = { ...STATE, system: ROUTINE_SYSTEM, routineDetail: ROUTINE_DETAIL };
   h.reset();
   setStage("triage");
@@ -924,11 +925,13 @@ test("WM-8. Playbooks rows + Routine Inspector at every Mission (340..1680) and 
     assert.ok(byId(tree, "sys-presets") && byId(tree, "sys-routine-group-product"), `playbooks@${w}: routine rows`);
     assert.ok(borderDepth(tree) <= 1, `playbooks@${w}: border depth ${borderDepth(tree)}`);
     assertScaleSizes(tree, `playbooks@${w}`);
-    assert.ok(contentWidth(byId(tree, "sys-pb-filters")) <= w - 24, `playbooks@${w}: filter toggles fit`);
-    assert.equal(findAll(tree, (n) => typeof n.nodeId === "string" && /^sys-tiles-.*-row-0$/.test(n.nodeId)).length, 0, `playbooks@${w}: rows, never tiles`);
+    // Playbooks share Machine: column B at two columns, the full width at one.
+    const pbW = byId(tree, "sys-grid") ? (w - 24 - 12) / 2 : w - 24;
+    assert.ok(contentWidth(byId(tree, "sys-pb-filters")) <= pbW, `playbooks@${w}: filter toggles fit`);
+    assert.equal(findAll(byId(tree, "sys-playbooks"), (n) => typeof n.nodeId === "string" && /^sys-tiles-.*-row-0$/.test(n.nodeId)).length, 0, `playbooks@${w}: rows, never tiles`);
     const toggle = byId(tree, "sys-preset-toggle-balance-deck-curate");
     const row = byId(tree, "sys-preset-balance-deck-curate");
-    assert.ok(est(toggle) + 24 + 12 <= w - 24, `playbooks@${w}: the switch fits beside the title`);
+    assert.ok(est(toggle) + 24 + 12 <= pbW, `playbooks@${w}: the switch fits beside the title`);
     assert.ok(toggle.props.min_h >= 28 && row.props.py >= 8, `playbooks@${w}: comfortable row + switch`);
 
     for (const [owner, id] of [["product", "nightly-architecture-review"], ["steer", "balance-deck-curate"], ["ops", "release-watch"]]) {
@@ -969,8 +972,8 @@ test("WM-8. Playbooks rows + Routine Inspector at every Mission (340..1680) and 
   const d = await bootMod("drawer", state);
   d.mod.system.data = ROUTINE_SYSTEM;
   for (const w of DRAWER_WIDTHS) {
-    d.mod.drawerTab = "system";
-    d.mod.system.segment = "playbooks";
+    d.mod.drawerTab = "machine";
+    d.mod.system.segment = "machine";
     d.mod.system.inspector = null;
     let tree = settle(d.mod, d.cx, w);
     assert.ok(byId(tree, "sys-presets"), `drawer@${w}: rows`);
@@ -995,12 +998,12 @@ test("WM-9. One job bar: no segment clips from 1024 to 2560px windows at 11-20px
   const FONTS = [11, 12, 14, 16, 18, 20];
   const BADGES = {
     calm: { total: 0 },
-    loud: { total: 128, urgent: 3, working: 120, levelLive: "crit", levelPlaybooks: "warn", sysLevel: "crit" },
+    loud: { total: 128, urgent: 3, working: 120, later: 12, levelLive: "crit", levelPlaybooks: "warn", sysLevel: "crit" },
     offline: { total: 7, working: 99, offline: true, levelPlaybooks: "warn" },
   };
   const SIDEBARS = [{ px: 268 }, { px: 44 }, { hidden: true }];
   const PLACES = [{ stage: "terminals", docked: false }, { stage: "terminals", docked: true }, { stage: "triage", docked: false }];
-  const JOBS = [["terminals", "Terminals"], ["deck", "Deck"], ["activity", "Activity"], ["live", "Live"], ["playbooks", "Playbooks"]];
+  const JOBS = [["terminals", "Terminals"], ["deck", "Deck"], ["agents", "Agents"], ["machine", "Machine"]];
   const levels = new Map();
   let renders = 0;
   for (const platform of ["linux", "macos"]) {
@@ -1043,13 +1046,19 @@ test("WM-9. One job bar: no segment clips from 1024 to 2560px windows at 11-20px
                 for (const n of findAll(seg, () => true)) assert.notEqual(n.props.truncate, true, `${label}: ${id} never truncates`);
               }
               assert.equal(texts(tree).match(/\bDeck\b/g).length, 1, `${label}: Deck once`);
+              // You sits where the gear was: its label whole, never truncated, at every density.
+              const you = byId(tree, "steer-you-btn");
+              assert.ok(you, `${label}: You button`);
+              assert.match(texts(you), /^You\b/, `${label}: You label whole`);
+              for (const n of findAll(you, () => true)) assert.notEqual(n.props.truncate, true, `${label}: You never truncates`);
+              assert.equal(byId(tree, "steer-settings-btn"), null, `${label}: no gear`);
               assert.equal(byId(tree, "steer-panel-strip"), null, `${label}: no Files | Changes on the bar`);
-              // Activity carries a working count in the loud / offline badges: `· N` text vs a dot tells L1 from L2.
+              // Agents carries a working count in the loud / offline badges: `· N` text vs a dot tells L1 from L2.
               const hasCount = badgeName !== "calm";
               const level = bus.BAR_DENSITIES.findIndex((d) => d.segPx === byId(tree, "steer-job-deck").props.px
                 && d.gap === right.props.gap
                 && !/\bDump\b/.test(texts(byId(tree, "steer-dump-btn"))) === d.iconDump
-                && (!hasCount || Boolean(byId(tree, "steer-job-activity-count")) === d.countText));
+                && (!hasCount || Boolean(byId(tree, "steer-job-agents-count")) === d.countText));
               assert.ok(level >= 0, `${label}: a known density`);
               assert.ok(level <= prevLevel, `${label}: a wider window never picks a denser level (${prevLevel} -> ${level})`);
               prevLevel = level;
@@ -1072,18 +1081,19 @@ test("WM-9. One job bar: no segment clips from 1024 to 2560px windows at 11-20px
   const pick = (win, font, sidePx) => {
     const ts = { sub: font - 2, pill: Math.max(11.5, font - 2.5) };
     const segs = barBus.jobBarView(BADGES.loud, { stage: "terminals" });
-    return barBus.pickBarDensity(segs, ts, win - sidePx - 1, { windowButtons: true });
+    const you = barBus.youButtonView(BADGES.loud, { stage: "terminals" });
+    return barBus.pickBarDensity(segs, ts, win - sidePx - 1, { windowButtons: true, you });
   };
   assert.equal(pick(1920, 14, 268).density.level, 0);
   assert.equal(pick(1440, 14, 268).density.level, 0);
   assert.ok(pick(1024, 20, 268).fits, "1024px / 20px / sidebar expanded fits");
-  // Without Files | Changes the bar keeps its full form to 1280px at 20px and keeps counts as text to 1152px.
+  // Three jobs and You: the bar keeps its full form to 1280px at 20px and keeps counts as text to 1152px.
   assert.equal(pick(1280, 20, 268).density.level, 0);
-  assert.equal(pick(1152, 20, 268).density.level, 2);
+  assert.equal(pick(1152, 20, 268).density.level, 1);
   assert.equal(pick(1024, 20, 268).density.level, 3);
   // Narrower than the matrix, the densest level still does its job.
-  assert.equal(pick(960, 20, 268).density.level, 4);
-  assert.ok(pick(960, 20, 268).fits, "960px / 20px / sidebar expanded fits at the densest level");
+  assert.equal(pick(900, 20, 268).density.level, 4);
+  assert.ok(pick(900, 20, 268).fits, "900px / 20px / sidebar expanded fits at the densest level");
 });
 
 test("WM-10. The System pill is pinned after All and never folds into +N, down to the narrowest rail", async () => {
@@ -1125,7 +1135,7 @@ test("WM-10. The System pill is pinned after All and never folds into +N, down t
   await mod.close(cx);
 });
 
-test("WM-11. One name per thing in Herdr: the >_ badge on cards, Working, Teams and Playbooks; host head; All", async () => {
+test("WM-11. One name per thing in Herdr: the >_ badge on cards, Agents, History and Playbooks; host head; All", async () => {
   const { mod, cx } = await bootMission();
   mod.workspaces = WORKSPACES.map((w) => ({ ...w, kind: w.id === "ops" ? "system" : "workspace" }));
   const hasMark = (node) => Boolean(node) && findAll(node, (n) => n.tag === "svg" && /icons\/terminal\.svg$/.test(n.props.path || "")).length > 0;
@@ -1140,32 +1150,33 @@ test("WM-11. One name per thing in Herdr: the >_ badge on cards, Working, Teams 
     assert.match(texts(btn), /Open shell/);
   }
 
-  // Live: the System team row keeps its badge and sorts like every other team (worst state first); the host column head is the host name.
+  // Agents: one card per workspace, worst state first (System unpinned), the team row then its In flight
+  // rows; only the System card wears the >_ mark. Machine's host column head is the host name.
   const data = { ...STATE.system, fleet: [...STATE.system.fleet, { name: "ops-orchestrator", owner: "ops", role: "orchestrator", state: "idle" }], pulse: [{ owner: "product", state: "waiting_on_you", blocking_code: "D10" }] };
   mod.system.data = data;
-  tree = await missionRender(mod, cx, 1280, "live");
+  mod.waiting = [{ code: "W2", kind: "dump", owner: "product", subject: "Draft", waiting_since: isoAgo(4e3) }, ...STATE.waiting];
+  tree = await missionRender(mod, cx, 1280, "agents");
   mod.system.data = data;
   tree = settle(mod, cx, 1280);
   const teams = byId(tree, "sys-teams");
   assert.ok(teams, "Teams list");
-  assert.equal(teams.items[0].nodeId, "sys-team-product", "the team waiting on the operator leads; System is not pinned");
-  assert.ok(teams.items.some((n) => n.nodeId === "sys-team-ops"), "System row listed");
+  const cardsIds = teams.items.map((n) => n.nodeId).filter((id) => /^agents-card-/.test(id));
+  assert.equal(cardsIds[0], "agents-card-product", "the team waiting on the operator leads; System is not pinned");
+  assert.ok(cardsIds.includes("agents-card-ops"), "System card listed");
+  assert.equal(byId(teams, "agents-card-ops").items[0].nodeId, "sys-team-ops", "the team row heads its card");
+  assert.ok(byId(byId(teams, "agents-card-ops"), "activity-working-row-W1"), "ops work in flight sits in the ops card");
+  assert.ok(byId(byId(teams, "agents-card-product"), "activity-working-row-W2"), "product work in flight sits in the product card");
   assert.ok(hasMark(byId(teams, "sys-team-mark-ops")));
   assert.equal(findAll(teams, (n) => n.tag === "svg" && /icons\/terminal\.svg$/.test(n.props.path || "")).length, 1, "only System wears the >_ mark");
-  assert.match(texts(byId(tree, "sys-band-host")), /WORKSTATION/, "host column head = host name");
-  assert.doesNotMatch(texts(teams), /Workstation/i, "Teams never show a machine");
-
-  // Working: the System group is pinned first under its badge.
-  mod.waiting = [{ code: "W2", kind: "dump", owner: "product", subject: "Draft", waiting_since: isoAgo(4e3) }, ...STATE.waiting];
-  tree = await missionRender(mod, cx, 1280, "activity");
-  const groups = findAll(tree, (n) => /^activity-working-group-/.test(n.nodeId || "")).map((n) => n.nodeId.replace("activity-working-group-", ""));
-  assert.deepEqual(groups, ["ops", "product"], "Working groups lead with System");
-  assert.equal(findAll(tree, (n) => /^activity-catchup-/.test(n.nodeId || "")).length, 0, "no Catch me up on Working group heads");
+  assert.doesNotMatch(texts(teams), /Workstation/i, "Agents never show a machine");
+  assert.equal(findAll(tree, (n) => /^activity-catchup-|^sys-team-catchup-/.test(n.nodeId || "")).length, 0, "no Catch me up on Agents");
   assert.doesNotMatch(texts(tree), /Catch me up/);
+  tree = await missionRender(mod, cx, 1280, "machine");
+  assert.match(texts(byId(tree, "sys-band-host")), /WORKSTATION/, "host column head = host name");
 
-  // History: one card per workspace like Working, System pinned first under its badge, then a hairline.
-  mod.activity.segment = "history";
-  mod.activity.segmentPicked = true;
+  // You › History: one card per workspace, System pinned first under its badge, then a hairline.
+  await missionRender(mod, cx, 1280, "you:history");
+  assert.equal(mod.activity.segment, "history");
   mod.activity.loaded = true;
   mod.activity.items = [
     { code: "P7", root_code: "P7", owner: "product", title: "Ship pricing", last_at: isoAgo(1e3), outcome: { type: "done", text: "Shipped" } },
@@ -1178,8 +1189,8 @@ test("WM-11. One name per thing in Herdr: the >_ badge on cards, Working, Teams 
   assert.ok(byId(tree, "activity-history-divider"), "hairline after System");
   assert.equal(byId(tree, "activity-owner-all"), null, "no V1 owner chip row");
 
-  // Playbooks: System group, a 1px hairline, then the businesses.
-  mod.setMissionView("playbooks", cx);
+  // Machine's Playbooks: System group, a 1px hairline, then the businesses.
+  mod.setMissionView("machine", cx);
   mod.system.data = { ...ROUTINE_SYSTEM, routine_presets: [] };
   tree = settle(mod, cx, 1280);
   const rows = byId(tree, "sys-routines");

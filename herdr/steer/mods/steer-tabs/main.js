@@ -2,10 +2,11 @@
 //
 //   Left:  sidebar button (Settings › Look › Sidebar button = hide, or a hidden sidebar),
 //          the shown space's tabs (status dot, close ×) and the + menu.
-//   Right: the job bar `Terminals | Deck · N | Activity · N | Live ● | Playbooks ●` (Terminals is
-//          Coding Mode; every job opens Mission Control on that view; the Deck drawer, when docked
-//          beside the terminals, underlines its job while Terminals stays filled), + Dump (Quick
-//          Dump dialog), the Settings gear and window buttons where the system draws none. A density
+//   Right: the job bar `Terminals | Deck · N | Agents · N | Machine ●` (Terminals is Coding Mode;
+//          every job opens Mission Control on that view; the Deck drawer, when docked beside the
+//          terminals, underlines its job while Terminals stays filled), + Dump (Quick Dump dialog),
+//          the You button where the gear was (Later · History · Settings; `You · N` while Later is
+//          not empty) and window buttons where the system draws none. A density
 //          ladder (L0..L4, steer_bus.js BAR_DENSITIES) keeps every job segment whole from 1024 to
 //          2560px windows at 11-20px fonts. The bar has no Files | Changes buttons: the right panel
 //          only hosts the docked drawer, so a Files or Changes panel left open is hidden.
@@ -53,6 +54,7 @@ import {
   isCollapsedWidth,
   jobBarView,
   jobForView,
+  youButtonView,
   liveTerminalAddresses,
   makeNav,
   nodeHidden,
@@ -77,12 +79,17 @@ import { typeScale } from "./type_scale.js";
 
 export const BAR_HEIGHT = 46;
 export const DUMP_DIALOG = Object.freeze({ mod: "steer", kind: "dialog", width: 560, height: 360, props: Object.freeze({ role: "dump" }) });
-/** Job commands (palette / keys) → the job they open. `open_actions` lands on Deck with the Actions chip. */
+/**
+ * Job commands (palette / keys) → the job they open. `open_actions` lands on Deck with the Actions chip. The older
+ * command names stay bound for existing keys and palette history: Activity → Agents, Live / Playbooks → Machine.
+ */
 export const JOB_COMMANDS = Object.freeze({
   open_deck: "deck",
-  open_activity: "activity",
-  open_live: "live",
-  open_playbooks: "playbooks",
+  open_agents: "agents",
+  open_machine: "machine",
+  open_activity: "agents",
+  open_live: "machine",
+  open_playbooks: "machine",
 });
 const POPUP_ROLES = new Set(["new-menu"]);
 const HEX_RE = /^#[0-9a-f]{6}$/i;
@@ -312,10 +319,10 @@ export default class SteerTabs extends View {
       publishNav({ action: "open_view", view: "actions", target: "mission" });
       runAll(this.withSidebarFit(tree, stageSelectCommands(tree, "triage", this.stageOpts())));
     } else if (name === "open_system") {
-      // "system" is the smart-segment alias: Mission lands on whichever of Live | Playbooks is alerting.
-      publishNav({ action: "open_view", view: "system", target: "mission" });
-      runAll(this.withSidebarFit(tree, stageSelectCommands(tree, "triage", this.stageOpts())));
-    } else if (name === "open_settings") this.openSettings();
+      // The old System key (ctrl-shift-y) opens Fleet, which always lands on Agents (no smart landing).
+      this.pickJob("agents");
+    } else if (name === "open_you") this.openYou();
+    else if (name === "open_settings") this.openYou("settings");
     else if (Object.prototype.hasOwnProperty.call(JOB_COMMANDS, name)) this.pickJob(JOB_COMMANDS[name]);
     else if (name === "toggle_sidebar") this.toggleSidebar();
     else return false;
@@ -341,11 +348,11 @@ export default class SteerTabs extends View {
     runAll(this.withSidebarFit(tree, stageSelectCommands(tree, "triage", this.stageOpts())));
   }
 
-  /** The gear: Mission Control's Settings view. */
-  openSettings() {
+  /** The You button (where the gear was): Mission Control's You view, or one of its sections. */
+  openYou(section = "") {
     const tree = this.tree();
-    this.job = "settings";
-    publishNav({ action: "open_view", view: "settings", target: "mission" });
+    this.job = "you";
+    publishNav({ action: "open_view", view: section ? `you:${section}` : "you", target: "mission" });
     runAll(this.withSidebarFit(tree, stageSelectCommands(tree, "triage", this.stageOpts())));
   }
 
@@ -531,9 +538,10 @@ export default class SteerTabs extends View {
     const stage = stageOf(tree);
     const docked = stage !== "triage" && panelSelection(tree) === "steer-drawer";
     const segs = jobBarView(badge, { stage, job: this.job, docked, dockJob: this.dockJob || this.job });
+    const you = youButtonView(badge, { stage, job: this.job });
     const winPx = logicalWindowWidth(safe(() => appWindow(), null), safe(() => settings(), null));
-    const fit = pickBarDensity(segs, ts, tabsBlockWidth(tree, winPx), { windowButtons, leftPad, sidebarButton });
-    return { segs, ...fit };
+    const fit = pickBarDensity(segs, ts, tabsBlockWidth(tree, winPx), { windowButtons, leftPad, sidebarButton, you });
+    return { segs, you, ...fit };
   }
 
   renderJobBar(t, ts, plan) {
@@ -577,7 +585,7 @@ export default class SteerTabs extends View {
     for (const m of plan.segs) {
       kids.push(seg(m));
       if (m.id === "deck") {
-        // Hairline after Deck: Activity · Live · Playbooks are the PWA's System grouping.
+        // Hairline after Deck: Agents · Machine are the PWA's Fleet grouping.
         kids.push(h_flex().id("steer-job-sep").w(BAR_GROUP_GAP - BAR_SEG_GAP).h(16).flex_none().justify_center().child(div().w(1).h(16).bg(t.border)));
       }
     }
@@ -613,22 +621,33 @@ export default class SteerTabs extends View {
       .child(nowrap(div().text_size(ts.sub).font_semibold()).text_color(t.foreground).child("Dump"));
   }
 
-  renderGear(t) {
-    const tree = this.tree();
-    const active = stageOf(tree) === "triage" && this.job === "settings";
-    return h_flex()
-      .id("steer-settings-btn")
-      .size(BAR_ICON_PX)
+  /** The You button, where the gear was: `You` (+ `· N` while Later is not empty), filled while You shows. */
+  renderYou(t, ts, plan) {
+    const you = plan.you;
+    const d = plan.density;
+    const fg = you.active ? t.foreground : t.muted;
+    let el = h_flex()
+      .id("steer-you-btn")
+      .h(BAR_ICON_PX)
+      .min_w(BAR_ICON_PX)
+      .px(d.segPx)
+      .gap(4)
       .items_center()
       .justify_center()
       .rounded(6)
       .flex_none()
-      .bg(active ? t.background : t.chrome)
+      .bg(you.active ? t.background : t.chrome)
       .cursor_pointer()
-      .hover((s) => s.bg(active ? t.background : (t.hover || t.raised)))
+      .hover((s) => s.bg(you.active ? t.background : (t.hover || t.raised)))
       .on_mouse_down("left", stop)
-      .on_click(() => this.openSettings())
-      .child(icon("gear", 14, active ? t.foreground : t.muted));
+      .on_click(() => this.openYou())
+      .child(nowrap(div().text_size(ts.sub).font_semibold()).text_color(fg).child(you.label));
+    if (you.countLabel && d.countText) {
+      el = el.child(nowrap(div().id("steer-you-count").text_size(ts.pill).font_bold()).text_color(fg).child(`· ${you.countLabel}`));
+    } else if (you.countLabel) {
+      el = el.child(jobDot("steer-you-dot", fg, true));
+    }
+    return el;
   }
 
   renderWindowButtons(t, ts) {
@@ -721,7 +740,7 @@ export default class SteerTabs extends View {
       .child(this.renderJobBar(t, ts, plan))
       .child(this.renderDumpButton(t, ts, plan))
       .child(div().w(1).h(16).bg(t.border))
-      .child(this.renderGear(t));
+      .child(this.renderYou(t, ts, plan));
     if (wb) right.child(wb);
 
     return h_flex()

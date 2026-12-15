@@ -1,27 +1,26 @@
-// System = Live | Playbooks: GET /api/system (?refresh=1 on manual Refresh), at parity with the PWA
-// System sheet.
+// Fleet = Agents | Machine: GET /api/system (?refresh=1 on manual Refresh), at parity with the PWA Fleet page.
+// Fleet always opens on Agents (no smart landing).
 //
-//   Live      — "is everything ok right now?": a 2-column vitals band (the primary Capacity pool with
-//               its tank + Mem / Disk / Swap / Load slim meters; a click on either column expands the
-//               full Capacity / Host tiles), Needs you only while something alerts (fleet + machine
-//               one priority-ordered accordion with named actions and a header bulk audit),
-//               ONE Teams hairline list, worst state first (status mark · name · chevron, then
-//               "N of M agents · <status>" and the operator's one priority line; a click expands the
-//               priority with its inline editor, the cards waiting on the operator, the working
-//               roles and an "N quiet" fold), and a quiet
-//               1-line Watchers · Steer service · Other boxes footer that opens on its own when any
-//               of them warns. Older servers without tiles[] get the legacy Pools + Host Vitals.
-//   Playbooks — "what runs, and when?": Scheduled / On demand filter toggles (none = all), the
-//               built-in playbooks pinned on top, then one group per workspace mixing its on-demand playbooks
-//               (Catch Up) and scheduled routines (routines.js). A row opens the Routine Inspector
-//               in place of the Playbooks view.
+//   Agents  — one card per workspace (activity.js renderAgentsFeed): the team row drawn here (status mark ·
+//             name · chevron, "N of M agents · <status> · <quiet for>" and the operator's one priority line; a
+//             click expands the priority with its inline editor, the cards waiting on the operator, the
+//             working roles and an "N quiet" fold), with that workspace's requests in flight inside the card.
+//   Machine — "is the box ok, and what runs on it?": a 2-column vitals band (the primary Capacity pool with
+//             its tank + Mem / Disk / Swap / Load slim meters; a click on either column expands the full
+//             Capacity / Host tiles), Needs you only while something alerts (fleet + machine, one
+//             priority-ordered accordion with named actions and a header bulk audit), a quiet 1-line
+//             Watchers · Steer service · Other boxes footer that opens on its own when any of them warns, and
+//             Playbooks: Scheduled / On demand filter toggles (none = all), the built-in playbooks pinned on
+//             top, then one group per workspace mixing its on-demand playbooks (Catch Up) and scheduled
+//             routines (routines.js). A playbook row opens the Routine Inspector in place of Machine. Older
+//             servers without tiles[] get the legacy Pools + Host Vitals.
 //
-// Mission Control lays Live out in 1 column below 520px, else 2 (vitals · needs · infra | teams);
-// expanded tiles use tileGridColumns for their column so no tile drops under ~140px. The drawer
-// shows one segment at a time, picked by the top bar's job bar (no bottom bar). Empty slots offer a
-// 1-click setup row and warn / crit rows an `Audit & propose fix` button (prompts.js); healthy
-// surfaces add nothing. Legacy sys-* ids survive where the element still exists. Every color comes
-// from theme(). render() is pure: tile toggles, filters and segment switches happen in handlers.
+// Mission Control lays Machine out in 1 column below 520px, else 2 (vitals · needs · infra | playbooks);
+// expanded tiles use tileGridColumns for their column so no tile drops under ~140px. The drawer shows one
+// job at a time, picked by the top bar's job bar (no bottom bar). Empty slots offer a 1-click setup row and
+// warn / crit rows an `Audit & propose fix` button (prompts.js); healthy surfaces add nothing. Legacy sys-*
+// ids survive where the element still exists. Every color comes from theme(). render() is pure: tile toggles,
+// filters and tab switches happen in handlers.
 
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState } from "gpui-base";
@@ -48,11 +47,7 @@ import {
   PRIORITY_MAX_CHARS,
   poolRow,
   routineTrigger,
-  scopeAlerts,
   storedCardCode,
-  SYSTEM_SEGMENTS,
-  systemLandingSegment,
-  systemSegmentFromView,
   teamPriority,
   tileGridColumns,
 } from "./steer_core.js";
@@ -86,13 +81,6 @@ const GROUP_EMPTY_TEXT = Object.freeze({ other: "No other boxes reporting yet.",
 
 export const METER_SEGMENTS = 20;
 
-export { SYSTEM_SEGMENTS };
-
-/** "live" | "playbooks" for any accepted name (legacy fleet → live, machine → playbooks), else "". */
-export function systemSegmentOf(raw) {
-  return systemSegmentFromView(raw);
-}
-
 export function newSystemState() {
   return {
     data: null,
@@ -100,18 +88,15 @@ export function newSystemState() {
     error: "",
     seq: 0,
     openIdle: new Set(),
-    // Live > Teams priority line: the one open inline editor ({ owner, input, note }), the team whose save is
+    // Agents › team priority line: the one open inline editor ({ owner, input, note }), the team whose save is
     // in flight, the last failed change ({ owner, change }) and saved lines newer than a poll in flight.
     priorityEdit: null,
     priorityBusy: "",
     priorityFailed: null,
     priorityStamps: new Map(),
     collectedAt: "",
-    // Issue #4: the shown segment, the operator's last explicit pick, and whether the next payload
-    // may still move a smart ("system" alias) landing to the alerting job.
-    segment: "live",
-    lastSegment: "",
-    autoLand: false,
+    // The Fleet tab Mission or the drawer shows: "agents" | "machine" (Fleet always opens on Agents).
+    segment: "agents",
     openTiles: new Set(),
     needsFocus: new Map(),
     // Playbooks filter toggles: none (or both) pressed = everything.
@@ -125,7 +110,7 @@ export function newSystemState() {
     presetsSeq: 0,
     manualRefreshState: "idle",
     manualRefreshSeq: 0,
-    // Live › Needs you: the stuck-deliveries list is folded until tapped; per-id in-flight keys.
+    // Machine › Needs you: the stuck-deliveries list is folded until tapped; per-id in-flight keys.
     deliveryBusy: new Set(),
     // HS622: the last /api/system load failed, and the host age the last clock repaint announced ("" = fresh).
     failed: false,
@@ -133,7 +118,7 @@ export function newSystemState() {
   };
 }
 
-/** HS622: the Live host reading's freshness ({ stale, ageSec, text }) from the last payload and fetch outcome. */
+/** HS622: the Machine host reading's freshness ({ stale, ageSec, text }) from the last payload and fetch outcome. */
 export function liveHostAge(v, nowMs = Date.now()) {
   return hostReadingAge(v.system.data, nowMs, { failed: v.system.failed === true });
 }
@@ -156,12 +141,6 @@ export function hostAgeTick(v, cx, nowMs = Date.now()) {
 /** A stale host reading shows no old numbers in the expanded Host tiles either: dashes, unknown, no bar. */
 function blankHostGroup(g) {
   return { ...g, tiles: g.tiles.map((x) => ({ ...x, value: "—", unit: "", pct: null, pace_pct: null, level: "unknown", detail: "", more: [], vital: "", subvalue: "", segments: null })) };
-}
-
-/** Smart landing for the "system" alias: the alerting job, else the last explicit pick, else Live. */
-export function landSystemSegment(v) {
-  const s = v.system;
-  return systemLandingSegment(s.data, s.lastSegment);
 }
 
 /** Fetch /api/system; `refresh` forces a fresh server-side collection (?refresh=1). */
@@ -199,11 +178,6 @@ export function loadSystem(v, cx, { refresh = false } = {}) {
       s.error = "";
       s.failed = false;
       s.hostAgeNotified = liveHostAge(v).text;
-      if (s.autoLand && s.data) {
-        s.autoLand = false;
-        s.segment = landSystemSegment(v);
-        if (v.role === "mission" && SYSTEM_SEGMENTS.includes(v.missionView)) v.missionView = s.segment;
-      }
       const level = String(s.data?.level || "ok");
       v.sysLevel = level === "crit" || level === "warn" ? level : "ok";
       if (typeof v.updateBadge === "function") v.updateBadge();
@@ -950,7 +924,7 @@ function renderTeamBody(v, t, sc, team) {
  * edge to edge and at least 58px tall, is the disclosure: a click opens or closes the row in place, and
  * nothing on the face is its own action.
  */
-function renderTeamRow(v, t, sc, team, idx) {
+export function renderTeamRow(v, t, sc, team, idx) {
   const ts = typeScale();
   const key = `team:${team.owner}`;
   const open = v.system.openTiles.has(key);
@@ -1014,25 +988,21 @@ function renderTeamRow(v, t, sc, team, idx) {
     .when(open, (el) => el.child(renderTeamBody(v, t, sc, team)));
 }
 
-/** ONE Teams list, worst state first, then by name; the System row keeps its mark and sorts like the rest. */
-function renderTeamsList(v, t, sc, teams) {
-  // No team has reported a role or a Pulse row yet: the empty state stands in.
-  if (!teams.reported) return null;
-  const card = v_flex()
-    .id("sys-teams")
-    .w_full()
-    .rounded(10)
-    .bg(t.background)
-    .border_1()
-    .border_color(t.border)
-    .children(teams.teams.map((team, idx) => renderTeamRow(v, t, sc, team, idx)));
-  return v_flex()
-    .id("sys-teams-sec")
-    .w_full()
-    .gap(8)
-    .child(sectionLabel(t, "sys-teams-h", "Teams", teams.activeCount ? `${teams.activeCount} active` : ""))
-    .child(card);
+/**
+ * Agents' teams, worst state first, then by name (the System row keeps its mark and sorts like the rest). A snapshot
+ * that is stale or failed to load reads as a dash with its age on every row: nothing is inferred from silence.
+ */
+export function fleetTeams(v, nowSec = Date.now() / 1000) {
+  const data = v.system.data;
+  if (!data) return { teams: [], activeCount: 0, reported: false };
+  const age = liveHostAge(v, nowSec * 1000);
+  return fleetByTeam(data.fleet, data.pulse, {
+    teamOrder: (v.workspaces || []).map((w) => w?.id), workspaces: v.workspaces || [], nowSec,
+    staleAgeSec: age.stale ? (age.ageSec === null ? NaN : age.ageSec) : null,
+  });
 }
+
+export { sectionLabel as fleetSectionLabel };
 
 function systemHeader(v, t, title, strip, hostParts = null) {
   const ts = typeScale();
@@ -1088,7 +1058,7 @@ function systemShell(v, t, sc, title, strip, hostParts = null) {
   return root;
 }
 
-/** Live columns: the drawer is 1; Mission Control is 1 below 520px, then 2 (vitals | teams). */
+/** Machine columns: the drawer is 1; Mission Control is 1 below 520px, then 2 (vitals · needs · infra | playbooks). */
 export function liveColumns(surface, widthPx = 0) {
   if (surface !== "mission") return 1;
   const w = Number(widthPx);
@@ -1248,7 +1218,7 @@ function renderInfraFooter(v, t, sc, groups, columns, ids) {
 }
 
 /** No teams reported: the quiet line plus a 1-click setup row. */
-function renderTeamsEmpty(v, t) {
+export function renderTeamsEmpty(v, t) {
   const row = renderSetupRow(v, t, "teams", "sys-teams-empty");
   return v_flex()
     .id("sys-teams-empty")
@@ -1258,42 +1228,38 @@ function renderTeamsEmpty(v, t) {
     .when(Boolean(row), (el) => el.child(row));
 }
 
-/** Live: "is everything ok right now?" — vitals band, Needs you (only while alerting), Teams, infra. */
-export function renderLiveView(v, t, { columns = 1, tileColumns = 2, nowSec = Date.now() / 1000 } = {}) {
+/**
+ * Machine: "is the box ok, and what runs on it?" — vitals band, Needs you (only while alerting), the infra
+ * footer, then Playbooks (a second column on a wide Mission Control).
+ */
+export function renderMachineView(v, t, { columns = 1, tileColumns = 2, playbookColumns = 2, nowSec = Date.now() / 1000 } = {}) {
   const sc = semanticColors(t);
   const data = v.system.data;
   const strip = data ? [Array.isArray(data.tiles) ? machineStripSummary(data) : "", fleetStripSummary(data)].filter(Boolean).join(" · ") : "";
-  const root = systemShell(v, t, sc, "Live", strip);
+  const root = systemShell(v, t, sc, "Machine", strip);
   if (!data) return root;
-  const scopes = scopeAlerts(data);
-  // HS622: a snapshot past 120s (or a failed load) is no observation: every team reads a dash with the
-  // snapshot's age, and the host rows below blank the same way.
+  // HS622: a host reading past 120s (or a failed load) blanks the host rows and names its age.
   const age = liveHostAge(v, nowSec * 1000);
-  const teams = fleetByTeam(data.fleet, data.pulse, {
-    teamOrder: (v.workspaces || []).map((w) => w?.id), workspaces: v.workspaces || [], nowSec,
-    staleAgeSec: age.stale ? (age.ageSec === null ? NaN : age.ageSec) : null,
-  });
   const colA = [];
-  let infra = null;
   if (Array.isArray(data.tiles)) {
     const groups = machineTileGroups(data, [mediaCacheTile(v)]);
     const ids = tileElementIds(groups);
     // The host column is headed by the machine's own name (a machine place, never a team).
-    // HS622: a host reading past 120s (or a failed load) blanks the host rows and names its age.
     colA.push(renderVitalsBand(v, t, sc, liveVitals(groups, { hostStale: age.stale }), machineStripParts(data).host, age.text));
     for (const [key, gid] of [[BAND_CAPACITY, "capacity"], [BAND_HOST, "host"]]) {
       const g = groups.find((x) => x.id === gid);
       if (g && v.system.openTiles.has(key)) colA.push(renderTileGroup(v, t, sc, gid === "host" && age.stale ? blankHostGroup(g) : g, tileColumns, ids));
     }
-    infra = renderInfraFooter(v, t, sc, groups, tileColumns, ids);
+    const needs = renderNeedsYou(v, t, sc, data);
+    if (needs) colA.push(needs);
+    colA.push(renderInfraFooter(v, t, sc, groups, tileColumns, ids));
   } else {
     // Older server (no tiles[]): the pre-tile Pools + Host Vitals cards stand in for the band.
     colA.push(renderPools(v, t, sc, data), renderVitals(v, t, sc, data));
+    const needs = renderNeedsYou(v, t, sc, data);
+    if (needs) colA.push(needs);
   }
-  const needs = renderNeedsYou(v, t, sc, data);
-  if (needs) colA.push(needs);
-  const teamsEl = renderTeamsList(v, t, sc, teams) || renderTeamsEmpty(v, t);
-  const tail = infra ? [infra] : [];
+  const playbooks = renderPlaybooksSection(v, t, { columns: playbookColumns, nowMs: nowSec * 1000 });
   if (columns >= 2) {
     return root.child(
       h_flex()
@@ -1301,11 +1267,11 @@ export function renderLiveView(v, t, { columns = 1, tileColumns = 2, nowSec = Da
         .w_full()
         .gap(12)
         .items_start()
-        .child(v_flex().id("sys-col-a").flex_1().min_w(0).gap(12).children([...colA, ...tail]))
-        .child(v_flex().id("sys-col-b").flex_1().min_w(0).gap(12).child(teamsEl)),
+        .child(v_flex().id("sys-col-a").flex_1().min_w(0).gap(12).children(colA.filter(Boolean)))
+        .child(v_flex().id("sys-col-b").flex_1().min_w(0).gap(12).child(playbooks)),
     );
   }
-  return root.children(colA).child(teamsEl).children(tail);
+  return root.children(colA.filter(Boolean)).child(playbooks);
 }
 
 // ---- Machine tile grid --------------------------------------------------------------------------
@@ -1507,8 +1473,8 @@ function renderPlaybooksEmpty(v, t) {
     .when(Boolean(row), (el) => el.child(row));
 }
 
-/** Playbooks: "what runs, and when?" — filters, Steer presets pinned, workspace groups. */
-export function renderPlaybooksView(v, t, { columns = 2, nowMs = Date.now() } = {}) {
+/** Machine › Playbooks: "what runs, and when?" — filters, Steer presets pinned, workspace groups. */
+export function renderPlaybooksSection(v, t, { columns = 2, nowMs = Date.now() } = {}) {
   const sc = semanticColors(t);
   const data = v.system.data;
   const s = v.system;
@@ -1516,8 +1482,11 @@ export function renderPlaybooksView(v, t, { columns = 2, nowMs = Date.now() } = 
   const allPresets = data ? presetViews(data, s.presetPending) : [];
   const onDemandN = (routines || []).filter((r) => routineTrigger(r) === "on-demand").length;
   const total = (routines || []).length + allPresets.length;
-  const strip = data ? `${total} playbook${total === 1 ? "" : "s"}${onDemandN ? ` · ${onDemandN} on demand` : ""}` : "";
-  const root = systemShell(v, t, sc, "Playbooks", strip);
+  const root = v_flex()
+    .id("sys-playbooks")
+    .w_full()
+    .gap(8)
+    .child(sectionLabel(t, "sys-playbooks-h", "Playbooks", data ? `${total}${onDemandN ? ` · ${onDemandN} on demand` : ""}` : ""));
   if (!data) return root;
   const filter = s.playbookFilter;
   const presets = playbookPresetsVisible(filter) ? allPresets : [];
@@ -1537,21 +1506,19 @@ export function renderPlaybooksView(v, t, { columns = 2, nowMs = Date.now() } = 
   return root.child(renderTileGroup(v, t, sc, g, columns, tileElementIds(tiles)));
 }
 
-/** One System segment for a surface ("mission" or "drawer"), with width-aware columns. */
-export function renderSystemSegment(v, t, { surface = "drawer", segment = "", nowSec = Date.now() / 1000 } = {}) {
-  const seg = systemSegmentFromView(segment) || systemSegmentFromView(v.system.segment) || "live";
+/** Machine for a surface ("mission" or "drawer"), with width-aware columns; the Routine Inspector replaces it. */
+export function renderSystemSegment(v, t, { surface = "drawer", nowSec = Date.now() / 1000 } = {}) {
   // Mission Control can fall back on the Steer block width until the System body reports its own.
   const width = v.system.width || (surface === "mission" ? Number(v.missionWidth) || 0 : 0);
-  if (seg === "playbooks" && v.system.inspector) return renderRoutineInspector(v, t, { surface, nowMs: nowSec * 1000 });
-  if (seg === "playbooks") return renderPlaybooksView(v, t, { columns: tileGridColumns(surface, width), nowMs: nowSec * 1000 });
+  if (v.system.inspector) return renderRoutineInspector(v, t, { surface, nowMs: nowSec * 1000 });
   const columns = liveColumns(surface, width);
-  // Expanded tiles live in column A: size their grid by that column's width.
+  // Expanded tiles and playbook tiles each get one column's width.
   const colW = surface === "mission" && width > 0 && columns >= 2 ? Math.floor((width - 24 - 12) / 2) : width;
   const tileColumns = surface === "mission" && colW > 0 ? Math.min(2, tileGridColumns("mission", colW)) : tileGridColumns(surface, width);
-  return renderLiveView(v, t, { columns, tileColumns, nowSec });
+  return renderMachineView(v, t, { columns, tileColumns, playbookColumns: tileColumns, nowSec });
 }
 
 /** Pre-#4 entry point, kept for callers: columns >= 2 means Mission Control. */
-export function renderSystemView(v, t, { columns = 1, nowSec = Date.now() / 1000, segment = "" } = {}) {
-  return renderSystemSegment(v, t, { surface: columns >= 2 ? "mission" : "drawer", segment, nowSec });
+export function renderSystemView(v, t, { columns = 1, nowSec = Date.now() / 1000 } = {}) {
+  return renderSystemSegment(v, t, { surface: columns >= 2 ? "mission" : "drawer", nowSec });
 }

@@ -8,6 +8,9 @@ import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
+// Fleet, both tabs: Agents (alert line, one card per workspace) then Machine (band, Needs you, infra, Playbooks).
+const fleetHtml = (ctx, data) => ctx.agentsSegmentHtml(data) + ctx.renderMachineSegment(data);
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const core = await import(path.join(ROOT, "shared/steer_core.js"));
 const read = (f) => fs.readFileSync(path.join(ROOT, f), "utf8");
@@ -63,12 +66,12 @@ function loadPwa({ workspaces = WORKSPACES } = {}) {
   for (const f of ["owner_chip.js", "ui_helpers.js", "system.js", "teams.js"]) {
     vm.runInContext(read(`static/js/${f}`), ctx, { filename: f });
   }
-  vm.runInContext(`Date.now = () => ${NOW_MS}; systemSegment = "live";`, ctx);
+  vm.runInContext(`Date.now = () => ${NOW_MS}; systemSegment = "agents";`, ctx);
   return { ctx, handlers, scroll, run: (code) => vm.runInContext(code, ctx) };
 }
 
 const snapshot = (pulse, fleet = [], extra = {}) => ({ fleet, pulse, incident_watch: null, collected_at: new Date(NOW_MS - 20e3).toISOString(), ...extra });
-const teamsHtml = (page, data) => page.ctx.teamsSectionHtml(data);
+const teamsHtml = (page, data) => page.ctx.agentsSegmentHtml(data);
 const open = (page, ...keys) => { page.ctx.__keys = keys; page.run("for (const k of __keys) openSystemTiles.add(k)"); };
 const rowsOf = (html) => [...html.matchAll(/id="sys-team-([a-z-]+)" data-team="[a-z-]+" data-status="([a-z_]+)"/g)].map((m) => `${m[1]}:${m[2]}`);
 // One team's whole row, from its opening <div class="team-row …"> to the next row.
@@ -657,12 +660,14 @@ test("Catch me up has one home: Playbooks › On demand. Not Teams, not Working,
   const page = loadPwa();
   open(page, ...FIVE.map((r) => `team:${r.owner}`));
   const scopes = { fleet: [], machine: [], levelFleet: "ok", levelMachine: "ok", level: "ok", levelLive: "ok", levelPlaybooks: "ok" };
-  assert.doesNotMatch(page.ctx.renderLiveSegment(snapshot(FIVE), scopes), /Catch me up|catchup/i);
+  assert.doesNotMatch(fleetHtml(page.ctx, snapshot(FIVE), scopes), /Catch me up|catchup/i);
 });
 
 test("empty state: until any team reports, 'No agents reported yet.' stands in for the list", () => {
   const page = loadPwa();
-  for (const data of [snapshot([], []), { fleet: [], pulse: [], incident_watch: null }, snapshot(undefined, undefined), null]) {
+  // Before the first /api/system answer, Agents says it is loading (its Working rows never wait on telemetry).
+  assert.equal(teamsHtml(page, null), '<p class="meter-sub agents-loading">Loading teams…</p>');
+  for (const data of [snapshot([], []), { fleet: [], pulse: [], incident_watch: null }, snapshot(undefined, undefined)]) {
     const html = teamsHtml(page, data);
     assert.match(html, /^<div class="sys-empty">No agents reported yet\.<\/div>/);
     assert.doesNotMatch(html, /team-list|sysTeams|team-row|>Teams</);

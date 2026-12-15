@@ -30,7 +30,7 @@ When an agent reaches a judgment call, it sends one short card to your phone. Yo
 | ![Live Teams: the Fleet Quota bar over one list of teams, each with a status mark, its agents and your priority](docs/screenshots/demo-live-teams.png) | ![Card Detail with draft-reply quotes and the reply dock open](docs/screenshots/demo-detail-dock.png) | ![Clean Reader open on a sample article](docs/screenshots/demo-reader.png) |
 
 - **Short cards and one reply dock.** Four card types: Decision (`A/B/C`), Action (numbered steps with 1-tap Copy), FYI, and living Alerts that update in place. `Steer…`, `Reply`, and `Follow-up` share one bottom composer. A 6-second `Undo` and `Refine…` catch mistaken taps.
-- **Live Teams in five words.** The `System` pill opens `Activity | Live | Playbooks`. Live lists every team, worst first, in one of five states: `waiting on you`, `down`, `stalled`, `working`, `quiet`, each with its own mark, and a dash when nothing fresh is known. A row reads `2 of 7 agents · waiting on you` over the one line of priority you typed for that team. Tap it for the cards it is waiting on you for, the roles at work, and `Edit priority`. Coding-agent quota rolls up into one bar, and undelivered replies appear inline with 1-tap `Retry` / `Dismiss`.
+- **Two doors, five words.** Beside the deck sit two fixed buttons: `You` (what you saved for later, your history, your settings) and `Fleet` (`Agents | Machine`). Agents lists every team, worst first, in one of five states: `waiting on you`, `down`, `stalled`, `working`, `quiet`, each with its own mark, and a dash when nothing fresh is known. A row reads `2 of 7 agents · waiting on you` over the one line of priority you typed for that team. Tap it for the cards it is waiting on you for, the roles at work, and `Edit priority`. Coding-agent quota rolls up into one bar, and undelivered replies appear inline with 1-tap `Retry` / `Dismiss`.
 - **Calm when caught up.** An empty deck shows whatever mix you pick in Settings: Balance cards that nudge you away from the screen, articles from your own RSS/Atom feeds rendered in the Clean Reader (tap to read, `↗` for the original), or private photos kept on your server.
 - **Reviews that escalate.** Cards show a deterministic model mark (`claude`, `codex`, `gemini`, `agy`), the model and its reasoning-effort tag (such as `Opus 5.5 [High]`), and one of five mono intent icons. `2nd opinion` escalates to `Stress-test`. Buttons such as `Show visual`, `Fix & resend`, and `Steer routine` call the owning agent's local skills directly.
 - **Three themes.** Dither (the default, shown above), Kyoto, and Paper, each in light or dark. The app icon is **Heading Sweep**.
@@ -53,7 +53,7 @@ The server is one Python process on your own machine. Cards, replies, and votes 
 
 Herdr Desktop puts the same deck next to your live agent terminals.
 
-- One Job Bar (`Terminals | Deck | Activity | Live | Playbooks`) with a focused-agent terminal beside the open card.
+- One Job Bar (`Terminals | Deck | Agents | Machine` and `You` where the gear was) with a focused-agent terminal beside the open card.
 - Dither hairline parity with the PWA, plus five native theme JSONs (`dither-dark`, `dither-light`, `kyoto`, `paper-light`, `paper-dark`) synced to Steer's CSS tokens.
 - `steer init --herdr-mods` installs the mods, themes, and layout idempotently and refuses to overwrite files it does not own.
 - `steer init --herdr-skill` installs Herdr's pinned `herdr-core` skill into every skill directory `steer doctor` checks, after verifying its content hash.

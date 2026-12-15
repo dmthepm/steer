@@ -23,7 +23,7 @@ import {
   validateServerUrl,
   validateTokenValue,
 } from "./auth.js";
-import { defaultActivitySegment, newActivityState, refreshActivity, renderActivityView } from "./activity.js";
+import { newActivityState, refreshActivity, renderActivityView } from "./activity.js";
 import { createClient } from "./api.js";
 import { AttachmentSet } from "./attachments.js";
 import { publishBadge } from "./badge.js";
@@ -39,7 +39,6 @@ import {
   ensurePinnedTerminal,
   isCompactMissionWidth,
   isMissionView,
-  MISSION_GEAR_VIEW,
   missionJob,
   pinCurrentTerminal,
   readPeekMode,
@@ -62,6 +61,7 @@ import {
   isSteerLayout,
   jobBarView,
   jobBarWidth,
+  jobForView,
   navIsFor,
   panelToggleCommands,
   resolveModProps,
@@ -69,8 +69,10 @@ import {
   stageSelectCommands,
   stageToggleCommands,
   terminalFocusCommand,
+  youButtonView,
+  youSectionForView,
 } from "./steer_bus.js";
-import { closePriorityEditor, hostAgeTick, landSystemSegment, loadSystem, newSystemState, renderSystemSegment, stuckDeliveryRows, systemSegmentOf } from "./system.js";
+import { closePriorityEditor, hostAgeTick, loadSystem, newSystemState, renderSystemSegment, stuckDeliveryRows } from "./system.js";
 import { closeRoutineInspector, findSystemRoutine, openRoutineInspector, undoPreset } from "./routines.js";
 import { handleTriageKey, handleTriageNamed } from "./triage.js";
 import { ModalLease, steerModalOpen } from "./modal.js";
@@ -97,8 +99,8 @@ const DUMP_DIALOG = { width: 560, height: 360 };
 // With a context the dialog adds the "↳" line and one row of starter chips.
 const DUMP_CONTEXT_DIALOG = { width: 560, height: 430 };
 const ROLES = new Set(["dump", "mission", "lightbox"]);
-/** What the drawer shows: the Deck, Activity, or System (one of Live | Playbooks, `system.segment`). */
-const DRAWER_VIEWS = Object.freeze(["deck", "activity", "system"]);
+/** What the drawer shows: one job (Deck · Agents · Machine) or You (Later · History; Settings is the setup view). */
+const DRAWER_VIEWS = Object.freeze(["deck", "agents", "machine", "you"]);
 /** Standalone dock's job row densities, richest first; the last resort scrolls rather than clips. */
 const DOCK_DENSITIES = Object.freeze([
   Object.freeze({ segPx: 12, countText: true }),
@@ -210,7 +212,7 @@ export default class SteerMod extends View {
     this.manualRefreshSeq = 0;
     this.recentStats = null;
 
-    // Slice 2 + v0.4 parity: Mission Control (resizable rail), Unified Activity, System, peek, nav.
+    // Slice 2 + v0.4 parity: Mission Control (resizable rail), the two doors (Fleet: Agents · Machine; You), peek, nav.
     this.missionView = "deck";
     this.drawerTab = "deck";
     this.sortDir = this.role === "mission" ? "newest" : null;
@@ -458,7 +460,7 @@ export default class SteerMod extends View {
     return true;
   }
 
-  /** Layout-level commands (keys.json globals, palette): mode, drawer, System, Dump. */
+  /** Layout-level commands (keys.json globals, palette): mode, drawer, Fleet (open_system), Dump. */
   handleAppCommand(name, cx) {
     const tree = readLayout();
     if (name === "focus") {
@@ -480,10 +482,11 @@ export default class SteerMod extends View {
         runCommands(stageSelectCommands(tree, "triage", { peek: peekOption() }));
       }
     } else if (name === "open_system") {
+      // The old "System" key (ctrl-shift-y) opens Fleet, which always lands on Agents.
       if (this.role === "mission" || !isSteerLayout(tree)) {
-        this.setMissionView("system", cx);
+        this.setMissionView("agents", cx);
       } else {
-        publishNav({ action: "open_view", view: "system", target: "mission" });
+        publishNav({ action: "open_view", view: "agents", target: "mission" });
         runCommands(stageSelectCommands(tree, "triage", { peek: peekOption() }));
       }
     }
@@ -595,7 +598,7 @@ export default class SteerMod extends View {
   /** Exit compact (<600px) single-column drill-in Detail back to the queue/activity list. */
   exitCompactDrill(cx) {
     this.compactDrillOpen = false;
-    if (this.missionView === "activity") {
+    if (this.missionView === "agents" || this.missionView === "you") {
       this.closeDetail(cx);
       return;
     }
@@ -613,40 +616,39 @@ export default class SteerMod extends View {
   }
 
   /**
-   * View grammar: deck · actions · activity · live · playbooks, plus accepted aliases: "system"
-   * (smart Live | Playbooks landing), "settings" (the gear view), and the old "fleet" → live,
-   * "machine" → playbooks names (older nav senders and saved picks).
+   * View grammar (the two doors): deck · actions · agents · machine · you, and you:later | you:history |
+   * you:settings for a section of You. Every older name still lands (steer_bus jobForView): activity / fleet /
+   * system → agents (Fleet always opens on Agents: no smart landing), live / playbooks → machine,
+   * later / history / settings → you.
    */
   setMissionView(id, cx) {
-    let view = String(id || "");
-    if (view === "system") {
-      this.system.segment = landSystemSegment(this);
-      this.system.autoLand = true;
-      view = this.system.segment;
-    } else if (systemSegmentOf(view)) {
-      view = systemSegmentOf(view);
-      this.system.segment = view;
-      this.system.lastSegment = view;
-      this.system.autoLand = false;
+    const raw = String(id || "");
+    const view = raw === "actions" ? "actions" : (jobForView(raw) || "deck");
+    if (view === "you") {
+      const sec = youSectionForView(raw);
+      if (sec) this.activity.segment = sec;
     }
-    const isSystem = view === "live" || view === "playbooks";
-    // The Routine Inspector lives in Playbooks: any other view closes it (handler only).
-    if (this.system.inspector && view !== "playbooks") closeRoutineInspector(this, cx);
-    // The priority editor lives in Live > Teams: leaving Live drops it, so triage keys work again.
-    if (this.system.priorityEdit && view !== "live") closePriorityEditor(this, cx, { quiet: true });
+    const isFleet = view === "agents" || view === "machine";
+    if (isFleet) this.system.segment = view;
+    const settingsShown = view === "you" && this.activity.segment === "settings";
+    // The Routine Inspector lives in Machine: any other view closes it (handler only).
+    if (this.system.inspector && view !== "machine") closeRoutineInspector(this, cx);
+    // The priority editor lives in Agents' team rows: leaving Agents drops it, so triage keys work again.
+    if (this.system.priorityEdit && view !== "agents") closePriorityEditor(this, cx, { quiet: true });
     if (this.role === "drawer") {
-      if (view === "settings") {
+      if (settingsShown) {
         this.showSetup = true;
-        if (this.config?.url) this.setupUrlInput.set_value(this.config.url);
       } else if (this.config?.url && !this.setupError) {
         // Picking a job leaves Settings (a first-run setup with no server stays put).
         this.showSetup = false;
       }
-      if (view !== "settings") this.drawerTab = isSystem ? "system" : (DRAWER_VIEWS.includes(view) ? view : "deck");
-    } else if (view === MISSION_GEAR_VIEW || isMissionView(view)) {
+      this.drawerTab = DRAWER_VIEWS.includes(view) ? view : "deck";
+    } else if (isMissionView(view)) {
       this.missionView = view;
     }
-    if (this.detailCode && view !== "deck" && view !== "actions" && view !== "activity") this.closeDetail(cx);
+    // Detail stays beside the Deck, Agents (a request in flight) and You (Later, History).
+    if (this.detailCode && !["deck", "actions", "agents", "you"].includes(view)) this.closeDetail(cx);
+    if (this.detailCode && settingsShown) this.closeDetail(cx);
     if (this.role === "mission") this.compactDrillOpen = false;
     if (this.role === "mission" && (view === "actions" || view === "deck")) {
       this.selectedIdx = 0;
@@ -655,13 +657,11 @@ export default class SteerMod extends View {
         if (!list.some((a) => a.code === this.detailCode)) this.closeDetail(cx);
       }
     }
-    if (view === "activity") {
-      if (!this.activity.segmentPicked) this.activity.segment = defaultActivitySegment(this);
-      // Reopening visible History refreshes its range, including automatically paged rows.
-      refreshActivity(this, cx, 0);
-    }
-    if (isSystem) this.loadSystem(cx, { refresh: false });
-    if (view === "settings" && this.config?.url) this.setupUrlInput.set_value(this.config.url);
+    // Reopening visible History refreshes its range, including automatically paged rows.
+    if (view === "you") refreshActivity(this, cx, 0);
+    // Agents draws its team rows from /api/system as well as Machine.
+    if (isFleet) this.loadSystem(cx, { refresh: false });
+    if (settingsShown && this.config?.url) this.setupUrlInput.set_value(this.config.url);
     // The top bar fills (or underlines) the job this view now shows.
     if (!checking()) publishBadge(this);
     cx.notify();
@@ -675,17 +675,16 @@ export default class SteerMod extends View {
   /** Jump from a card's quiet Playbook provenance tag directly into its Routine Inspector. */
   openPlaybook(owner, id, cx) {
     if (!this.hasLiveRoutine(owner, id)) return false;
-    this.setMissionView("playbooks", cx);
+    this.setMissionView("machine", cx);
     return openRoutineInspector(this, owner, id, cx);
   }
 
-  /** The job this view shows, for the top bar: deck · activity · live · playbooks · settings. */
+  /** The job this view shows, for the top bar: deck · agents · machine · you (Settings is You's). */
   currentJob() {
     if (this.role === "mission") return missionJob(this.missionView);
     if (this.role !== "drawer") return "";
-    if (this.showSetup) return "settings";
-    if (this.drawerTab === "system") return systemSegmentOf(this.system.segment) || "live";
-    return this.drawerTab === "activity" ? "activity" : "deck";
+    if (this.showSetup) return "you";
+    return DRAWER_VIEWS.includes(this.drawerTab) ? this.drawerTab : "deck";
   }
 
   setOwnerFilter(owner, cx) {
@@ -724,7 +723,7 @@ export default class SteerMod extends View {
     cx.notify();
   }
 
-  /** Quiet strip team row: its blocking card (that team's, by owner and code), else Live with that team expanded. */
+  /** Quiet strip team row: its blocking card (that team's, by owner and code), else Agents with that team expanded. */
   openPulseTeam(row, cx) {
     // Whatever the team's state (waiting, moving, spinning, down), the jump is to (its owner, its code). A row
     // that cannot name its workspace opens the team instead: never a card found by code alone.
@@ -733,7 +732,7 @@ export default class SteerMod extends View {
       return;
     }
     if (row?.owner && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(String(row.owner))) this.system.openTiles.add(`team:${row.owner}`);
-    this.setMissionView("live", cx);
+    this.setMissionView("agents", cx);
   }
 
   /**
@@ -788,7 +787,7 @@ export default class SteerMod extends View {
       this.system?.priorityEdit ||
       this.showSetup ||
       Boolean(this.activity?.searchOpen) ||
-      (this.role === "mission" && this.missionView === "settings"),
+      (this.role === "mission" && this.missionView === "you" && this.activity?.segment === "settings"),
     );
   }
 
@@ -805,11 +804,11 @@ export default class SteerMod extends View {
     }
     if (this.detailCode) {
       if (this.role !== "mission") return this.closeDetail(cx), true;
-      const offList = this.missionView === "activity"
+      const offList = this.missionView === "agents" || this.missionView === "you"
         || !this.visibleItems().some((row) => row?.code === this.detailCode);
       if (offList) return this.closeDetail(cx), true;
     }
-    const systemShown = this.role === "mission" ? this.missionView === "playbooks" : this.drawerTab === "system";
+    const systemShown = this.role === "mission" ? this.missionView === "machine" : this.drawerTab === "machine";
     if (this.system.inspector && systemShown) return closeRoutineInspector(this, cx), true;
     // Top-level Esc hands keyboard focus straight back to the terminal.
     return this.focusTerminal();
@@ -865,8 +864,8 @@ export default class SteerMod extends View {
         }
         this.selectedIdx = Math.max(0, Math.min(this.selectedIdx, this.visibleItems().length - 1));
         this.updateBadge();
-        // While Activity is showing, each poll keeps an unpaged History ledger (and its tab number) current.
-        if (this.currentJob() === "activity") refreshActivity(this, cx);
+        // While You is showing, each poll keeps an unpaged History ledger (and its count) current.
+        if (this.currentJob() === "you") refreshActivity(this, cx);
 
         // Refresh open Detail card if still viewing one.
         if (this.detailCode) {
@@ -2183,6 +2182,7 @@ export default class SteerMod extends View {
       total: items.length,
       urgent,
       working: Array.isArray(this.waiting) ? this.waiting.length : 0,
+      later: (Array.isArray(this.parkedActions) ? this.parkedActions.length : 0) + (Array.isArray(this.snoozed) ? this.snoozed.length : 0),
       sysLevel: this.sysLevel || "ok",
       levelLive: scopes ? scopes.levelLive : (this.sysLevel || "ok"),
       levelPlaybooks: scopes ? scopes.levelPlaybooks : "ok",
@@ -2192,14 +2192,16 @@ export default class SteerMod extends View {
 
   /**
    * Standalone dock header (any layout, 360px): the same one row of jobs as the Steer layout's top
-   * bar (`Deck · N | Activity | Live | Playbooks`) plus Dump and the gear. No title row (the dock tab
-   * already says Steer) and no second row of mini-tabs. Densest settings scroll rather than clip.
+   * bar (`Deck · N | Agents · N | Machine ●`) plus Dump and You (where the gear was). No title row (the
+   * dock tab already says Steer) and no second row of mini-tabs. Densest settings scroll rather than clip.
    */
   renderDockHeader(t) {
     const ts = typeScale();
     const segs = jobBarView(this.dockBadge(), { stage: "triage", job: this.currentJob() }).filter((m) => m.id !== "terminals");
     const width = Number(this.system.width) || 0;
-    const room = width ? width - DOCK_PAD_PX * 2 - DOCK_ICON_PX * 2 - DOCK_GAP_PX * 2 : Infinity;
+    const you = youButtonView(this.dockBadge(), { stage: "triage", job: this.currentJob() });
+    const youW = Math.max(DOCK_ICON_PX, 8 * 2 + Math.ceil(ts.sub * 0.6 * 3) + (you.countLabel ? 4 + Math.ceil(ts.pill * 0.6 * (2 + you.countLabel.length)) : 0));
+    const room = width ? width - DOCK_PAD_PX * 2 - DOCK_ICON_PX - youW - DOCK_GAP_PX * 2 : Infinity;
     const fit = DOCK_DENSITIES.find((d) => jobBarWidth(segs, d, ts) <= room);
     const d = fit || DOCK_DENSITIES[DOCK_DENSITIES.length - 1];
     const amber = t.ansi3 || t.ansi11 || t.accent;
@@ -2246,23 +2248,34 @@ export default class SteerMod extends View {
       .child(jobs)
       .when(Boolean(fit), (el) => el.child(div().flex_1()))
       .child(iconBtn(t, { id: "steer-dump-btn", icon: "dump-plus", color: t.foreground, onClick: () => this.openDumpDialog() }))
-      .child(
-        iconBtn(t, {
-          id: "steer-settings-btn",
-          icon: "gear",
-          color: this.showSetup ? t.foreground : t.muted,
-          onClick: (_e, cx) => {
-            if (this.showSetup && this.config?.url) {
-              this.showSetup = false;
-              this.setupError = "";
-              publishBadge(this);
-              cx.notify();
-            } else {
-              this.setMissionView("settings", cx);
-            }
-          },
-        }),
-      );
+      .child(this.renderDockYou(t, ts, you));
+  }
+
+  /** The dock's You button (Later · History · Settings), where the gear was: its label never changes. */
+  renderDockYou(t, ts, you) {
+    const fg = you.active ? t.foreground : t.muted;
+    let el = h_flex()
+      .id("steer-you-btn")
+      .h(28)
+      .px(8)
+      .gap(4)
+      .items_center()
+      .rounded(6)
+      .flex_none()
+      .bg(you.active ? t.background : t.raised)
+      .cursor_pointer()
+      .hover((st) => st.bg(you.active ? t.background : (t.hover || t.selected || t.raised)))
+      .on_click((_e, cx) => {
+        if (you.active && this.config?.url) {
+          // A second click leaves You for the Deck (as the gear left Settings).
+          this.setMissionView("deck", cx);
+        } else {
+          this.setMissionView("you", cx);
+        }
+      })
+      .child(div().text_size(ts.sub).font_semibold().text_color(fg).child(you.label));
+    if (you.countLabel) el = el.child(div().id("steer-you-count").text_size(ts.pill).font_bold().text_color(fg).child(`· ${you.countLabel}`));
+    return el;
   }
 
   renderFilters(t) {
@@ -2486,7 +2499,7 @@ export default class SteerMod extends View {
           .child(div().text_size(ts.heading).font_semibold().text_color(t.foreground).child("Steer Mission Control"))
           .child(div().text_size(ts.body).text_color(t.muted).child("Ready to connect.")),
       );
-    } else if (this.showSetup && this.missionView !== "settings") {
+    } else if (this.showSetup && !(this.missionView === "you" && this.activity.segment === "settings")) {
       root.child(v_flex().flex_1().min_h(0).p(16).overflow_y_scrollbar().child(renderSetupView(this, t)));
     } else {
       root.child(renderMissionBody(this, t, sc));
@@ -2561,13 +2574,13 @@ export default class SteerMod extends View {
       );
     } else if (this.showSetup) {
       scrollBody.child(renderSetupView(this, t));
-    } else if (!this.detailCode && this.drawerTab === "activity") {
-      root.child(renderActivityView(this, t, { layout: "stack" }));
+    } else if (!this.detailCode && (this.drawerTab === "agents" || this.drawerTab === "you")) {
+      root.child(renderActivityView(this, t, { layout: "stack", door: this.drawerTab }));
       if (this.undoEntry) root.child(this.renderUndoBar(t));
       return root;
-    } else if (!this.detailCode && this.drawerTab === "system") {
-      // One job at a time (Live or Playbooks), picked by the job bar / job row; no bottom bar.
-      scrollBody.child(renderSystemSegment(this, t, { surface: "drawer", segment: this.system.segment }));
+    } else if (!this.detailCode && this.drawerTab === "machine") {
+      // One job at a time, picked by the job bar / job row; no bottom bar.
+      scrollBody.child(renderSystemSegment(this, t, { surface: "drawer" }));
     } else if (this.detailCode && this.detailItem) {
       // Detail owns its scrolling body and pins its CTA bar at the bottom of the drawer.
       const isParked = Boolean(

@@ -335,7 +335,7 @@ function openSettingsSheet() {
   sheet.hidden = false;
   sheet.setAttribute("aria-hidden", "false");
   if (typeof _syncBodyOverflow === "function") _syncBodyOverflow();
-  const btn = document.getElementById("gearBtn");
+  const btn = document.getElementById("youSettingsRow");
   if (btn) btn.setAttribute("aria-expanded", "true");
   const panel = document.getElementById("settingsPanel");
   if (panel) panel.focus();
@@ -348,7 +348,7 @@ function closeSettingsSheet() {
   sheet.hidden = true;
   sheet.setAttribute("aria-hidden", "true");
   if (typeof _syncBodyOverflow === "function") _syncBodyOverflow();
-  const btn = document.getElementById("gearBtn");
+  const btn = document.getElementById("youSettingsRow");
   if (btn) {
     btn.setAttribute("aria-expanded", "false");
     if (typeof btn.focus === "function") btn.focus();

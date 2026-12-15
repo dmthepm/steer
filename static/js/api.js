@@ -10,19 +10,19 @@ function markAppHidden() {
   }
 }
 
-// HS228: after 5+ minutes away, reopen on calm Home instead of a stale Activity view.
+// HS228: after 5+ minutes away, reopen on calm Home instead of a stale You page.
 function maybeResetWaitingDrawerOnResume(forceIfUnknown = false) {
   const hiddenAt = lastHiddenAtMs;
   lastHiddenAtMs = null;
-  if (typeof isActivityPageOpen !== "function" || !isActivityPageOpen()) return;
+  if (typeof isYouPageOpen !== "function" || !isYouPageOpen()) return;
   if (hiddenAt === null) {
-    if (forceIfUnknown) _hideActivityPage();
+    if (forceIfUnknown) _hideYouPage(true);
     _syncBodyOverflow();
     return;
   }
   const elapsed = Date.now() - hiddenAt;
   if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed >= WAITING_AUTO_CLOSE_AWAY_MS) {
-    _hideActivityPage();
+    _hideYouPage(true);
     _syncBodyOverflow();
   }
 }
@@ -408,7 +408,7 @@ function showLiveBanner(newItems) {
   if (!newItems.length) { hideLiveBanner(); return; }
   // Skip the floating pill if the user is already at the top of the main feed for the matching owner
   const inOverlay = !!activeDetailCode || document.getElementById("sysPage").classList.contains("open")
-    || (typeof isActivityPageOpen === "function" && isActivityPageOpen());
+    || (typeof isYouPageOpen === "function" && isYouPageOpen());
   const ownerHidden = activeOwner !== "all" && newItems.every(i => i.owner !== activeOwner);
   const scrolledDown = window.scrollY > 140;
   if (!inOverlay && !ownerHidden && !scrolledDown) return;
@@ -428,7 +428,7 @@ function revealNewCards() {
   hideLiveBanner();
   closeDetail();
   closeSystemPage();
-  _hideActivityPage();
+  _hideYouPage(true);
   _syncBodyOverflow();
   activeOwner = "all";
   sortDir = "newest";
@@ -1276,7 +1276,7 @@ async function focusCard(rawCode, expectedEpoch = null) {
   // 1. Open card -> land on main feed scrolled right to the compact card so A/B/C is 1-tap ready
   if (allItems.some(i => i.code === code)) {
     _hideDetailPage();
-    _hideActivityPage();
+    _hideYouPage(true);
     _syncBodyOverflow();
     if (activeOwner !== "all") {
       activeOwner = "all";
@@ -1294,14 +1294,14 @@ async function focusCard(rawCode, expectedEpoch = null) {
     });
     return true;
   }
-  // 2. Parked action -> Activity › Later, scrolled to it
+  // 2. Parked action -> You › Later, scrolled to it
   if (Array.isArray(parkedActionItems) && parkedActionItems.some(i => i.code === code)) {
-    revealInActivityLater("parked-action-" + code, "actionsSection");
+    revealInYouLater("parked-action-" + code, "actionsSection");
     return true;
   }
-  // 3. Snoozed card -> Activity › Later, scrolled to it
+  // 3. Snoozed card -> You › Later, scrolled to it
   if (snoozedItems.some(i => i.code === code)) {
-    revealInActivityLater("snoozed-" + code, "snoozedSection");
+    revealInYouLater("snoozed-" + code, "snoozedSection");
     toast("Currently snoozed");
     return true;
   }
@@ -1464,10 +1464,10 @@ async function runManualRefresh(id, fn, { minSpinMs = MIN_MANUAL_REFRESH_MS, don
   return true;
 }
 
-// ↻ refreshes the open tab: Activity reloads /api/state, every tab reloads /api/system (pill + tab dots).
+// Fleet's ↻: Agents also reloads /api/state (its Working rows); both tabs reload /api/system.
 function refreshSystemManual() {
   return runManualRefresh("sysRefreshBtn", async () => {
-    if (typeof isActivityPageOpen === "function" && isActivityPageOpen()) await loadState(true);
+    if (typeof isFleetPageOpen === "function" && isFleetPageOpen("agents")) await loadState(true);
     return openSystemPage(true);
   });
 }

@@ -1,8 +1,8 @@
 // Mission Control (role: "mission"): the `triage-steer` block of the Steer layout, shown beside the
 // always-mounted `terminals` row (the live active tab), so tab clicks and tab keys stay live in Deck.
 //
-//   No nav row of its own: steer-tabs' one job bar (Terminals | Deck | Activity | Live | Playbooks,
-//   plus the gear and + Dump) picks the view. Deck view: a proportional compact master list
+//   No nav row of its own: steer-tabs' one job bar (Terminals | Deck | Agents | Machine, plus + Dump
+//   and the You button where the gear was) picks the view. Deck view: a proportional compact master list
 //   (clamp(264, 28%, 380) until dragged; 68–76px rows + collapsible shelves) under its own queue
 //   header (the `Actions · N` filter chip, workspace pills with +N overflow, Pin, Newest/Oldest),
 //   laid out by a measured budget (planRailHeader), beside a flex_1 Card Detail canvas (content
@@ -11,7 +11,7 @@
 // Terminals beside Mission: the right side is Herdr's own active tab, so browsing or clicking cards
 // never moves it or the active Herdr Space. The pinned terminal (steer:pinned-terminal, peek mode
 // always "pinned"; a saved "follow" from older releases reads as "pinned") is the card handoff target.
-// Explicit <agent> ↗ chips and Live team rows `pane.focus` that agent on demand (its tab shows on the
+// Explicit <agent> ↗ chips and Agents team rows `pane.focus` that agent on demand (its tab shows on the
 // right) without overwriting the pin, lighting up a 1-click `↩ <label>` snap-back button in the
 // queue header. `t` toggles the terminals column; Shift+Enter jumps to Coding Mode focused on the
 // card's agent pane. None of this ever writes storage or runs commands inside render().
@@ -19,7 +19,7 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { agents, focused, layout, layoutOptions, notify, run, settings, spaces, terminals } from "herdr";
-import { renderActivityView } from "./activity.js";
+import { renderActivityView, renderYouSectionBar } from "./activity.js";
 import {
   actionStepsCountLabel,
   alertSeverityInfo,
@@ -54,14 +54,13 @@ import {
 /** Mission's jobs, in the job bar's order (steer-tabs renders the bar; Mission has no tab row). */
 export const MISSION_VIEWS = Object.freeze([
   Object.freeze({ id: "deck", label: "Deck" }),
-  Object.freeze({ id: "activity", label: "Activity" }),
-  Object.freeze({ id: "live", label: "Live" }),
-  Object.freeze({ id: "playbooks", label: "Playbooks" }),
+  Object.freeze({ id: "agents", label: "Agents" }),
+  Object.freeze({ id: "machine", label: "Machine" }),
 ]);
 /** "actions" is the Deck with its `Actions` filter chip pressed (not a job of its own). */
 export const ACTIONS_FILTER_VIEW = "actions";
-/** Settings opens from the top bar's gear only. */
-export const MISSION_GEAR_VIEW = "settings";
+/** You (Later · History · Settings) opens from the top bar's You button, where the gear was. */
+export const MISSION_YOU_VIEW = "you";
 export const RAIL_HEADER_ROW_PX = 36;
 export const MASTER_RAIL_DEFAULT_PX = 264;
 export const MASTER_RAIL_MIN_PX = 180;
@@ -511,13 +510,13 @@ export function renderSplitHandle(v, t) {
 }
 
 export function isMissionView(id) {
-  return id === ACTIONS_FILTER_VIEW || MISSION_VIEWS.some((m) => m.id === id);
+  return id === ACTIONS_FILTER_VIEW || id === MISSION_YOU_VIEW || MISSION_VIEWS.some((m) => m.id === id);
 }
 
-/** The job a Mission view belongs to (the Actions filter is the Deck). */
+/** The job a Mission view belongs to (the Actions filter is the Deck): deck · agents · machine · you. */
 export function missionJob(view) {
   if (view === ACTIONS_FILTER_VIEW) return "deck";
-  return MISSION_VIEWS.some((m) => m.id === view) || view === MISSION_GEAR_VIEW ? view : "deck";
+  return MISSION_VIEWS.some((m) => m.id === view) || view === MISSION_YOU_VIEW ? view : "deck";
 }
 
 /** Items in display order: "newest" (default) or "oldest" by created_at; stable otherwise. */
@@ -1596,8 +1595,8 @@ function railColumn(v, t, sc, list, col) {
 
 /** The whole Mission Control view (below the undo/error bars main.js adds). */
 export function renderMissionBody(v, t, sc) {
-  if (v.missionView === "activity") return renderActivityView(v, t, { layout: "split" });
-  if (v.missionView === "live" || v.missionView === "playbooks") {
+  if (v.missionView === "agents") return renderActivityView(v, t, { layout: "split", door: "agents" });
+  if (v.missionView === "machine") {
     return v_flex()
       .id("mission-system")
       .flex_1()
@@ -1606,16 +1605,17 @@ export function renderMissionBody(v, t, sc) {
       .p(12)
       .overflow_y_scrollbar()
       .on_size_change((size, cx) => {
-        // Layout px (window px ÷ zoom) pick Live / Playbooks columns; handlers only, never render().
+        // Layout px (window px ÷ zoom) pick Machine's columns; handlers only, never render().
         const w = logicalPx(size?.width);
         if (w !== v.system.width) {
           v.system.width = w;
           cx.notify();
         }
       })
-      .child(renderSystemSegment(v, t, { surface: "mission", segment: v.missionView }));
+      .child(renderSystemSegment(v, t, { surface: "mission" }));
   }
-  if (v.missionView === "settings") {
+  if (v.missionView === MISSION_YOU_VIEW && v.activity.segment === "settings") {
+    // You › Settings: the You row on top (Later · History · Settings), then the full-width settings.
     return v_flex()
       .id("mission-settings")
       .flex_1()
@@ -1624,14 +1624,16 @@ export function renderMissionBody(v, t, sc) {
       .p(16)
       .gap(12)
       .overflow_y_scrollbar()
+      .child(renderYouSectionBar(v, t))
       .child(div().max_w(560).w_full().child(renderSetupView(v, t)))
       .child(
         div()
           .text_size(typeScale().sub)
           .text_color(t.muted)
-          .child(`Polls every ${Math.round((v.pollMs || 8000) / 1000)}s while this view is on screen; System refreshes every 45s while open.`),
+          .child(`Polls every ${Math.round((v.pollMs || 8000) / 1000)}s while this view is on screen; Fleet refreshes every 45s while open.`),
       );
   }
+  if (v.missionView === MISSION_YOU_VIEW) return renderActivityView(v, t, { layout: "split", door: "you" });
   return renderDeckView(v, t, sc);
 }
 

@@ -32,6 +32,8 @@ export function publishBadge(v) {
     offline: Boolean(v.error),
     pulse: v.dailyPulse,
     working: Array.isArray(v.waiting) ? v.waiting.length : 0,
+    // You's count: saved actions + snoozed cards (Later).
+    later: (Array.isArray(v.parkedActions) ? v.parkedActions.length : 0) + (Array.isArray(v.snoozed) ? v.snoozed.length : 0),
     levelLive: scopes ? scopes.levelLive : sysLevel,
     levelPlaybooks: scopes ? scopes.levelPlaybooks : "ok",
     ...publishedView(v),

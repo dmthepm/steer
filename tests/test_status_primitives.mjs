@@ -202,7 +202,7 @@ test("An alert opens its own workspace's card: System 'Open card', the quiet str
     });
     vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js/api.js"), "utf8").match(/async function openArchivedCard[\s\S]*?\n}\n/)[0], ctx);
     ctx.sys = { alerts: [], incident_watch: { status: "watch", active_alerts: alerts } };
-    vm.runInContext(`lastSystemData = sys; systemSegment = "live"; setQuietAlerts(sys.incident_watch.active_alerts);
+    vm.runInContext(`lastSystemData = sys; systemSegment = "machine"; setQuietAlerts(sys.incident_watch.active_alerts);
       for (const r of window.SteerCore.needsYouModel(sys).rows) openSystemTiles.add(r.key);`, ctx);
     return { ctx, log };
   };
@@ -312,7 +312,7 @@ test("A code twin stored in another spelling ('a1' beside 'A1') keeps its pill a
     page.row = { owner: "ops", state: "waiting_on_you", blocking_code: bad, blocking_subject: "Not this one" };
     page.sys = { alerts: [], incident_watch: { status: "watch", active_alerts: [{ business: "ops", business_label: "Ops", issue_id: "1", short_id: "OPS-1", severity_label: "urgent", steer_card_code: bad, title: "Request failed" }] } };
     page.bad = bad;
-    vm.runInContext(`lastSystemData = sys; systemSegment = "live"; for (const r of window.SteerCore.needsYouModel(sys).rows) openSystemTiles.add(r.key);`, page);
+    vm.runInContext(`lastSystemData = sys; systemSegment = "machine"; for (const r of window.SteerCore.needsYouModel(sys).rows) openSystemTiles.add(r.key);`, page);
     assert.equal(teamCardsHtml(page, page.row), "", shown);
     assert.doesNotMatch(vm.runInContext(`needsYouHtml(sys)`, page), /Open card|Ask agent to close/, shown);
     assert.equal(await vm.runInContext(`openTeamTileCard(null, bad, "ops")`, page), false, shown);
@@ -387,7 +387,7 @@ test("Fleet strip and Live Teams rows use the same agent noun, over the roster",
   for (const t of teams) assert.doesNotMatch(t.line, /\d+ working|\d+ active/, "never 'N working' or a bare 'N active'");
 });
 
-test("PWA Home: one screen, one 'working' (the Activity pill), matching the Working segment", () => {
+test("PWA Home: one screen, one 'working' (the Agents shortcut), matching Fleet › Agents", () => {
   const ctx = loadPwa();
   const html = ctx.renderQuietPulseStrip();
   const line = html.match(/<span class="quiet-line">([^<]*)<\/span>/)[1];
@@ -405,16 +405,14 @@ test("PWA Home: one screen, one 'working' (the Activity pill), matching the Work
   assert.doesNotMatch(quietHtml, /pulse-summary|8 new|8 done|No updates reported/);
   const c = ctx.activityCounts();
   assert.deepEqual([c.working, c.parked, c.snoozed, c.later], [9, 1, 1, 2], "Later = parked + snoozed");
-  assert.equal(ctx.activityPillText(c), "9 working · 2 later");
-  // The Home shortcut never repeats what the one header pill already says.
-  assert.equal(ctx.activityPillText(c, "alert"), "9 working · 2 later");
-  assert.equal(ctx.activityPillText(c, "working"), "2 later");
-  assert.equal(ctx.activityPillText(c, "later"), "");
+  // The Home shortcut says only work in flight (Later is the You door's count, never repeated under the deck).
+  assert.equal(core.workingPillLabel(c), "9 working");
+  assert.equal(core.youDoorState(c).count, 2);
 });
 
 test("Request surfaces say Working, never 'Waiting on' (that word is the team's 'waiting on you' chip)", () => {
   const read = (f) => fs.readFileSync(path.join(ROOT, f), "utf8");
-  assert.match(read("static/index.html"), /<span id="waitingLabel">Working with agents<\/span>/);
+  assert.match(read("static/js/teams.js"), /<span>In flight<\/span>/, "Agents' rows say In flight, never 'Waiting on'");
   assert.doesNotMatch(read("static/js/activity.js"), /`Waiting on /);
   assert.match(read("static/js/detail.js"), />Hide from Working<\/button>/);
   assert.match(read("herdr/steer/mods/steer/cards.js"), /title: "Working with agents"/);

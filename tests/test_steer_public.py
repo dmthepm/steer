@@ -193,9 +193,10 @@ class SteerPublicReleaseTests(unittest.TestCase):
                     shell = r.read().decode("utf-8")
                     # D441: the served shell stamps every asset URL with its content hash.
                     self.assertRegex(shell, r'<script src="/static/js/settings\.js\?v=[0-9a-f]{16}"></script>')
-                    self.assertIn('id="gearBtn"', shell)
+                    self.assertIn('id="youSettingsRow"', shell)
                     self.assertIn('id="settingsSheet"', shell)
-                    self.assertIn('id="sysBtnLabel"', shell)
+                    self.assertIn('id="youBtn"', shell)
+                    self.assertIn('id="fleetBtn"', shell)
                 # Push routes are disabled in --demo mode (never load live VAPID)
                 with self.assertRaises(urllib.error.HTTPError) as push_err:
                     urllib.request.urlopen(f"{base}/api/push/key")

@@ -1,4 +1,4 @@
-// System › Activity › Working: one card per workspace, each minimizable and remembered across polls.
+// Fleet › Agents: a workspace's Working rows ride inside its card; paused waits gather in one minimizable Waiting card.
 // Shared composer attachment strip: a 64px image tile that opens the Lightbox without touching the draft.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -12,21 +12,11 @@ const core = await import(path.join(ROOT, "shared/steer_core.js"));
 const read = (f) => fs.readFileSync(path.join(ROOT, f), "utf8");
 const CSS = read("static/css/components.css");
 
-// ---- Working groups -------------------------------------------------------------------------------
+// ---- Working rows ride in their workspace's Agents card ---------------------------------------------
 
-const groupStub = (items) => {
-  const groups = [];
-  for (const w of items) {
-    let g = groups.find((x) => x.owner === w.owner);
-    if (!g) groups.push(g = { owner: w.owner, items: [] });
-    g.items.push(w);
-  }
-  return groups;
-};
-
-function loadActivity({ stored = null, storageThrows = false } = {}) {
+function loadAgents({ stored = null, storageThrows = false } = {}) {
   const store = new Map(stored === null ? [] : [["steer_activity_collapsed_v1", stored]]);
-  const list = { innerHTML: "" };
+  const scroll = { innerHTML: "" };
   const ctx = {
     window: { SteerCore: core },
     esc: (s) => String(s ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`),
@@ -35,7 +25,7 @@ function loadActivity({ stored = null, storageThrows = false } = {}) {
       getItem: (k) => { if (storageThrows) throw new Error("denied"); return store.get(k) ?? null; },
       setItem: (k, v) => { if (storageThrows) throw new Error("denied"); store.set(k, v); },
     },
-    document: { getElementById: (id) => (id === "waitingList" ? list : null), querySelector: () => null },
+    document: { getElementById: (id) => (id === "sysScroll" ? scroll : null), querySelector: () => null },
     DUMP_SUBJECT_SENTINEL: "operator-dump",
     WORKSPACE_LIST: [],
     Date, Set, Array, String, Number, Math, JSON, console,
@@ -43,72 +33,59 @@ function loadActivity({ stored = null, storageThrows = false } = {}) {
   vm.createContext(ctx);
   vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js/deck.js"), "utf8"), ctx, { filename: "deck.js" });
   vm.runInContext(read("static/js/owner_chip.js"), ctx, { filename: "owner_chip.js" });
-  ctx.groupWaitingByOwnerPwa = groupStub;
   vm.runInContext(read("static/js/activity.js"), ctx, { filename: "activity.js" });
-  ctx.waitingItems = [
+  vm.runInContext(read("static/js/teams.js"), ctx, { filename: "teams.js" });
+  const later = new Date(Date.now() + 3 * 3600e3).toISOString();
+  vm.runInContext(`waitingItems = ${JSON.stringify([
     { code: "PR1", owner: "product", subject: "Checkout plan", delivery_status: "delivered", waiting_ack: { status: "Canary at 25%", at: new Date().toISOString() } },
     { code: "PR2", owner: "product", subject: "Tone pass", delivery_status: "delivered" },
     { code: "OP1", owner: "ops", subject: "Webhook fix", delivery_status: "delivered" },
-  ];
-  return { ctx, list, store };
+    { code: "OP2", owner: "ops", subject: "Rotate keys", delivery_status: "delivered", waiting_until: later },
+  ])}`, ctx);
+  return { ctx, scroll, store, html: () => ctx.agentsSegmentHtml(null) };
 }
 
-test("the Working groups live in System's Activity tab, under the Working chip (no separate Activity page)", () => {
-  const html = read("static/index.html");
-  const act = html.slice(html.indexOf('id="activityScroll"'), html.indexOf('id="sysScroll"'));
-  assert.ok(html.indexOf('id="sysPage"') < html.indexOf('id="activityScroll"'), "Activity's panes are inside #sysPage");
-  assert.ok(act.indexOf('id="actSeg-working"') < act.indexOf('id="waitingList"'), "chips sit on top of the panes");
-  assert.match(act, /<div class="wait-groups" id="waitingList"><\/div>/);
-});
-
-const groupHtml = (html, owner) => {
-  const at = html.indexOf(`<section class="wait-group`, html.indexOf(`data-owner="${owner}"`) - 60);
+const cardHtml = (html, owner) => {
+  const at = html.indexOf(`<section class="team-list agents-card`, html.indexOf(`data-owner="${owner}"`) - 80);
   return html.slice(at, html.indexOf("</section>", at) + 10);
 };
 
-test("each workspace renders as its own card with a real toggle button and count, and no Catch me up", () => {
-  const { ctx, list } = loadActivity();
-  ctx.renderWaitingList();
-  const html = list.innerHTML;
-  assert.equal((html.match(/<section class="wait-group"/g) || []).length, 2, "one standalone card per workspace");
-  const product = groupHtml(html, "product");
-  assert.match(product, /<button class="wait-group-toggle" type="button" aria-expanded="true" aria-controls="waitGroupRows0"/);
-  assert.match(product, /<span class="wait-group-name">Product<\/span><span class="wait-group-count">2<\/span>/);
-  // Catch me up has one home (Playbooks > On demand): a Working group head is the toggle and nothing else.
-  assert.doesNotMatch(html, /btn-catchup|Catch me up/);
-  assert.match(product, /<\/button>\s*<\/div>\s*<div class="wait-group-rows"/);
-  assert.match(product, /<div class="wait-group-rows" id="waitGroupRows0">/);
+test("Working has no page of its own: its rows ride in Fleet › Agents (no Working pane on You)", () => {
+  const html = read("static/index.html");
+  assert.doesNotMatch(html, /id="waitingList"|id="actPaneWorking"|id="actSeg-working"/);
+  assert.match(read("static/js/teams.js"), /renderWaitingRow\(w\)/, "one row anatomy, drawn by activity.js");
+});
+
+test("each workspace with work in flight is one card: its head, then In flight · N with every row's reply and Nudge", () => {
+  const { html } = loadAgents();
+  const out = html();
+  assert.equal((out.match(/<section class="team-list agents-card has-flight"/g) || []).length, 2, "one card per workspace");
+  const product = cardHtml(out, "product");
+  assert.match(product, /<div class="agents-card-h"><span class="wait-group-name">Product<\/span><span class="agents-card-line">2 in flight<\/span><\/div>/);
+  assert.match(product, /<div class="agents-flight" role="group" aria-label="Product: 2 in flight">/);
   assert.equal((product.match(/class="drawer-item tappable wait-row/g) || []).length, 2);
-  // Keep the reply and its controls together inside the card.
   assert.match(product, /<div class="wait-ack">Canary at 25%<\/div>/);
   assert.match(product, /data-nudge-code="PR1"/);
+  assert.doesNotMatch(out, /btn-catchup|Catch me up/);
+  assert.match(out, /<section class="agents-list" id="sysTeams" data-tile-group="teams"><div class="sys-sec-h agents-h"><span>Teams<\/span><span class="agents-h-flight">4 in flight<\/span><\/div>/);
 });
 
-test("minimizing one workspace persists and survives poll re-renders; the other stays open", () => {
-  const { ctx, list, store } = loadActivity();
-  ctx.renderWaitingList();
-  ctx.toggleWaitGroup("product"); // no live node in this stub DOM → falls back to a full re-render
-  assert.equal(store.get("steer_activity_collapsed_v1"), JSON.stringify(["product"]));
+test("a paused wait leaves its workspace card for one Waiting card; minimizing it persists across polls", () => {
+  const { ctx, html, store } = loadAgents();
+  let out = html();
+  assert.doesNotMatch(cardHtml(out, "ops"), /data-card-code="OP2"/);
+  assert.match(out, /<section class="wait-group is-waits" data-owner=":waiting">[\s\S]*aria-label="Waiting, 1 waiting"[\s\S]*data-card-code="OP2"/);
+  ctx.toggleWaitGroup(":waiting");
+  assert.equal(store.get("steer_activity_collapsed_v1"), JSON.stringify([":waiting"]));
   for (let i = 0; i < 2; i++) {
-    ctx.renderWaitingList(); // background /api/state poll
-    const product = groupHtml(list.innerHTML, "product");
-    assert.match(product, /<section class="wait-group is-collapsed" data-owner="product">/);
-    assert.match(product, /aria-expanded="false"/);
-    assert.match(product, /<div class="wait-group-rows" id="waitGroupRows0" hidden>/);
-    const ops = groupHtml(list.innerHTML, "ops");
-    assert.match(ops, /<section class="wait-group" data-owner="ops">/);
-    assert.match(ops, /aria-expanded="true"/);
+    out = html();
+    assert.match(out, /<section class="wait-group is-waits is-collapsed" data-owner=":waiting">/);
+    assert.match(out, /<div class="wait-group-rows" id="agentsWaitRows" hidden>/);
   }
-  ctx.toggleWaitGroup("product");
-  assert.equal(store.get("steer_activity_collapsed_v1"), "[]");
-  ctx.renderWaitingList();
-  assert.doesNotMatch(list.innerHTML, /is-collapsed/);
 });
 
-test("toggling flips the live card in place (aria-expanded, hidden rows) without a re-render", () => {
-  const { ctx, list } = loadActivity();
-  ctx.renderWaitingList();
-  const before = list.innerHTML;
+test("toggling the Waiting card flips it in place inside Fleet (aria-expanded, hidden rows) without a re-render", () => {
+  const { ctx } = loadAgents();
   const cls = new Set();
   const btn = { attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } };
   const rows = { hidden: false };
@@ -118,25 +95,21 @@ test("toggling flips the live card in place (aria-expanded, hidden rows) without
   };
   let selector = "";
   ctx.document.querySelector = (sel) => { selector = sel; return group; };
-  ctx.toggleWaitGroup("ops");
-  assert.equal(selector, '#waitingList .wait-group[data-owner="ops"]', "scoped to Working (History has its own cards)");
+  ctx.toggleWaitGroup(":waiting");
+  assert.equal(selector, '#sysScroll .wait-group[data-owner=":waiting"]', "scoped to Fleet (History has its own cards)");
   assert.ok(cls.has("is-collapsed"));
   assert.equal(btn.attrs["aria-expanded"], "false");
   assert.equal(rows.hidden, true);
-  assert.equal(list.innerHTML, before, "no re-render, so focus stays on the header button");
 });
 
 test("stale, corrupt or unavailable storage is harmless", () => {
-  let { ctx, list } = loadActivity({ stored: JSON.stringify(["gone-workspace", 42]) });
-  ctx.renderWaitingList();
-  assert.doesNotMatch(list.innerHTML, /is-collapsed/);
-  assert.doesNotMatch(list.innerHTML, /gone-workspace/);
-  ({ ctx, list } = loadActivity({ stored: "{not json" }));
-  ctx.renderWaitingList();
-  assert.equal((list.innerHTML.match(/aria-expanded="true"/g) || []).length, 2);
-  ({ ctx, list } = loadActivity({ storageThrows: true }));
-  ctx.renderWaitingList();
-  assert.doesNotThrow(() => ctx.toggleWaitGroup("ops"));
+  let { html, ctx } = loadAgents({ stored: JSON.stringify(["gone-workspace", 42]) });
+  assert.doesNotMatch(html(), /is-collapsed|gone-workspace/);
+  ({ html } = loadAgents({ stored: "{not json" }));
+  assert.match(html(), /aria-expanded="true" aria-controls="agentsWaitRows"/);
+  ({ html, ctx } = loadAgents({ storageThrows: true }));
+  assert.doesNotThrow(() => html());
+  assert.doesNotThrow(() => ctx.toggleWaitGroup(":waiting"));
 });
 
 test("Catch me up stops propagation before anything else", () => {
@@ -146,7 +119,6 @@ test("Catch me up stops propagation before anything else", () => {
 });
 
 test("cards are separate hairline cards on --bg with a 44px+ header toggle and reduced-motion chevron", () => {
-  assert.match(read("static/index.html"), /<div class="wait-groups" id="waitingList"><\/div>/, "no outer box around the cards");
   assert.match(CSS, /\.wait-group \+ \.wait-group \{ margin-top: var\(--space-4\); \}/);
   assert.match(CSS, /\.wait-group \{[^}]*background: var\(--card\); border: 1px solid var\(--border\); border-radius: var\(--r-sys\)/);
   assert.match(CSS, /\.wait-group-toggle \{[^}]*min-height: 48px/);

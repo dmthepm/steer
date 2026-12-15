@@ -908,7 +908,7 @@ export const BADGE_FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "protot
 export const BADGE_PULSE_STATES = new Set(["waiting", "moving", "spinning", "stalled", "quota", "down", "clear"]);
 export const BADGE_SYS_LEVELS = new Set(["ok", "warn", "crit"]);
 // The job a Steer surface shows (`view`) and which role shows it (`viewRole`): both allowlisted enums.
-export const BADGE_VIEWS = new Set(["deck", "activity", "live", "playbooks", "settings"]);
+export const BADGE_VIEWS = new Set(["deck", "agents", "machine", "you"]);
 export const BADGE_VIEW_ROLES = new Set(["drawer", "mission"]);
 
 function badgeKey(raw) {
@@ -970,6 +970,7 @@ export function sanitizeSteerBadge(raw) {
     urgent: badgeCount(ownValue(src, "urgent")),
     actions: badgeCount(ownValue(src, "actions")),
     working: badgeCount(ownValue(src, "working")),
+    later: badgeCount(ownValue(src, "later")),
     sysLevel: level("sysLevel"),
     levelLive: level("levelLive"),
     levelPlaybooks: level("levelPlaybooks"),
@@ -992,6 +993,7 @@ export function buildSteerBadge({
   offline = false,
   pulse = null,
   working = 0,
+  later = 0,
   levelLive = null,
   levelPlaybooks = "ok",
   view = "",
@@ -1034,6 +1036,7 @@ export function buildSteerBadge({
     urgent: open.filter(isUrgent).length,
     actions: open.filter((i) => i.kind === "action").length + parked,
     working: Array.isArray(working) ? working.length : working,
+    later: Array.isArray(later) ? later.length : later,
     sysLevel,
     levelLive: levelLive === null ? sysLevel : levelLive,
     levelPlaybooks,
@@ -2807,14 +2810,17 @@ export function incidentWatchLine(iw) {
   return { text: soft.length ? soft.join(" · ") : "Healthy", level: "" };
 }
 
-// ---- System = Live | Playbooks (scoped alerts, smart landing, vitals, playbook groups) ----------
-// Live answers "is everything ok right now?" (vitals band, Needs you, Teams, quiet infra footer);
-// Playbooks answers "what runs, and when?" (Steer presets + workspace playbooks, scheduled and
-// on demand). Server alerts keep their `fleet` / `machine` scopes; both belong to Live. Older
-// servers send no alert_scopes, so every helper below falls back to classifying the alert text the
-// same way system_status.py does. Saved "fleet" / "machine" picks migrate to "live" / "playbooks".
+// ---- Two doors: You + Fleet (scoped alerts, Fleet tabs, vitals, playbook groups) ----------------------
+// Beyond Home there are two fixed doors whose names never change. You = the operator's own things (Later,
+// History, Settings). Fleet = one tab row, Agents | Machine, and it always opens on Agents: Agents is one card
+// per workspace (its team, priority, agents and in-flight Working rows); Machine is Alerts, the vitals band,
+// Host, Watchers and Playbooks. Server alerts keep their `fleet` / `machine` scopes; Live's level (every server
+// alert) and Playbooks' level (a routine that needs care) both colour the Fleet dot. Older servers send no
+// alert_scopes, so every helper below falls back to classifying the alert text the same way system_status.py
+// does. Every older view name (activity, live, playbooks, system, settings, ...) still resolves (doorForView).
 
-export const SYSTEM_SEGMENTS = Object.freeze(["live", "playbooks"]);
+export const FLEET_TABS = Object.freeze(["agents", "machine"]);
+export const YOU_SECTIONS = Object.freeze(["later", "history", "settings"]);
 const SYSTEM_LEVEL_RANK = Object.freeze({ ok: 0, warn: 1, crit: 2 });
 export const ROUTINE_CARE_STATUSES = Object.freeze(["error", "ambiguous", "timeout", "kill-failed", "mismatch"]);
 
@@ -2879,39 +2885,48 @@ export function playbooksLevel(data) {
     && ROUTINE_CARE_STATUSES.includes(String(ownValue(r, "status") ?? ""))) ? "warn" : "ok";
 }
 
-/** Parse a persisted view into "live" | "playbooks" | "". Legacy fleet → live, machine → playbooks. */
-export function systemSegmentFromView(view) {
-  const v = String(view ?? "").replace(/^system:/, "");
-  if (v === "live" || v === "fleet") return "live";
-  if (v === "playbooks" || v === "machine") return "playbooks";
-  return "";
-}
+const YOU_VIEW_NAMES = Object.freeze({
+  you: "later", later: "later", history: "history", settings: "settings",
+});
+const FLEET_VIEW_NAMES = Object.freeze({
+  fleet: "agents", agents: "agents", working: "agents", teams: "agents", system: "agents",
+  machine: "machine", live: "machine", playbooks: "machine", alerts: "machine",
+});
 
 /**
- * The segment System opens on: the one that owns the worst alert; on a tie or when calm, the
- * last-used segment; otherwise Live.
+ * Which door (and which place behind it) a view name opens: { door: "you" | "fleet" | "", tab }.
+ * You's tab is "later" | "history" | "settings"; Fleet's is "agents" | "machine". Current names ("you",
+ * "you:history", "fleet:machine", "agents", "machine") and every older one resolve, with or without the old
+ * "system:" prefix: activity[:working] → Fleet › Agents, activity:later → You, activity:history → You › History,
+ * live / playbooks → Fleet › Machine, system / fleet → Fleet › Agents (no smart landing), settings → You ›
+ * Settings. Anything else (deck, actions, junk) is { door: "", tab: "" }.
  */
-export function systemLandingSegment(data, last = "") {
-  const lastSeg = systemSegmentFromView(last);
-  const s = data && typeof data === "object" ? scopeAlerts(data) : null;
-  if (s) {
-    const l = SYSTEM_LEVEL_RANK[s.levelLive];
-    const p = SYSTEM_LEVEL_RANK[s.levelPlaybooks];
-    if (l > p) return "live";
-    if (p > l) return "playbooks";
+export function doorForView(view) {
+  const parts = String(view ?? "").trim().toLowerCase().replace(/^system:/, "").split(":");
+  const head = parts[0], sub = parts[1] || "";
+  const none = { door: "", tab: "" };
+  if (head === "activity") {
+    if (!sub || sub === "working") return { door: "fleet", tab: "agents" };
+    return sub === "later" || sub === "history" ? { door: "you", tab: sub } : none;
   }
-  return lastSeg || "live";
+  if (head === "you") return { door: "you", tab: YOU_SECTIONS.includes(sub) ? sub : "later" };
+  if (head === "fleet" && FLEET_TABS.includes(sub)) return { door: "fleet", tab: sub };
+  if (Object.prototype.hasOwnProperty.call(YOU_VIEW_NAMES, head)) return { door: "you", tab: YOU_VIEW_NAMES[head] };
+  if (Object.prototype.hasOwnProperty.call(FLEET_VIEW_NAMES, head)) return { door: "fleet", tab: FLEET_VIEW_NAMES[head] };
+  return none;
 }
 
-/** Header pill: { label: "System" | "Live" | "Playbooks", level, segment }. Names the louder job. */
-export function systemPillState(data) {
-  if (!data || typeof data !== "object") return { label: "System", level: "ok", segment: "" };
+/** Fleet's tab for a view name ("agents" | "machine"), else "". */
+export function fleetTabFromView(view) {
+  const d = doorForView(view);
+  return d.door === "fleet" ? d.tab : "";
+}
+
+/** The Fleet dot's level: the louder of Live (every server alert) and Playbooks (a routine needing care). */
+export function fleetLevel(data) {
+  if (!data || typeof data !== "object") return "ok";
   const s = scopeAlerts(data);
-  const l = SYSTEM_LEVEL_RANK[s.levelLive];
-  const p = SYSTEM_LEVEL_RANK[s.levelPlaybooks];
-  if (l > p) return { label: "Live", level: s.levelLive, segment: "live" };
-  if (p > l) return { label: "Playbooks", level: s.levelPlaybooks, segment: "playbooks" };
-  return { label: "System", level: s.levelLive, segment: "" };
+  return worseLevel(s.levelLive, s.levelPlaybooks);
 }
 
 /** Alerts behind the pill: every Live alert line plus each enabled routine whose last run needs care. */
@@ -2925,30 +2940,53 @@ export function systemAlertCount(data) {
 }
 
 /**
- * The phone's one Home pill: { label, level, kind, segment, filter }. It names the loudest thing and opens on it:
- * an alert (`1 alert` → Live or Playbooks) > agents working (`3 working` → Activity › Working) > parked or
- * snoozed (`2 later` → Activity › Later) > calm `System` (→ the last-used tab, else Live).
- * `activity` is { working, later }; `last` is the last tab ("activity" | "live" | "playbooks", old names migrate).
+ * The Fleet door (a header pill on the phone, the Agents · Machine jobs on Desktop): its label never changes;
+ * only its dot does. { label: "Fleet", level, alerts, aria }.
  */
-export function homePillState(data, activity = null, last = "") {
-  const sys = systemPillState(data);
-  if (sys.level !== "ok") {
-    const n = systemAlertCount(data);
-    const segment = sys.segment || "live";
-    const label = n ? plural(n, "alert") : (segment === "playbooks" ? "Playbooks" : "Live");
-    return { label, level: sys.level, kind: "alert", segment, filter: "" };
-  }
-  const count = (k) => {
-    const n = Number(activity && typeof activity === "object" ? ownValue(activity, k) : 0);
-    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
-  };
-  const working = count("working");
-  if (working) return { label: workingPillLabel(activity), level: "ok", kind: "working", segment: "activity", filter: "working" };
-  const later = count("later");
-  if (later) return { label: `${later} later`, level: "ok", kind: "later", segment: "activity", filter: "later" };
-  const prev = String(last ?? "").replace(/^system:/, "");
-  const segment = prev === "activity" || prev.startsWith("activity:") ? "activity" : (systemSegmentFromView(prev) || "live");
-  return { label: "System", level: "ok", kind: "calm", segment, filter: "" };
+export function fleetDoorState(data) {
+  const level = fleetLevel(data);
+  const alerts = level === "ok" ? 0 : systemAlertCount(data);
+  const aria = level === "ok" ? "Fleet: agents and machine"
+    : `Fleet: ${alerts ? plural(alerts, "alert") : "the machine"} ${level === "crit" ? "urgent" : "needs a look"}`;
+  return { label: "Fleet", level, alerts, aria };
+}
+
+/** The You door: its label never changes; a count shows only while Later (saved actions + snoozed) is not empty. */
+export function youDoorState(activity) {
+  const n = Number(activity && typeof activity === "object" ? ownValue(activity, "later") : 0);
+  const count = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  return { label: "You", count, aria: count ? `You: ${count} saved for later` : "You: later, history and settings" };
+}
+
+/**
+ * The one line at the top of Fleet › Agents while anything alerts: { level, text } or null when calm.
+ * A tap opens Machine, where every alert and its actions live.
+ */
+export function fleetAlertLine(data) {
+  const level = fleetLevel(data);
+  if (level === "ok") return null;
+  const s = scopeAlerts(data);
+  const n = systemAlertCount(data);
+  const first = [...s.machine, ...s.fleet].sort((a, b) => SYSTEM_LEVEL_RANK[b.level] - SYSTEM_LEVEL_RANK[a.level])[0];
+  const lead = n ? plural(n, "alert") : "Machine needs a look";
+  return { level, count: n, text: first && n ? `${lead} · ${first.text}` : lead };
+}
+
+/**
+ * Fleet › Agents: one card per workspace. `teams` is fleetByTeam().teams (worst state first); `waiting` is the
+ * Working list. Each card is { owner, team (or null), working: [rows] }: a team keeps its place, and its own
+ * in-flight rows ride inside its card. A workspace with rows in flight but no team row gets its own card first.
+ * Paused waits (`steer ack --until`, splitWorkingRows) come back apart as `waits`, for one Waiting card below.
+ */
+export function agentsCards(teams, waiting, { nowMs = Date.now(), workspaces = [] } = {}) {
+  const split = splitWorkingRows(waiting, nowMs);
+  const groups = groupWaitingByOwner(split.active, { workspaces });
+  const byOwner = new Map(groups.map((g) => [g.owner, g.items]));
+  const list = Array.isArray(teams) ? teams.filter((t) => t && typeof t === "object" && t.owner) : [];
+  const known = new Set(list.map((t) => t.owner));
+  const extra = groups.filter((g) => !known.has(g.owner)).map((g) => ({ owner: g.owner, team: null, working: g.items }));
+  const cards = list.map((team) => ({ owner: team.owner, team, working: byOwner.get(team.owner) || [] }));
+  return { cards: [...extra, ...cards], waits: split.waiting };
 }
 
 /**

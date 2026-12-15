@@ -107,7 +107,7 @@ test("rows render grouped by workspace with kind badges, counts and full titles 
     routines: ROUTINES,
     tiles: ROUTINES.map((r) => ({ id: `routine-${r.id}`, group: "routines", label: r.id, value: "x", level: "ok" })),
   };
-  const routinesSec = ctx.renderPlaybooksSegment(data);
+  const routinesSec = ctx.renderPlaybooksSection(data);
   assert.doesNotMatch(routinesSec, /tile-grid|tile-value|class="tile /, "routines are rows, not 2-col metric tiles");
   const opsAt = routinesSec.indexOf('data-routine-group="ops"');
   const productAt = routinesSec.indexOf('data-routine-group="product"');

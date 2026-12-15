@@ -17,17 +17,21 @@ export const SYS_LEVELS = new Set(["ok", "warn", "crit"]);
 export const PULSE_STATES = new Set(["waiting", "moving", "spinning", "stalled", "quota", "down", "clear"]);
 export const STEER_ROLES = new Set(["drawer", "mission"]);
 export const NAV_ACTIONS = new Set(["open_card", "open_workspace", "open_view"]);
-// Actions Focus + System = Live | Playbooks: actions / live / playbooks are top-level views; "system"
-// (smart landing), "settings" (the gear view) and the old "fleet" / "machine" names stay accepted
-// aliases for older senders (fleet → live, machine → playbooks).
-export const NAV_VIEWS = new Set(["deck", "actions", "activity", "live", "playbooks", "fleet", "machine", "system", "settings"]);
+// Two doors: deck / actions / agents / machine / you are the views (actions = the Deck's Actions chip;
+// "you:history" / "you:settings" open You on that section). Every older name stays an accepted alias for
+// older senders and keys (jobForView): activity / fleet / system → Agents, live / playbooks → Machine,
+// later / history / settings → You. "system" no longer lands smartly: Fleet always opens on Agents.
+export const NAV_VIEWS = new Set([
+  "deck", "actions", "agents", "machine", "you", "you:later", "you:history", "you:settings",
+  "activity", "live", "playbooks", "fleet", "system", "settings", "later", "history",
+]);
 export const PANEL_CHILDREN = Object.freeze(["files", "changes", "steer-drawer"]);
-// The one job bar in the Steer layout's top bar: Terminals | Deck | Activity | Live | Playbooks.
-// "terminals" is the Coding Mode stage; every other job opens Mission Control on that view.
-export const STEER_JOBS = Object.freeze(["deck", "activity", "live", "playbooks"]);
+// The one job bar in the Steer layout's top bar: Terminals | Deck | Agents | Machine, then the You
+// button where the gear was. "terminals" is the Coding Mode stage; every other job opens Mission Control.
+export const STEER_JOBS = Object.freeze(["deck", "agents", "machine"]);
 export const JOB_SEGMENTS = Object.freeze(["terminals", ...STEER_JOBS]);
-// The view a Steer surface shows, as published in the badge (`view` + `viewRole`): a job or Settings.
-export const BADGE_VIEWS = new Set([...STEER_JOBS, "settings"]);
+// The view a Steer surface shows, as published in the badge (`view` + `viewRole`): a job or You.
+export const BADGE_VIEWS = new Set([...STEER_JOBS, "you"]);
 // The two stages of the Steer layout. They are not a stack: Terminals is the always-mounted
 // `terminals` row (`main` = { "tab": "active" } + the drawer panel); Mission Control ("triage")
 // is the `triage-steer` block shown beside it, so the live active tab stays on screen in Deck.
@@ -103,7 +107,8 @@ export function readSteerBadge(raw) {
   const sys = SYS_LEVELS.has(own(src, "sysLevel")) ? own(src, "sysLevel") : "ok";
   const live = own(src, "levelLive");
   const playbooks = own(src, "levelPlaybooks");
-  const view = own(src, "view");
+  // An older publisher's view name (activity, live, playbooks, settings) reads as the job it now lives in.
+  const view = jobForView(own(src, "view"));
   const viewRole = own(src, "viewRole");
   const viewOk = BADGE_VIEWS.has(view) && STEER_ROLES.has(viewRole);
   return {
@@ -111,6 +116,7 @@ export function readSteerBadge(raw) {
     urgent: count(own(src, "urgent")),
     actions: count(own(src, "actions")),
     working: count(own(src, "working")),
+    later: count(own(src, "later")),
     sysLevel: sys,
     // An older publisher without per-job levels: its one System level stands for Live.
     levelLive: SYS_LEVELS.has(live) ? live : sys,
@@ -419,35 +425,57 @@ export function agentBadgeView(badge, agent, { collapsed = false } = {}) {
   return null;
 }
 
-/** The job a nav view name lands on: actions → deck (a Deck filter), legacy system names → Live / Playbooks. */
+const AGENTS_VIEWS = new Set(["agents", "activity", "fleet", "system"]);
+const MACHINE_VIEWS = new Set(["machine", "live", "playbooks"]);
+const YOU_VIEWS = new Set(["you", "you:later", "you:history", "you:settings", "later", "history", "settings"]);
+
+/**
+ * The job a nav view name lands on: "deck" (actions is a Deck filter), "agents", "machine", "you", or "".
+ * Older names keep working: activity / fleet / system → agents, live / playbooks → machine, settings → you.
+ */
 export function jobForView(view) {
   const v = String(view ?? "");
   if (v === "deck" || v === "actions") return "deck";
-  if (v === "activity") return "activity";
-  if (v === "live" || v === "fleet") return "live";
-  if (v === "playbooks" || v === "machine") return "playbooks";
+  if (AGENTS_VIEWS.has(v)) return "agents";
+  if (MACHINE_VIEWS.has(v)) return "machine";
+  if (YOU_VIEWS.has(v)) return "you";
   return "";
+}
+
+/** The section of You a nav view names: "later" | "history" | "settings" | "" (You's own default). */
+export function youSectionForView(view) {
+  const v = String(view ?? "");
+  const sec = v.startsWith("you:") ? v.slice(4) : v;
+  return sec === "later" || sec === "history" || sec === "settings" ? sec : "";
 }
 
 function countLabel(n) {
   return n > 99 ? "99+" : String(n);
 }
 
+function levelDot(level) {
+  return level === "crit" ? "urgent" : level === "warn" ? "watch" : "";
+}
+
 /**
- * The one job bar: `Terminals | Deck · N | Activity · N | Live ● | Playbooks ●`.
+ * The one job bar: `Terminals | Deck · N | Agents · N | Machine ●`.
  * - stage "triage" fills the Mission job (`job`), else Terminals is filled.
  * - `docked` (the Deck drawer is shown beside the terminals) underlines the drawer's job.
  * - Deck counts open cards (red dot while urgent; "Offline" while the badge says offline);
- *   Activity counts agents working; Live / Playbooks carry their own warn / crit dot.
+ *   Agents counts requests in flight; Machine carries the louder of Live's and Playbooks' dots.
+ * You is not a segment: it is the button where the gear was (youButtonView).
  * Returns [{ id, label, count, countLabel, dot: "" | "watch" | "urgent", offline, active, underline }].
  */
 export function jobBarView(badge, { stage = "", job = "", docked = false, dockJob = "" } = {}) {
   const b = readSteerBadge(badge);
   const inMission = stage === "triage";
-  // Settings (the gear) fills no job segment.
-  const missionJob = STEER_JOBS.includes(job) ? job : (job === "settings" ? "" : "deck");
-  const drawerJob = STEER_JOBS.includes(dockJob) ? dockJob : (missionJob || "deck");
-  const levelDot = (level) => (level === "crit" ? "urgent" : level === "warn" ? "watch" : "");
+  const viewJob = jobForView(job);
+  // You (the button beside the bar) fills no job segment.
+  const missionJob = STEER_JOBS.includes(viewJob) ? viewJob : (viewJob === "you" ? "" : "deck");
+  const dockView = jobForView(dockJob);
+  const drawerJob = STEER_JOBS.includes(dockView) ? dockView : (missionJob || "deck");
+  const machineLevel = b.levelLive === "crit" || b.levelPlaybooks === "crit" ? "crit"
+    : (b.levelLive === "warn" || b.levelPlaybooks === "warn" ? "warn" : "ok");
   const seg = (id, label, extra = {}) => ({
     id,
     label,
@@ -467,10 +495,24 @@ export function jobBarView(badge, { stage = "", job = "", docked = false, dockJo
       dot: b.urgent > 0 ? "urgent" : "",
       offline: b.offline,
     }),
-    seg("activity", "Activity", { count: b.working, countLabel: b.working ? countLabel(b.working) : "" }),
-    seg("live", "Live", { dot: levelDot(b.levelLive) }),
-    seg("playbooks", "Playbooks", { dot: levelDot(b.levelPlaybooks) }),
+    seg("agents", "Agents", { count: b.working, countLabel: b.working ? countLabel(b.working) : "" }),
+    seg("machine", "Machine", { dot: levelDot(machineLevel) }),
   ];
+}
+
+/**
+ * The You button, where the gear was: `You · N` (Later: saved actions + snoozed). Its label never changes;
+ * it is filled while Mission Control shows You. Returns { id, label, count, countLabel, active }.
+ */
+export function youButtonView(badge, { stage = "", job = "" } = {}) {
+  const b = readSteerBadge(badge);
+  return {
+    id: "you",
+    label: "You",
+    count: b.later,
+    countLabel: b.later ? countLabel(b.later) : "",
+    active: stage === "triage" && jobForView(job) === "you",
+  };
 }
 
 /**
@@ -495,7 +537,7 @@ export const BAR_ICON_PX = 28;
 export const BAR_GAP = 8;
 export const BAR_PAD = 8;
 export const BAR_SEG_GAP = 2;
-// A hairline gap after Deck: the PWA's System grouping (Activity · Live · Playbooks).
+// A hairline gap after Deck: the PWA's Fleet grouping (Agents · Machine).
 export const BAR_GROUP_GAP = 6;
 export const BAR_DOT_PX = 6;
 // Gap between the left cluster (sidebar button, space tabs, +) and the right cluster.
@@ -531,11 +573,12 @@ export function jobBarWidth(segs, density, ts) {
     + BAR_SEG_GAP * Math.max(0, list.length - 1) + (list.some((x) => x.id === "deck") ? BAR_GROUP_GAP : 0);
 }
 
-/** Right cluster width at a density: job bar · Dump · separator · gear · window buttons. */
-export function barRightWidth(segs, density, ts, { windowButtons = false } = {}) {
+/** Right cluster width at a density: job bar · Dump · separator · You · window buttons. */
+export function barRightWidth(segs, density, ts, { windowButtons = false, you = null } = {}) {
   const sub = Number(ts?.sub) || 12;
   const dump = density.iconDump ? BAR_ICON_PX : 12 * 2 + 12 + 4 + estimateBarText("Dump", sub);
-  const parts = [jobBarWidth(segs, density, ts), dump, 1, BAR_ICON_PX];
+  const youSeg = you && typeof you === "object" ? you : { label: "You", countLabel: "" };
+  const parts = [jobBarWidth(segs, density, ts), dump, 1, Math.max(BAR_ICON_PX, jobSegmentWidth(youSeg, density, ts))];
   if (windowButtons) parts.push(BAR_ICON_PX * 3 + 4);
   return parts.reduce((s, w) => s + w, 0) + (Number(density.gap) || BAR_GAP) * (parts.length - 1);
 }
@@ -545,15 +588,15 @@ export function barRightWidth(segs, density, ts, { windowButtons = false } = {})
  * `barPx` is the tabs block width in layout px; 0 (unknown) renders the full L0 bar.
  * Returns { density, need, room, fits }.
  */
-export function pickBarDensity(segs, ts, barPx, { windowButtons = false, leftPad = 0, sidebarButton = false } = {}) {
+export function pickBarDensity(segs, ts, barPx, { windowButtons = false, leftPad = 0, sidebarButton = false, you = null } = {}) {
   const w = Number(barPx);
   const room = Number.isFinite(w) && w > 0 ? w - BAR_PAD * 2 - leftPad - barLeftMin({ sidebarButton }) - BAR_CLUSTER_GAP : Infinity;
   for (const density of BAR_DENSITIES) {
-    const need = barRightWidth(segs, density, ts, { windowButtons });
+    const need = barRightWidth(segs, density, ts, { windowButtons, you });
     if (need <= room) return { density, need, room, fits: true };
   }
   const density = BAR_DENSITIES[BAR_DENSITIES.length - 1];
-  return { density, need: barRightWidth(segs, density, ts, { windowButtons }), room, fits: false };
+  return { density, need: barRightWidth(segs, density, ts, { windowButtons, you }), room, fits: false };
 }
 
 /** Tabs block width (layout px): the window (÷ zoom) minus the sidebar and its divider when shown. */

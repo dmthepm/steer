@@ -1,13 +1,14 @@
-/* ---- Activity: the first tab of the System sheet (Working · Later · History chips) + the Home shortcut ----
- * Home is the deck plus one header pill. Everything that is in motion or deferred lives one tap away:
- *   Working  agents we are waiting on (workspace groups, live elapsed, Nudge + Undo)
- *   Later    parked My Actions + Snoozed cards
- *   History  one row per thread, one card per workspace (tap a row for its Detail)
- * The panes are static markup inside #sysPage, which sits under #detailPage in the DOM, so a row opens Detail
- * on top and Back returns here.
+/* ---- You: the operator's own door (Later on top, then History › and Settings ›) + the Working row ----
+ * Home is the deck plus two header doors whose labels never change: You and Fleet (system.js).
+ *   Later    parked My Actions + Snoozed cards (Move to deck, Wake, open Detail)
+ *   History  a subview of You: one row per thread, one card per workspace (tap a row for its Detail)
+ *   Settings the settings sheet (settings.js) rises over You; Done returns to the Settings row
+ * Working rows (agents we are waiting on: live elapsed, Nudge + Undo) are drawn here and ride inside their
+ * workspace's card in Fleet › Agents (teams.js). #youPage sits under #detailPage in the DOM, so a row opens
+ * Detail on top and Back returns here.
  */
-const ACTIVITY_SEGMENTS = ["working", "later", "history"];
-let activitySegment = "working";
+const YOU_SECTIONS = ["later", "history"];
+let youSection = "later";
 let lastActivityStateData = null;
 const nudgePendingCodes = new Set();
 
@@ -15,14 +16,6 @@ const ACT_ROW_CHEV = `<svg class="row-chev" width="14" height="14" viewBox="0 0 
 
 function activityCounts() {
   return window.SteerCore.activityCounts({ waiting: waitingItems, parkedActions: parkedActionItems, snoozed: snoozedItems, recentStats: recentStatsCache, activity: histState() });
-}
-
-/** "● 3 working · 1 waiting · 2 later" / "2 later" / "" (hidden). `head` = what the header pill already says, never repeated. */
-function activityPillText(c, head = "") {
-  const parts = [];
-  if (c.working && head !== "working" && head !== "later") parts.push(window.SteerCore.workingPillLabel(c));
-  if (c.later && head !== "later") parts.push(`${c.later} later`);
-  return parts.join(" · ");
 }
 
 function _setText(id, text) {
@@ -35,27 +28,23 @@ function _setHidden(id, hidden) {
   if (el) el.hidden = !!hidden;
 }
 
-/** Header pill, Home shortcut, tab + chip counts and empty states. Cheap; safe to call on every render. */
+/** The two doors, Home's Working shortcut, the Agents tab count, You's counts and empty state. Cheap; safe on every render. */
 function renderActivityChrome() {
   const c = activityCounts();
-  const head = typeof updateSystemPill === "function" ? (updateSystemPill() || {}).kind : "";
-  // Under the Balance Deck only (CSS), and only with what the header pill is not already saying.
+  if (typeof updateDoors === "function") updateDoors();
+  // Under the Balance Deck only (CSS): "3 working · 1 waiting ›" opens Fleet › Agents.
   const pill = document.getElementById("homeActivityPill");
   if (pill) {
-    const text = activityPillText(c, head);
-    const working = c.working > 0 && head !== "working" && head !== "later";
+    const text = c.working ? window.SteerCore.workingPillLabel(c) : "";
     pill.hidden = !text;
-    pill.classList.toggle("is-working", working);
-    pill.setAttribute("aria-label", text ? `Activity: ${text}` : "Activity");
+    pill.classList.toggle("is-working", Boolean(text));
+    pill.setAttribute("aria-label", text ? `Agents: ${text}` : "Agents");
     _setText("homeActivityText", text);
-    _setHidden("homeActivityDot", !working);
+    _setHidden("homeActivityDot", !text);
   }
-  _setText("sysSegCount-activity", c.working ? String(c.working) : "");
-  _setText("actSegCount-working", c.working ? String(c.working) : "");
-  _setText("actSegCount-later", c.later ? String(c.later) : "");
-  _setText("actSegCount-history", c.history ? String(c.history) : "");
-  _setHidden("waitingEmpty", c.working > 0);
-  _setHidden("waitingHead", c.working === 0);
+  _setText("sysSegCount-agents", c.working ? String(c.working) : "");
+  _setText("laterCount", c.later ? String(c.later) : "");
+  _setText("youHistorySub", c.history ? `${window.SteerCore.historyThreadsLabel(c.history)} · by workspace` : "Your decisions, by workspace");
   _setHidden("laterEmpty", c.later > 0);
   const laterPane = document.getElementById("actPaneLater");
   if (laterPane && laterPane.classList) laterPane.classList.toggle("is-mixed", c.parked > 0 && c.snoozed > 0);
@@ -133,9 +122,10 @@ function renderWaitingRow(w, inWaits = false) {
       </div>`;
 }
 
-/* Each workspace is its own card; tapping its header minimizes it. Minimized owners persist across launches and
- * state polls, and a key for an owner with nothing in flight is simply never read. */
+/* The Waiting card (Fleet › Agents) and each History workspace card fold from their header. Folded keys persist
+ * across launches and state polls, and a key for a card with nothing in it is simply never read. */
 const WAIT_COLLAPSED_KEY = "steer_activity_collapsed_v1";
+const WAITS_GROUP = ":waiting";
 const WAIT_GROUP_CHEV = `<svg class="wait-group-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>`;
 
 function collapsedWaitOwners(lsKey = WAIT_COLLAPSED_KEY) {
@@ -147,7 +137,7 @@ function collapsedWaitOwners(lsKey = WAIT_COLLAPSED_KEY) {
   }
 }
 
-/** Collapse / expand one workspace card in Working, or in History when `hist` is set (separate remembered sets). */
+/** Collapse / expand the Waiting card in Agents, or one History workspace card when `hist` is set (separate remembered sets). */
 function toggleWaitGroup(owner, hist) {
   const key = String(owner || "");
   if (!key) return;
@@ -157,7 +147,7 @@ function toggleWaitGroup(owner, hist) {
   if (collapsed) set.add(key); else set.delete(key);
   try { localStorage.setItem(lsKey, JSON.stringify([...set].slice(-24))); } catch (_) {}
   // Flip the one group in place so focus stays on its header button.
-  const group = document.querySelector(`#${hist ? "recentList" : "waitingList"} .wait-group[data-owner="${key.replace(/["\\]/g, "")}"]`);
+  const group = document.querySelector(`#${hist ? "recentList" : "sysScroll"} .wait-group[data-owner="${key.replace(/["\\]/g, "")}"]`);
   if (hist && !collapsed) fetchRecentPage(key);
   if (!group) return hist ? renderRecentActivity() : renderWaitingList();
   group.classList.toggle("is-collapsed", collapsed);
@@ -167,32 +157,11 @@ function toggleWaitGroup(owner, hist) {
   if (rows) rows.hidden = collapsed;
 }
 
+/** Working rows live in their workspace's card on Fleet › Agents: repaint that tab while it is on screen. */
 function renderWaitingList() {
-  const list = document.getElementById("waitingList");
-  if (!list) return;
-  const waiting = Array.isArray(waitingItems) ? waitingItems : [];
-  if (!waiting.length) {
-    list.innerHTML = "";
-    return;
+  if (typeof isFleetPageOpen === "function" && isFleetPageOpen("agents") && typeof renderSystemPage === "function") {
+    renderSystemPage(typeof lastSystemData === "undefined" ? null : lastSystemData);
   }
-  const collapsed = collapsedWaitOwners();
-  // Waits (`steer ack --until`) gather in one Waiting card under the workspaces until they are due.
-  const split = window.SteerCore.splitWorkingRows(waiting), WAITS = ":waiting";
-  const groups = groupWaitingByOwnerPwa(split.active);
-  if (split.waiting.length) groups.push({ owner: WAITS, items: split.waiting });
-  list.innerHTML = groups.map((g, i) => {
-    const shut = collapsed.has(g.owner), waits = g.owner === WAITS;
-    const name = waits ? "Waiting" : ownerName(g.owner);
-    return `
-      <section class="wait-group${shut ? " is-collapsed" : ""}${waits ? " is-waits" : ""}" data-owner="${esc(g.owner)}">
-        <div class="wait-group-h">
-          <button class="wait-group-toggle" type="button" aria-expanded="${!shut}" aria-controls="waitGroupRows${i}" data-owner="${esc(g.owner)}" aria-label="${esc(name)}, ${g.items.length} ${waits ? "waiting" : "working"}" onclick="toggleWaitGroup(this.dataset.owner)">
-            ${WAIT_GROUP_CHEV}${waits ? `<span class="wait-group-name">Waiting</span>` : ownerChipHtml(g.owner, "wait-group-name")}<span class="wait-group-count">${g.items.length}</span>
-          </button>
-        </div>
-        <div class="wait-group-rows" id="waitGroupRows${i}"${shut ? " hidden" : ""}>${g.items.map(w => renderWaitingRow(w, waits)).join("")}</div>
-      </section>`;
-  }).join("");
 }
 
 /* D213: Nudge goes through the 6s deferred Undo; the POST is sent only when the window closes. */
@@ -287,7 +256,7 @@ function renderSnoozedList() {
   list.innerHTML = items.map(r => _laterRowHtml(r, true, `Wakes ${formatWakeTime(r.snoozed_until)}`)).join("");
 }
 
-/* ---- History: Workspace ledger (one row per thread, one card per workspace, System pinned) ----
+/* ---- History (You › History): Workspace ledger (one row per thread, one card per workspace, System pinned) ----
  * State and request rules are SteerCore's (shared with Desktop); every number is the server's. */
 let recentStatsCache = null;
 let histDebounce = null;
@@ -353,7 +322,7 @@ function renderHistory() {
 
 function isHistoryVisible() {
   return !document.hidden && !document.getElementById("detailPage")?.classList.contains?.("open")
-    && isActivityPageOpen() && activitySegment === "history";
+    && isYouPageOpen() && youSection === "history";
 }
 
 /** Page 1 of the selected range, or with `owner` that card's next rows. */
@@ -422,7 +391,7 @@ function clearHistorySearch(focus = true) {
   reloadHistory({ q: "" });
 }
 
-/** Paint all three panes from a /api/state payload (live or the offline snapshot). */
+/** Paint Working (Agents), Later and History from a /api/state payload (live or the offline snapshot). */
 function renderActivityFromState(data) {
   if (!data || typeof data !== "object") return;
   lastActivityStateData = data;
@@ -452,66 +421,98 @@ function renderActivityFromState(data) {
   renderActivityChrome();
 }
 
-/* ---- The tab ---- */
-function isActivityPageOpen() {
-  const page = document.getElementById("sysPage");
-  return !!(page && page.classList.contains("open") && systemSegment === "activity");
-}
-
-function _defaultActivitySegment() {
-  const c = activityCounts();
-  if (c.working) return "working";
-  if (c.later) return "later";
-  return "history";
+/* ---- The page ---- */
+function isYouPageOpen() {
+  const page = document.getElementById("youPage");
+  return !!page?.classList?.contains?.("open");
 }
 
 /** History comes on screen: refresh the range and resume its expanded groups. */
 function refreshHistoryShown() {
-  if (!isActivityPageOpen() || activitySegment !== "history") return;
+  if (!isYouPageOpen() || youSection !== "history") return;
   const h = histState(), due = window.SteerCore.historyRefreshDue(h, Date.now(), 0);
   if (isHistoryVisible() && due) fetchRecentPage();
 }
 
-function setActivitySegment(seg, { quiet = false } = {}) {
-  const next = ACTIVITY_SEGMENTS.includes(seg) ? seg : "working";
-  const changed = next !== activitySegment;
-  activitySegment = next;
+/** Show Later (You's own page) or its History subview. Back from History returns to Later. */
+function setYouSection(sec, { quiet = false } = {}) {
+  const next = YOU_SECTIONS.includes(sec) ? sec : "later";
+  const changed = next !== youSection;
+  youSection = next;
+  const page = document.getElementById("youPage");
+  if (page && page.dataset) page.dataset.section = next;
   const scroll = document.getElementById("activityScroll");
-  if (scroll && scroll.dataset) scroll.dataset.filter = next;
-  for (const s of ACTIVITY_SEGMENTS) {
-    const pane = document.querySelector(`#activityScroll .act-pane[data-pane="${s}"]`);
-    if (pane) pane.hidden = s !== next;
-    const btn = document.getElementById(`actSeg-${s}`);
-    if (btn) btn.setAttribute("aria-pressed", s === next ? "true" : "false");
-  }
+  if (scroll && scroll.dataset) scroll.dataset.section = next;
+  _setHidden("actPaneLater", next !== "later");
+  _setHidden("actPaneHistory", next !== "history");
+  _setText("youTitle", next === "history" ? "History" : "You");
   refreshHistoryShown();
   if (changed) {
     if (scroll) scroll.scrollTop = 0;
     if (!quiet) triggerHaptic();
-    if (isActivityPageOpen()) setPersistedView(`system:activity:${next}`);
+    if (isYouPageOpen()) setPersistedView(next === "history" ? "you:history" : "you");
+    if (next === "later") document.getElementById("youHistoryRow")?.focus?.({ preventScroll: true });
   }
   renderActivityChrome();
 }
 
-// openActivityPage(seg): System › Activity on "working" | "later" | "history"; no filter picks the busiest one.
-function openActivityPage(seg = "") {
+// openYouPage(section): You on "later" (its own page) or "history"; "settings" opens the sheet above Later.
+function openYouPage(section = "") {
+  viewEpoch++;
+  userChangedView = true;
   hideLiveBanner();
-  setActivitySegment(ACTIVITY_SEGMENTS.includes(seg) ? seg : _defaultActivitySegment(), { quiet: true });
-  return openSystemPage(false, "", "activity");
+  _hideDetailPage();
+  if (typeof _hideSystemPage === "function") _hideSystemPage(false);
+  const want = window.SteerCore.doorForView(section ? `you:${section}` : "you").tab;
+  setYouSection(want === "history" ? "history" : "later", { quiet: true });
+  const page = document.getElementById("youPage");
+  if (!page) return false;
+  page.style.transform = "";
+  page.classList.remove("dragging");
+  page.classList.add("open");
+  page.setAttribute("aria-hidden", "false");
+  setPersistedView(youSection === "history" ? "you:history" : "you");
+  _syncBodyOverflow();
+  refreshHistoryShown();
+  if (want === "settings" && typeof openSettingsSheet === "function") openSettingsSheet();
+  return true;
 }
 
+function openYouFromDoor() {
+  triggerHaptic();
+  return openYouPage("later");
+}
+
+function openYouHistory() {
+  setYouSection("history");
+}
+
+// Back: History returns to You; You returns Home.
+function youBack() {
+  if (youSection === "history") return setYouSection("later");
+  return closeYouPage();
+}
+
+function closeYouPage() {
+  viewEpoch++;
+  userChangedView = true;
+  _hideYouPage(true);
+  _syncBodyOverflow();
+  if (typeof _pendingFocusBalanceQuote !== "undefined" && _pendingFocusBalanceQuote) {
+    _pendingFocusBalanceQuote = false;
+    if (allItems.length === 0 && typeof collapseHomeDrawersAndFocusQuote === "function") collapseHomeDrawersAndFocusQuote();
+  }
+}
+
+// Home's Working shortcut (under the Balance Deck) is Fleet › Agents, where every request in flight rides in its card.
 function openActivityFromPill() {
   triggerHaptic();
-  openActivityPage(Array.isArray(waitingItems) && waitingItems.length ? "working" : "later");
+  return openSystemPage(false, "", "agents");
 }
 
-function closeActivityPage() {
-  closeSystemPage();
-}
-
-/** Open Later and bring one row (or the section) into view. */
-function revealInActivityLater(elId, sectionId) {
-  openActivityPage("later");
+/** Open You › Later and bring one row (or the section) into view. */
+function revealInYouLater(elId, sectionId) {
+  openYouPage("later");
   const reqEpoch = viewEpoch;
   requestAnimationFrame(() => {
     if (reqEpoch !== viewEpoch) return;

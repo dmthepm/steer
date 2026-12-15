@@ -188,6 +188,7 @@ function _syncBodyOverflow() {
   const d = document.getElementById("detailPage");
   const rd = document.getElementById("readerPage");
   const s = document.getElementById("sysPage");
+  const you = document.getElementById("youPage");
   const rp = document.getElementById("routinePage");
   const lb = document.getElementById("lightbox");
   const setSheet = document.getElementById("settingsSheet");
@@ -195,7 +196,8 @@ function _syncBodyOverflow() {
   const mixSheet = document.getElementById("mixSheet");
   const snooze = document.getElementById("snoozeBackdrop");
   const detailOpen = !!(d && d.classList.contains("open")) || !!(rd && rd.classList.contains("open"));
-  const sysOpen = !!(s && s.classList.contains("open")) || !!(rp && rp.classList.contains("open"));
+  const sysOpen = !!(s && s.classList.contains("open")) || !!(you && you.classList.contains("open"))
+    || !!(rp && rp.classList.contains("open"));
   const lbOpen = !!(lb && lb.classList.contains("open"));
   const sheetOpen = Boolean(
     (setSheet && !setSheet.hidden)
@@ -266,17 +268,22 @@ function _hideDetailPage() {
   activeDetailCode = null;
   activeDetailItem = null;
 }
-// Activity is System's first tab: hiding it closes System only while that tab is showing.
-function _hideActivityPage() {
-  const page = document.getElementById("sysPage");
-  if (page && page.classList.contains("open") && page.dataset.segment === "activity") _hideSystemPage(true);
+// You (Later, History; Settings rises over it as a sheet). Detail stacks over it, so Back returns there.
+function _hideYouPage(clearPersisted = true) {
+  const page = document.getElementById("youPage");
+  if (!page) return;
+  const wasOpen = page.classList.contains("open");
+  if (clearPersisted && wasOpen) setPersistedView("feed");
+  page.classList.remove("open", "dragging");
+  page.style.transform = "";
+  page.setAttribute("aria-hidden", "true");
 }
-// keepActivity: Detail stacks over System › Activity (Back returns there), so only the other tabs close.
-function _hideSystemPage(clearPersisted = true, keepActivity = false) {
+// keepUnderDetail: Detail stacks over an open Fleet (a Working row, an alert's Open card), so Back returns to it.
+function _hideSystemPage(clearPersisted = true, keepUnderDetail = false) {
   const open = document.getElementById("sysPage");
-  if (keepActivity && open && open.classList.contains("open") && open.dataset.segment === "activity") return;
-  if (clearPersisted) setPersistedView("feed");
-  // HS322: the Routine Inspector stacks on System and never outlives it.
+  if (keepUnderDetail && open && open.classList.contains("open")) return;
+  if (clearPersisted && open && open.classList.contains("open")) setPersistedView("feed");
+  // HS322: the Routine Inspector stacks on Fleet › Machine and never outlives it.
   if (typeof closeRoutineInspector === "function") closeRoutineInspector({ restoreFocus: false });
   const page = document.getElementById("sysPage");
   if (!page) return;
@@ -286,30 +293,34 @@ function _hideSystemPage(clearPersisted = true, keepActivity = false) {
   page.setAttribute("aria-hidden", "true");
 }
 
-// "system" (legacy → smart segment), "system:activity[:working|later|history]", "system:live" and
-// "system:playbooks" restore System (the old "system:fleet" / "system:machine" still restore Live / Playbooks,
-// and an old "activity[:<filter>]" reads as System › Activity); anything else is the feed.
-const SYSTEM_VIEWS = ["system", "system:live", "system:playbooks", "system:fleet", "system:machine"];
-const ACTIVITY_VIEW_RE = /^(?:system:)?activity(?::(working|later|history))?$/;
-function isSystemView(view) { return SYSTEM_VIEWS.includes(view) || ACTIVITY_VIEW_RE.test(String(view)); }
-function _migrateView(v) {
-  const m = ACTIVITY_VIEW_RE.exec(String(v));
-  return m ? `system:activity${m[1] ? `:${m[1]}` : ""}` : v;
+// A door view restores on reopen: "system:agents" | "system:machine" (Fleet) or "you" | "you:history" (You).
+// Every older value migrates through steer_core doorForView: "system", "system:live" / "system:playbooks",
+// "system:activity[:working|later|history]", a bare "activity[:<filter>]", ... Anything else is the feed.
+function _doorView(v) {
+  const core = typeof window !== "undefined" && window.SteerCore;
+  if (!core || typeof core.doorForView !== "function") return "";
+  const raw = String(v || "");
+  if (!/^(system|activity|you)(:|$)/.test(raw)) return "";
+  const d = core.doorForView(raw);
+  if (d.door === "fleet") return `system:${d.tab}`;
+  if (d.door === "you") return d.tab === "history" ? "you:history" : "you";
+  return "";
 }
+function isDoorView(view) { return Boolean(_doorView(view)); }
 function getPersistedView() {
   try {
-    const v = _migrateView(localStorage.getItem(VIEW_KEY) || "feed");
-    return isSystemView(v) ? v : "feed";
+    return _doorView(localStorage.getItem(VIEW_KEY) || "feed") || "feed";
   } catch (_) { return "feed"; }
 }
 function setPersistedView(view) {
-  try { localStorage.setItem(VIEW_KEY, isSystemView(view) ? _migrateView(view) : "feed"); } catch (_) {}
+  try { localStorage.setItem(VIEW_KEY, _doorView(view) || "feed"); } catch (_) {}
 }
-// "activity[:<filter>]" | "live" | "playbooks" | "" (smart landing); openSystemPage takes any of them.
-function persistedSystemSegment(view) {
-  if (view.startsWith("system:activity")) return view.slice(7);
-  if (view === "system:playbooks" || view === "system:machine") return "playbooks";
-  return view === "system:live" || view === "system:fleet" ? "live" : "";
+// Reopen the door a persisted view names (getPersistedView's value).
+function openDoorView(view) {
+  const v = _doorView(view);
+  if (v.startsWith("system:")) return openSystemPage(false, "", v.slice(7));
+  if (v.startsWith("you")) return openYouPage(v === "you:history" ? "history" : "later");
+  return null;
 }
 async function consumePendingNotificationNav() {
   if (!("caches" in window)) return "";

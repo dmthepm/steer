@@ -400,7 +400,7 @@ test("V04-2. Resizable Mission Control queue column: drag, clamp, cancel, double
   await mod.close(cx);
 });
 
-test("V04-3. Unified Activity (Working | Later | History), Acked filter, agent-named Dump titles & cold-start skeleton", async () => {
+test("V04-3. Fleet › Agents (in flight per workspace card) | You (Later, History), Acked filter, agent-named Dump titles & cold-start skeleton", async () => {
   h.reset();
   setStage("triage");
   const state = {
@@ -434,13 +434,12 @@ test("V04-3. Unified Activity (Working | Later | History), Acked filter, agent-n
   cold.scrollHandle = { scroll_to_item() {} };
   assert.ok(byId(cold.render(cx), "steer-skeleton"), "cold-start skeleton renders before first sync");
 
-  // Switch to Activity: with 2 waiting items, lands on Working
+  // The older Activity view lands on Fleet › Agents: in-flight work sits in its workspace's card.
   mod.setMissionView("activity", cx);
   await cx.flush();
   let tree = mod.render(cx);
-  assert.ok(byId(tree, "activity-seg-working"));
-  assert.ok(byId(tree, "activity-seg-later"));
-  assert.ok(byId(tree, "activity-seg-history"));
+  assert.equal(mod.missionView, "agents");
+  assert.equal(byId(tree, "activity-seg-working"), null, "no Working segment: Agents is the in-flight view");
   assert.ok(byId(tree, "activity-working-row-W1"), "agent-named dump in Working");
   assert.ok(byId(tree, "activity-working-row-W2"), "acked card in Working");
   assert.match(texts(byId(tree, "activity-working-row-W1")), /Investigate checkout retries/);
@@ -448,7 +447,7 @@ test("V04-3. Unified Activity (Working | Later | History), Acked filter, agent-n
   // a violet 2px-rule callout (never amber), Nudge = outline pill, Hide = quiet, segments = chips.
   const scW = (await import(path.join(MOD_DIR, "ui.js"))).semanticColors(THEME);
   const groupsW = [];
-  (function visit(n) { if (!n || typeof n !== "object") return; if (/^activity-working-group-/.test(n.nodeId || "")) groupsW.push(n); for (const c of n.items || []) visit(c); })(tree);
+  (function visit(n) { if (!n || typeof n !== "object") return; if (/^agents-card-|^activity-working-waits$/.test(n.nodeId || "")) groupsW.push(n); for (const c of n.items || []) visit(c); })(tree);
   assert.ok(groupsW.length >= 1, "one hairline card per workspace");
   for (const g of groupsW) {
     assert.equal(g.props.border_1, true);
@@ -461,8 +460,6 @@ test("V04-3. Unified Activity (Working | Later | History), Acked filter, agent-n
   assert.equal(ackW2.items[0].props.w, 2, "2px rule");
   assert.equal(ackW2.items[0].props.bg, scW.rec, "violet rule");
   assert.equal(JSON.stringify(ackW2).includes(scW.alertWatch), false, "the reply is never painted amber");
-  assert.equal(byId(tree, "activity-seg-working").props.bg, THEME.foreground, "active segment = ink-inverted chip");
-  assert.equal(byId(tree, "activity-seg-later").props.bg, undefined, "inactive segment = hairline chip");
   assert.equal(byId(tree, "activity-nudge-W2").props.rounded, 999, "Nudge = outline pill");
   assert.equal(byId(tree, "activity-hide-W2").props.bg, undefined, "Hide = quiet");
   assert.equal(byId(tree, "activity-hide-W2").props.border_1, true);
@@ -473,9 +470,11 @@ test("V04-3. Unified Activity (Working | Later | History), Acked filter, agent-n
   assert.equal(byId(tree, "activity-working-row-W1"), null, "unacked filtered out");
   assert.ok(byId(tree, "activity-working-row-W2"), "acked row kept");
 
-  // Switch to Later -> Parked My Actions + Snoozed
-  click(tree, "activity-seg-later", cx);
+  // You opens on Later -> Saved Actions + Snoozed; sections are chips.
+  mod.setMissionView("you", cx);
   tree = mod.render(cx);
+  assert.equal(byId(tree, "activity-seg-later").props.bg, THEME.foreground, "active section = ink-inverted chip");
+  assert.equal(byId(tree, "activity-seg-history").props.bg, undefined, "inactive section = hairline chip");
   assert.ok(byId(tree, "activity-parked-A21"));
   assert.ok(byId(tree, "activity-snoozed-S1"));
 
@@ -1288,7 +1287,7 @@ test("V04-9. Progressive single-column collapse below 560px (Deck, Actions, Acti
   click(tree, "mission-compact-back", cx);
   assert.equal(mod.compactDrillOpen, false, "Back button returns to Actions list");
 
-  // 6. Activity view also collapses cleanly below 560px with `← Back to Activity`.
+  // 6. Fleet › Agents (the older Activity view) also collapses cleanly below 560px with `← Back to Agents`.
   mod.setMissionView("activity", cx);
   tree = mod.render(cx);
   assert.ok(byId(tree, "activity-compact"), "Activity collapses to single column below 560px");
@@ -1297,7 +1296,7 @@ test("V04-9. Progressive single-column collapse below 560px (Deck, Actions, Acti
   await cx.flush();
   tree = mod.render(cx);
   assert.ok(byId(tree, "activity-compact-back"), "Activity compact Detail shows Back button");
-  assert.match(texts(byId(tree, "activity-compact-back")), /← Back to Activity/);
+  assert.match(texts(byId(tree, "activity-compact-back")), /← Back to Agents/);
   assert.ok(byId(tree, "activity-detail"));
   assert.equal(mod.handleEscape(cx), true);
   assert.equal(mod.compactDrillOpen, false);
@@ -1747,7 +1746,7 @@ test("V04-14. Manual Refresh shows in-flight Refreshing… + Updated confirmatio
     assert.equal(mod.manualRefreshState, "idle");
 
     // 3. System tab manual Refresh (#sys-refresh) shows Refreshing… -> Updated while background poll stays silent.
-    mod.drawerTab = "system";
+    mod.drawerTab = "machine";
     system.loadSystem(mod, cx, { refresh: false });
     assert.equal(mod.system.manualRefreshState, "idle");
     await Promise.resolve();
@@ -1881,8 +1880,8 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
   h.execCalls = [];
   const dumps = () => calls.filter((c) => c.method === "POST" && c.path === "/api/dump");
 
-  // 1. Live: Needs you gets one Ask pill; only the valid crit tile gets a fix.
-  mod.setMissionView("live", cx);
+  // 1. Machine: Needs you gets one Ask pill; only the valid crit tile gets a fix.
+  mod.setMissionView("machine", cx);
   mod.system.data = loud;
   mod.system.openTiles.add("band:host");
   let tree = mod.render(cx);
@@ -1893,11 +1892,19 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
   assert.ok(needs);
   assert.equal(texts(needs), "Ask System…");
   assert.equal(byId(tree, "sys-needs-blocked-agents-audit-btn"), null);
-  const tileBtns = findAll(tree, (n) => typeof n.nodeId === "string" && /-audit-btn$/.test(n.nodeId) && n.nodeId !== "sys-needs-blocked-agents-audit-btn");
+  const tileBtns = findAll(tree, (n) => typeof n.nodeId === "string" && /-audit-btn$/.test(n.nodeId) && n.nodeId !== "sys-needs-blocked-agents-audit-btn"
+    && !n.nodeId.startsWith("sys-routine-"));  // Machine's Playbooks carry their own routine fixes
   assert.equal(tileBtns.length, 1, "exactly one loud, slug-valid tile offers a fix");
   assert.equal(texts(tree).includes("rm"), false, "a malformed tile id never reaches a button or prompt");
-  // Teams empty on Live: the setup row asks the System team (by its plain label).
-  const teamsBtn = byId(tree, "sys-teams-empty-setup-btn");
+  // Teams empty on Fleet › Agents: the setup row asks the System team (by its plain label).
+  const agentsTree = () => {
+    mod.setMissionView("agents", cx);
+    const at = mod.render(cx);
+    mod.setMissionView("machine", cx);
+    return at;
+  };
+  assert.equal(byId(tree, "sys-teams-empty-setup-btn"), null, "teams live on Agents");
+  const teamsBtn = byId(agentsTree(), "sys-teams-empty-setup-btn");
   assert.ok(teamsBtn);
   assert.match(texts(teamsBtn), /Ask System to set up/);
 
@@ -1961,7 +1968,7 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
   // Both buttons render disabled (opacity 0.55, no click handler) and "Sending…".
   const busyTree = mod.render(cx);
   const btnA = byId(busyTree, tileBtnId);
-  const btnB = byId(busyTree, "sys-teams-empty-setup-btn");
+  const btnB = byId(agentsTree(), "sys-teams-empty-setup-btn");
   assert.match(texts(btnA), /Sending…/);
   assert.match(texts(btnB), /Sending…/);
   assert.equal(btnA.handlers?.click, undefined, "A button disabled while pending");
@@ -1978,14 +1985,15 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
   assert.equal(mod.promptBusyKeys.has("setup:teams"), true, "B stays guarded until B settles");
   assert.equal(mod.handlePromptAction({ kind: "setup", id: "teams" }, cx), false, "duplicate click on B still blocked");
   const midTree = mod.render(cx);
-  assert.equal(byId(midTree, "sys-teams-empty-setup-btn").handlers?.click, undefined, "B still disabled");
+  assert.ok(byId(midTree, tileBtnId).handlers?.click, "A clickable again");
+  assert.equal(byId(agentsTree(), "sys-teams-empty-setup-btn").handlers?.click, undefined, "B still disabled");
   // Settle B -> unlocks B cleanly.
   pendingDumps[1].resolve({ ok: true, undo_codes: ["OS3"], undo_token: "tok-b" });
   await cx.flush();
   assert.equal(mod.promptBusyKeys.size, 0, "all pending guards released once B settles");
   mod.client = baseClient;
 
-  // 2. Playbooks: the routine needing care offers a fix; the healthy one does not.
+  // 2. Machine's Playbooks: the routine needing care offers a fix; the healthy one does not.
   mod.setMissionView("playbooks", cx);
   mod.system.data = loud;
   tree = mod.render(cx);
@@ -1996,7 +2004,7 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
   tree = mod.render(cx);
   assert.ok(byId(tree, "sys-pb-empty-setup-btn"), "no playbooks: setup row");
 
-  // 3. Healthy everything: zero audit buttons and zero setup rows on Live / Playbooks.
+  // 3. Healthy everything: zero audit buttons and zero setup rows on Agents / Machine.
   const calm = {
     level: "ok",
     collected_at: isoAgo(3e4),
@@ -2009,7 +2017,7 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
     ],
     routines: [{ id: "morning-brief", owner: "ops", mode: "routine", schedule: "0 6 * * *", timezone: "UTC", enabled: true, status: "scheduled", kind: "cli_skill" }],
   };
-  for (const view of ["live", "playbooks"]) {
+  for (const view of ["agents", "machine"]) {
     mod.setMissionView(view, cx);
     mod.system.data = calm;
     mod.system.openTiles.add("band:host");
@@ -2019,8 +2027,8 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
     assert.deepEqual(extra.map((n) => n.nodeId), [], `${view}: healthy = zero setup / fix chrome`);
   }
 
-  // 4. Live infra footer unfolded with no other boxes / watchers: their setup rows.
-  mod.setMissionView("live", cx);
+  // 4. Machine's infra footer unfolded with no other boxes / watchers: their setup rows.
+  mod.setMissionView("machine", cx);
   mod.system.data = { ...calm, tiles: calm.tiles.filter((x) => x.group === "host") };
   mod.system.openTiles.add("band:infra");
   tree = mod.render(cx);
@@ -2049,17 +2057,19 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
   assert.deepEqual(copied.at(-1), core.SETUP_PROMPTS.watchers);
   dumpStatus = 200;
 
-  // 6. Activity › Working empty with no teams anywhere: the teams setup row; with a team, none.
-  mod.system.data = null;
+  // 6. Agents with nothing in flight and no teams anywhere: the one teams setup row; with a team, none.
   mod.dailyPulse = [];
   mod.waiting = [];
   mod.setMissionView("activity", cx);
-  mod.activity.segment = "working";
+  mod.system.data = { ...calm, fleet: [], pulse: [] };
   tree = mod.render(cx);
-  assert.ok(byId(tree, "activity-working-empty-setup-btn"), "no teams: Activity offers the teams setup");
+  assert.ok(byId(tree, "sys-teams-empty-setup-btn"), "no teams: Agents offers the teams setup");
+  assert.equal(byId(tree, "activity-working-empty-setup-btn"), null, "one setup row, not two");
+  mod.system.data = null;
+  assert.match(texts(mod.render(cx)), /Loading teams…/, "before data: a loading line, never a setup row");
   mod.system.data = calm;
   tree = mod.render(cx);
-  assert.equal(byId(tree, "activity-working-empty-setup-btn"), null, "a reporting team: zero extra chrome");
+  assert.equal(byId(tree, "sys-teams-empty-setup-btn"), null, "a reporting team: zero extra chrome");
 
   // 7. A forged handlePromptAction (unknown slug / hostile id) sends and copies nothing.
   const n = dumps().length;
@@ -2077,7 +2087,7 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
 const cards = await import(path.join(MOD_DIR, "cards.js"));
 const undoMod = await import(path.join(MOD_DIR, "undo.js"));
 
-test("V04-17. Live tap anything: alert / vitals / setup slot open Quick Dump with a context; stuck deliveries Retry · Dismiss (6s Undo) · Ask", async () => {
+test("V04-17. Fleet tap anything: alert / vitals / setup slot open Quick Dump with a context; stuck deliveries Retry · Dismiss (6s Undo) · Ask", async () => {
   h.reset();
   setStage("triage");
   const WS = [{ id: "ops", label: "System", kind: "system" }, { id: "product", label: "Product", kind: "workspace" }];
@@ -2110,6 +2120,7 @@ test("V04-17. Live tap anything: alert / vitals / setup slot open Quick Dump wit
   });
   mod.workspaces = WS;
   mod.setMissionView("live", cx);
+  assert.equal(mod.missionView, "machine", "an older Live nav lands on Machine");
   mod.system.data = structuredClone(loud);
   const posts = () => calls.filter((c) => c.method === "POST" && c.path.startsWith("/api/deliveries/"));
   const lastOverlay = () => h.overlayCalls.at(-1)?.props;
@@ -2167,6 +2178,10 @@ test("V04-17. Live tap anything: alert / vitals / setup slot open Quick Dump wit
   assert.equal(lastOverlay().context_id, "swap");
   assert.equal(lastOverlay().context_level, "crit");
   assert.match(lastOverlay().context_label, /^Swap 100%/);
+  assert.equal(byId(tree, "sys-teams-empty-setup-ask"), null, "the teams setup slot is Agents'");
+  mod.setMissionView("agents", cx);
+  tree = mod.render(cx);
+  assert.match(texts(byId(tree, "agents-alert-line")), /2 alerts · .*Machine ›/);
   click(tree, "sys-teams-empty-setup-ask", cx);
   assert.equal(lastOverlay().context_kind, "setup");
   assert.equal(lastOverlay().context_id, "teams");

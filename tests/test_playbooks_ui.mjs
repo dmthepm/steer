@@ -39,7 +39,7 @@ function el(id) {
   const classes = new Set();
   return {
     id, innerHTML: "", value: "", disabled: false, isConnected: true, style: {}, attrs: {}, focused: 0, dataset: {},
-    classList: { add: (...c) => c.forEach((x) => classes.add(x)), remove: (...c) => c.forEach((x) => classes.delete(x)), contains: (c) => classes.has(c), toggle() {} },
+    classList: { add: (...c) => c.forEach((x) => classes.add(x)), remove: (...c) => c.forEach((x) => classes.delete(x)), contains: (c) => classes.has(c), toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)) },
     setAttribute(k, v) { this.attrs[k] = v; },
     querySelector: () => null,
     focus() { this.focused += 1; },
@@ -48,7 +48,7 @@ function el(id) {
 }
 
 function loadPwa({ store = {} } = {}) {
-  const els = new Map(["routinePage", "routineInstr", "routineSteerInput", "routineSteerSend", "sysPage", "sysBtn", "sysBtnLabel", "sysScroll", "sysSegBar", "activityScroll"].map((id) => [id, el(id)]));
+  const els = new Map(["routinePage", "routineInstr", "routineSteerInput", "routineSteerSend", "sysPage", "fleetBtn", "youBtn", "sysScroll", "sysSegBar"].map((id) => [id, el(id)]));
   const local = new Map(Object.entries(store));
   const calls = { catchup: [], inspector: [], toasts: [], persisted: [] };
   const ctx = {
@@ -90,26 +90,19 @@ const flush = () => new Promise((r) => setImmediate(r));
 
 // ---- shared core --------------------------------------------------------------------------------
 
-test("core: System segments are live | playbooks; saved fleet / machine picks migrate", () => {
-  assert.deepEqual([...core.SYSTEM_SEGMENTS], ["live", "playbooks"]);
-  for (const [v, want] of [["system:fleet", "live"], ["fleet", "live"], ["system:live", "live"], ["live", "live"],
-    ["system:machine", "playbooks"], ["machine", "playbooks"], ["system:playbooks", "playbooks"], ["system", ""], ["settings", ""], [null, ""]]) {
-    assert.equal(core.systemSegmentFromView(v), want, String(v));
+test("core: older System tab names land on Fleet's Machine; a routine needing care lights Fleet like an alert", () => {
+  for (const [v, want] of [["system:live", "machine"], ["live", "machine"], ["system:playbooks", "machine"], ["playbooks", "machine"],
+    ["system:machine", "machine"], ["machine", "machine"], ["system:fleet", "agents"], ["fleet", "agents"], ["system", "agents"],
+    ["settings", ""], [null, ""]]) {
+    assert.equal(core.fleetTabFromView(v), want, String(v));
   }
-  assert.equal(core.systemLandingSegment({}, "system:machine"), "playbooks", "calm: the last pick wins (migrated)");
-  assert.equal(core.systemLandingSegment(null, ""), "live");
-});
-
-test("core: every server alert is Live's; a routine needing care makes Playbooks the louder job", () => {
   const disk = { alerts: ["Disk / at 91%"], alert_levels: ["warn"], alert_scopes: ["machine"] };
-  assert.deepEqual(core.systemPillState(disk), { label: "Live", level: "warn", segment: "live" });
-  assert.equal(core.systemLandingSegment(disk, "playbooks"), "live");
   const care = { routines: [{ id: "x", owner: "ops", enabled: true, status: "timeout" }] };
   assert.equal(core.playbooksLevel(care), "warn");
-  assert.deepEqual(core.systemPillState(care), { label: "Playbooks", level: "warn", segment: "playbooks" });
-  assert.equal(core.systemLandingSegment(care, "live"), "playbooks");
   assert.equal(core.playbooksLevel({ routines: [{ id: "x", owner: "ops", enabled: false, status: "timeout" }] }), "ok", "a paused routine never alerts");
-  assert.deepEqual(core.systemPillState({}), { label: "System", level: "ok", segment: "" });
+  assert.equal(core.fleetLevel(disk), "warn");
+  assert.equal(core.fleetLevel(care), "warn", "Playbooks live on Machine: their care lights the same dot");
+  assert.equal(core.fleetLevel({}), "ok");
   const s = core.scopeAlerts({ ...disk, ...care });
   assert.equal(s.levelLive, "warn");
   assert.equal(s.levelPlaybooks, "warn");
@@ -298,53 +291,45 @@ test("core: liveVitals rolls up agent_quota pools only, excludes spend_cap from 
   assert.equal(spendOnly.capacityCount, 2);
 });
 
-// ---- PWA tab bar, migration, header pill -------------------------------------------------------
+// ---- PWA Fleet tab bar, the Fleet door -------------------------------------------------------
 
-test("PWA System tab bar reads Activity | Live | Playbooks; a saved fleet / machine tab migrates", () => {
-  const { ctx, els, calls } = loadPwa({ store: { steer_system_segment_v1: "machine" } });
-  assert.equal(ctx._lastSystemSegment(), "playbooks");
-  ctx._rememberSystemSegment("fleet");
-  assert.equal(ctx._lastSystemSegment(), "live");
+test("PWA Fleet tab bar reads Agents | Machine; Playbooks is Machine's last section; older names still switch", () => {
+  const { ctx, els, calls } = loadPwa();
   ctx.renderSystemPage(ctx.__data);
   const html = els.get("sysSegBar").innerHTML;
-  const tabs = [...html.matchAll(/id="sysSeg-(\w+)"/g)].map((m) => m[1]);
-  assert.deepEqual(tabs, ["activity", "live", "playbooks"]);
-  assert.match(html, /id="sysSeg-activity" aria-selected="false" onclick="setSystemSegment\('activity'\)"><span>Activity<\/span><span class="act-seg-count" id="sysSegCount-activity"><\/span>/);
-  assert.match(html, /role="tab"\s+id="sysSeg-live" aria-selected="true" onclick="setSystemSegment\('live'\)"><span>Live<\/span>/);
-  assert.match(html, /id="sysSeg-playbooks" aria-selected="false" onclick="setSystemSegment\('playbooks'\)"><span>Playbooks<\/span>/);
-  assert.doesNotMatch(html, />Fleet<|>Machine</);
-  assert.match(els.get("sysScroll").innerHTML, /id="sysSegment-live"/);
-  ctx.setSystemSegment("machine");
-  assert.equal(vm.runInContext("systemSegment", ctx), "playbooks", "old names still switch");
-  assert.deepEqual(calls.persisted, ["system:playbooks"]);
-  assert.match(els.get("sysScroll").innerHTML, /id="sysSegment-playbooks"[\s\S]*class="pb-filters"/);
+  assert.deepEqual([...html.matchAll(/id="sysSeg-(\w+)"/g)].map((m) => m[1]), ["agents", "machine"]);
+  assert.match(html, /id="sysSeg-agents" aria-selected="true" data-seg="agents" onclick="setSystemSegment\(this\.dataset\.seg\)"><span>Agents<\/span><span class="act-seg-count" id="sysSegCount-agents"><\/span>/);
+  assert.match(html, /id="sysSeg-machine" aria-selected="false" data-seg="machine" onclick="setSystemSegment\(this\.dataset\.seg\)"><span>Machine<\/span><\/button>/,
+    "calm: no dot on Machine");
+  assert.doesNotMatch(html, />Activity<|>Live<|>Playbooks</);
+  assert.match(els.get("sysScroll").innerHTML, /id="sysSegment-agents"/);
+  ctx.setSystemSegment("playbooks");
+  assert.equal(vm.runInContext("systemSegment", ctx), "machine", "old names still switch");
+  assert.deepEqual(calls.persisted, ["system:machine"]);
+  const machine = els.get("sysScroll").innerHTML;
+  assert.match(machine, /id="sysSegment-machine"[\s\S]*<section class="pb-section" id="sysPlaybooks"[\s\S]*class="pb-filters"/);
   ctx.setSystemSegment("activity");
-  assert.deepEqual(calls.persisted, ["system:playbooks", "system:activity:working"]);
-  assert.equal(els.get("activityScroll").hidden, false);
-  assert.equal(els.get("sysScroll").hidden, true);
-  const state = read("static/js/state.js");
-  assert.match(state, /const SYSTEM_VIEWS = \["system", "system:live", "system:playbooks", "system:fleet", "system:machine"\];/);
-  assert.match(state, /const ACTIVITY_VIEW_RE = \/\^\(\?:system:\)\?activity\(\?::\(working\|later\|history\)\)\?\$\/;/);
+  assert.equal(vm.runInContext("systemSegment", ctx), "agents");
+  assert.deepEqual(calls.persisted, ["system:machine", "system:agents"]);
 });
 
-test("PWA header pill counts alerts and opens the louder job: ● 1 alert → Live / Playbooks", () => {
+test("PWA Fleet door: a routine needing care and a server alert both light its dot; calm clears it", () => {
   const { ctx, els } = loadPwa();
-  ctx.updateSystemPill({ alerts: ["Blocked: Ops QA"], alert_levels: ["warn"], alert_scopes: ["fleet"] });
-  assert.equal(els.get("sysBtnLabel").textContent, "1 alert");
-  assert.equal(els.get("sysBtn").attrs["aria-label"], "System: 1 alert needs attention");
-  assert.equal(vm.runInContext("systemPillTarget.segment", ctx), "live");
-  ctx.updateSystemPill({ routines: [{ id: "x", owner: "ops", enabled: true, status: "error" }] });
-  assert.equal(els.get("sysBtnLabel").textContent, "1 alert");
-  assert.equal(vm.runInContext("systemPillTarget.segment", ctx), "playbooks");
-  ctx.updateSystemPill({});
-  assert.equal(els.get("sysBtnLabel").textContent, "System");
+  ctx.updateDoors({ alerts: ["Blocked: Ops QA"], alert_levels: ["warn"], alert_scopes: ["fleet"] });
+  assert.ok(els.get("fleetBtn").classList.contains("is-warn"));
+  assert.equal(els.get("fleetBtn").attrs["aria-label"], "Fleet: 1 alert needs a look");
+  ctx.updateDoors({ routines: [{ id: "x", owner: "ops", enabled: true, status: "error" }] });
+  assert.ok(els.get("fleetBtn").classList.contains("is-warn"));
+  ctx.updateDoors({});
+  assert.equal(els.get("fleetBtn").classList.contains("is-warn"), false);
+  assert.equal(els.get("fleetBtn").attrs["aria-label"], "Fleet: agents and machine");
 });
 
 // ---- Playbooks segment -------------------------------------------------------------------------
 
 test("Playbooks: two aria-pressed toggles, presets pinned on top, workspace groups with Catch Up first", () => {
   const { ctx } = loadPwa();
-  let html = ctx.renderPlaybooksSegment(ctx.__data);
+  let html = ctx.renderPlaybooksSection(ctx.__data);
   const pills = [...html.matchAll(/<button class="pb-filter" type="button" data-pb-filter="(\w+)" aria-pressed="(true|false)"/g)].map((m) => `${m[1]}:${m[2]}`);
   assert.deepEqual(pills, ["scheduled:false", "onDemand:false"]);
   assert.match(html, />Scheduled<\/button>[\s\S]*>On demand<\/button>/);
@@ -360,17 +345,17 @@ test("Playbooks: two aria-pressed toggles, presets pinned on top, workspace grou
   assert.match(html, /onclick="openRoutineInspector\(this\.dataset\.routineOwner, this\.dataset\.routineId\)"/);
 
   ctx.togglePlaybookFilter("onDemand");
-  html = ctx.renderPlaybooksSegment(ctx.__data);
+  html = ctx.renderPlaybooksSection(ctx.__data);
   assert.match(html, /data-pb-filter="onDemand" aria-pressed="true"/);
   assert.doesNotMatch(html, /preset-sec|nightly-review|release-notes/, "On demand alone: presets + scheduled rows hide");
   assert.equal((html.match(/data-routine-id="catch-up"/g) || []).length, 2);
   ctx.togglePlaybookFilter("onDemand");
   ctx.togglePlaybookFilter("scheduled");
-  html = ctx.renderPlaybooksSegment(ctx.__data);
+  html = ctx.renderPlaybooksSection(ctx.__data);
   assert.match(html, /preset-sec/);
   assert.doesNotMatch(html, /data-routine-id="catch-up"/);
   ctx.togglePlaybookFilter("bogus");
-  assert.match(ctx.renderPlaybooksSegment({ routines: [] }), /<div class="sys-empty">No scheduled playbooks yet\.<\/div>/);
+  assert.match(ctx.renderPlaybooksSection({ routines: [] }), /<div class="sys-empty">No scheduled playbooks yet\.<\/div>/);
   const css = read("static/css/components.css");
   assert.match(css, /\.pb-filter\[aria-pressed="true"\] \{ background: var\(--approve\); border-color: var\(--approve\); color: var\(--on-approve\); \}/);
 });

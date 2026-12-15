@@ -2239,9 +2239,10 @@ test("21. shared(\"steer.badge\") publishes only non-secret counts and codes, on
     const [, key, badge] = sets[0];
     assert.equal(key, "steer.badge");
     assert.deepEqual(Object.keys(badge).sort(), [
-      "actions", "byAgent", "byOwner", "levelLive", "levelPlaybooks", "offline", "sysLevel", "total", "urgent", "view", "viewRole", "working",
+      "actions", "byAgent", "byOwner", "later", "levelLive", "levelPlaybooks", "offline", "sysLevel", "total", "urgent", "view", "viewRole", "working",
     ]);
-    assert.ok(["", "deck", "activity", "live", "playbooks", "settings"].includes(badge.view), "view is an allowlisted job");
+    assert.ok(["", "deck", "agents", "machine", "you"].includes(badge.view), "view is an allowlisted job");
+    assert.equal(badge.later, 0, "You's count: saved actions + snoozed");
     assert.ok(["", "drawer", "mission"].includes(badge.viewRole), "viewRole is an allowlisted role");
     assert.equal(badge.total, 5);
     assert.equal(badge.urgent, 1);
@@ -2495,7 +2496,7 @@ test("quiet Playbook provenance tag in card header + 5-char Thread ID column nev
     // 2. Clicking the live Playbook tag jumps to Playbooks Routine Inspector
     pbTag.handlers.click({}, cx);
     await cx.flush();
-    assert.equal(mod.system.segment, "playbooks");
+    assert.equal(mod.system.segment, "machine", "Playbooks live on Machine");
     assert.equal(mod.system.inspector?.id, "release-notes");
     assert.equal(mod.system.inspector?.owner, st.items[0].owner);
 
@@ -2519,7 +2520,7 @@ test("quiet Playbook provenance tag in card header + 5-char Thread ID column nev
   }
 });
 
-test("Herdr Live Teams and Home quiet strip omit opened_today/resolved_today churn and empty summary lines", async () => {
+test("Herdr Agents' team rows and Home quiet strip omit opened_today/resolved_today churn and empty summary lines", async () => {
   const origFetch = globalThis.fetch;
   const origStorage = globalThis.localStorage;
   try {
@@ -2561,17 +2562,17 @@ test("Herdr Live Teams and Home quiet strip omit opened_today/resolved_today chu
       assert.doesNotMatch(prodText, /7 new|7 done|No updates reported/);
     }
 
-    // 2. Live > Teams expanded rows omit opened_today/resolved_today and empty summary lines
+    // 2. Fleet > Agents' expanded team rows omit opened_today/resolved_today and empty summary lines
     mod.system.data = sysPayload;
-    mod.setMissionView("live", cx);
+    mod.setMissionView("agents", cx);
     mod.system.openTiles.add("team:ops");
     mod.system.openTiles.add("team:product");
     const liveTree = mod.render(cx);
     const opsBody = findNodeById(liveTree, "sys-team-body-ops");
-    assert.ok(opsBody, "ops Live Teams body renders");
+    assert.ok(opsBody, "ops team body renders on Agents");
     assert.doesNotMatch(collectText(opsBody).join(" "), /14 new|12 done|No updates reported/);
     const prodBody = findNodeById(liveTree, "sys-team-body-product");
-    assert.ok(prodBody, "product Live Teams body renders");
+    assert.ok(prodBody, "product team body renders on Agents");
     assert.doesNotMatch(collectText(prodBody).join(" "), /7 new|7 done|No updates reported/);
   } finally {
     globalThis.fetch = origFetch;
@@ -2605,17 +2606,19 @@ function borderDepthOf(node, d = 0) {
   return m;
 }
 
-/** Boot Mission Control on Live with one /api/system payload; `routes` may answer the priority PUT. */
+/** Boot Mission Control on Fleet › Agents with one /api/system payload; `routes` may answer the priority PUT. */
 async function bootTeams(payload, routes = null) {
   const boot = await bootSlice1(slice1State({ items: [], waiting: [], pulse: [], config: { workspaces: TEAM_WS } }), {
     routes: (method, p, body) => (routes && routes(method, p, body))
       || (method === "GET" && p.startsWith("/api/system") ? { body: payload } : null),
   });
   boot.mod.system.data = payload;
-  boot.mod.setMissionView("live", boot.cx);
+  boot.mod.setMissionView("agents", boot.cx);
   await boot.cx.flush();
   boot.mod.system.data = payload;
-  boot.teamIds = () => (findNodeById(boot.mod.render(boot.cx), "sys-teams")?.items || []).map((n) => n.nodeId);
+  // One card per workspace; its first child is the team row.
+  boot.teamIds = () => (findNodeById(boot.mod.render(boot.cx), "sys-teams")?.items || [])
+    .filter((n) => String(n.nodeId).startsWith("agents-card-")).map((n) => n.items?.[0]?.nodeId);
   boot.text = (id) => collectText(findNodeById(boot.mod.render(boot.cx), id)).join(" ");
   boot.node = (id) => findNodeById(boot.mod.render(boot.cx), id);
   boot.puts = () => boot.calls.filter((c) => c.method === "PUT");
@@ -2644,7 +2647,7 @@ function fiveStatePayload() {
   });
 }
 
-test("T13-1. Live Teams: the five states read their mark and literal label, worst first, System unpinned", async () => {
+test("T13-1. Agents team rows: the five states read their mark and literal label, worst first, System unpinned", async () => {
   const origFetch = globalThis.fetch;
   const origStorage = globalThis.localStorage;
   try {
@@ -2692,7 +2695,7 @@ test("T13-1. Live Teams: the five states read their mark and literal label, wors
   }
 });
 
-test("D619. Live Teams carries quiet ages and ink from closed teams into the sorted quiet fold", async () => {
+test("D619. Agents team rows carry quiet ages and ink from closed teams into the sorted quiet fold", async () => {
   const origFetch = globalThis.fetch;
   const origStorage = globalThis.localStorage;
   try {
@@ -2727,7 +2730,7 @@ test("D619. Live Teams carries quiet ages and ink from closed teams into the sor
   }
 });
 
-test("T13-2. Live Teams: priority line at 6 days (ink), 7 days (dim + Keep this week when open), 14 days (hidden closed)", async () => {
+test("T13-2. Agents team rows: priority line at 6 days (ink), 7 days (dim + Keep this week when open), 14 days (hidden closed)", async () => {
   const origFetch = globalThis.fetch;
   const origStorage = globalThis.localStorage;
   try {
@@ -2768,7 +2771,7 @@ test("T13-2. Live Teams: priority line at 6 days (ink), 7 days (dim + Keep this 
   }
 });
 
-test("T13-3. Live Teams: a stale snapshot reads a dash and its age on every row", async () => {
+test("T13-3. Agents team rows: a stale snapshot reads a dash and its age on every row", async () => {
   const origFetch = globalThis.fetch;
   const origStorage = globalThis.localStorage;
   try {
@@ -2797,7 +2800,7 @@ test("T13-3. Live Teams: a stale snapshot reads a dash and its age on every row"
   }
 });
 
-test("T13-4. Live Teams expanded: priority, its actions, waiting cards, active roles, then N quiet", async () => {
+test("T13-4. Agents team rows expanded: priority, its actions, waiting cards, active roles, then N quiet", async () => {
   const origFetch = globalThis.fetch;
   const origStorage = globalThis.localStorage;
   try {

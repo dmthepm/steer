@@ -8,6 +8,9 @@ import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
+// Fleet, both tabs: Agents (alert line, one card per workspace) then Machine (band, Needs you, infra, Playbooks).
+const fleetHtml = (ctx, data) => ctx.agentsSegmentHtml(data) + ctx.renderMachineSegment(data);
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
 const core = await import(path.join(ROOT, "shared/steer_core.js"));
@@ -93,13 +96,12 @@ test("Deck: filters are count-gated with System pinned after All; all four card 
   assert.match(read("static/js/detail.js"), /\$\{ownerChipHtml\(item\.owner, "nav-owner"\)\}/, "Detail nav badge");
 });
 
-test("Activity: Working pins the System group; Later / History rows carry the chip; History always offers System", () => {
+test("Agents pins the System card; Later / History rows carry the chip; History always offers System", () => {
   // deck.js before activity.js, as index.html loads them: a Later row borrows the deck's alert tag.
-  const { ctx, els } = load(WS, { files: ["static/js/deck.js", "static/js/activity.js"], extra: { relAge: () => "1m", formatWakeTime: () => "9 AM", _fmtWaitDur: () => "1m" } });
+  const { ctx, els } = load(WS, { files: ["static/js/deck.js", "static/js/activity.js", "static/js/teams.js"], extra: { relAge: () => "1m", formatWakeTime: () => "9 AM", _fmtWaitDur: () => "1m" } });
   ctx.waitingItems = [{ code: "P1", owner: "product", kind: "question", subject: "a" }, { code: "O1", owner: "ops", kind: "question", subject: "b" }];
-  vm.runInContext("waitingItems = globalThis.waitingItems; renderWaitingList()", ctx);
-  const working = els.get("waitingList").innerHTML;
-  assert.ok(working.indexOf('data-owner="ops"') < working.indexOf('data-owner="product"'), "System group first");
+  const working = vm.runInContext("waitingItems = globalThis.waitingItems; agentsSegmentHtml(null)", ctx);
+  assert.ok(working.indexOf('data-owner="ops"') < working.indexOf('data-owner="product"'), "System card first");
   assert.match(working, /<span class="wait-group-name owner-chip is-system"><svg class="team-mark"/);
   assert.match(working, /<span class="wait-group-name">Product<\/span>/);
 
@@ -135,7 +137,7 @@ test("Live: the System row keeps its chip and sorts by status like every team; h
     { owner: "product", status: "working", fleet_status: "working", active_count: 1, roster_count: 1 },
     { owner: "ops", status: "quiet", fleet_status: "quiet", active_count: 0, roster_count: 1 },
   ];
-  const html = ctx.renderLiveSegment({ fleet, pulse, collected_at: new Date().toISOString(), incident_watch: null, machine: { host: "my-workstation.local" },
+  const html = fleetHtml(ctx, { fleet, pulse, collected_at: new Date().toISOString(), incident_watch: null, machine: { host: "my-workstation.local" },
     tiles: [{ id: "memory", group: "host", label: "Memory", value: "40%", pct: 40, level: "ok" }] }, scopes);
   const order = [...html.matchAll(/id="sys-team-([a-z]+)"/g)].map((m) => m[1]);
   assert.deepEqual(order, ["product", "ops", "personal"], "worst status first: a quiet System follows a working team; a silent configured team still gets its row");

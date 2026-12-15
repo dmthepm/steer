@@ -160,7 +160,7 @@ class ShellRevTests(unittest.TestCase):
         index = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
         overlays = re.findall(r'<div class="([^"]+)" id="(\w+(?:Page|Sheet|Backdrop)|lightbox)"', index)
         self.assertEqual(sorted(i for _c, i in overlays), ["balanceSheet", "detailPage", "lightbox", "mixSheet",
-                                                         "readerPage", "routinePage", "settingsSheet", "snoozeBackdrop", "sysPage"])
+                                                         "readerPage", "routinePage", "settingsSheet", "snoozeBackdrop", "sysPage", "youPage"])
         for classes, el_id in overlays:
             hit = [c for c in classes.split() if f".{c}.open" in guard or f".{c}:not([hidden])" in guard]
             self.assertTrue(hit, f"#{el_id} ({classes}) can be open while the guard says the deck is at rest")

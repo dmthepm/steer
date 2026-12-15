@@ -210,7 +210,7 @@ function restoreContextDump(row) {
   const st = { owner, ref, bound: true }, key = _ctxKey(st), files = ctxFiles.get(key);
   if (ctxComposer || _ctxDraft(st) || ctxRecovered.has(key) || files?.reading ||
       files?.links.length || files?.attachments.length) return toast("Clear the current context draft first.");
-  openSystemPage(false, "", "live");
+  openSystemPage(false, "", "machine");
   if (!openContextComposer(ref, { owner, bound: true, starters: [] })) return;
   const restored = ctxComposer;
   restored.own = true;

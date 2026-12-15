@@ -1,81 +1,52 @@
-// System is one sheet with three tabs, picked by a pinned bottom segmented control.
-//   Activity  — "what is in motion?" (Working · Later · History chips; activity.js paints its static panes)
-//   Live      — "is everything ok right now?" (vitals band, Needs you while alerting, one Teams list,
-//               a quiet Watchers · Steer service · Other boxes footer)
-//   Playbooks — "what runs, and when?" (Steer presets + workspace playbooks; playbooks.js)
-// Settings (notifications, appearance, about) open from the quiet ⚙ beside ↻ as a sheet above (settings.js).
-const SYSTEM_SEGMENT_KEY = "steer_system_segment_v1";
+// Fleet: the agents and the box they run on. One tab row, picked by a pinned bottom segmented control, and it
+// always opens on Agents (no smart landing):
+//   Agents  — one card per workspace: its team (status word, quiet duration, operator priority, agents) and the
+//             requests in flight for it (Working rows: open, Nudge, status, ETA); teams.js draws the cards.
+//             While anything alerts, one line at the top jumps to Machine.
+//   Machine — "is the box ok, and what runs on it?": vitals band, Needs you (every alert and its actions),
+//             Host, Watchers · Steer service · Other boxes, then Playbooks (presets + workspace playbooks).
+// The other door, You (Later, History, Settings), is activity.js. The header pills never change their labels:
+// You carries a count while Later is not empty, Fleet a dot at the alert level (steer_core fleetDoorState).
 let lastSystemData = null;
-// HS622: the last /api/system fetch failed. The Live band then blanks its host rows instead of keeping old numbers.
+// HS622: the last /api/system fetch failed. The Machine band then blanks its host rows instead of keeping old numbers.
 let systemFetchFailed = false;
-let systemSegment = "live";
-let systemSegmentPinned = false;
+let systemSegment = "agents";
 let pendingNeedsMatch = "";
 const openSystemTiles = new Set();
 
-
-// "activity" | "live" | "playbooks" | ""; "activity:<filter>" reads as Activity and a saved "fleet" /
-// "machine" pick migrates to "live" / "playbooks".
-function _systemSeg(v) {
-  const s = String(v ?? "").replace(/^system:/, "");
-  if (s === "activity" || s.startsWith("activity:")) return "activity";
-  return s === "playbooks" || s === "machine" ? "playbooks" : (s === "live" || s === "fleet" ? "live" : "");
-}
-
-// The persisted view for the open tab: "system:activity:<filter>" | "system:live" | "system:playbooks".
+// The persisted view for the open tab: "system:agents" | "system:machine".
 function _systemView() {
-  if (systemSegment !== "activity") return `system:${systemSegment}`;
-  return `system:activity:${typeof activitySegment === "string" ? activitySegment : "working"}`;
+  return `system:${systemSegment}`;
 }
 
-function _lastSystemSegment() {
-  try {
-    return _systemSeg(localStorage.getItem(SYSTEM_SEGMENT_KEY));
-  } catch (_) {
-    return "";
+// The two header doors. Their labels never change: You shows a count only while Later is not empty, and
+// Fleet's dot follows the alert level (ok / warn / crit).
+function updateDoors(data = lastSystemData) {
+  const act = typeof activityCounts === "function" ? activityCounts() : { later: 0 };
+  const you = window.SteerCore.youDoorState(act);
+  const fleet = window.SteerCore.fleetDoorState(data);
+  const youBtn = document.getElementById("youBtn");
+  if (youBtn) {
+    youBtn.setAttribute("aria-label", you.aria);
+    const n = document.getElementById("youCount");
+    if (n) {
+      n.textContent = you.count ? String(you.count > 99 ? "99+" : you.count) : "";
+      n.hidden = !you.count;
+    }
   }
+  const fleetBtn = document.getElementById("fleetBtn");
+  if (fleetBtn) {
+    fleetBtn.classList.toggle("is-warn", fleet.level === "warn");
+    fleetBtn.classList.toggle("is-crit", fleet.level === "crit");
+    fleetBtn.setAttribute("aria-label", fleet.aria);
+  }
+  return { you, fleet };
 }
 
-function _rememberSystemSegment(seg) {
-  try { localStorage.setItem(SYSTEM_SEGMENT_KEY, _systemSeg(seg) || "live"); } catch (_) {}
-}
-
-// Scoped alerts (alert_scopes, else Machine).
-function _systemScopes(data) {
-  return window.SteerCore.scopeAlerts(data || {});
-}
-
-function _landingSegment(data) {
-  const last = _lastSystemSegment();
-  const seg = window.SteerCore.systemLandingSegment(data, last);
-  // Activity is PWA-only (not a shared-core segment): a calm last pick of it beats the "live" default.
-  return last === "activity" && seg === "live" && _systemScopes(data).levelLive === "ok" ? "activity" : seg;
-}
-
-// The one Home pill (`steer_core.homePillState`): `● 1 alert` > `■ 3 working` > `■ 2 later` > `■ System`.
-let systemPillTarget = { kind: "calm", segment: "", filter: "" };
-function updateSystemPill(data = lastSystemData) {
-  const btn = document.getElementById("sysBtn");
-  const act = typeof activityCounts === "function" ? activityCounts() : { working: 0, later: 0 };
-  const state = window.SteerCore.homePillState(data, act, _lastSystemSegment());
-  systemPillTarget = state;
-  if (!btn) return state;
-  btn.classList.toggle("is-warn", state.level === "warn" || state.level === "crit");
-  btn.classList.toggle("is-crit", state.level === "crit");
-  btn.classList.toggle("is-working", state.kind === "working");
-  const label = document.getElementById("sysBtnLabel");
-  if (label) label.textContent = state.label;
-  btn.setAttribute("aria-label", state.kind === "alert" ? `System: ${state.label} needs attention`
-    : (state.kind === "calm" ? "System" : `System: ${state.label}, open Activity`));
-  return state;
-}
-
-// A tap opens the tab the pill names (Activity on the filter it counts; calm → the last-used tab).
-function openSystemFromPill() {
+// Fleet always opens on Agents; an alert shows there as one line that jumps to Machine.
+function openFleetFromDoor() {
   triggerHaptic();
-  const t = systemPillTarget || {};
-  if (t.segment === "activity" && typeof openActivityPage === "function") return openActivityPage(t.filter || "");
-  return openSystemPage(false, "", t.segment || "");
+  return openSystemPage(false, "", "agents");
 }
 
 async function refreshSystemDot() {
@@ -86,7 +57,8 @@ async function refreshSystemDot() {
     lastSystemData = data;
     systemFetchFailed = false;
     repaintLiveHost();
-    updateSystemPill(data);
+    updateDoors(data);
+    if (systemSegment === "agents" && document.getElementById("sysPage")?.classList.contains("open")) renderSystemPage(data);
     if (typeof document !== "undefined" && document.querySelector && document.querySelector(".pb-tag:not(.is-live)") && typeof renderDeck === "function") {
       renderDeck();
     }
@@ -99,10 +71,10 @@ async function refreshSystemDot() {
   }
 }
 
-// HS622: each background poll (answered or failed) repaints only the open Live band and its expanded Host
+// HS622: each background poll (answered or failed) repaints only the open Machine band and its expanded Host
 // tiles, so a stalled host turns into dashes and an age instead of leaving the last numbers on show.
 function repaintLiveHost() {
-  if (systemSegment !== "live" || !lastSystemData || typeof document === "undefined" || !document.getElementById) return false;
+  if (systemSegment !== "machine" || !lastSystemData || typeof document === "undefined" || !document.getElementById) return false;
   if (!document.getElementById("sysPage")?.classList.contains("open")) return false;
   const band = document.getElementById("sysVitalsBand");
   if (!band) return false;
@@ -120,7 +92,7 @@ function repaintLiveHost() {
   return true;
 }
 
-// HS622: expiry runs on its own clock while Live is open, so a poll that is held, skipped or hanging (a
+// HS622: expiry runs on its own clock while Fleet is open, so a poll that is held, skipped or hanging (a
 // stalled host can take 20s+ to answer, or never) still blanks the band once the reading passes 120s.
 // It repaints only when the shown age changes, never on every tick.
 const HOST_AGE_TICK_MS = 10000;
@@ -265,9 +237,9 @@ function renderQuietPulseStrip() {
   </details>`;
 }
 
-// HS228: My Actions lives in Activity › Later.
+// HS228: My Actions lives in You › Later.
 function openMyActionsShelf() {
-  if (typeof revealInActivityLater === "function") revealInActivityLater("", "actionsSection");
+  if (typeof revealInYouLater === "function") revealInYouLater("", "actionsSection");
 }
 
 async function openPulseTeam(owner) {
@@ -297,8 +269,8 @@ function _collectSystemActiveAlerts(iw) {
 function focusSystemActiveAlerts(match = pendingNeedsMatch) {
   pendingNeedsMatch = "";
   const card = document.getElementById("sysNeedsYou");
-  if (!card || systemSegment !== "live") {
-    if (systemSegment === "live" && document.getElementById("sysPage")?.classList.contains("open") && !window.SteerCore.needsYouModel(lastSystemData).count) return;
+  if (!card || systemSegment !== "machine") {
+    if (systemSegment === "machine" && document.getElementById("sysPage")?.classList.contains("open") && !window.SteerCore.needsYouModel(lastSystemData).count) return;
     pendingNeedsMatch = match; openSystemPage(false, "__alerts__"); return;
   }
   const rows = window.SteerCore.needsYouModel(lastSystemData).rows;
@@ -453,7 +425,7 @@ function toggleNeedsMore() {
 
 const HOST_STRIP_ICON = `<svg class="sys-host-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><line x1="7" y1="7.5" x2="7.01" y2="7.5"/><line x1="7" y1="16.5" x2="7.01" y2="16.5"/></svg>`;
 
-// host strip (Live › infra footer) = server icon · clean host name badge · muted "up Nd" (no load text:
+// host strip (Machine › infra footer) = server icon · clean host name badge · muted "up Nd" (no load text:
 // the Load tile already says how backed up the host is).
 function machineHostStripHtml(data) {
   const parts = window.SteerCore.machineStripParts(data);
@@ -464,7 +436,7 @@ function machineHostStripHtml(data) {
     </div>`;
 }
 
-// Live, part 1: the 2-column vitals band. Left = combined Fleet Quota rollup (or single pool when
+// Machine, part 1: the 2-column vitals band. Left = combined Fleet Quota rollup (or single pool when
 // only 1 exists): big %, combined bar, quiet peak/count subline; right = Mem · Disk · Swap · Load
 // slim meters. Each column is a <button> that expands its full tiles (Capacity / Host) right below.
 function vitalsMeterHtml(pct, pace) {
@@ -534,7 +506,7 @@ function tileGroupHtml(g, domId = "") {
     </section>`;
 }
 
-// Live, part 4: Watchers · Steer service · Other boxes as one quiet line. Calm stays folded; a warn /
+// Machine, part 4: Watchers · Steer service · Other boxes as one quiet line. Calm stays folded; a warn /
 // crit tile opens it (its own key, so "fold it anyway" sticks until the next calm).
 function infraFooterHtml(data, groups) {
   const sum = window.SteerCore.liveInfraSummary(groups);
@@ -553,14 +525,16 @@ function infraFooterHtml(data, groups) {
   </section>`;
 }
 
-function renderLiveSegment(data, scopes) {
+// Machine: the band (Quota · Host), its expanded tiles, Needs you (every alert), the infra footer, then Playbooks.
+function renderMachineSegment(data) {
   const groups = window.SteerCore.machineTileGroups(data, [_offlineCacheTile()]);
   const byId = id => groups.find(g => g.id === id);
   const band = vitalsBandHtml(groups, data);
   const expanded = [["capacity", "sysPoolsCard"], ["host", "sysVitalsCard"]]
     .filter(([id]) => openSystemTiles.has(`band:${id}`) && byId(id))
     .map(([id, dom]) => tileGroupHtml(id === "host" ? _liveHostGroup(byId(id), data) : byId(id), dom)).join("");
-  return `${band}${expanded}${needsYouHtml(data)}${teamsSectionHtml(data)}${infraFooterHtml(data, groups)}`;
+  const playbooks = typeof renderPlaybooksSection === "function" ? renderPlaybooksSection(data) : "";
+  return `${band}${expanded}${needsYouHtml(data)}${infraFooterHtml(data, groups)}${playbooks}`;
 }
 
 /* A team's blocking card is that team's card: a code can exist in two workspaces, so the tap carries the workspace
@@ -642,7 +616,7 @@ function systemTileKey(ev, el) {
   if (again) try { again.focus({ preventScroll: true }); } catch (_) {}
 }
 
-// HS231: "Steer routine" closes System and pre-fills the Brain Dump for the routine's workspace.
+// HS231: "Steer routine" closes Fleet and pre-fills the Brain Dump for the routine's workspace.
 // Security: same-owner merge only; refuses to retarget/merge foreign or unset-owner drafts/attachments,
 // and refuses unknown target workspaces. Read-only: nothing is sent until the operator taps send.
 function steerFromTile(ev, owner, prefill) {
@@ -704,18 +678,19 @@ function toggleSystemTile(el) {
   }
 }
 
-// ---- The sheet --------------------------------------------------------------------------------
+// ---- The page ----------------------------------------------------------------------------------
 
-function systemSegmentBarHtml(scopes) {
-  const dot = level => (level === "ok" ? "" : `<span class="sys-seg-dot is-${esc(level)}" aria-hidden="true"></span>`);
-  const btn = (seg, label, pre, post = "") => `<button class="sys-seg-btn${systemSegment === seg ? " is-active" : ""}" type="button" role="tab"
-      id="sysSeg-${seg}" aria-selected="${systemSegment === seg ? "true" : "false"}" onclick="setSystemSegment('${seg}')">${pre}<span>${label}</span>${post}</button>`;
+function systemSegmentBarHtml(data) {
+  const level = window.SteerCore.fleetLevel(data);
+  const dot = level === "ok" ? "" : `<span class="sys-seg-dot is-${esc(level)}" aria-hidden="true"></span>`;
   const working = typeof activityCounts === "function" ? activityCounts().working : 0;
-  return `<div class="sys-seg" role="tablist">${btn("activity", "Activity", "", `<span class="act-seg-count" id="sysSegCount-activity">${working || ""}</span>`)}${btn("live", "Live", dot(scopes.levelLive))}${btn("playbooks", "Playbooks", dot(scopes.levelPlaybooks || "ok"))}</div>`;
+  const btn = (seg, label, post) => `<button class="sys-seg-btn${systemSegment === seg ? " is-active" : ""}" type="button" role="tab"
+      id="sysSeg-${seg}" aria-selected="${systemSegment === seg ? "true" : "false"}" data-seg="${seg}" onclick="setSystemSegment(this.dataset.seg)"><span>${label}</span>${post}</button>`;
+  return `<div class="sys-seg" role="tablist">${btn("agents", "Agents", `<span class="act-seg-count" id="sysSegCount-agents">${working || ""}</span>`)}${btn("machine", "Machine", dot)}</div>`;
 }
 
-// The sheet is a static shell (nav with ⚙ + ↻, Activity's panes, #sysScroll, #sysSegBar); only the bar and the
-// Live / Playbooks body re-render. Activity paints without /api/system, so it never waits on telemetry.
+// The page is a static shell (nav with ↻, #sysScroll, #sysSegBar); the bar and the open tab's body re-render.
+// Agents paints its Working rows without /api/system, so it never waits on telemetry; Machine does.
 function renderSystemPage(data) {
   const catalog = document.getElementById("demoCatalog");
   const sample = catalog?.querySelector?.("#sysNeedsYou");
@@ -726,16 +701,13 @@ function renderSystemPage(data) {
     lastSystemData = data;
     setQuietAlerts(_collectSystemActiveAlerts(data.incident_watch));
   }
-  const onActivity = systemSegment === "activity";
   if (page.dataset) page.dataset.segment = systemSegment;
-  const act = document.getElementById("activityScroll");
   const scroll = document.getElementById("sysScroll");
-  if (act) act.hidden = !onActivity;
-  if (scroll) scroll.hidden = onActivity;
   const bar = document.getElementById("sysSegBar");
-  if (bar) bar.innerHTML = systemSegmentBarHtml(_systemScopes(data));
-  if (onActivity || !scroll) return;
-  if (!data) {
+  if (bar) bar.innerHTML = systemSegmentBarHtml(data);
+  if (!scroll) return;
+  if (!data && systemSegment === "machine") {
+    scroll.dataset.segment = systemSegment;
     scroll.innerHTML = '<div class="detail-inner"><p class="meter-sub">Loading live telemetry…</p></div>';
     return;
   }
@@ -745,8 +717,7 @@ function renderSystemPage(data) {
   const focusId = focus?.querySelector(".needs-face")?.dataset.needsId;
   const focusIndex = focus ? [...document.querySelectorAll(".needs-row")].indexOf(focus) : -1;
   const typing = teamsBeforeRender();
-  const body = systemSegment === "playbooks" && typeof renderPlaybooksSegment === "function"
-    ? renderPlaybooksSegment(data, _systemScopes(data)) : renderLiveSegment(data, _systemScopes(data));
+  const body = systemSegment === "machine" ? renderMachineSegment(data) : agentsSegmentHtml(data);
   scroll.innerHTML = `<div class="detail-inner sys-${systemSegment}" id="sysSegment-${systemSegment}">${body}</div>`;
   scroll.scrollTop = keepTop;
   teamsAfterRender(typing);
@@ -757,58 +728,54 @@ function renderSystemPage(data) {
   if (typeof syncContextTriggers === "function") syncContextTriggers();
 }
 
+function isFleetPageOpen(tab = "") {
+  const page = typeof document !== "undefined" && document.getElementById ? document.getElementById("sysPage") : null;
+  return Boolean(page && page.classList.contains("open") && (!tab || systemSegment === tab));
+}
+
 function setSystemSegment(seg) {
-  const next = _systemSeg(seg) || "live";
-  systemSegmentPinned = true;
-  _rememberSystemSegment(next);
-  if (next === systemSegment && (lastSystemData || next === "activity")) return;
+  const next = window.SteerCore.fleetTabFromView(seg) || "agents";
+  if (next === systemSegment) return;
   systemSegment = next;
   triggerHaptic();
   setPersistedView(_systemView());
   renderSystemPage(lastSystemData);
-  _historyShownOnActivity();
 }
 
-/** Activity came back on screen (its tab, or the sheet reopening on it): History gets the same refresh check as its own chip. */
-function _historyShownOnActivity() {
-  if (systemSegment === "activity" && typeof refreshHistoryShown === "function") refreshHistoryShown();
+// The alert line on Agents: Machine, scrolled to Needs you (where every alert keeps its actions).
+function openMachineAlerts() {
+  setSystemSegment("machine");
+  if (window.SteerCore.needsYouModel(lastSystemData).count) focusSystemActiveAlerts();
 }
 
-// openSystemPage(force, team, segment): `"__alerts__"` and team anchors always land on Live;
-// otherwise a fresh open lands on the alerting job, else the last-used segment, else Live.
-// `segment` also takes "activity" (openActivityPage picks its filter) and the old "fleet" / "machine" names.
+// openSystemPage(force, team, segment) opens Fleet. Every fresh open lands on Agents unless the caller names a
+// tab: `segment` takes "agents" | "machine" or any older name (live / playbooks → Machine, activity → Agents);
+// `"__alerts__"` lands on Machine at Needs you; a team id lands on Agents with that team's card open.
 async function openSystemPage(force = false, team = "", segment = "") {
   const reqEpoch = ++viewEpoch;
   userChangedView = true;
   _hideDetailPage();
+  if (typeof _hideYouPage === "function") _hideYouPage(false);
   const page = document.getElementById("sysPage");
   const wasOpen = page.classList.contains("open");
   const prevSegment = systemSegment;
-  if (_systemSeg(segment)) {
-    systemSegment = _systemSeg(segment);
-    systemSegmentPinned = true;
-    // A restored "activity:later" also picks Activity's filter.
-    const filter = String(segment).split(":").pop();
-    if (systemSegment === "activity" && filter !== "activity" && typeof setActivitySegment === "function") {
-      setActivitySegment(filter, { quiet: true });
-    }
+  const named = window.SteerCore.fleetTabFromView(segment);
+  if (named) {
+    systemSegment = named;
+  } else if (team === "__alerts__") {
+    systemSegment = "machine";
   } else if (team) {
-    systemSegment = "live";
-    systemSegmentPinned = true;
-    if (TEAM_OWNER_RE.test(team)) openSystemTiles.add(`team:${team}`);  // a team deep link opens that row
+    systemSegment = "agents";
+    if (TEAM_OWNER_RE.test(team)) openSystemTiles.add(`team:${team}`);  // a team deep link opens that card
   } else if (!wasOpen) {
-    systemSegment = _landingSegment(lastSystemData);
-    systemSegmentPinned = false;
+    systemSegment = "agents";
   }
   setPersistedView(_systemView());
   page.style.transform = "";
   page.classList.remove("dragging");
   page.classList.add("open");
   page.setAttribute("aria-hidden", "false");
-  if (!wasOpen || prevSegment !== systemSegment) {
-    renderSystemPage(lastSystemData);
-    _historyShownOnActivity();
-  }
+  if (!wasOpen || prevSegment !== systemSegment || systemSegment === "agents") renderSystemPage(lastSystemData);
   _startHostAgeTicker();
   _syncBodyOverflow();
   try {
@@ -817,17 +784,11 @@ async function openSystemPage(force = false, team = "", segment = "") {
     const data = await res.json();
     lastSystemData = data;
     systemFetchFailed = false;
-    updateSystemPill(data);
+    updateDoors(data);
     if (typeof document !== "undefined" && document.querySelector && document.querySelector(".pb-tag:not(.is-live)") && typeof renderDeck === "function") {
       renderDeck();
     }
     if (reqEpoch !== viewEpoch || !page.classList.contains("open")) return;
-    if (!systemSegmentPinned && !wasOpen) {
-      const shown = systemSegment;
-      systemSegment = _landingSegment(data);
-      setPersistedView(_systemView());
-      if (systemSegment !== shown) _historyShownOnActivity();
-    }
     renderSystemPage(data);
     if (team === "__alerts__") {
       focusSystemActiveAlerts();
@@ -839,7 +800,7 @@ async function openSystemPage(force = false, team = "", segment = "") {
     systemFetchFailed = true;
     if (reqEpoch === viewEpoch) {
       repaintLiveHost();
-      toast("System telemetry error: " + e.message);
+      toast("Fleet telemetry error: " + e.message);
     }
     return false;
   }

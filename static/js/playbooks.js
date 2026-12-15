@@ -1,4 +1,4 @@
-// System › Playbooks: what runs, and when. Two filter toggles (Scheduled · On demand; none pressed =
+// Fleet › Machine › Playbooks: what runs on the box, and when. Two filter toggles (Scheduled · On demand; none pressed =
 // everything), Steer presets pinned on top, then one group per workspace that holds both its on-demand
 // playbooks (e.g. Catch Up) and its scheduled routines. Every row opens the same Routine Inspector.
 // Rows read /api/system `routines[]` (shared `steer_core.playbookGroups`); presets come from routines.js.
@@ -57,7 +57,8 @@ function playbookFiltersHtml() {
       onclick="togglePlaybookFilter(this.dataset.pbFilter)">${label}</button>`).join("")}</div>`;
 }
 
-function renderPlaybooksSegment(data) {
+// The last section of Machine: its own heading, then the filters, presets and workspace groups.
+function renderPlaybooksSection(data) {
   const presets = presetsShown() && typeof presetSectionHtml === "function" ? presetSectionHtml(data) : "";
   let groups = "";
   if (Array.isArray(data.routines)) {
@@ -70,7 +71,7 @@ function renderPlaybooksSegment(data) {
   const filtered = playbookFilter.scheduled !== playbookFilter.onDemand;
   const empty = presets || groups ? ""
     : `<div class="sys-empty">${filtered ? `No ${playbookFilter.onDemand ? "on-demand" : "scheduled"} playbooks yet.` : "No playbooks yet."}</div>${!filtered && typeof setupRowHtml === "function" ? setupRowHtml("playbooks") : ""}`;
-  return `${playbookFiltersHtml()}${presets}${groups}${empty}`;
+  return `<section class="pb-section" id="sysPlaybooks" aria-labelledby="sysPlaybooksH"><div class="sys-sec-h"><span id="sysPlaybooksH">Playbooks</span></div>${playbookFiltersHtml()}${presets}${groups}${empty}</section>`;
 }
 
 function togglePlaybookFilter(key) {

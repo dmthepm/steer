@@ -362,7 +362,7 @@ function loadPwa({ stored = null } = {}) {
   vm.runInContext(read("static/js/owner_chip.js"), ctx, { filename: "owner_chip.js" });
   vm.runInContext(read("static/js/activity.js"), ctx, { filename: "activity.js" });
   ctx.fetchHistoryLedger = async (opts) => { fetched.push(opts); return { items: [], total: 0, has_more: false }; };
-  vm.runInContext("activitySegment = 'history'; isActivityPageOpen = () => true; setPersistedView = () => {}; canHideWaiting = () => false; activeDetailCode = ''", ctx);
+  vm.runInContext("youSection = 'history'; isYouPageOpen = () => true; setPersistedView = () => {}; canHideWaiting = () => false; activeDetailCode = ''", ctx);
   return { ctx, els, fetched, timers, store };
 }
 
@@ -460,7 +460,7 @@ test("D454 PWA: closed boxes show full server counts; opening one loads every pa
   };
   await vm.runInContext("fetchRecentPage()", ctx);
   assert.equal(fetched.length, 1, "closed boxes do not fetch their rows");
-  assert.equal(els.get("actSegCount-history").textContent, "128");
+  assert.match(els.get("youHistorySub").textContent, /^128 threads? · by workspace$/);
   assert.match(html(), /aria-label="Product, 51 threads"/);
   assert.doesNotMatch(html(), /Load more|Load remaining|recent-more-btn/);
   vm.runInContext("toggleWaitGroup('product', 1)", ctx);
@@ -468,7 +468,7 @@ test("D454 PWA: closed boxes show full server counts; opening one loads every pa
   assert.deepEqual(fetched.slice(1).map(q => [q.owner, q.before]), [["product", "0"], ["product", "30"]]);
   assert.equal(vm.runInContext("histState().items.filter(r => r.owner === 'product').length", ctx), 51);
   assert.match(html(), /data-card-code="P51"/);
-  assert.equal(els.get("actSegCount-history").textContent, "128", "loaded pages never change true totals");
+  assert.match(els.get("youHistorySub").textContent, /^128 threads? · by workspace$/, "loaded pages never change true totals");
   vm.runInContext("toggleWaitGroup('ops', 1)", ctx);
   await tick();
   assert.equal(vm.runInContext("histState().items.filter(r => r.owner === 'ops').length", ctx), 73);
@@ -491,7 +491,7 @@ test("R2-4 PWA: a continuation of the old range cannot act on the new one; concu
     fetched.push(q);
     return new Promise((resolve) => { held[q.owner || q.window] = resolve; });
   };
-  vm.runInContext("activitySegment = 'history'; isActivityPageOpen = () => true; canHideWaiting = () => false; activeDetailCode = ''", ctx);
+  vm.runInContext("youSection = 'history'; isYouPageOpen = () => true; canHideWaiting = () => false; activeDetailCode = ''", ctx);
   vm.runInContext("setHistoryWindow('week')", ctx);
   held.week(page1("week"));
   await tick();
@@ -539,17 +539,17 @@ test("D422 PWA: an unpaged ledger refreshes when History is reopened and when a 
   t.mock.method(Date, "now", () => clock);
   let n = 4;
   ctx.fetchHistoryLedger = async (q) => { fetched.push(q); return { items: [], counts: { ops: n }, more: {}, has_more: false, stats: { threads_today: n } }; };
-  vm.runInContext("setPersistedView = () => {}; triggerHaptic = () => {}; isActivityPageOpen = () => true; canHideWaiting = () => false; activeDetailCode = ''", ctx);
-  vm.runInContext("setActivitySegment('history', { quiet: true })", ctx);
+  vm.runInContext("setPersistedView = () => {}; triggerHaptic = () => {}; isYouPageOpen = () => true; canHideWaiting = () => false; activeDetailCode = ''", ctx);
+  vm.runInContext("setYouSection('history', { quiet: true })", ctx);
   await tick();
-  assert.equal(els.get("actSegCount-history").textContent, "4");
+  assert.match(els.get("youHistorySub").textContent, /^4 threads? · by workspace$/);
   // Away on Working while two more threads finish, then back: the cached 4 is replaced.
   n = 6;
-  vm.runInContext("setActivitySegment('working', { quiet: true })", ctx);
-  vm.runInContext("setActivitySegment('history', { quiet: true })", ctx);
+  vm.runInContext("setYouSection('later', { quiet: true })", ctx);
+  vm.runInContext("setYouSection('history', { quiet: true })", ctx);
   await tick();
   assert.equal(fetched.length, 2, "reopening History asks again");
-  assert.equal(els.get("actSegCount-history").textContent, "6");
+  assert.match(els.get("youHistorySub").textContent, /^6 threads? · by workspace$/);
   // Left open overnight: the first poll of the new day replaces yesterday's numbers.
   n = 1;
   vm.runInContext("renderActivityFromState({ waiting: [] })", ctx);
@@ -559,7 +559,7 @@ test("D422 PWA: an unpaged ledger refreshes when History is reopened and when a 
   vm.runInContext("renderActivityFromState({ waiting: [] })", ctx);
   await tick();
   assert.equal(fetched.length, 3);
-  assert.equal(els.get("actSegCount-history").textContent, "1");
+  assert.match(els.get("youHistorySub").textContent, /^1 threads? · by workspace$/);
 });
 
 test("D454 PWA: an older server drains its offset pages automatically, without partial totals", async () => {
@@ -654,7 +654,7 @@ test("R3-2 PWA: a stale cursor reloads page 1 at once; yesterday's rows never si
   vm.runInContext("fetchHistoryLedger = globalThis.fetchHistoryLedger; setHistoryWindow('today')", ctx);
   await tick();
   assert.match(html(), /aria-label="Ops, 7 threads"/);
-  assert.equal(els.get("actSegCount-history").textContent, "10");
+  assert.match(els.get("youHistorySub").textContent, /^10 threads? · by workspace$/);
   day = 2;
   await vm.runInContext("fetchRecentPage('ops')", ctx);
   await tick();
@@ -665,7 +665,7 @@ test("R3-2 PWA: a stale cursor reloads page 1 at once; yesterday's rows never si
   ], "the refused cursor is followed by page 1 of the same range, with no second tap");
   assert.doesNotMatch(html(), /data-card-code|hist-count|Load more/, "none of yesterday's rows, numbers or buttons stays");
   assert.match(html(), /Nothing today\./);
-  assert.equal(els.get("actSegCount-history").textContent, "", "the tab number is the new day's too");
+  assert.equal(els.get("youHistorySub").textContent, "Your decisions, by workspace", "the tab number is the new day's too");
   assert.equal(vm.runInContext("histState().paged", ctx), false, "and the ledger is an ordinary unpaged one again");
 });
 
@@ -842,12 +842,12 @@ for (const away of ["closed", "segment", "background"]) {
       return new Promise(resolve => { finish = resolve; });
     };
     const loading = vm.runInContext("fetchRecentPage()", ctx);
-    vm.runInContext(away === "closed" ? "isActivityPageOpen = () => false" : away === "background" ? "document.hidden = true" : "activitySegment = 'later'", ctx);
+    vm.runInContext(away === "closed" ? "isYouPageOpen = () => false" : away === "background" ? "document.hidden = true" : "youSection = 'later'", ctx);
     finish({ items: [{ code: "O1", owner: "ops" }], counts: { ops: 2 }, more: { ops: { left: 1, before: "1" } } });
     await tick();
     assert.equal(fetched.length, 1);
     await loading;
-    vm.runInContext(away === "background" ? "document.hidden = false; renderActivityFromState({ waiting: [] })" : "isActivityPageOpen = () => true; setActivitySegment('history', { quiet: true })", ctx);
+    vm.runInContext(away === "background" ? "document.hidden = false; renderActivityFromState({ waiting: [] })" : "isYouPageOpen = () => true; setYouSection('history', { quiet: true })", ctx);
     assert.equal(fetched.length, 2);
     finish({ items: [], counts: {}, more: {} });
     await tick();
@@ -864,7 +864,7 @@ test("D454 R2 PWA: automatically paged Today refreshes on reopen and across midn
   };
   await vm.runInContext("fetchRecentPage()", ctx);
   assert.equal(fetched.length, 2);
-  vm.runInContext("activitySegment = 'later'; setActivitySegment('history', { quiet: true })", ctx);
+  vm.runInContext("youSection = 'later'; setYouSection('history', { quiet: true })", ctx);
   await tick();
   assert.equal(fetched.length, 4, "reopen refreshes automatically paged rows");
   clock += 11000;
@@ -916,7 +916,7 @@ test("D454 All time: labels, legacy remembered selection and full-ledger totals 
   assert.equal(fetched.at(-1).window, 'all');
   assert.equal(vm.runInContext('histState().window', ctx), 'all');
   assert.equal(els.get('histWin-all').attrs['aria-pressed'], 'true');
-  assert.equal(els.get('actSegCount-history').textContent, '91');
+  assert.equal(els.get('youHistorySub').textContent, '91 threads · by workspace');
   assert.match(els.get('recentList').innerHTML, /91 threads/);
   assert.match(read('static/index.html'), /id="histWin-all"[^>]*>All time<\/button>/);
   assert.doesNotMatch(read('static/index.html'), /histWin-earlier/);
@@ -1053,7 +1053,7 @@ for (const mode of ['foreign counts', 'missing more', 'short final', 'wrong rema
     assert.equal(vm.runInContext('histState().counts.ops', ctx), 3);
     assert.equal(vm.runInContext('histState().more.ops.before', ctx), 'c1');
     assert.match(els.get('recentList').innerHTML, /Retry/);
-    assert.equal(els.get('actSegCount-history').textContent, '3');
+    assert.equal(els.get('youHistorySub').textContent, '3 threads · by workspace');
     assert.equal(vm.runInContext('recentStatsCache.threads_today', ctx), 3);
     ctx.fetchHistoryLedger = async () => ({ items: [{ code: 'O2', owner: 'ops' }, { code: 'O3', owner: 'ops' }], counts: { ops: 3 }, more: {} });
     await vm.runInContext("fetchRecentPage('ops')", ctx);
@@ -1073,7 +1073,7 @@ test('D454 R4 PWA: an independent reopen gets a fresh stale-restart budget', asy
   await vm.runInContext('fetchRecentPage()', ctx);
   assert.equal(fetched.length, 4);
   stale = true;
-  vm.runInContext("activitySegment = 'later'; setActivitySegment('history', { quiet: true })", ctx);
+  vm.runInContext("youSection = 'later'; setYouSection('history', { quiet: true })", ctx);
   await tick();
   assert.equal(fetched.length, 8);
   assert.equal(vm.runInContext('histState().items.length', ctx), 2);
@@ -1119,7 +1119,7 @@ test('D454 R5 PWA: independent reopen while Product keeps its collapsed cursor',
   assert.equal(fetched.length, 4);
   assert.equal(vm.runInContext('histState().more.product.before', ctx), 'p1');
   stale = true;
-  vm.runInContext("activitySegment = 'later'; setActivitySegment('history', { quiet: true })", ctx);
+  vm.runInContext("youSection = 'later'; setYouSection('history', { quiet: true })", ctx);
   await tick();
   assert.equal(fetched.length, 8);
   assert.equal(vm.runInContext('histState().items.length', ctx), 2);
@@ -1144,7 +1144,7 @@ for (const total of [100001, 100003, Number.MAX_SAFE_INTEGER]) {
     assert.equal(vm.runInContext('histState().more.ops.left', ctx), total - 2);
     assert.equal(vm.runInContext('histState().more.ops.before', ctx), 'c2');
     assert.equal(vm.runInContext('histState().errors.length', ctx), 0);
-    assert.equal(els.get('actSegCount-history').textContent, String(total));
+    assert.equal(els.get('youHistorySub').textContent, `${total} threads · by workspace`);
     assert.ok(els.get('recentList').innerHTML.includes(`Ops, ${total} threads`));
     assert.doesNotMatch(els.get('recentList').innerHTML, /Retry/);
   });
@@ -1194,7 +1194,7 @@ test('D454 R5 PWA: hidden completion releases the old drain despite collapsed Pr
   assert.equal(fetched.length, 4);
   assert.equal(vm.runInContext('histState().more.product.before', ctx), 'p1');
   stale = true;
-  vm.runInContext("document.hidden = false; activitySegment = 'later'; setActivitySegment('history', { quiet: true })", ctx);
+  vm.runInContext("document.hidden = false; youSection = 'later'; setYouSection('history', { quiet: true })", ctx);
   await tick();
   assert.equal(fetched.length, 8);
   assert.equal(vm.runInContext('histState().items.length', ctx), 2);

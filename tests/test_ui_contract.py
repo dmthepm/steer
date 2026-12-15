@@ -304,16 +304,18 @@ class IndexAssetTests(unittest.TestCase):
         self.assertNotIn("<details", wrap)
         self.assertLess(wrap.index('id="deck"'), wrap.index('id="homeActivityPill"'))
         header = html[html.index('<div class="header-right">'):html.index("</header>")]
-        # One pill on Home: the push nudge (hidden while push is healthy), then System. Activity and ⚙ live in System.
-        self.assertLess(header.index('id="pushBtn"'), header.index('id="sysBtn"'))
-        for gone in ("activityBtn", "gearBtn"):
+        # Two fixed doors on Home after the push nudge (hidden while push is healthy): You, then Fleet.
+        self.assertLess(header.index('id="pushBtn"'), header.index('id="youBtn"'))
+        self.assertLess(header.index('id="youBtn"'), header.index('id="fleetBtn"'))
+        for gone in ("activityBtn", "gearBtn", "sysBtn"):
             self.assertNotIn(f'id="{gone}"', header)
         self.assertNotIn('id="activityPage"', html)
-        # System (and its Activity tab) sits under Detail so Back from a row returns to Activity.
-        sys_page = html[html.index('id="sysPage"'):html.index('id="detailPage"')]
-        self.assertIn('id="gearBtn"', sys_page)
-        for seg in ("working", "later", "history"):
-            self.assertIn(f'id="actSeg-{seg}"', sys_page)
+        # You and Fleet sit under Detail so Back from a row returns to the page it was opened from.
+        self.assertLess(html.index('id="youPage"'), html.index('id="detailPage"'))
+        self.assertLess(html.index('id="sysPage"'), html.index('id="detailPage"'))
+        you_page = html[html.index('id="youPage"'):html.index('id="sysPage"')]
+        for row in ("youHistoryRow", "youSettingsRow", "actionsList", "snoozedList", "recentList"):
+            self.assertIn(f'id="{row}"', you_page)
 
     def test_agents_craft_bar_and_demo_catalog_exist(self) -> None:
         agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")

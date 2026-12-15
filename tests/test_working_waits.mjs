@@ -1,4 +1,4 @@
-// Working (PWA) splits waits (`steer ack <CODE> "..." --until <time>`) into one Waiting card, marks a wait past its
+// Fleet › Agents (PWA) splits waits (`steer ack <CODE> "..." --until <time>`) into one Waiting card, marks a wait past its
 // time Late in its workspace, and the pill reads "N working · M waiting". Fictional fixtures only.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -39,8 +39,7 @@ test("the pill reads N working · M waiting, and the counts keep the pane total"
   assert.equal(core.workingPillLabel(c), "2 working · 2 waiting");
   assert.equal(core.workingPillLabel({ working: 2, waiting: 2 }), "2 waiting");
   assert.equal(core.workingPillLabel({ working: 3 }), "3 working");
-  assert.equal(core.homePillState({}, c).label, "2 working · 2 waiting");
-  assert.equal(core.homePillState({}, { working: 3 }).label, "3 working", "no waits: the pill is unchanged");
+  assert.equal(core.workingPillLabel({ working: 3, waiting: 0 }), "3 working", "no waits: the pill is unchanged");
 });
 
 test("an agent working right now stays in Working whatever its --until; only a paused wait goes to Waiting", () => {
@@ -98,21 +97,15 @@ function loadActivity() {
   vm.createContext(ctx);
   vm.runInContext(read("static/js/deck.js"), ctx, { filename: "deck.js" });
   vm.runInContext(read("static/js/owner_chip.js"), ctx, { filename: "owner_chip.js" });
-  ctx.groupWaitingByOwnerPwa = (items) => {
-    const groups = [];
-    for (const w of items) {
-      let g = groups.find((x) => x.owner === w.owner);
-      if (!g) groups.push(g = { owner: w.owner, items: [] });
-      g.items.push(w);
-    }
-    return groups;
-  };
   vm.runInContext(read("static/js/activity.js"), ctx, { filename: "activity.js" });
+  vm.runInContext(read("static/js/teams.js"), ctx, { filename: "teams.js" });
+  // Working rows ride in Fleet › Agents: paint that tab's body (no /api/system answer yet: owner cards only).
+  ctx.renderWaitingList = () => { list.innerHTML = ctx.agentsSegmentHtml(null); };
   ctx.waitingItems = rows();
   return { ctx, list };
 }
 
-test("Working renders the workspaces, then one Waiting card with owner chips; the late row is tagged", () => {
+test("Agents renders the workspaces' cards, then one Waiting card with owner chips; the late row is tagged", () => {
   const { ctx, list } = loadActivity();
   ctx.renderWaitingList();
   const html = list.innerHTML;

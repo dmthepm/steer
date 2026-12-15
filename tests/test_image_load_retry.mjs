@@ -191,7 +191,7 @@ test("Detail to home: hiding Detail ends its watches, so nothing retries until D
   img.fire("error");
   assert.equal(pending(), 1);
   const state = read("static/js/state.js");
-  const hide = state.slice(state.indexOf("function _hideDetailPage()"), state.indexOf("// Activity is System's first tab"));
+  const hide = state.slice(state.indexOf("function _hideDetailPage()"), state.indexOf("// You (Later, History; Settings rises over it"));
   vm.runInContext(`var activeDetailCode = "x", activeDetailItem = {};\n${hide}\n_hideDetailPage();`, ctx);
   assert.equal(pending(), 0, "its retry timer is cleared");
   assert.equal(slide.getAttribute("data-img"), null);

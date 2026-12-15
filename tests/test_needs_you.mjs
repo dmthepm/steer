@@ -116,7 +116,7 @@ function phone() {
   vm.createContext(ctx);
   vm.runInContext(fs.readFileSync(new URL('../static/js/system.js', import.meta.url), 'utf8'), ctx);
   ctx.data = data;
-  vm.runInContext('lastSystemData = data; systemSegment = "live";', ctx);
+  vm.runInContext('lastSystemData = data; systemSegment = "machine";', ctx);
   ctx.renderSystemPage = () => {};
   return { ctx, focused, scrolled };
 }

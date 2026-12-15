@@ -1,12 +1,15 @@
-// Unified Activity view (HS228 / v0.4.0 parity): Working | Later | History.
+// The two doors' feeds (PWA parity): Agents (Fleet's first tab) and You (Later · History · Settings).
 //
-//   Working — agents we are waiting on (workspace groups, All | Active | Acked
-//             filter, clean single-line status, Nudge with 6s deferred Undo, Hide)
-//   Later   — parked My Actions (cobalt rail, To deck) + Snoozed cards (Wake)
-//   History — Workspace ledger: GET /api/recent?group=thread&window=today|week|all (q= searches all
-//             time). One hairline card per workspace (System pinned, then a hairline), one row per
-//             thread with its outcome. Expanded cards finish loading automatically; closed cards keep their total.
-//             Both clients share the state and request rules (steer_core.js): counts and cursors come from the server.
+//   Agents  — one card per workspace (core agentsCards): its team row (system.js renderTeamRow: status, quiet
+//             duration, inline operator priority, agents) and, inside the same card, its requests in flight
+//             (All | Working | Acked filter, clean status, reply callout, Nudge with 6s deferred Undo, Hide).
+//             Paused waits gather in one Waiting card; an alert shows as one line that opens Machine.
+//   You     — Later: parked My Actions (cobalt rail, To deck) + Snoozed cards (Wake).
+//             History: Workspace ledger: GET /api/recent?group=thread&window=today|week|all (q= searches all
+//             time). One hairline card per workspace (System pinned, then a hairline), one row per thread with
+//             its outcome. Expanded cards finish loading automatically; closed cards keep their total. Both
+//             clients share the state and request rules (steer_core.js): counts and cursors come from the server.
+//             Settings: the setup view (mission.js draws it full width under the same Later · History · Settings row).
 //
 // Mission Control shows the feed as a resizable left rail (shared splitter with Deck) beside
 // the Detail canvas ("split"); the drawer shows the feed alone and Detail replaces it ("stack").
@@ -17,14 +20,16 @@ import { settings } from "herdr";
 import * as base from "gpui-base";
 import { actionStepsCountLabel, detailSysButton, renderDetailView } from "./cards.js";
 import { SPLITTER_PX, isCompactMissionWidth, missionRailWidth, renderCompactBackBar, renderSplitHandle } from "./mission.js";
+import { fleetTeams, renderTeamRow, renderTeamsEmpty } from "./system.js";
 import {
   HISTORY_REFRESH_MS,
   HISTORY_RELOAD,
   HISTORY_REST,
   HISTORY_WINDOWS,
   activityCounts,
+  agentsCards,
   beginHistoryLoad,
-  groupWaitingByOwner,
+  fleetAlertLine,
   cleanHistoryQuery,
   endHistoryLoad,
   formatHistoryOutcome,
@@ -41,16 +46,16 @@ import {
   PROVIDER_MARK_LABELS,
   stripWirePrefix,
 } from "./steer_core.js";
-import { renderSetupRow } from "./prompts.js";
 import {
   actionButton, chip, countBubble, formatWakeTime, iconEl, logicalPx, ownerBadge, pill, providerMarkEl, relativeTime, replyCallout,
   semanticColors, squareDot, styledInputField, typeScale,
 } from "./ui.js";
 
-export const ACTIVITY_SEGMENTS = Object.freeze([
-  Object.freeze({ id: "working", label: "Working" }),
+/** You's one row: Later (its own place, first) · History · Settings. */
+export const YOU_SECTIONS = Object.freeze([
   Object.freeze({ id: "later", label: "Later" }),
   Object.freeze({ id: "history", label: "History" }),
+  Object.freeze({ id: "settings", label: "Settings" }),
 ]);
 
 export const WORKING_FILTERS = Object.freeze([
@@ -63,8 +68,8 @@ const DUMP_SUBJECT_SENTINEL = "Thought dump";
 
 export function newActivityState() {
   return {
-    segment: "history",
-    segmentPicked: false,
+    // You's shown section: "later" | "history" | "settings".
+    segment: "later",
     workingFilter: "all",
     searchOpen: false,
     collapsed: new Set(),
@@ -73,13 +78,6 @@ export function newActivityState() {
     // The History ledger: window, q, items, counts, more and its request bookkeeping, shared with the PWA.
     ...newHistoryState(),
   };
-}
-
-/** Smart default segment on Desktop: Working when agents are active on replies, else History (Later is 1 click away). */
-export function defaultActivitySegment(v) {
-  const c = activityCounts(v);
-  if (c.working > 0) return "working";
-  return "history";
 }
 
 /** Filter Waiting items by "all" | "active" (live working) | "acked" (agent sent waiting_ack). */
@@ -101,11 +99,15 @@ export function activityRowTitle(r) {
   return rawSubj || String(r?.summary || "").slice(0, 48) || String(r?.code || "(untitled)");
 }
 
-/** Switch Activity segment ("working" | "later" | "history") from a handler. */
-export function setActivitySegment(v, seg, cx, { explicit = true } = {}) {
-  const next = ACTIVITY_SEGMENTS.some((s) => s.id === seg) ? seg : defaultActivitySegment(v);
+/** Switch You's section ("later" | "history" | "settings") from a handler. */
+export function setActivitySegment(v, seg, cx) {
+  const next = YOU_SECTIONS.some((s) => s.id === seg) ? seg : "later";
+  if (next === "settings" || v.activity.segment === "settings") {
+    // Settings is You's own view (the setup form): route it through the view grammar so the drawer and
+    // Mission both show (or leave) it the same way.
+    if (typeof v.setMissionView === "function") return v.setMissionView(`you:${next}`, cx);
+  }
   v.activity.segment = next;
-  if (explicit) v.activity.segmentPicked = true;
   if (next === "history" && refreshActivity(v, cx, 0)) return;
   cx.notify();
 }
@@ -120,7 +122,7 @@ function isHistoryVisible(v) {
   const covered = v.detailCode && (v.role !== "mission"
     || (isCompactMissionWidth(v.missionWidth) && v.compactDrillOpen && v.detailItem));
   return !covered && !v.closed && v.poller.onScreen() && !v.poller.windowHidden()
-    && v.currentJob() === "activity" && v.activity.segment === "history";
+    && v.currentJob() === "you" && v.activity.segment === "history";
 }
 
 /**
@@ -133,10 +135,6 @@ export function loadActivity(v, cx, { owner = "", automatic = false } = {}) {
   const api = v.client();
   const a = v.activity;
   if (!api) return false;
-  // Only the first load picks the default segment: a background refresh never moves the reader to another tab.
-  if (!a.segmentPicked && !owner && !a.loaded) {
-    a.segment = defaultActivitySegment(v);
-  }
   const ticket = beginHistoryLoad(a, owner, { automatic });
   if (!ticket) return false;
   a.error = "";
@@ -208,7 +206,6 @@ export function setHistoryQuery(v, raw, cx) {
 function reloadHistory(v, cx, filter) {
   const a = v.activity;
   a.segment = "history";
-  a.segmentPicked = true;
   resetHistory(a, filter);
   loadActivity(v, cx);
 }
@@ -251,11 +248,11 @@ function filterChip(t, id, label, active, onClick, { mark = false } = {}) {
   return chip(t, { id, label, active, isSystem: mark, onClick });
 }
 
-/** Working · Later · History: the same chip row as the filters (ink-inverted active), with count bubbles. */
-function renderSegmentBar(v, t, sc) {
+/** You's one row, Later · History · Settings: the same chip row as the filters (ink-inverted active), with counts. */
+export function renderYouSectionBar(v, t) {
   const c = activityCounts(v);
-  const seg = v.activity.segment || defaultActivitySegment(v);
-  const countFor = (id) => (id === "working" ? c.working : id === "later" ? c.later : c.history);
+  const seg = v.activity.segment || "later";
+  const countFor = (id) => (id === "later" ? c.later : id === "history" ? c.history : 0);
   return h_flex()
     .id("activity-seg-bar")
     .w_full()
@@ -264,36 +261,174 @@ function renderSegmentBar(v, t, sc) {
     .flex_wrap()
     .flex_none()
     .children(
-      ACTIVITY_SEGMENTS.map((s) => {
+      YOU_SECTIONS.map((s) => {
         const n = countFor(s.id);
         return chip(t, {
           id: `activity-seg-${s.id}`,
           label: s.label,
           active: seg === s.id,
           count: n > 0 ? n : null,
-          onClick: (_e, cx) => setActivitySegment(v, s.id, cx, { explicit: true }),
+          onClick: (_e, cx) => setActivitySegment(v, s.id, cx),
         });
       }),
     );
 }
 
-/** True when any team is known: Pulse rows, or fleet / pulse in the last System payload. */
-export function hasAnyTeam(v) {
-  const pulse = Array.isArray(v?.dailyPulse) ? v.dailyPulse : (Array.isArray(v?.dailyPulse?.teams) ? v.dailyPulse.teams : []);
-  if (pulse.length) return true;
-  const data = v?.system?.data;
-  if (!data || typeof data !== "object") return false;
-  return (Array.isArray(data.fleet) && data.fleet.length > 0) || (Array.isArray(data.pulse) && data.pulse.length > 0);
+/* ---- Agents (Fleet's first tab): one card per workspace, its requests in flight inside ---- */
+
+/** One request in flight: title, the agent's reply callout or live line, your words, Nudge + Hide. */
+export function renderWorkingRow(v, t, sc, w) {
+  const selected = v.detailCode === w.code;
+  const isDump = w.kind === "dump";
+  const title = activityRowTitle(w);
+  const targetRole = (w.target_agent && w.target_agent !== `${w.owner}-orchestrator`) ? String(w.target_agent) : "";
+  const age = relativeTime(w.waiting_since || w.resolved_at);
+  const isWorking = Boolean(w.active_working_since);
+  const ackStatus = (w.waiting_ack && typeof w.waiting_ack.status === "string") ? w.waiting_ack.status.trim() : "";
+  const ackAgo = ackStatus && w.waiting_ack.at ? relativeTime(w.waiting_ack.at) : "";
+  const liveLabel = !ackStatus && typeof w.live_label === "string" ? w.live_label.trim() : "";
+  const ackAtMs = w.waiting_ack?.at ? Date.parse(w.waiting_ack.at) : 0;
+  const nudgeAtMs = w.last_nudged_at ? Date.parse(w.last_nudged_at) : 0;
+  const showNudged = Boolean(w.last_nudged_at) && (!ackAtMs || nudgeAtMs > ackAtMs);
+  const metaBits = [
+    targetRole,
+    !ackStatus && PROVIDER_MARK_LABELS[w.review_target] ? `Asked ${PROVIDER_MARK_LABELS[w.review_target]}` : "",
+    age ? `${isDump ? "Sent" : "Replied"} ${age}` : "",
+    showNudged ? `Nudged ${relativeTime(w.last_nudged_at)}` : "",
+  ].filter(Boolean);
+  const preview = isDump
+    ? String(w.summary || "").replace(/\s+/g, " ").trim().slice(0, 110)
+    : stripWirePrefix(w.reply_text || "");
+  const nudged = Boolean(v.nudgePending?.has(w.code)) || Boolean(w.nudge_cooldown_until && Date.parse(w.nudge_cooldown_until) > Date.now());
+  const mark = providerMarkEl(providerMark(w.waiting_ack), t.muted);
+
+  return v_flex()
+    .id(`activity-working-row-${w.code}`)
+    .w_full()
+    .px(14)
+    .py(12)
+    .gap(6)
+    .border_t(1)
+    .border_color(t.border)
+    .when(selected, (el) => el.bg(t.raised))
+    .cursor_pointer()
+    .hover((s) => s.bg(t.hover || t.raised))
+    .on_click((_e, cx) => v.openDetail(w.code, cx))
+    .when(metaBits.length > 0 || isWorking, (el) =>
+      el.child(
+        h_flex()
+          .id(`activity-working-meta-${w.code}`)
+          .gap(6)
+          .items_center()
+          .min_w(0)
+          // Working = the square violet mark (Dither: square while calm).
+          .when(isWorking, (row) => row.child(squareDot(sc.rec, { id: `activity-working-mark-${w.code}` })).child(div().flex_none().text_size(typeScale().pill).font_semibold().text_color(sc.rec).child("Working")))
+          .when(metaBits.length > 0, (row) => row.child(div().min_w(0).text_size(typeScale().pill).text_color(t.muted).truncate().child(`${isWorking ? "· " : ""}${metaBits.join(" · ")}`))),
+      ),
+    )
+    .child(div().text_size(typeScale().cardTitle).font_bold().text_color(t.foreground).truncate().child(title))
+    .when(Boolean(ackStatus), (el) =>
+      // The agent's reply: one violet 2px-rule callout, wrapped (never painted amber or cut to one line).
+      el.child(replyCallout(t, sc, {
+        id: `activity-ack-${w.code}`,
+        mark,
+        who: targetRole,
+        at: ackAgo,
+        body: ackStatus,
+      })),
+    )
+    .when(Boolean(liveLabel), (el) =>
+      el.child(div().text_size(typeScale().sub).text_color(sc.rec).truncate().child(liveLabel)),
+    )
+    .when(Boolean(preview), (el) =>
+      el.child(div().text_size(typeScale().sub).text_color(sc.body).truncate().child(preview)),
+    )
+    .child(
+      h_flex()
+        .gap(8)
+        .pt(2)
+        .when(w.delivery_status !== "queued", (el) =>
+          el.child(
+            actionButton(t, {
+              id: `activity-nudge-${w.code}`,
+              label: nudged ? "Nudged" : "Nudge",
+              variant: "outlinePill",
+              compact: true,
+              disabled: nudged || v.busyCode === w.code,
+              onClick: (_e, cx) => v.handleNudgeWaiting(w.code, cx),
+            }),
+          ),
+        )
+        .child(
+          actionButton(t, {
+            id: `activity-hide-${w.code}`,
+            label: "Hide",
+            variant: "quiet",
+            compact: true,
+            disabled: v.busyCode === w.code,
+            onClick: (_e, cx) => v.handleDismissWaiting(w.code, cx),
+          }),
+        ),
+    );
 }
 
-/* ---- Working pane (Working with agents + All/Working/Acked filter) ---- */
+/** While anything alerts: one line at the top of Agents that opens Machine (where every alert keeps its actions). */
+function renderFleetAlert(v, t, sc) {
+  const line = fleetAlertLine(v.system?.data);
+  if (!line) return null;
+  const ts = typeScale();
+  const color = line.level === "crit" ? sc.alertUrgent : (t.ansi3 || t.ansi11 || t.accent);
+  return h_flex()
+    .id("agents-alert-line")
+    .w_full()
+    .min_h(36)
+    .px(12)
+    .py(8)
+    .gap(8)
+    .items_center()
+    .rounded(8)
+    .border_1()
+    .border_color(color)
+    .bg(t.background)
+    .cursor_pointer()
+    .hover((s) => s.bg(t.hover || t.raised))
+    .on_click((_e, cx) => v.setMissionView("machine", cx))
+    .child(div().size(7).rounded(999).flex_none().bg(color))
+    .child(div().flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(t.foreground).truncate().child(line.text))
+    .child(div().flex_none().text_size(ts.pill).text_color(t.muted).child("Machine ›"));
+}
 
-function renderWorkingPane(v, t, sc) {
+/** A workspace card's "In flight · N" rows (or the Waiting card's), under its head. */
+function renderFlight(v, t, sc, owner, rows, { label = "In flight" } = {}) {
+  const ts = typeScale();
+  const box = v_flex().id(`agents-flight-${owner}`).w_full().border_t(1).border_color(t.border);
+  box.child(
+    h_flex()
+      .id(`agents-flight-h-${owner}`)
+      .px(14)
+      .pt(10)
+      .pb(2)
+      .gap(6)
+      .items_center()
+      .child(squareDot(sc.rec, { id: `agents-flight-mark-${owner}` }))
+      .child(div().text_size(ts.pill).font_bold().text_color(t.muted).child(label.toUpperCase()))
+      .child(countBubble(t, rows.length)),
+  );
+  return box.children(rows.map((w) => renderWorkingRow(v, t, sc, w)));
+}
+
+function agentsCard(t, id) {
+  return v_flex().id(id).w_full().rounded(10).bg(t.background).border_1().border_color(t.border);
+}
+
+/** Fleet › Agents: the alert line, the In flight filter, then one card per workspace and the Waiting card. */
+function renderAgentsFeed(v, t, sc) {
   const allWaiting = Array.isArray(v.waiting) ? v.waiting : [];
   const filter = v.activity.workingFilter || "all";
   const filtered = filterWorkingItems(allWaiting, filter);
   const box = v_flex().id("activity-pane-working").w_full().gap(8);
-
+  const alert = renderFleetAlert(v, t, sc);
+  if (alert) box.child(alert);
   if (allWaiting.length) {
     box.child(
       h_flex()
@@ -313,146 +448,53 @@ function renderWorkingPane(v, t, sc) {
         ),
     );
   }
-
-  if (!filtered.length) {
-    box.child(
-      div()
-        .p(12)
-        .text_size(typeScale().sub)
-        .text_color(t.muted)
-        .child(allWaiting.length ? "No matching agents in this filter." : "No agents working on replies right now."),
+  const teams = fleetTeams(v);
+  const { cards, waits } = agentsCards(teams.reported ? teams.teams : [], filtered, { workspaces: v.workspaces || [] });
+  const ts = typeScale();
+  // One list of workspace cards (Teams), then the Waiting card.
+  const list = v_flex().id("sys-teams").w_full().gap(8);
+  if (teams.reported) {
+    const flight = cards.reduce((n, c) => n + c.working.length, 0) + waits.length;
+    list.child(
+      h_flex()
+        .id("sys-teams-h")
+        .w_full()
+        .justify_between()
+        .gap(8)
+        .child(div().text_size(ts.pill).font_bold().text_color(t.muted).child(`TEAMS${teams.activeCount ? ` · ${teams.activeCount} ACTIVE` : ""}`))
+        .when(flight > 0, (el) => el.child(div().text_size(ts.pill).text_color(t.muted).child(`${flight} in flight`))),
     );
-    // Nothing working and no team has ever reported: offer the 1-click teams setup.
-    const row = !allWaiting.length && !hasAnyTeam(v) ? renderSetupRow(v, t, "teams", "activity-working-empty") : null;
-    return row ? box.child(h_flex().px(12).w_full().child(row)) : box;
   }
-
-  // One hairline card per workspace (Dither .wait-group): 48px head, rows split by hairlines.
-  const groups = groupWaitingByOwner(filtered, { workspaces: v.workspaces || [] });
-  for (const g of groups) {
-    const group = v_flex()
-      .id(`activity-working-group-${g.owner}`)
-      .w_full()
-      .rounded(10)
-      .bg(t.background)
-      .border_1()
-      .border_color(t.border)
-      .child(
+  for (const c of cards) {
+    const card = agentsCard(t, `agents-card-${c.owner}`);
+    if (c.team) card.child(renderTeamRow(v, t, sc, c.team, 0));
+    else {
+      card.child(
         h_flex()
-          .id(`activity-working-head-${g.owner}`)
+          .id(`activity-working-head-${c.owner}`)
           .w_full()
           .min_h(48)
           .px(14)
-          .items_center()
-          .justify_between()
-          .gap(8)
-          .child(
-            h_flex()
-              .min_w(0)
-              .gap(6)
-              .items_center()
-              .child(ownerBadge(t, g.owner, v.workspaces, { size: typeScale().sub, upper: true, color: t.foreground }))
-              .child(countBubble(t, g.items.length)),
-          )
-      );
-
-    for (const w of g.items) {
-      const selected = v.detailCode === w.code;
-      const isDump = w.kind === "dump";
-      const title = activityRowTitle(w);
-      const targetRole = (w.target_agent && w.target_agent !== `${w.owner}-orchestrator`) ? String(w.target_agent) : "";
-      const age = relativeTime(w.waiting_since || w.resolved_at);
-      const isWorking = Boolean(w.active_working_since);
-      const ackStatus = (w.waiting_ack && typeof w.waiting_ack.status === "string") ? w.waiting_ack.status.trim() : "";
-      const ackAgo = ackStatus && w.waiting_ack.at ? relativeTime(w.waiting_ack.at) : "";
-      const liveLabel = !ackStatus && typeof w.live_label === "string" ? w.live_label.trim() : "";
-      const ackAtMs = w.waiting_ack?.at ? Date.parse(w.waiting_ack.at) : 0;
-      const nudgeAtMs = w.last_nudged_at ? Date.parse(w.last_nudged_at) : 0;
-      const showNudged = Boolean(w.last_nudged_at) && (!ackAtMs || nudgeAtMs > ackAtMs);
-      const metaBits = [
-        targetRole,
-        !ackStatus && PROVIDER_MARK_LABELS[w.review_target] ? `Asked ${PROVIDER_MARK_LABELS[w.review_target]}` : "",
-        age ? `${isDump ? "Sent" : "Replied"} ${age}` : "",
-        showNudged ? `Nudged ${relativeTime(w.last_nudged_at)}` : "",
-      ].filter(Boolean);
-      const preview = isDump
-        ? String(w.summary || "").replace(/\s+/g, " ").trim().slice(0, 110)
-        : stripWirePrefix(w.reply_text || "");
-      const nudged = Boolean(v.nudgePending?.has(w.code)) || Boolean(w.nudge_cooldown_until && Date.parse(w.nudge_cooldown_until) > Date.now());
-      const mark = providerMarkEl(providerMark(w.waiting_ack), t.muted);
-
-      group.child(
-        v_flex()
-          .id(`activity-working-row-${w.code}`)
-          .w_full()
-          .px(14)
-          .py(12)
           .gap(6)
-          .border_t(1)
-          .border_color(t.border)
-          .when(selected, (el) => el.bg(t.raised))
-          .cursor_pointer()
-          .hover((s) => s.bg(t.hover || t.raised))
-          .on_click((_e, cx) => v.openDetail(w.code, cx))
-          .when(metaBits.length > 0 || isWorking, (el) =>
-            el.child(
-              h_flex()
-                .id(`activity-working-meta-${w.code}`)
-                .gap(6)
-                .items_center()
-                .min_w(0)
-                // Working = the square violet mark (Dither: square while calm).
-                .when(isWorking, (row) => row.child(squareDot(sc.rec, { id: `activity-working-mark-${w.code}` })).child(div().flex_none().text_size(typeScale().pill).font_semibold().text_color(sc.rec).child("Working")))
-                .when(metaBits.length > 0, (row) => row.child(div().min_w(0).text_size(typeScale().pill).text_color(t.muted).truncate().child(`${isWorking ? "· " : ""}${metaBits.join(" · ")}`))),
-            ),
-          )
-          .child(div().text_size(typeScale().cardTitle).font_bold().text_color(t.foreground).truncate().child(title))
-          .when(Boolean(ackStatus), (el) =>
-            // The agent's reply: one violet 2px-rule callout, wrapped (never painted amber or cut to one line).
-            el.child(replyCallout(t, sc, {
-              id: `activity-ack-${w.code}`,
-              mark,
-              who: targetRole,
-              at: ackAgo,
-              body: ackStatus,
-            })),
-          )
-          .when(Boolean(liveLabel), (el) =>
-            el.child(div().text_size(typeScale().sub).text_color(sc.rec).truncate().child(liveLabel)),
-          )
-          .when(Boolean(preview), (el) =>
-            el.child(div().text_size(typeScale().sub).text_color(sc.body).truncate().child(preview)),
-          )
-          .child(
-            h_flex()
-              .gap(8)
-              .pt(2)
-              .when(w.delivery_status !== "queued", (el) =>
-                el.child(
-                  actionButton(t, {
-                    id: `activity-nudge-${w.code}`,
-                    label: nudged ? "Nudged" : "Nudge",
-                    variant: "outlinePill",
-                    compact: true,
-                    disabled: nudged || v.busyCode === w.code,
-                    onClick: (_e, cx) => v.handleNudgeWaiting(w.code, cx),
-                  }),
-                ),
-              )
-              .child(
-                actionButton(t, {
-                  id: `activity-hide-${w.code}`,
-                  label: "Hide",
-                  variant: "quiet",
-                  compact: true,
-                  disabled: v.busyCode === w.code,
-                  onClick: (_e, cx) => v.handleDismissWaiting(w.code, cx),
-                }),
-              ),
-          ),
+          .items_center()
+          .child(ownerBadge(t, c.owner, v.workspaces, { size: ts.sub, upper: true, color: t.foreground }))
+          .child(div().text_size(ts.pill).text_color(t.muted).child(`${c.working.length} in flight`)),
       );
     }
-    box.child(group);
+    if (c.working.length) card.child(renderFlight(v, t, sc, c.owner, c.working));
+    list.child(card);
+  }
+  if (waits.length) {
+    list.child(agentsCard(t, "activity-working-waits").child(renderFlight(v, t, sc, "waits", waits, { label: "Waiting" })));
+  }
+  if (teams.reported || cards.length || waits.length) box.child(list);
+  if (!cards.length && !waits.length) {
+    if (allWaiting.length) {
+      box.child(div().p(12).text_size(ts.sub).text_color(t.muted).child("No matching requests in this filter."));
+    } else if (!teams.reported) {
+      box.child(v.system?.data ? renderTeamsEmpty(v, t)
+        : div().p(12).text_size(ts.sub).text_color(t.muted).child(v.system?.loading ? "Loading teams…" : "No agents working on replies right now."));
+    }
   }
   return box;
 }
@@ -735,9 +777,9 @@ function renderHistoryPane(v, t, sc) {
   return box;
 }
 
-function renderFeed(v, t, { width = null } = {}) {
+function renderFeed(v, t, { width = null, door = "you" } = {}) {
   const sc = semanticColors(t);
-  const seg = v.activity.segment || defaultActivitySegment(v);
+  const seg = v.activity.segment || "later";
   const feed = v_flex()
     .id("activity-feed")
     .min_h(0)
@@ -746,16 +788,17 @@ function renderFeed(v, t, { width = null } = {}) {
     .overflow_y_scrollbar();
   if (width) feed.w(width).h_full().flex_none();
   else feed.w_full().flex_1();
-  feed.child(renderSegmentBar(v, t, sc));
-  if (seg === "working") feed.child(renderWorkingPane(v, t, sc));
-  else if (seg === "later") feed.child(renderLaterPane(v, t, sc));
-  else feed.child(renderHistoryPane(v, t, sc));
+  if (door === "agents") return feed.child(renderAgentsFeed(v, t, sc));
+  feed.child(renderYouSectionBar(v, t));
+  if (seg === "history") feed.child(renderHistoryPane(v, t, sc));
+  else feed.child(renderLaterPane(v, t, sc));
   return feed;
 }
 
-/** Activity view. layout "split" (Mission Control) or "stack" (drawer). */
-export function renderActivityView(v, t, { layout = "split" } = {}) {
-  if (layout !== "split") return renderFeed(v, t);
+/** A door's view: `door` "agents" (Fleet › Agents) or "you" (Later · History). layout "split" (Mission) or "stack" (drawer). */
+export function renderActivityView(v, t, { layout = "split", door = "you" } = {}) {
+  const place = door === "agents" ? "Agents" : "You";
+  if (layout !== "split") return renderFeed(v, t, { door });
   // Below 560px: progressive single-column drill-in (Feed OR Detail + Back).
   if (isCompactMissionWidth(v.missionWidth)) {
     let wrap = v_flex()
@@ -777,7 +820,7 @@ export function renderActivityView(v, t, { layout = "split" } = {}) {
         .child(
           renderCompactBackBar(v, t, {
             id: "activity-compact-back",
-            label: "Back to Activity",
+            label: `Back to ${place}`,
             code: v.detailCode,
             sysBtn: detailSysButton(v, t, v.detailItem, v.workspaces),
           }),
@@ -792,7 +835,7 @@ export function renderActivityView(v, t, { layout = "split" } = {}) {
             .child(renderDetailView(v, t, v.detailItem, { workspaces: v.workspaces, isParked: Boolean(v.detailItem.parked), embedded: true, compact: true })),
         );
     }
-    return wrap.child(renderFeed(v, t));
+    return wrap.child(renderFeed(v, t, { door }));
   }
   const railW = missionRailWidth(v);
   const canvas = v_flex()
@@ -813,7 +856,7 @@ export function renderActivityView(v, t, { layout = "split" } = {}) {
         .items_center()
         .justify_center()
         .gap(4)
-        .child(div().text_size(typeScale().heading).font_semibold().text_color(t.foreground).child("Pick something from Activity"))
+        .child(div().text_size(typeScale().heading).font_semibold().text_color(t.foreground).child(`Pick something from ${place}`))
         .child(div().text_size(typeScale().body).text_color(t.muted).child("Its receipt and a Follow-up composer open here.")),
     );
   }
@@ -833,7 +876,7 @@ export function renderActivityView(v, t, { layout = "split" } = {}) {
     });
   }
   return split
-    .child(renderFeed(v, t, { width: railW }))
+    .child(renderFeed(v, t, { width: railW, door }))
     .child(renderSplitHandle(v, t))
     .child(canvas);
 }
