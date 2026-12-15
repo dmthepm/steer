@@ -807,5 +807,6 @@ def run_demo_cli(run_server_fn: Callable[..., Any], host: str, port: int, banner
             try:
                 srv.server_close()
             finally:
-                srv.deck_app.close()
+                if not getattr(srv.deck_app, "_closed", False):
+                    srv.deck_app.close()
     return 0

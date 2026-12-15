@@ -130,6 +130,7 @@ class ShellServingTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         cls.srv.shutdown()
+        cls._thread.join(timeout=2)
         cls.srv.server_close()
         cls._tmp.cleanup()
 
@@ -254,10 +255,12 @@ class GenericShellTests(unittest.TestCase):
             banner="Dry run for Quillworks", config=cfg,
         )
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self._thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self._thread.start()
 
     def tearDown(self) -> None:
         self.srv.shutdown()
+        self._thread.join(timeout=2)
         self.srv.server_close()
         self._tmp.cleanup()
 
@@ -305,11 +308,14 @@ class MidRolloutTests(unittest.TestCase):
         )
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), deck_pwa.make_handler(self.app))
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self._thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self._thread.start()
 
     def tearDown(self) -> None:
         self.srv.shutdown()
+        self._thread.join(timeout=2)
         self.srv.server_close()
+        self.app.close()
         self._tmp.cleanup()
 
     def test_an_out_of_date_stamp_gets_the_current_file_but_nothing_may_keep_it(self) -> None:
@@ -443,6 +449,126 @@ class BootFrameContractTests(unittest.TestCase):
         purge = "\n".join(line for line in purge[:purge.index("\n}\n")].splitlines() if not line.strip().startswith("//"))
         # The blanking runs synchronously, before the purge awaits anything.
         self.assertLess(purge.index("onAuthRevoked();"), purge.index("await "))
+
+
+class ShutdownLifecycleTests(unittest.TestCase):
+    """Closing a server or DeckApp waits for background pulse/app threads so teardown never races disk cleanup."""
+
+    def test_server_close_waits_for_background_pulse_refresh_before_tempdir_cleanup(self) -> None:
+        from unittest import mock
+        import system_status
+
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def slow_collect(cache_key, *, allow_bg_refresh=True):
+            started.set()
+            release.wait(timeout=2.0)
+            db_path = cache_key[0]
+            # Simulate a WAL/SHM touch during refresh right before completing.
+            (db_path.parent / "pulse-touch.tmp").write_text("ok", encoding="utf-8")
+            finished.set()
+            return {"pulse": []}
+
+        with mock.patch.object(system_status, "_CACHE", {"at": 0.0, "data": None}), \
+             mock.patch.object(system_status, "_collect_system_snapshot", side_effect=slow_collect):
+            td = tempfile.TemporaryDirectory()
+            root = Path(td.name)
+            db_path = root / "desk.db"
+            srv = deck_pwa.run_server(
+                host="127.0.0.1", port=0, db_path=db_path, token="shutdown-tok-0123456789",
+                dry_run_deliveries=True, config=steer_config.load_steer_config(use_starter_only=True),
+            )
+            srv.deck_app.get_state()
+            self.assertTrue(started.wait(timeout=2.0), "background pulse refresh did not start")
+
+            # Release the refresh shortly after server_close() begins waiting.
+            releaser = threading.Timer(0.05, release.set)
+            releaser.start()
+            try:
+                srv.server_close()
+            finally:
+                releaser.cancel()
+
+            self.assertTrue(finished.is_set(), "server_close() returned before background pulse refresh exited")
+            self.assertTrue(srv.deck_app._closed)
+            # Closing is idempotent and blocks any new background jobs after shutdown.
+            ran = []
+            srv.deck_app._kick_background("post-close", lambda: ran.append(True))
+            srv.deck_app.close()
+            self.assertEqual(ran, [])
+            td.cleanup()
+
+    def test_close_serializes_with_in_flight_get_state_pulse_admission(self) -> None:
+        from unittest import mock
+        import system_status
+
+        in_admission = threading.Event()
+        proceed_admission = threading.Event()
+        refresh_started = threading.Event()
+        release_refresh = threading.Event()
+        refresh_finished = threading.Event()
+        real_get_cached_pulse = system_status.get_cached_pulse
+        admitted_calls: list[Path] = []
+
+        def slow_collect(cache_key, *, allow_bg_refresh=True):
+            refresh_started.set()
+            release_refresh.wait(timeout=2.0)
+            refresh_finished.set()
+            return {"pulse": []}
+
+        def hooked_get_cached_pulse(db_path, *, probe_agents=True):
+            admitted_calls.append(db_path)
+            in_admission.set()
+            proceed_admission.wait(timeout=2.0)
+            return real_get_cached_pulse(db_path, probe_agents=probe_agents)
+
+        with mock.patch.object(system_status, "_CACHE", {"at": 0.0, "data": None}), \
+             mock.patch.object(system_status, "_collect_system_snapshot", side_effect=slow_collect), \
+             mock.patch.object(system_status, "get_cached_pulse", side_effect=hooked_get_cached_pulse):
+            td = tempfile.TemporaryDirectory()
+            self.addCleanup(td.cleanup)
+            app = deck_pwa.DeckApp(
+                db_path=Path(td.name) / "desk.db",
+                token="overlap-tok-0123456789",
+                dry_run_deliveries=True,
+                config=steer_config.load_steer_config(use_starter_only=True),
+            )
+            state_done = threading.Event()
+            close_done = threading.Event()
+
+            def call_state() -> None:
+                app.get_state()
+                state_done.set()
+
+            def call_close() -> None:
+                app.close()
+                close_done.set()
+
+            t_state = threading.Thread(target=call_state, daemon=True)
+            t_state.start()
+            self.assertTrue(in_admission.wait(timeout=2.0), "get_state did not enter pulse admission")
+
+            # Start close() while get_state() is paused inside pulse admission: close() must wait for admission
+            # and then wait for the spawned desk-pulse-refresh thread before returning.
+            t_close = threading.Thread(target=call_close, daemon=True)
+            t_close.start()
+            self.assertFalse(close_done.wait(timeout=0.05), "close() returned while get_state() was admitting a refresh")
+
+            proceed_admission.set()
+            self.assertTrue(refresh_started.wait(timeout=2.0), "background pulse refresh did not start")
+            self.assertFalse(close_done.wait(timeout=0.05), "close() returned before admitted refresh finished")
+
+            release_refresh.set()
+            self.assertTrue(close_done.wait(timeout=2.0), "close() did not return after refresh finished")
+            self.assertTrue(refresh_finished.is_set())
+            self.assertTrue(state_done.wait(timeout=2.0))
+            self.assertEqual(len(admitted_calls), 1)
+
+            # Any get_state() arriving after close() never admits a new refresh.
+            self.assertEqual(app.get_state()["pulse"], [])
+            self.assertEqual(len(admitted_calls), 1)
 
 
 if __name__ == "__main__":

@@ -69,11 +69,10 @@ def serve(test: unittest.TestCase, state_dir: str, app=None):
 class LedgerFixture(unittest.TestCase):
     def setUp(self) -> None:
         self.td = tempfile.TemporaryDirectory()
+        # Register LIFO cleanups so subclass apps and HTTP servers stop before desk.db and self.td are removed.
+        self.addCleanup(self.td.cleanup)
         self.d = desk_d.DeskDaemon(Path(self.td.name) / "desk.db", now_fn=lambda: NOW)
-
-    def tearDown(self) -> None:
-        self.d.close()
-        self.td.cleanup()
+        self.addCleanup(self.d.close)
 
     def card(self, owner="product", subject="Ship?", body="b", *, reply=None, at=None, kind="question",
              parent=None, options=None, status="delivered", folded=None):

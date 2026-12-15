@@ -65,6 +65,9 @@ GATE_WORKSPACES = tuple(ws["id"] for ws in _STEER_CFG["workspaces"] if ws["id"] 
 _CACHE_TTL_SEC = 20.0
 _CACHE_LOCK = threading.Lock()
 _CACHE: Dict[str, Any] = {"at": 0.0, "data": None}
+_BG_REFRESH_LOCK = threading.Lock()
+_BG_REFRESH_THREAD: Optional[threading.Thread] = None
+_BG_REFRESH_DB_PATH: Optional[Path] = None
 _WORK_CACHE_TTL_SEC = 15.0
 _WORK_CACHE: Dict[str, Any] = {"at": 0.0, "data": {}}
 _WAIT_META_CACHE: Dict[str, Any] = {"at": 0.0, "data": {}}
@@ -3219,6 +3222,7 @@ def _collect_system_snapshot(
 
 def get_cached_pulse(db_path: Optional[Path], *, probe_agents: bool = True) -> List[Dict[str, Any]]:
     """Return the last Pulse immediately and refresh expired telemetry in the background."""
+    global _BG_REFRESH_THREAD, _BG_REFRESH_DB_PATH
     cache_key = (db_path, probe_agents, QUOTA_DIR)
     cached = _CACHE
     same_source = cached.get("key") == cache_key
@@ -3229,18 +3233,40 @@ def get_cached_pulse(db_path: Optional[Path], *, probe_agents: bool = True) -> L
     # Share the System lock so an existing foreground probe also counts as a refresh.
     if _CACHE_LOCK.acquire(blocking=False):
         def refresh() -> None:
+            global _BG_REFRESH_THREAD, _BG_REFRESH_DB_PATH
             try:
                 _collect_system_snapshot(cache_key, allow_bg_refresh=False)
             except Exception:
                 logging.getLogger(__name__).warning("Background Desk Pulse refresh failed")
             finally:
+                with _BG_REFRESH_LOCK:
+                    if _BG_REFRESH_THREAD is threading.current_thread():
+                        _BG_REFRESH_THREAD = None
+                        _BG_REFRESH_DB_PATH = None
                 _CACHE_LOCK.release()
 
-        try:
-            threading.Thread(target=refresh, name="desk-pulse-refresh", daemon=True).start()
-        except RuntimeError:
-            _CACHE_LOCK.release()
+        t = threading.Thread(target=refresh, name="desk-pulse-refresh", daemon=True)
+        with _BG_REFRESH_LOCK:
+            try:
+                t.start()
+            except RuntimeError:
+                _CACHE_LOCK.release()
+            else:
+                _BG_REFRESH_THREAD = t
+                _BG_REFRESH_DB_PATH = db_path
     return pulse
+
+
+def wait_for_background_refresh(db_path: Optional[Path] = None, *, timeout: float = 5.0) -> None:
+    """Wait for an active background pulse refresh touching db_path (or any DB when None) to exit."""
+    with _BG_REFRESH_LOCK:
+        thread = _BG_REFRESH_THREAD
+        target_db = _BG_REFRESH_DB_PATH
+    if thread is None or thread is threading.current_thread():
+        return
+    if db_path is not None and target_db is not None and target_db != db_path:
+        return
+    thread.join(timeout=timeout)
 
 
 # ---- Stuck deliveries (Live > Needs you)

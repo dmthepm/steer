@@ -278,6 +278,7 @@ class DeckApp:
         self._closed = False
         self._bg_lock = threading.Lock()
         self._bg_running: set = set()
+        self._bg_threads: set = set()
         self._priority_notices: deque[Tuple[Any, str, str, str]] = deque()
         self._waiting_snapshot: Dict[str, Any] = {"key": None, "at": 0.0, "data": {}}
         self._presence_lock = threading.Lock()
@@ -311,10 +312,19 @@ class DeckApp:
                 pass
 
     def close(self) -> None:
-        """Stop background work and flush coalesced presence (clean shutdown)."""
+        """Stop background work, wait for in-flight threads, and flush coalesced presence."""
         with self.lock:
-            self._closed = True
+            with self._bg_lock:
+                self._closed = True
+                bg_threads = [t for t in self._bg_threads if t is not threading.current_thread()]
         self._presence_stop.set()
+        with self._presence_lock:
+            flusher = self._presence_flusher
+        if flusher is not None and flusher is not threading.current_thread():
+            flusher.join(timeout=2.0)
+        for t in bg_threads:
+            t.join(timeout=5.0)
+        system_status.wait_for_background_refresh(db_path=self.db_path, timeout=5.0)
         self.flush_presence()
 
     def get_client_config(self) -> Dict[str, Any]:
@@ -506,25 +516,34 @@ class DeckApp:
         update = (f'"{stored["text"]}". Not an approval for spending, mail to anyone else, deletion, or publication.'
                   if stored else "cleared (no active team priority set).")
         with self._bg_lock:
+            if self._closed:
+                return
             self._priority_notices.append((transport, owner, target, f"Desk priority update for {owner}: {update}"))
             if len(self._priority_notices) == 1:
+                t = threading.Thread(target=self._send_priority_notices, name="steer-priority", daemon=True)
+                self._bg_threads.add(t)
                 try:
-                    threading.Thread(target=self._send_priority_notices, name="steer-priority", daemon=True).start()
+                    t.start()
                 except (OSError, RuntimeError):
+                    self._bg_threads.discard(t)
                     self._priority_notices.clear()
 
     def _send_priority_notices(self) -> None:
-        while True:
+        try:
+            while True:
+                with self._bg_lock:
+                    transport, owner, target, prompt = self._priority_notices[0]
+                try:
+                    transport.deliver(owner, target, prompt)
+                except Exception:
+                    pass  # Best effort only. The saved priority remains available on replies and wakes.
+                with self._bg_lock:
+                    self._priority_notices.popleft()
+                    if not self._priority_notices:
+                        return
+        finally:
             with self._bg_lock:
-                transport, owner, target, prompt = self._priority_notices[0]
-            try:
-                transport.deliver(owner, target, prompt)
-            except Exception:
-                pass  # Best effort only. The saved priority remains available on replies and wakes.
-            with self._bg_lock:
-                self._priority_notices.popleft()
-                if not self._priority_notices:
-                    return
+                self._bg_threads.discard(threading.current_thread())
 
     def attach_routine_presets(self, snap: Dict[str, Any]) -> Dict[str, Any]:
         """/api/system with the presets section; runner rows that materialize a preset are not listed twice."""
@@ -649,26 +668,29 @@ class DeckApp:
         )
 
     def _kick_background(self, name: str, fn: Any) -> None:
-        """Run fn on a daemon thread unless a job with this name is already running."""
+        """Run fn on a daemon thread unless closed or a job with this name is already running."""
         with self._bg_lock:
-            if name in self._bg_running:
+            if self._closed or name in self._bg_running:
                 return
             self._bg_running.add(name)
 
-        def run() -> None:
-            try:
-                fn()
-            except Exception as exc:
-                print(f"desk-deck: background {name} failed: {type(exc).__name__}", file=sys.stderr, flush=True)
-            finally:
-                with self._bg_lock:
-                    self._bg_running.discard(name)
+            def run() -> None:
+                try:
+                    fn()
+                except Exception as exc:
+                    print(f"desk-deck: background {name} failed: {type(exc).__name__}", file=sys.stderr, flush=True)
+                finally:
+                    with self._bg_lock:
+                        self._bg_running.discard(name)
+                        self._bg_threads.discard(threading.current_thread())
 
-        try:
-            threading.Thread(target=run, name=f"steer-{name}", daemon=True).start()
-        except RuntimeError:
-            with self._bg_lock:
+            t = threading.Thread(target=run, name=f"steer-{name}", daemon=True)
+            try:
+                t.start()
+            except RuntimeError:
                 self._bg_running.discard(name)
+            else:
+                self._bg_threads.add(t)
 
     def _waiting_meta(self, targets: List[Tuple[str, str]]) -> Dict[Tuple[str, str], Any]:
         """working_starts_provider for request threads: never forks probes on the caller's thread."""
@@ -1057,9 +1079,14 @@ class DeckApp:
         if self.demo_mode:
             state["pulse"] = self._demo_system_status()["pulse"]
         else:
-            state["pulse"] = system_status.get_cached_pulse(
-                self.db_path, probe_agents=self.transport is None and not self.dry_run_deliveries,
-            )
+            # Check _closed and admit/register any Pulse refresh atomically with DeckApp.close().
+            with self._bg_lock:
+                if self._closed:
+                    state["pulse"] = []
+                else:
+                    state["pulse"] = system_status.get_cached_pulse(
+                        self.db_path, probe_agents=self.transport is None and not self.dry_run_deliveries,
+                    )
         return state
 
     def report_presence(self, endpoint: str, visible: bool) -> Dict[str, Any]:
@@ -1108,8 +1135,8 @@ class DeckApp:
             if self._presence_flusher is not None or self._presence_stop.is_set():
                 return
             t = threading.Thread(target=self._presence_flush_loop, name="steer-presence-flush", daemon=True)
+            t.start()
             self._presence_flusher = t
-        t.start()
 
     def _presence_flush_loop(self) -> None:
         while not self._presence_stop.wait(PRESENCE_FLUSH_SEC):
@@ -3038,6 +3065,19 @@ def make_handler(app: DeckApp):
     return Handler
 
 
+class _DeckHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that closes its attached DeckApp when server_close() runs."""
+
+    deck_app: Optional[DeckApp] = None
+
+    def server_close(self) -> None:
+        try:
+            super().server_close()
+        finally:
+            if self.deck_app is not None:
+                self.deck_app.close()
+
+
 def run_server(
     *,
     host: str,
@@ -3067,8 +3107,8 @@ def run_server(
         config=config,
         trusted_origin=trusted_origin,
     )
-    srv = ThreadingHTTPServer((host, port), make_handler(app))
-    srv.deck_app = app  # type: ignore[attr-defined]  # main() flushes coalesced presence on shutdown
+    srv = _DeckHTTPServer((host, port), make_handler(app))
+    srv.deck_app = app
     return srv
 
 
@@ -3150,7 +3190,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     finally:
         stop_sweeper.set()
         srv.server_close()
-        srv.deck_app.close()
     return 0
 
 
