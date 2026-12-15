@@ -1476,7 +1476,13 @@ def copy_token_to_clipboard(env: Env) -> Dict[str, str]:
 
 def phase_preflight(env: Env) -> List[Dict[str, str]]:
     out: List[Dict[str, str]] = []
-    if env.system in ("Linux", "Darwin"):
+    if env.system == "Darwin":
+        # Replies reach local agents here too (libproc proves the process). Only the Linux /proc and /sys readers
+        # degrade: Host pressure sees load and disk alone, and hc.recovery cannot inspect terminals after a reboot.
+        out.append(check("os", "pass", "Darwin: replies reach local agents; Host memory pressure and reboot "
+                                       "recovery checks need Linux. Great to try today; an always-on Linux box "
+                                       "keeps agents up while this Mac sleeps (references/topology.md)"))
+    elif env.system == "Linux":
         out.append(check("os", "pass", env.system))
     else:
         out.append(check("os", "fail", f"{env.system} is not supported", "run Steer on Linux or macOS (WSL2 counts as Linux)"))
@@ -1551,8 +1557,8 @@ RESCUER_FIXES = {
     "state": "let it finish or restart it so hc shows it idle, or steer recovery set <idle hc terminal>",
     "quota": "sign that app in or wait for its quota, or add a rescuer on another app",
     "root": ("only if this is your real install of that agent: add the narrow folder that holds it "
-             "(readlink -f /proc/<pid>/exe) to runtime.local_app_roots.<app>; it must be root's or yours and not "
-             "group- or world-writable"),
+             "(Linux: readlink -f /proc/<pid>/exe; macOS: ps -o comm= -p <pid>) to runtime.local_app_roots.<app>; "
+             "it must be root's or yours and not group- or world-writable"),
     "verify": ("fix what the reason names (the terminal's foreground agent, or its binary's name, owner or mode); "
                "do not widen runtime.local_app_roots for it"),
 }
@@ -3315,14 +3321,15 @@ def _doctor_transport(env, cfg, hc_bin=None):
     home = env.paths.home
     versioned = {"claude": (home / ".local/share/claude/versions",)}
     extra = rt.get("local_app_roots") or {}
+    platform_roots = hc_transport.platform_exe_roots(home, "darwin" if env.system == "Darwin" else "linux")
     roots = {app: (home / ".local/share/mise/installs" / ("antigravity-cli" if app == "antigravity" else app),
-                   *versioned.get(app, ()), *(Path(p).expanduser() for p in extra.get(app, [])))
+                   *versioned.get(app, ()), *(Path(p).expanduser() for p in extra.get(app, [])), *platform_roots)
              for app in steer_config.ALLOWED_LOCAL_APPS}
     policy = Path(rt.get("gate_policy_path") or hc_transport.GATE_POLICY_PATH).expanduser()
     return hc_transport.HCTransport(
         hc_bin=hc_bin or discover_agy(rt.get("hc_bin", ""), tool="hc") or None,
         single_user=bool(rt.get("single_user", False)), local_apps=rt.get("local_apps"),
-        local_exe_prefixes=roots, versioned_exe_roots=versioned,
+        local_exe_prefixes=roots, versioned_exe_roots=versioned, strict_exe_roots=frozenset(platform_roots),
         trusted_root_prefix=rt.get("trusted_root_prefix") or "", local_owner=cfg.get("local_owner"),
         gate_policy_path=policy, use_gate_socket=policy.is_file())
 

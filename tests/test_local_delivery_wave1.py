@@ -22,7 +22,8 @@ import webpush
 
 
 requires_proc = unittest.skipUnless(
-    Path("/proc/self/exe").exists(), "the real local verifier reads Linux /proc process identity"
+    desk_d._proc_uid_and_start(os.getpid()) is not None,
+    "the real local verifier reads process identity from Linux /proc or macOS libproc",
 )
 
 
@@ -30,7 +31,7 @@ class LocalDeliveryTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(os.path.realpath(self.tmp.name))  # macOS: /var/folders is /private/var/folders
         self.install = self.root / 'install'
         self.install.mkdir()
         executable = self.install / 'claude'

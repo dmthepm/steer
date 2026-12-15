@@ -41,7 +41,7 @@ Daily release approval cards are on by default (System → Playbooks → Release
 
 Before `steer init`, ask in **one short message**. On upgrades, read config and past choices first, ask only about gaps, keep explicit offs.
 
-1. **Devices:** Where will Steer and the agents run, what sleeps, and which devices only view the deck? *(Recommend an always-on box so pushes and replies survive a sleeping laptop. Phone replies reach agents on Linux only today; on macOS the deck works without them.)*
+1. **Devices:** Where will Steer and the agents run, what sleeps, and which devices only view the deck? *(A Mac runs the full loop to try today; for keeps, recommend an always-on Linux box with the Mac as thin client: replies survive a sleeping laptop.)*
 2. **Process owners:** Do all agents run under your OS account, or must workspaces be isolated in separate accounts? Name the first workspaces, their exact `hc` orchestrator terminals, and the local System terminal for scheduled work.
 3. **Private HTTPS:** Tailscale Serve, or Caddy/nginx on a private LAN/VPN, and which clients? Ask about Herdr Desktop only if they use it.
 4. **Watch and maintain:** Just the deck, or also stuck agents, usage, host health, backups, existing incident monitors or reading? Ask about providers, jobs, timers only for picks.
@@ -113,7 +113,7 @@ Doctor enforces these; keep them true while you work.
 ## Done when
 - Each applicable phase passes its gate by name: always `preflight`, `core`, `service`, `expose`, `phone`; `herdr` on a server that delivers to agents; `remote` on clients with a Herdr remote profile; `alerts` once a monitor runs. Explain each `WARN`.
 - Token, binding and exposure checks always run; `alerts.secrets` must read `pass` in `steer doctor --phase alerts --json`, even with no monitors.
-- The human has answered one card of each kind from the phone; with agent delivery each reply reached you through `hc`. Deck-only plans confirm in chat and record agent delivery as awaiting a Linux host.
+- The human has answered one card of each kind from the phone; with agent delivery each reply reached you through `hc`. Deck-only plans confirm in chat.
 - At least one real monitor runs `steer alert` on a schedule, or the human chose to skip alerts. `steer doctor --all` stays a broad audit, where skipped phases may read `HUMAN` or `FAIL`.
 
 Card syntax and writing rules live in the `steer-card` skill; charts and diagrams in `steer-visual`.

@@ -8,7 +8,11 @@ Zero build step · Python stdlib + SQLite WAL · Offline PWA · MIT
 
 You need Git and Python 3.11 or newer, on Linux or macOS; the demo needs nothing else. Live delivery to real agents also needs [Herdr](https://github.com/herdrdev/herdr-core) (`hc`), covered in [How It Works](#how-it-works).
 
-On macOS today the demo and the phone deck work, but replies do not yet reach local agents: the check that proves which process receives a reply reads Linux `/proc`. On macOS the Host pressure watch sees only load and disk use; its memory, swap, memory-pressure, thermal and per-process readings come from Linux `/proc` and `/sys`.
+### On a Mac
+
+You can try the full loop on your MacBook today: the deck, phone pushes, and replies that reach your local agents. Before Steer hands a reply to an agent, it checks which process will receive it, through the macOS kernel (`libproc`) just as it reads `/proc` on Linux, with the same rules. `steer init --service` writes LaunchAgents for `launchd`. Two things stay Linux-only and degrade quietly on a Mac: the Host pressure watch sees only load and disk (memory, swap, thermal and per-process readings come from Linux `/proc` and `/sys`), and `steer doctor` cannot prove reboot recovery for kept terminals.
+
+A Mac is a great place to try Steer, and a hard place to keep it. Agents that must stay up 24/7 fight lid sleep, heat, battery and Wi-Fi drops, and a closed lid pauses every reply until it opens. Once the loop clicks, we recommend moving the agents to a dedicated Linux box at home (a USD 200 to 400 mini PC running Ubuntu and Tailscale) and keeping the MacBook as a calm thin client: Herdr Desktop and the phone app point at that box. The laptop stays cool, quiet and fast, the agents stay up, and you have room to self-host more. See [topology.md](skills/steer-setup/references/topology.md).
 
 ```bash
 git clone https://github.com/dmthepm/steer.git

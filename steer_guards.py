@@ -331,7 +331,7 @@ def recovery_transport(config):
         return None
     runtime = config.get("runtime", {})
     extra = runtime.get("local_app_roots", {})
-    roots = {app: (*defaults, *(Path(root) for root in extra.get(app, [])))
+    roots = {app: (*defaults, *(Path(root) for root in extra.get(app, [])), *hc_transport.PLATFORM_LOCAL_AGENT_EXE_ROOTS)
              for app, defaults in hc_transport.BUILTIN_LOCAL_AGENT_EXE_PREFIXES.items()}
     return hc_transport.HCTransport(hc_bin=binary, single_user=True, verify_local_proc=True,
                               local_apps=runtime.get("local_apps"), local_exe_prefixes=roots,

@@ -6,7 +6,7 @@ Use the 5-question interview in `SKILL.md` to choose **one** situation below, th
 
 | Situation | Offer and limit |
 | --- | --- |
-| Solo Mac | The deck and optional Herdr Desktop. Explain the sleep limit, and that host pressure reads only load and disk on macOS. For phone replies or scheduled agent wakes, recommend a Linux agent host with the Mac as a client. Never waive the process check that delivery makes. |
+| Solo Mac | The full loop to try today: the deck, push, and phone replies to local agents (delivery checks the process through macOS `libproc`). Explain the sleep limit, and that host pressure reads only load and disk on macOS. Recommend it as a try-it-now setup; once it clicks, a Linux agent host with the Mac as a thin client. Never waive the process check that delivery makes. |
 | Solo Linux, even with many workspaces | Rootless `steer init --service`, private state and local `hc` under one login. Verify each workspace's route with a real reply the operator approves. Offer continuous monitoring only on a box with suitable uptime. |
 | Separate Linux accounts | Run the administrator recipe below **before** `steer init`. Missing infrastructure blocks isolated delivery: never silently collapse the accounts into one. |
 | Remote client | Pair to the one server and never start a second server. Run `steer doctor --phase remote` only on a client that uses the Herdr remote profile; a browser-only client just opens the server's HTTPS URL. Desktop is optional; delivery still goes through `hc` on the server. |
@@ -21,13 +21,13 @@ Before enabling the service or sending any test card, read the effective `steer.
 
 Mark each item **already on / recommended / needs a prerequisite / skipped**, with its reason and how to undo it.
 
-**Solo Mac** (laptop, Tailscale, just the deck):
+**Solo Mac** (laptop, Tailscale, agents on this Mac, trying it today):
 
 - Already on: Release updates Playbook (undo: System → Playbooks).
-- Recommended: Tailscale Serve for private HTTPS (undo: `tailscale serve reset` when Steer is its only route); Home Screen app and push (undo: remove the app).
-- Needs a prerequisite: phone replies and scheduled wakes need a Linux agent host; offered later.
-- Skipped: `herdr` (no agent delivery on this Mac), `remote` (no second machine), `alerts` (no monitor yet), watchdog (not chosen).
-- Finish: the deck, private HTTPS and the push path are verified; the human confirms each test card in chat; agent delivery is recorded as awaiting a Linux host.
+- Recommended: Tailscale Serve for private HTTPS (undo: `tailscale serve reset` when Steer is its only route); Home Screen app and push (undo: remove the app); `herdr` so phone replies reach the agents on this Mac.
+- Needs a prerequisite: always-on replies and overnight wakes need a machine that does not sleep; offer the Linux box plan once the loop clicks.
+- Skipped: `remote` (no second machine), `alerts` (no monitor yet), watchdog (not chosen).
+- Finish: the deck, private HTTPS, the push path and `herdr` are verified; each test card's reply reached its agent through `hc`; the sleep limit and the thin-client plan were explained.
 
 **Solo Linux, two projects under one login** (always-on box):
 
@@ -49,14 +49,14 @@ Mark each item **already on / recommended / needs a prerequisite / skipped**, wi
 Best for Day 1 or trying Steer on one repo before dedicating an always-on host.
 
 - **Runs here:** `desk-deck`, `desk-drain`, your `hc` orchestrator(s), and optional Herdr Desktop.
-- **Phases to run:** follow the applicable-phase checklist in `SKILL.md` (Done when): `preflight`, `core`, `service`, `expose`, and `phone`; add `herdr` only when Linux agents receive replies here (Desktop mods only if used); add `alerts` once a monitor runs (always verify `alerts.secrets` via `steer doctor --phase alerts --json`); finish with `tour` and `verify`. **Skip Phase 6 (`remote`)** — there is no second machine.
-- **Honest sleep limit:** when a laptop sleeps or closes its lid, Steer stops serving and delivering replies until the machine wakes. Push notifications queued while awake arrive on the phone, and replies wait until the laptop is back online. Move to Topology 2 once you want overnight routines or always-on phone triage.
+- **Phases to run:** follow the applicable-phase checklist in `SKILL.md` (Done when): `preflight`, `core`, `service`, `expose`, and `phone`; add `herdr` when agents on this machine receive replies (Linux or macOS; Desktop mods only if used); add `alerts` once a monitor runs (always verify `alerts.secrets` via `steer doctor --phase alerts --json`); finish with `tour` and `verify`. **Skip Phase 6 (`remote`)** — there is no second machine.
+- **Honest sleep limit:** when a laptop sleeps or closes its lid, Steer stops serving and delivering replies until the machine wakes. Push notifications queued while awake arrive on the phone, and replies wait until the laptop is back online. Keeping a laptop awake around the clock for agents fights lid sleep, heat, battery and Wi-Fi drops. A Mac is a great try-it-today host; once the loop clicks, move to Topology 2 with a dedicated Linux box (a USD 200 to 400 mini PC on Ubuntu and Tailscale) and keep the MacBook as a thin client (Herdr Desktop and the phone app). The laptop stays cool and quiet, the agents stay up, and there is room to self-host.
 
 ## 2. Always-On Server / Mini-PC + Remote Laptop (Recommended)
 
 Best for continuous background work, overnight playbooks, and reliable phone notifications.
 
-- **Always-on box (Linux mini-PC or Mac Mini):** runs `desk-deck`, `desk-drain`, Tailscale Serve (or private TLS reverse proxy), and (on Linux) your workspace `hc` orchestrators. Follow the applicable-phase checklist in `SKILL.md`: `preflight`, `core`, `service`, `expose`, and `phone`; add `herdr` only on a Linux server delivering to agents (Desktop mods only if used); add `alerts` once a monitor runs (always verify `alerts.secrets` via `steer doctor --phase alerts --json`); finish with `tour` and `verify`.
+- **Always-on box (Linux mini-PC or Mac Mini):** runs `desk-deck`, `desk-drain`, Tailscale Serve (or private TLS reverse proxy), and your workspace `hc` orchestrators (Linux recommended: host pressure and reboot recovery checks need it). Follow the applicable-phase checklist in `SKILL.md`: `preflight`, `core`, `service`, `expose`, and `phone`; add `herdr` on a server delivering to agents (Desktop mods only if used); add `alerts` once a monitor runs (always verify `alerts.secrets` via `steer doctor --phase alerts --json`); finish with `tour` and `verify`.
 - **Remote laptop:** with the Herdr remote profile, runs **Phase 6 (`remote`)** only — clone Steer (or install the Herdr mod), pair once to the always-on box's tailnet HTTPS URL, and verify with `steer doctor --phase remote`. A browser-only laptop opens that URL and runs no gate. Do **not** start a second `desk-deck` server on the laptop.
 - **Why it works better:** closing the laptop never interrupts agents, phone pushes, or reply delivery.
 

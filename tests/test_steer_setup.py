@@ -325,6 +325,14 @@ class DoctorPreflightCoreTests(SetupTestBase):
         self.assertEqual(_by_id(checks, "os")["status"], "fail")
         self.assertEqual(_by_id(checks, "py.version")["status"], "fail")
 
+    def test_preflight_tells_a_mac_what_works_and_what_stays_linux_only(self) -> None:
+        row = _by_id(steer_setup.phase_preflight(self.make_env(system="Darwin")), "os")
+        self.assertEqual(row["status"], "pass")
+        self.assertIn("replies reach local agents", row["detail"])
+        self.assertIn("Host memory pressure and reboot recovery checks need Linux", row["detail"])
+        self.assertIn("always-on Linux box", row["detail"])
+        self.assertEqual(_by_id(steer_setup.phase_preflight(self.make_env(system="Linux")), "os")["detail"], "Linux")
+
     def test_core_passes_after_init(self) -> None:
         self.init()
         checks = steer_setup.phase_core(self.make_env())

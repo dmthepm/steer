@@ -10,12 +10,20 @@ import time
 import unittest
 
 import desk_d
+import hc_transport
 
 
 VERSION = "9.8.765"
 requires_proc = unittest.skipUnless(
-    Path("/proc/self/exe").exists(), "the real local verifier reads Linux /proc process identity"
+    desk_d._proc_uid_and_start(os.getpid()) is not None,
+    "the real local verifier reads process identity from Linux /proc or macOS libproc",
 )
+
+
+def running_exe(pid):
+    """The kernel's path for PID's executable (/proc/<pid>/exe on Linux, proc_pidpath on macOS), or ""."""
+    found, _ = hc_transport._proc_exe(pid)
+    return os.path.realpath(found[0]) if found else ""
 
 
 @requires_proc
@@ -64,7 +72,7 @@ class NativeClaudeInstallTests(unittest.TestCase):
         self.addCleanup(proc.wait)
         self.addCleanup(proc.kill)
         for _ in range(100):  # until the kernel shows the new image
-            if os.path.realpath(f"/proc/{proc.pid}/exe") == os.path.realpath(exe):
+            if running_exe(proc.pid) == os.path.realpath(exe):
                 break
             time.sleep(0.01)
         self.term["foreground"]["pid"] = proc.pid

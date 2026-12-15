@@ -55,9 +55,22 @@ jobs:
       - name: Install the optional packages the tests exercise
         run: python3 -m pip install cryptography==46.0.5 Pillow==13.0.0
 
-      # Tests that require Linux process inspection or descriptor execution name the reason when skipped.
+      # Tests that require Linux-only /proc readers or descriptor execution name the reason when skipped.
       - name: Python tests
         run: python3 -W error::SyntaxWarning -m unittest discover -s tests -p "test_*.py"
+
+      # Reply delivery proves the receiving process through libproc on macOS. These suites start real agent
+      # processes, so a skip here (no libproc, no C compiler) would hide a broken macOS path: fail instead.
+      - name: macOS reply-delivery process checks ran
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          python3 -W error::SyntaxWarning -m unittest -v tests.test_hc_transport tests.test_native_claude_install \
+            tests.test_local_delivery_wave1 2>&1 | tee "$RUNNER_TEMP/delivery.log"
+          if grep -E "skipped .*(libproc|C compiler)" "$RUNNER_TEMP/delivery.log"; then
+            echo "::error::the macOS delivery process checks were skipped"
+            exit 1
+          fi
 
       - name: PWA tests
         env:

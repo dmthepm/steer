@@ -1,9 +1,9 @@
 """Verified delivery to a workspace's agents: local hc (same OS account) or the workspace's business gate.
 
 One route rule (routes_to_local_hc) picks the path. The local path proves the target terminal's foreground process
-(owner UID, start time, executable inside an allowed install folder) and proves it again immediately before the
-send; the gate path talks JSON-RPC over a Unix socket whose peer UID must be the workspace's agent account. Prompt
-bytes never travel in argv on either path.
+(owner UID, start time, executable inside an allowed install folder; Linux procfs or macOS libproc) and proves it
+again immediately before the send; the gate path talks JSON-RPC over a Unix socket whose peer UID must be the
+workspace's agent account. Prompt bytes never travel in argv on either path.
 
 HCTransport.probe() reports identity and readiness without sending; HCTransport.deliver() sends and returns a
 Delivery. Queue claims, retries and holds stay with the caller (desk_d.DeskDaemon). desk_d re-exports this
@@ -12,6 +12,7 @@ module's names, so existing imports keep working.
 
 from __future__ import annotations
 
+import ctypes
 import dataclasses
 import json
 import os
@@ -21,6 +22,7 @@ import socket
 import stat
 import struct
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Collection, Dict, List, NamedTuple, Optional, Tuple
 
@@ -66,19 +68,34 @@ BUILTIN_LOCAL_AGENT_EXE_PREFIXES: Dict[str, Tuple[Path, ...]] = {
     "codex": (Path.home() / ".local/share/mise/installs/codex",),
     "antigravity": (Path.home() / ".local/share/mise/installs/antigravity-cli",),
 }
+
+
+def platform_exe_roots(home: Path, system: str = sys.platform) -> Tuple[Path, ...]:
+    """The common install folders of this OS that hold agent builds, tried after the builtin and configured ones.
+
+    Only macOS has any: Homebrew (/opt/homebrew, /usr/local), the per-user node managers and ~/.local. They are
+    broad, so a match under one of them is trusted only when every folder from that root down to the executable is
+    a real folder owned by root or the user and not group- or world-writable (_strict_root_refusal). Every other
+    executable check still applies. Linux keeps its narrow builtin list.
+    """
+    if system != "darwin":
+        return ()
+    return (
+        home / ".local", home / ".claude", home / ".npm-global", home / ".nvm", home / ".volta", home / ".fnm",
+        home / ".bun", Path("/opt/homebrew"), Path("/usr/local"), Path("/opt/agent-tools"),
+    )
+
+
+PLATFORM_LOCAL_AGENT_EXE_ROOTS: Tuple[Path, ...] = platform_exe_roots(Path.home())
+# The roots whose whole folder chain must be the user's or root's and closed to group and world writes.
+STRICT_LOCAL_AGENT_EXE_ROOTS: frozenset = frozenset(PLATFORM_LOCAL_AGENT_EXE_ROOTS)
 DEFAULT_LOCAL_AGENT_EXE_PREFIXES: Dict[str, Tuple[Path, ...]] = {
-    "claude": (
-        *BUILTIN_LOCAL_AGENT_EXE_PREFIXES["claude"],
-        *(Path(p) for p in _EXTRA_APP_ROOTS.get("claude", [])),
-    ),
-    "codex": (
-        *BUILTIN_LOCAL_AGENT_EXE_PREFIXES["codex"],
-        *(Path(p) for p in _EXTRA_APP_ROOTS.get("codex", [])),
-    ),
-    "antigravity": (
-        *BUILTIN_LOCAL_AGENT_EXE_PREFIXES["antigravity"],
-        *(Path(p) for p in _EXTRA_APP_ROOTS.get("antigravity", [])),
-    ),
+    app: (
+        *BUILTIN_LOCAL_AGENT_EXE_PREFIXES[app],
+        *(Path(p) for p in _EXTRA_APP_ROOTS.get(app, [])),
+        *PLATFORM_LOCAL_AGENT_EXE_ROOTS,
+    )
+    for app in ("claude", "codex", "antigravity")
 }
 LOCAL_AGENT_EXE_BASENAME_RE: Dict[str, re.Pattern[str]] = {
     "claude": re.compile(r"^claude$"),
@@ -105,8 +122,106 @@ def _clean_hc_env() -> Dict[str, str]:
     return {k: v for k, v in os.environ.items() if not k.startswith("HC_")}
 
 
-def _proc_uid_and_start(pid: int) -> Optional[Tuple[int, str]]:
-    """Return (uid, starttime_field) for a local process, or None if unavailable."""
+# ---- process identity: Linux procfs, macOS libproc ----
+# Both answer the same two questions with the same fail-closed contract: who runs PID and when did it start
+# (_proc_uid_and_start), and which executable file it runs (_proc_exe). None means unproven, never "fine".
+PROC_BACKEND = "libproc" if sys.platform == "darwin" else "procfs"
+
+# <sys/proc_info.h>, identical on arm64 and x86_64 (LP64, all fixed-width fields): PROC_PIDTBSDINFO answers a
+# struct proc_bsdinfo of 136 bytes. Offsets are asserted below so a wrong layout fails at import, not silently.
+PROC_PIDTBSDINFO = 3
+PROC_PIDPATHINFO_MAXSIZE = 4096  # 4 * MAXPATHLEN
+MAXCOMLEN = 16
+
+
+class ProcBsdInfo(ctypes.Structure):
+    _fields_ = [
+        ("pbi_flags", ctypes.c_uint32),
+        ("pbi_status", ctypes.c_uint32),
+        ("pbi_xstatus", ctypes.c_uint32),
+        ("pbi_pid", ctypes.c_uint32),
+        ("pbi_ppid", ctypes.c_uint32),
+        ("pbi_uid", ctypes.c_uint32),
+        ("pbi_gid", ctypes.c_uint32),
+        ("pbi_ruid", ctypes.c_uint32),
+        ("pbi_rgid", ctypes.c_uint32),
+        ("pbi_svuid", ctypes.c_uint32),
+        ("pbi_svgid", ctypes.c_uint32),
+        ("rfu_1", ctypes.c_uint32),
+        ("pbi_comm", ctypes.c_char * MAXCOMLEN),
+        ("pbi_name", ctypes.c_char * (2 * MAXCOMLEN)),
+        ("pbi_nfiles", ctypes.c_uint32),
+        ("pbi_pgid", ctypes.c_uint32),
+        ("pbi_pjobc", ctypes.c_uint32),
+        ("e_tdev", ctypes.c_uint32),
+        ("e_tpgid", ctypes.c_uint32),
+        ("pbi_nice", ctypes.c_int32),
+        ("pbi_start_tvsec", ctypes.c_uint64),
+        ("pbi_start_tvusec", ctypes.c_uint64),
+    ]
+
+
+PROC_BSDINFO_SIZE = 136
+if ctypes.sizeof(ProcBsdInfo) != PROC_BSDINFO_SIZE or (
+        ProcBsdInfo.pbi_pid.offset, ProcBsdInfo.pbi_uid.offset, ProcBsdInfo.pbi_ruid.offset,
+        ProcBsdInfo.pbi_svuid.offset, ProcBsdInfo.pbi_comm.offset, ProcBsdInfo.pbi_nfiles.offset,
+        ProcBsdInfo.pbi_nice.offset, ProcBsdInfo.pbi_start_tvsec.offset,
+        ProcBsdInfo.pbi_start_tvusec.offset) != (12, 20, 28, 36, 48, 96, 116, 120, 128):
+    raise ImportError("struct proc_bsdinfo layout does not match <sys/proc_info.h>")  # never guess a layout
+
+_LIBPROC: Any = None
+_LIBPROC_LOADED = False
+
+
+def _bsdinfo(lib: Any, pid: int) -> Optional[ProcBsdInfo]:
+    """proc_pidinfo(PROC_PIDTBSDINFO) for PID, only when the kernel filled exactly one whole record for that PID."""
+    buf = ctypes.create_string_buffer(PROC_BSDINFO_SIZE)
+    try:
+        got = int(lib.proc_pidinfo(int(pid), PROC_PIDTBSDINFO, 0, buf, PROC_BSDINFO_SIZE))
+    except (OSError, ValueError, TypeError, ctypes.ArgumentError):
+        return None
+    if got != PROC_BSDINFO_SIZE:
+        return None
+    info = ProcBsdInfo.from_buffer_copy(buf.raw)
+    return info if info.pbi_pid == pid else None
+
+
+def _load_libproc() -> Any:
+    """libSystem's libproc, typed, once per process; None (every check then fails closed) unless it reads this
+    very process back with the right pid and uids."""
+    global _LIBPROC, _LIBPROC_LOADED
+    if _LIBPROC_LOADED:
+        return _LIBPROC
+    _LIBPROC_LOADED = True
+    try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+        lib.proc_pidinfo.restype = ctypes.c_int
+        lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        lib.proc_pidpath.restype = ctypes.c_int
+    except (OSError, AttributeError):
+        return None
+    me = _bsdinfo(lib, os.getpid())
+    if me is None or (me.pbi_ruid, me.pbi_uid) != (os.getuid(), os.geteuid()):
+        return None
+    _LIBPROC = lib
+    return lib
+
+
+def _libproc_uid_and_start(pid: int) -> Optional[Tuple[int, str]]:
+    lib = _load_libproc()
+    if lib is None or pid <= 0:
+        return None
+    info = _bsdinfo(lib, pid)
+    # Linux reports the real uid; a process whose effective or saved uid differs from it (setuid) proves nothing.
+    if info is None or not (info.pbi_ruid == info.pbi_uid == info.pbi_svuid):
+        return None
+    if info.pbi_start_tvsec == 0 or info.pbi_start_tvusec >= 1_000_000:
+        return None
+    return int(info.pbi_ruid), f"{info.pbi_start_tvsec}.{info.pbi_start_tvusec:06d}"
+
+
+def _procfs_uid_and_start(pid: int) -> Optional[Tuple[int, str]]:
     try:
         st_path = Path(f"/proc/{pid}/status")
         uid = None
@@ -130,6 +245,48 @@ def _proc_uid_and_start(pid: int) -> Optional[Tuple[int, str]]:
         return None
 
 
+def _proc_uid_and_start(pid: int) -> Optional[Tuple[int, str]]:
+    """Return (uid, start time) for a local process, or None if unavailable. The start time is an opaque string
+    (clock ticks since boot on Linux, "sec.usec" on macOS) compared only for equality, to catch PID reuse."""
+    if PROC_BACKEND == "libproc":
+        return _libproc_uid_and_start(pid)
+    return _procfs_uid_and_start(pid)
+
+
+def _proc_exe(pid: int) -> Tuple[Optional[Tuple[str, os.stat_result]], str]:
+    """The executable PID runs, as (kernel's path for it, its stat), or (None, reason).
+
+    Linux reads /proc/<pid>/exe, whose stat is the running image itself, and may end in " (deleted)". macOS asks
+    proc_pidpath for the kernel's path of the text vnode, then stats that path, and proves PID kept the same owner
+    and start time across both reads so a recycled PID cannot lend its path to another process."""
+    if PROC_BACKEND != "libproc":
+        exe_link = Path(f"/proc/{pid}/exe")
+        try:
+            return (os.readlink(exe_link), os.stat(exe_link)), ""
+        except OSError:
+            return None, "executable unreadable"
+    lib = _load_libproc()
+    before = _libproc_uid_and_start(pid)
+    if lib is None or before is None:
+        return None, "executable unreadable"
+    buf = ctypes.create_string_buffer(PROC_PIDPATHINFO_MAXSIZE)
+    try:
+        got = int(lib.proc_pidpath(int(pid), buf, PROC_PIDPATHINFO_MAXSIZE))
+    except (OSError, ValueError, TypeError, ctypes.ArgumentError):
+        return None, "executable unreadable"
+    raw = buf.raw[:got] if 0 < got < PROC_PIDPATHINFO_MAXSIZE else b""
+    if not raw or b"\0" in raw or not raw.startswith(b"/"):
+        return None, "executable unreadable"
+    try:
+        target = os.fsdecode(raw)
+        st_exe = os.stat(target)
+    except (OSError, ValueError):
+        return None, "executable unreadable"
+    if _libproc_uid_and_start(pid) != before:
+        return None, "process changed while its executable was read"
+    return (target, st_exe), ""
+
+
 EXE_OUTSIDE_ROOTS = "executable is outside every allowed install folder"
 
 
@@ -141,7 +298,7 @@ def _verify_local_agent_exe(
     trusted_root_prefix: Optional[str] = None,
     versioned_roots: Optional[Dict[str, Tuple[Path, ...]]] = None,
 ) -> Optional[Tuple[str, Tuple[int, int]]]:
-    """Verify /proc/<pid>/exe resolves inside a reviewed install prefix for APP with matching basename."""
+    """Verify PID's executable (_proc_exe) resolves inside a reviewed install prefix for APP with matching basename."""
     return _check_local_agent_exe(pid, app, prefixes, trusted_root_prefix=trusted_root_prefix,
                                   versioned_roots=versioned_roots)[0]
 
@@ -212,29 +369,30 @@ def _check_local_agent_exe(
     *,
     trusted_root_prefix: Optional[str] = None,
     versioned_roots: Optional[Dict[str, Tuple[Path, ...]]] = None,
+    strict_roots: Optional[Collection[Path]] = None,
 ) -> Tuple[Optional[Tuple[str, Tuple[int, int]]], str]:
     """_verify_local_agent_exe's checks, in order, with the one that refused: (result, "") or (None, reason).
     Only EXE_OUTSIDE_ROOTS means every allowed folder was read and none holds it, every other check passed, and
-    trusting the executable's own folder would let it through; an unreadable allowed folder is inconclusive."""
+    trusting the executable's own folder would let it through; an unreadable allowed folder is inconclusive.
+    A match under one of strict_roots (default STRICT_LOCAL_AGENT_EXE_ROOTS, the broad macOS install folders) also
+    needs _strict_root_refusal to pass."""
     if app not in ALLOWED_LOCAL_APPS:
         return None, "app not allowed"
     allowed_roots = (prefixes or DEFAULT_LOCAL_AGENT_EXE_PREFIXES).get(app) or ()
     name_re = LOCAL_AGENT_EXE_BASENAME_RE.get(app)
     if not allowed_roots or name_re is None:
         return None, "no install folder allowed for this app"
-    exe_link = Path(f"/proc/{pid}/exe")
-    try:
-        raw_target = os.readlink(exe_link)
-        st_exe = os.stat(exe_link)
-    except OSError:
-        return None, "executable unreadable"
+    exe_read, exe_why = _proc_exe(pid)
+    if exe_read is None:
+        return None, exe_why
+    raw_target, st_exe = exe_read
     if not stat.S_ISREG(st_exe.st_mode) or not (st_exe.st_mode & 0o111):
         return None, "executable is not a regular executable file"
     if st_exe.st_uid not in (0, os.getuid()):
         return None, "executable is owned by another user"
     if st_exe.st_mode & 0o002:
         return None, "executable is world-writable"
-    deleted = raw_target.endswith(" (deleted)")
+    deleted = PROC_BACKEND == "procfs" and raw_target.endswith(" (deleted)")
     clean_target = raw_target[:-10] if deleted else raw_target
     try:
         target_path = Path(clean_target)
@@ -254,7 +412,9 @@ def _check_local_agent_exe(
                 return "executable under the trusted root must be root's and not group- or world-writable"
         return ""
 
+    strict = STRICT_LOCAL_AGENT_EXE_ROOTS if strict_roots is None else strict_roots
     matched_root: Optional[Path] = None
+    matched_strict = False
     inconclusive = False
     for root in allowed_roots:
         try:
@@ -266,16 +426,41 @@ def _check_local_agent_exe(
             continue
         if rr in exe_resolved.parents:
             matched_root = rr
+            matched_strict = root in strict
             break
     if matched_root is None:
         if inconclusive:
             return None, "an allowed install folder could not be read, so the executable's folder is unproven"
         # Name the root mismatch only if trusting the executable's own folder would then let it through.
         return None, shared_install_refusal(exe_resolved.parent) or EXE_OUTSIDE_ROOTS
-    refusal = shared_install_refusal(matched_root)
+    refusal = shared_install_refusal(matched_root) or (
+        _strict_root_refusal(matched_root, exe_resolved, st_exe) if matched_strict else "")
     if refusal:
         return None, refusal
     return (str(exe_resolved), (st_exe.st_dev, st_exe.st_ino)), ""
+
+
+def _strict_root_refusal(root: Path, exe_resolved: Path, st_exe: os.stat_result) -> str:
+    """'' when the executable and every folder from ROOT down to it are root's or the user's and none is group- or
+    world-writable, else the reason. Guards the broad macOS defaults, where the shared staff and admin groups
+    would otherwise let another account swap a build under a folder Steer trusts."""
+    if st_exe.st_mode & 0o022:
+        return "executable under a shared install folder is group- or world-writable"
+    folder = exe_resolved.parent
+    while True:
+        try:
+            st = os.lstat(folder)
+        except OSError:
+            return f"install folder {folder} could not be read"
+        if not stat.S_ISDIR(st.st_mode):
+            return f"install folder {folder} is not a real folder"
+        if st.st_uid not in (0, os.getuid()):
+            return f"install folder {folder} is owned by another user"
+        if st.st_mode & 0o022:
+            return f"install folder {folder} is group- or world-writable"
+        if folder == root or folder.parent == folder:
+            return ""
+        folder = folder.parent
 
 
 def _load_gate_business_cfg(owner: str, policy_path: Path = GATE_POLICY_PATH) -> Optional[Dict[str, Any]]:
@@ -290,8 +475,34 @@ def _load_gate_business_cfg(owner: str, policy_path: Path = GATE_POLICY_PATH) ->
         return None
 
 
+# macOS <sys/un.h>: getsockopt(SOL_LOCAL, LOCAL_PEERCRED) answers a struct xucred {u_int cr_version; uid_t cr_uid;
+# short cr_ngroups; gid_t cr_groups[16];} of 76 bytes (2 bytes of padding after cr_ngroups), version 0.
+SOL_LOCAL = 0
+LOCAL_PEERCRED = getattr(socket, "LOCAL_PEERCRED", 0x001)
+XUCRED_VERSION = 0
+XUCRED_SIZE = 76
+
+
+def _socket_peer_uid(sock: Any, system: str = sys.platform) -> Optional[int]:
+    """The connected Unix socket peer's uid from the kernel (SO_PEERCRED on Linux, LOCAL_PEERCRED on macOS), or None
+    when this OS cannot say: the caller then refuses the peer."""
+    try:
+        if system == "darwin":
+            raw = sock.getsockopt(SOL_LOCAL, LOCAL_PEERCRED, XUCRED_SIZE)
+            if len(raw) != XUCRED_SIZE:
+                return None
+            version, uid = struct.unpack_from("=II", raw)
+            return uid if version == XUCRED_VERSION else None
+        peercred = getattr(socket, "SO_PEERCRED", None)
+        if peercred is None:
+            return None
+        return struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, peercred, struct.calcsize("3i")))[1]
+    except struct.error:
+        return None
+
+
 def _call_platform_socket(cfg: Dict[str, Any], method: str, params: Dict[str, Any], timeout: float = 30.0) -> Optional[Dict[str, Any]]:
-    """JSON-RPC over the business Unix socket with SO_PEERCRED UID verification (no prompt on argv)."""
+    """JSON-RPC over the business Unix socket with the kernel's peer-UID check (no prompt on argv)."""
     if steer_paths.ISOLATE_AGENTS:
         return {"error": {"code": "gate_unreachable", "message": "agent delivery disabled in tests"}}
     sock_path = cfg.get("platform_socket")
@@ -306,7 +517,9 @@ def _call_platform_socket(cfg: Dict[str, Any], method: str, params: Dict[str, An
     sent_request = False
     try:
         sock.connect(sock_path)
-        peer_uid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))[1]
+        peer_uid = _socket_peer_uid(sock)
+        if peer_uid is None:
+            return {"error": {"code": "gate_foreign_server", "message": "socket peer uid unavailable"}}
         if peer_uid != want_uid:
             return {"error": {"code": "gate_foreign_server", "message": f"socket peer uid {peer_uid} != {want_uid}"}}
         sock.sendall((json.dumps({"id": "steer-desk", "method": method, "params": params}) + "\n").encode("utf-8"))
@@ -375,7 +588,7 @@ def _foreground_name(term: Dict[str, Any]) -> str:
 
 
 class HCTransport:
-    """Default delivery transport using verified local hc and SO_PEERCRED Unix socket (or gate-prompt)."""
+    """Default delivery transport using verified local hc and a peer-UID-checked Unix socket (or gate-prompt)."""
 
     accepts_age = True
 
@@ -391,11 +604,13 @@ class HCTransport:
         local_apps: Optional[List[str]] = None,
         trusted_root_prefix: Optional[str] = None,
         versioned_exe_roots: Optional[Dict[str, Tuple[Path, ...]]] = None,
+        strict_exe_roots: Optional[Collection[Path]] = None,
         local_owner: Optional[str] = None,
         gate_policy_path: Optional[Path] = None,
     ) -> None:
         """local_owner and gate_policy_path default to this process's Steer config; a caller judging another
-        config (steer doctor with --state-dir) passes that config's."""
+        config (steer doctor with --state-dir) passes that config's. strict_exe_roots defaults to
+        STRICT_LOCAL_AGENT_EXE_ROOTS; a caller that builds its own install folders passes its strict ones."""
         import shutil
         self.local_owner = LOCAL_OWNER if local_owner is None else str(local_owner)
         self.gate_policy_path = gate_policy_path
@@ -415,6 +630,7 @@ class HCTransport:
         self.local_exe_prefixes = local_exe_prefixes
         self.trusted_root_prefix = trusted_root_prefix
         self.versioned_exe_roots = versioned_exe_roots
+        self.strict_exe_roots = strict_exe_roots
         self.local_apps = frozenset(_RUNTIME_CFG.get("local_apps", ALLOWED_LOCAL_APPS) if local_apps is None else local_apps) & ALLOWED_LOCAL_APPS
 
     def deliver(
@@ -521,7 +737,8 @@ class HCTransport:
             fg_start = proc_info[1]
             exe_res, exe_why = _check_local_agent_exe(fg_pid, app, self.local_exe_prefixes,
                                                       trusted_root_prefix=self.trusted_root_prefix,
-                                                      versioned_roots=self.versioned_exe_roots)
+                                                      versioned_roots=self.versioned_exe_roots,
+                                                      strict_roots=self.strict_exe_roots)
             if exe_res is None:
                 return None, ("error", f"foreground pid {fg_pid} executable failed verification for {app}: {exe_why}{hint}")
             exe_path, exe_id = exe_res
