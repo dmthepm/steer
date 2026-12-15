@@ -115,8 +115,8 @@ steer notice \
 
 ### Progress on a Working row, and closing it (`steer ack`, `steer done`)
 ```bash
-steer ack PS12 "Fixing the sign-in redirect bug and verifying on staging." --send
-steer ack D12 "Giving thought dumps cleaner titles in Activity." --title "Cleaner thought dump titles" --send
+steer ack PS12 "Fixing the sign-in redirect bug and verifying on staging." --until 2h --send
+steer ack D12 "Giving thought dumps cleaner titles in Activity." --title "Cleaner thought dump titles" --until 45m --send
 steer ack PS12 "Vendor signs the renewal tomorrow; checking back at 9am." --until "tomorrow 9am" --send
 steer done PS12 --proof "Sign-in redirect fixed in 0b2bbbc; verified on staging and live"
 ```
@@ -124,7 +124,7 @@ The status is at most 140 characters. `--title` (at most 80) names a Thought Dum
 
 A wait is an ack with `--until <time>` (ISO, `2h`, `45m`, `5pm`, `tomorrow 9am`, `Monday`, `Monday 14:00`; local time, at most 30 days out). In the PWA, Working lists the row under Waiting until then and the pill reads `N working · M waiting` (Herdr Desktop lists it as an ordinary row for now). Each ack replaces the due time, so an ack without `--until` ends the wait. If the time passes with no new ack, close or taking-over card, the owner gets one automatic nudge and the PWA marks the row Late in its workspace; `steer owed` prints `waiting until` or `LATE`.
 
-One topic shows one card: a follow-up `steer ask` or `steer action` with `--parent <CODE>` (or the same `--topic <slug>`) takes the thread over, replacing a parent that is still open and clearing an answered one from Working. A `steer notice` closes nothing unless it carries `--closes <CODE>`; without it the owed card stays in Working, read or unread (the PWA labels it with the notice as its newest word). `--closes` counts as a close only for a code that is owed when the card is sent (an open card is replaced instead; a read FYI or an already closed item is left alone). An ack on a replaced code lands on the card that took over. A card sent on a follow-up dump (a dump whose parent is a dump) also replaces your earlier open card on the first dump, so one conversation never splits into two cards; pass `--keep-open` when both must stay.
+One topic shows one card: a follow-up `steer ask` or `steer action` with `--parent <CODE>` (or the same `--topic <slug>`) takes the thread over, replacing a parent that is still open and clearing an answered one from Working. A `steer notice` never closes owed work. Use `steer ack` with `--until` for kickoff and progress. Link an FYI with `--parent` and close finished work separately with proof. `--closes` counts as a close only for a code that is owed when the card is sent (an open card is replaced instead; a read FYI or an already closed item is left alone). An ack on a replaced code lands on the card that took over. A card sent on a follow-up dump (a dump whose parent is a dump) also replaces your earlier open card on the first dump, so one conversation never splits into two cards; pass `--keep-open` when both must stay.
 
 ### Silent fold (`steer fold`)
 ```bash
@@ -147,14 +147,17 @@ Re-running `steer alert` with the same `--key source:id` updates the card in pla
 ### Team focus (`steer focus`)
 `steer focus set --headline "Release checkout" --queued "Review rollout" --send` replaces the workspace's recorded goal and queue. `steer focus show --json` reads it back with what the workspace still owes (`steer owed`) and what it closed today with `steer done <CODE> --proof "..."`. Add `--summary` or `--stalled` for context: a `--stalled` reason is dropped after 4 h unless you set it again. `steer focus clear --send` ends it. Workspace accounts omit `--owner`. Live > Teams does not draw this record: it shows each team's live status and the one priority line the operator types in Steer.
 
-### Lookups (`steer owed`, `steer actions`, `steer open`, `steer show`, `steer deliveries`)
+### Lookups (`steer priority`, `steer owed`, `steer actions`, `steer open`, `steer show`, `steer deliveries`)
 ```bash
+steer priority --owner ops --json
 steer owed --workspace ops --json
 steer actions
 steer open --all --json
 steer show PS14
 steer deliveries --stuck --owner ops --limit 20 --json
 ```
+`steer priority` shows active priorities. Use `--owner` for one workspace. The JSON `priorities` map holds text and set_at by workspace ID. Workspace accounts see only their own snapshot. Only the operator can change the line in Live > Teams. A priority grants no approval.
+
 `steer owed` is the owed list: what waits on the operator, and every dump and answered decision no agent has closed, with ages, oldest first (`complete: false` means a list was cut and `truncated` names it). Workspace accounts read only their own workspace. Operator-only forms (the operator's Done on an Action card, `--remote`, `--url`, `--token-file`) are in the steer-setup skill.
 
 ## 2. Limits enforced before sending

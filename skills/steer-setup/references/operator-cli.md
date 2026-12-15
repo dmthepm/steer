@@ -4,13 +4,14 @@ These commands run as the operator, never from a workspace agent account. Agents
 
 ## Remote read-only lookups (`--remote`, `--url`, `--token-file`)
 
-On a laptop that is not the Steer host, `steer actions`, `steer open` and `steer show` read over HTTPS instead of a local snapshot. Every remote lookup is strictly read-only.
+On a laptop that is not the Steer host, `steer priority`, `steer actions`, `steer open` and `steer show` read over HTTPS instead of a local snapshot. Every remote lookup is strictly read-only.
 
 - `--remote` reads `~/.config/herdr-app/steer.json` plus the shared origin-keyed `herdr-steer` OS keyring entry (or a per-origin `0600` token file).
 - `--url https://... --token-file <0600-path>` names the origin and token file directly.
 - Custody is origin-bound: no ambient `STEER_TOKEN`, no proxies, no redirects, and the bearer is scrubbed from errors.
 
 ```bash
+steer priority --remote --owner ops --json
 steer actions --remote
 steer actions --url https://steer.example.ts.net --json
 steer show PS14 --remote

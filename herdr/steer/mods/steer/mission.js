@@ -22,6 +22,7 @@ import { renderActivityView } from "./activity.js";
 import {
   actionStepsCountLabel,
   alertSeverityInfo,
+  detailSysButton,
   kindBadge,
   renderDetailView,
   renderSetupView,
@@ -1132,10 +1133,11 @@ export function renderRailHeader(v, t, sc) {
 }
 
 /** Shared back header bar when Mission Control (Deck, Actions, Activity) collapses to single-column drill-in. */
-export function renderCompactBackBar(v, t, { id = "mission-compact-back", label = "Back to Deck", code = "" } = {}) {
+export function renderCompactBackBar(v, t, { id = "mission-compact-back", label = "Back to Deck", code = "", sysBtn = null } = {}) {
   const ts = typeScale();
   let lbl = div().text_size(ts.sub).font_semibold().text_color(t.foreground).child(`← ${label}`);
   if (typeof lbl.whitespace_nowrap === "function") lbl = lbl.whitespace_nowrap();
+  const hasRight = Boolean(sysBtn || code);
   return h_flex()
     .id(`${id}-bar`)
     .w_full()
@@ -1162,8 +1164,16 @@ export function renderCompactBackBar(v, t, { id = "mission-compact-back", label 
         .on_click((_e, cx) => v.exitCompactDrill(cx))
         .child(lbl),
     )
-    .when(Boolean(code), (el) =>
-      el.child(div().text_size(ts.pill).font_semibold().text_color(t.dim || t.muted).child(String(code))),
+    .when(hasRight, (el) =>
+      el.child(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .when(Boolean(sysBtn), (r) => r.child(sysBtn))
+          .when(Boolean(code), (r) =>
+            r.child(div().text_size(ts.pill).font_semibold().text_color(t.dim || t.muted).child(String(code))),
+          ),
+      ),
     );
 }
 
@@ -1397,6 +1407,7 @@ function renderDeckView(v, t, sc) {
             id: "mission-compact-back",
             label: actionsOnly ? "Back to Actions" : "Back to Deck",
             code: item.code,
+            sysBtn: detailSysButton(v, t, item, v.workspaces),
           }),
         )
         .child(
@@ -1406,7 +1417,7 @@ function renderDeckView(v, t, sc) {
             .min_w(0)
             .min_h(0)
             .w_full()
-            .child(renderDetailView(v, t, item, { workspaces: v.workspaces, isParked, embedded: true })),
+            .child(renderDetailView(v, t, item, { workspaces: v.workspaces, isParked, embedded: true, compact: true })),
         );
     }
     const listCol = v_flex()

@@ -458,7 +458,7 @@ class OperatorThemeTests(unittest.TestCase):
         import datetime as dt
 
         long_tail = "TAIL_AFTER_BUSY_AND_UNCERTAIN_7742"
-        long_note = ("Structured update paragraph for multi-part ordering.\n\n" * 126) + long_tail
+        long_note = ("Structured update paragraph for multi-part ordering.\n\n" * 122) + long_tail
 
         # 1. Busy/retry: Part 1 returns busy on first attempt -> Part 2 MUST NOT send;
         # after backoff when Part 1 delivers -> Part 1 then Part 2 deliver in exact order.
@@ -546,6 +546,8 @@ class OperatorThemeTests(unittest.TestCase):
         self.assertIn('steer ack PS12 "<plain 1-line update>" --send', hint)
         self.assertIn("plain English", hint)
         self.assertIn("--until <time>", hint)
+        self.assertIn("--until <time> only when paused waiting on an external event or later window", hint)
+        self.assertNotIn("while work/PRs/lanes are running", hint, "an active agent is working, not waiting")
         self.assertIn("use --done only when finished", hint)
         self.assertIn("never on plan/kickoff", hint)
 
@@ -572,7 +574,10 @@ class OperatorThemeTests(unittest.TestCase):
     def test_reply_hint_leads_with_the_ack_command(self) -> None:
         hint = desk_d.format_steer_reply_hint("PS12")
         self.assertTrue(hint.startswith('ACK: steer ack PS12 "<plain 1-line update>" --send'), hint)
-        self.assertLess(hint.index("steer ack"), hint.index("steer ask|action|notice --parent PS12"))
+        self.assertLess(hint.index("steer ack"), hint.index("steer ask|action --parent PS12"))
+        self.assertNotIn("ask|action|notice", hint)
+        self.assertIn("steer notice --parent PS12 --send (never closes it)", hint)
+        self.assertIn("only ask/action can bundle owed items with --closes PS12", hint)
         # --done appears only inside the completion guidance, never in the progress example.
         self.assertEqual(hint.count("--done"), 1)
         dump_hint = desk_d.format_steer_reply_hint("D42", is_dump=True)

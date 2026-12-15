@@ -34,6 +34,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -277,6 +278,7 @@ class DeckApp:
         self._closed = False
         self._bg_lock = threading.Lock()
         self._bg_running: set = set()
+        self._priority_notices: deque[Tuple[Any, str, str, str]] = deque()
         self._waiting_snapshot: Dict[str, Any] = {"key": None, "at": 0.0, "data": {}}
         self._presence_lock = threading.Lock()
         self._presence_db: Dict[str, Tuple[bool, float]] = {}  # what SQLite holds per endpoint
@@ -484,7 +486,9 @@ class DeckApp:
         try:
             d = self._open(busy_timeout_ms=int(PRESET_WRITE_WAIT_SEC * 1000))
             try:
-                stored = d.set_team_priority(owner, text=payload.get("text"), renew="renew" in payload)
+                stored, changed = d.set_team_priority(owner, text=payload.get("text"), renew="renew" in payload)
+                if changed and not (self.demo_mode or self.dry_run_deliveries):
+                    self._queue_priority_notice(d.transport, owner, stored)
             except sqlite3.OperationalError as exc:
                 raise PresetWriteBusy() from exc
             finally:
@@ -493,6 +497,34 @@ class DeckApp:
             self.lock.release()
         now_ts = desk_d.utc_now(self.now_fn()).timestamp()
         return {"ok": True, "owner": owner, "priority": system_status.team_priority_view(stored, now_ts)}
+
+    def _queue_priority_notice(self, transport: Any, owner: str, stored: Optional[Dict[str, str]]) -> None:
+        """Queue in commit order under self.lock. Never wait for transport or retry an uncertain send."""
+        target = next((ws.get("orchestrator") for ws in self.config.get("workspaces", []) if ws.get("id") == owner), None)
+        if not target:
+            return
+        update = (f'"{stored["text"]}". Not an approval for spending, mail to anyone else, deletion, or publication.'
+                  if stored else "cleared (no active team priority set).")
+        with self._bg_lock:
+            self._priority_notices.append((transport, owner, target, f"Desk priority update for {owner}: {update}"))
+            if len(self._priority_notices) == 1:
+                try:
+                    threading.Thread(target=self._send_priority_notices, name="steer-priority", daemon=True).start()
+                except (OSError, RuntimeError):
+                    self._priority_notices.clear()
+
+    def _send_priority_notices(self) -> None:
+        while True:
+            with self._bg_lock:
+                transport, owner, target, prompt = self._priority_notices[0]
+            try:
+                transport.deliver(owner, target, prompt)
+            except Exception:
+                pass  # Best effort only. The saved priority remains available on replies and wakes.
+            with self._bg_lock:
+                self._priority_notices.popleft()
+                if not self._priority_notices:
+                    return
 
     def attach_routine_presets(self, snap: Dict[str, Any]) -> Dict[str, Any]:
         """/api/system with the presets section; runner rows that materialize a preset are not listed twice."""

@@ -95,6 +95,7 @@ class NudgeWordingTests(OwedFixture):
 
     def test_steer_card_skill_states_one_close_rule(self) -> None:
         skill = (ROOT / "skills" / "steer-card" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertLessEqual(len(skill.encode("utf-8")), 8192)
         rule = next(line for line in skill.splitlines() if line.startswith("**Close rule:**"))
         for needle in ('steer done <CODE> --proof "<what shipped, where to check>"', "--closes <CODE>",
                        "A notice never closes it", 'steer ack <CODE> "<next step> by <time>" --until <time>'):

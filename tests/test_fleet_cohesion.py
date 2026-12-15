@@ -495,7 +495,7 @@ class PulseToTeamRowTests(unittest.TestCase):
         self.assertEqual((out["ops"]["mark"], out["ops"]["line"]), ("down", "0 of 1 agent · down"))
         self.assertEqual((out["product"]["mark"], out["product"]["line"]), ("stalled", "0 of 2 agents · stalled"))
         self.assertEqual((out["shop"]["mark"], out["shop"]["line"]), ("working", "1 of 2 agents · working"))
-        self.assertEqual((out["personal"]["mark"], out["personal"]["line"]), ("quiet", "0 of 1 agent · quiet"))
+        self.assertEqual((out["personal"]["mark"], out["personal"]["line"]), ("quiet", "0 of 1 agent · quiet · 5m"))
         # Nothing observed for studio: a dash, never "quiet", never "down".
         self.assertEqual(out["studio"]["mark"], "unknown")
         self.assertTrue(out["studio"]["line"].startswith("—"), out["studio"]["line"])

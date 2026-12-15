@@ -25,6 +25,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import focus_state
 import role_contract
 
 RUNS_KEY = "role_wake_runs"
@@ -370,10 +371,13 @@ def _step(conn: sqlite3.Connection, config: Dict[str, Any], role: Dict[str, Any]
 
         stamp = dt.datetime.fromtimestamp(now, dt.timezone.utc)
         slot = stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
+        prompt = role_contract.WAKE_PROMPT
+        with contextlib.suppress(sqlite3.Error):
+            prompt += focus_state.priority_suffix(focus_state.read_priorities(conn).get(owner))
         episode.update(
             slot=slot, status="busy", stalled_at=now, stall_digest=role["digest"],
             last_run_at=slot, last_result="queued", id=rid, missed_runs=int(episode.get("missed_runs") or 0),
-            delivery_id=desk_d.enqueue_scheduled_wake(conn, owner, rid, role_contract.WAKE_PROMPT,
+            delivery_id=desk_d.enqueue_scheduled_wake(conn, owner, rid, prompt,
                                                       desk_d.scheduled_wake_key(RUNNER, rid, slot), now))
         _log(conn, now, rid, "wake")
         return episode

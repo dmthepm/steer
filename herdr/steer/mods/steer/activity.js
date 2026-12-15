@@ -15,7 +15,7 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { settings } from "herdr";
 import * as base from "gpui-base";
-import { actionStepsCountLabel, renderDetailView } from "./cards.js";
+import { actionStepsCountLabel, detailSysButton, renderDetailView } from "./cards.js";
 import { SPLITTER_PX, isCompactMissionWidth, missionRailWidth, renderCompactBackBar, renderSplitHandle } from "./mission.js";
 import {
   HISTORY_REFRESH_MS,
@@ -641,6 +641,8 @@ export function renderHistoryRow(v, t, r, nowMs = Date.now()) {
         .flex().items_center().justify_center()
         .child(div().text_size(ts.pill).font_semibold().text_color(sc.rec).child(o.letter)),
     );
+  } else if (o.tone === "working") {
+    outLine.child(squareDot(sc.rec, { size: 7 }));
   } else if (o.tone === "done") {
     outLine.child(iconEl("check", 12, sc.body));
   } else if (o.tone === "waiting") {
@@ -772,7 +774,14 @@ export function renderActivityView(v, t, { layout = "split" } = {}) {
     }
     if (v.compactDrillOpen && v.detailCode && v.detailItem) {
       return wrap
-        .child(renderCompactBackBar(v, t, { id: "activity-compact-back", label: "Back to Activity", code: v.detailCode }))
+        .child(
+          renderCompactBackBar(v, t, {
+            id: "activity-compact-back",
+            label: "Back to Activity",
+            code: v.detailCode,
+            sysBtn: detailSysButton(v, t, v.detailItem, v.workspaces),
+          }),
+        )
         .child(
           v_flex()
             .id("activity-detail")
@@ -780,7 +789,7 @@ export function renderActivityView(v, t, { layout = "split" } = {}) {
             .min_w(0)
             .min_h(0)
             .w_full()
-            .child(renderDetailView(v, t, v.detailItem, { workspaces: v.workspaces, isParked: Boolean(v.detailItem.parked), embedded: true })),
+            .child(renderDetailView(v, t, v.detailItem, { workspaces: v.workspaces, isParked: Boolean(v.detailItem.parked), embedded: true, compact: true })),
         );
     }
     return wrap.child(renderFeed(v, t));

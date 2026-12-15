@@ -1,6 +1,6 @@
 ---
 name: steer-card
-description: "Create, update, fold, ack, and inspect Steer cards cleanly via the shared `steer` CLI (`steer ask`, `steer action`, `steer notice`, `steer reply`, `steer fold`, `steer ack`, `steer done`, `steer owed`, `steer breakdown`, `steer actions`, `steer open`, `steer show`). Use whenever posting a decision card, human action card, or FYI to Steer, reading open or parked Action cards locally or over read-only HTTPS, updating or clearing a Waiting item silently, responding to a 'Fix & resend' flag or pre-flight bounce, updating a living Alert, or consolidating duplicate open cards."
+description: "Create, update, fold, ack and inspect Steer cards and read team priorities via the shared `steer` CLI. Use whenever posting a decision card, human action card, or FYI to Steer, reading open or parked Action cards locally or over read-only HTTPS, updating or clearing a Waiting item silently, responding to a 'Fix & resend' flag or pre-flight bounce, updating a living Alert, or consolidating duplicate open cards."
 ---
 
 # Steer Card
@@ -19,13 +19,14 @@ For inbound replies, catch-up, nudges, Fix & resend, batches or rejections, read
 |---|---|
 | `steer ask` | The operator must decide or approve: 2–4 options or a genuine Yes/No. |
 | `steer action` | Only human hands can do it: a token, secret or webhook saved to a password manager, OAuth sign-in, dashboard, billing or DNS setting, `sudo`. |
-| `steer notice` | Non-blocking FYI, status or shipped recap; never a question, never a close. |
+| `steer notice` | FYI only. A notice never closes an owed card. |
 | `steer reply` | You are blocked on an agent, not the operator: thread "Waiting on <agent>, not you" onto the open card. |
-| `steer ack` | You picked up a card: update its Working row with live progress; add `--until <time>` for a wait. |
+| `steer ack` | Use `--until <time>` at kickoff and for progress updates. |
 | `steer done` | The work a dump or an answered decision asked for is finished: close it with `--proof`. |
 | `steer fold` | Older open, unanswered cards are superseded by one active card. |
 | `steer alert` | A monitor found a problem: one living Alert per `--key`; `steer breakdown` updates it in place. |
 | `steer focus` | The workspace's goal or queue changed: `steer focus set`, and `steer focus clear` when work ends. |
+| `steer priority --owner ops --json` | Read the operator’s priority for your workspace. Replace `ops` with its ID. Only the operator can edit it in Live → Teams. |
 | `steer owed` | You need the owed list: what waits on the operator and what no agent has closed, with ages. |
 | `steer actions`, `steer open`, `steer show` | Read open cards, parked My Actions, or one card with its reply and delivery state. |
 
@@ -40,7 +41,7 @@ For inbound replies, catch-up, nudges, Fix & resend, batches or rejections, read
 
 **Freshness rule:** re-read live state (PRs, tracker, deadlines, prod health, latest acks, teammate pings) before any status card, and stamp `As of HH:MMZ`; drop or tag `unverified` anything you did not re-check.
 
-Send **one** card (never one per item) on the workspace's `--topic`, with `--parent` set to the previous catch-up, in this order:
+Send **one** card (never one per item) on the workspace's `--topic`, using `--parent` for the request on an FYI or the prior catch-up on an ask, in this order:
 
 1. **As of HH:MMZ · since last catch-up**: one line.
 2. **On you**: each item in words, with what you need and your recommended choice. Teammate-owned waits never go here.
@@ -51,9 +52,9 @@ A decision on the operator → `steer ask` with A/B/C options (`rec` on the firs
 
 ## 3. Acks and closing
 
-Ack as soon as you pick a card up: the operator's Working row shows `No update yet` until you do.
+At kickoff, ack the card so Working shows progress.
 
-**Close rule:** every card the operator replied to ends with `steer done <CODE> --proof "<what shipped, where to check>"` or a card sent with `--closes <CODE>`. A notice never closes it, even with `--parent`. For a wait: `steer ack <CODE> "<next step> by <time>" --until <time> --send`; past it, the row reads late and you get one nudge.
+**Close rule:** Finish owed work with `steer done <CODE> --proof "<what shipped, where to check>"` or a follow-up ask/action with `--closes <CODE>`. A notice never closes it. For progress, use `steer ack <CODE> "<next step> by <time>" --until <time> --send`. A missed deadline triggers one nudge.
 
 - **Plain English only (enforced):** 1–2 short sentences scannable on a phone. No SHAs, filenames, code syntax, test counts or lane/terminal ids.
   - *Bad:* `Lane 1 done (0b2bbbc, 97/97 tests, bare:true); starting Lane 2.`

@@ -126,7 +126,7 @@ class WorkspaceCatchupTests(unittest.TestCase):
         for phrase in ("As of", "On you", "Nothing needs you.", "Status rollup", "first catch-up: last 24h",
                        "Re-check live state", "Next / Watch", "--topic catchup-ops"):
             self.assertIn(phrase, prompt)
-        self.assertNotIn("--parent", prompt)
+        self.assertIn(f"For steer notice use --topic catchup-ops --parent {res['code']} without --closes", prompt)
         self.assertLess(len(prompt), desk_d.MAX_GATE_PROMPT_CHARS - 1500)
 
         # Cooldown: second tap is refused with 429 and queues nothing
@@ -294,7 +294,8 @@ class WorkspaceCatchupTests(unittest.TestCase):
             d.close()
         self.assertIn("No earlier catch-up (first catch-up: last 24h).", prompt)
         self.assertNotIn("Last catch-up:", prompt)
-        self.assertNotIn("--parent", prompt)
+        self.assertIn(f"--parent {second['code']}", prompt)
+        self.assertNotIn(f"--parent {first['code']}", prompt)
 
     def test_newer_failed_request_after_older_rollup_anchors_to_older_rollup_timestamp(self) -> None:
         """A newer failed request after an older rollup must not advance the catch-up anchor timestamp."""
@@ -341,6 +342,9 @@ class WorkspaceCatchupTests(unittest.TestCase):
             d.close()
         for code, cands in ((res["code"], "OS11,OS12"), (skilled["code"], "OS11")):
             prompt = prompts[code]
+            self.assertIn(f"For steer ask use --topic catchup-ops --closes {code}", prompt)
+            self.assertIn(f"For steer notice use --topic catchup-ops --parent {code} without --closes", prompt)
+            self.assertIn(f"steer done {code} --proof", prompt)
             step0 = prompt.index("0) Settle each Waiting item before the rollup")
             self.assertLess(step0, prompt.index("1) "))
             for phrase in ('steer done CODE --proof "<what shipped, where to check>"',
@@ -659,7 +663,7 @@ trigger_label = "Catch me up button"
             plain_rollup = d.create_item(
                 owner="ops", target_agent="ops-orchestrator", kind="notice",
                 subject="Fallback rollup", body="No skill used.",
-                topic_key="catchup-ops", closes_codes=[req_plain["code"]],
+                topic_key="catchup-ops", parent_code=req_plain["code"],
             )
         finally:
             d.close()
@@ -767,7 +771,7 @@ trigger = "on-demand"
             legit = d.create_item(
                 owner="ops", target_agent="ops-orchestrator", kind="notice",
                 subject="Real catch-up", body="First rollup.",
-                topic_key="catchup-ops", closes_codes=[req["code"]],
+                topic_key="catchup-ops", parent_code=req["code"],
             )
             self.assertEqual(
                 app.get_item(legit["code"]).get("skill_ref"),
@@ -792,7 +796,7 @@ trigger = "on-demand"
             live_notice = d.create_item(
                 owner="ops", target_agent="ops-orchestrator", kind="notice",
                 subject="Live catch-up v1", body="Skill-backed summary.",
-                topic_key="catchup-ops", closes_codes=[req_live["code"]],
+                topic_key="catchup-ops", parent_code=req_live["code"],
             )
             self.assertEqual(
                 app.get_item(live_notice["code"]).get("skill_ref"),
@@ -849,7 +853,7 @@ trigger = "on-demand"
             rollup = d.create_item(
                 owner="ops", target_agent="ops-orchestrator", kind="notice",
                 subject="Ops catch-up", body="All green.",
-                topic_key="catchup-ops", closes_codes=[req["code"]],
+                topic_key="catchup-ops", parent_code=req["code"],
             )
         finally:
             d.close()
@@ -894,7 +898,7 @@ trigger = "on-demand"
         )
         # Round 1: unrelated notices (even with bare topic_key='catchup-ops') sent while a
         # skill-backed catch-up is pending must get skill_ref=None AND leave catchup_exec:<CODE>
-        # intact for the genuine rollup referencing closes_codes=[code].
+        # intact for the genuine rollup referencing the request as its parent.
         req1 = app.request_workspace_catchup("ops")
         self.assertEqual(req1.get("skill"), "catch-up")
         exec_key1 = f"{desk_d.CATCHUP_EXEC_META_PREFIX}{req1['code'].upper()}"
@@ -922,13 +926,13 @@ trigger = "on-demand"
         self.assertIsNone(app.get_item(unrelated_topic["code"]).get("skill_ref"))
         self.assertIsNone(app.get_item(unrelated_normal["code"]).get("skill_ref"))
 
-        # Now the genuine rollup arrives with explicit closes_codes=[req1["code"]] and claims the marker.
+        # Now the genuine rollup arrives with the explicit request parent and claims the marker.
         d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
         try:
             genuine1 = d.create_item(
                 owner="ops", target_agent="ops-orchestrator", kind="notice",
                 subject="Genuine ops catch-up", body="Nothing needs you.",
-                topic_key="catchup-ops", closes_codes=[req1["code"]],
+                topic_key="catchup-ops", parent_code=req1["code"],
             )
             marker_after = d.conn.execute(
                 "SELECT value FROM meta WHERE key = ?", (exec_key1,)
@@ -940,7 +944,7 @@ trigger = "on-demand"
         expected = {"owner": "ops", "id": "catch-up", "label": "catch-up"}
         self.assertEqual(app.get_item(genuine1["code"]).get("skill_ref"), expected)
 
-        # Round 2: same protection when the genuine rollup links via explicit parent_code=[req2["code"]].
+        # Round 2: same protection when a decision links to the request.
         self.now[0] = self.now[0] + dt.timedelta(minutes=6)
         req2 = app.request_workspace_catchup("ops")
         self.assertEqual(req2.get("skill"), "catch-up")

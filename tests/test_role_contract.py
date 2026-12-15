@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -267,6 +268,17 @@ class LadderTests(unittest.TestCase):
         self.tick()
         self.run_for(60)
         self.assertEqual(len(self.wakes()), 1)
+
+    def test_silent_wake_includes_only_the_role_workspace_priority(self) -> None:
+        self.daemon.set_team_priority("product", text="Other team's work")
+        self.daemon.set_team_priority("ops", text="Finish the export")
+        self.stall()
+        self.assertEqual(self.wakes()[0]["prompt_text"], role_contract.WAKE_PROMPT + "\nCurrent team priority: Finish the export")
+
+    def test_silent_wake_survives_unreadable_priorities(self) -> None:
+        with mock.patch("focus_state.read_priorities", side_effect=sqlite3.OperationalError):
+            self.stall()
+        self.assertEqual(self.wakes()[0]["prompt_text"], role_contract.WAKE_PROMPT)
 
     def test_sixty_idle_minutes_without_progress_send_exactly_one_silent_wake(self) -> None:
         self.send = mock.patch.object(steer_cli, "send_via_local_desk").start()  # the only path to a card or a push

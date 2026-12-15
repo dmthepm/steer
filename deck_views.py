@@ -883,6 +883,7 @@ def history_outcome(row: Dict[str, Any], ack: Optional[Dict[str, Any]], now_dt: 
     raw = desk_d.CONTROL_CHAR_RE.sub(" ", str(row.get("reply_text") or "")).strip()
     reply = strip_wire_prefix(raw)
     status = _history_clean_text((ack or {}).get("status"))
+    ack_type = "done" if (ack or {}).get("done") else "working"
     folded = str(row.get("folded_into") or "").strip().upper()
     kind = str(row.get("kind") or "")
     if folded or _HISTORY_FOLDED_RE.match(reply):
@@ -892,7 +893,7 @@ def history_outcome(row: Dict[str, Any], ack: Optional[Dict[str, Any]], now_dt: 
         return {"type": "folded", "text": _history_clean_text(target)}
     if kind == "dump":
         if status:
-            return {"type": "done", "text": status}
+            return {"type": ack_type, "text": status}
         first = str(row.get("summary") or "").strip().split("\n", 1)[0]
         return {"type": "note", "text": _history_clean_text(strip_wire_prefix(first))}
     m_ack = _ACK_REPLY_RE.match(reply)
@@ -908,8 +909,8 @@ def history_outcome(row: Dict[str, Any], ack: Optional[Dict[str, Any]], now_dt: 
             out["status"] = status
         return out
     m_done = _DONE_REPLY_RE.match(reply)
-    if m_done:
-        return {"type": "done", "text": status or _history_clean_text(m_done.group(1) or "")}
+    if m_done and not status:
+        return {"type": "done", "text": _history_clean_text(m_done.group(1) or "")}
     for rx, label in ((_YES_REPLY_RE, "Approved"), (_NO_REPLY_RE, "Declined"), (_HOLD_REPLY_RE, "Held")):
         mm = rx.match(reply)
         if mm:
@@ -919,7 +920,7 @@ def history_outcome(row: Dict[str, Any], ack: Optional[Dict[str, Any]], now_dt: 
                 out["status"] = status
             return out
     if status:
-        return {"type": "done", "text": status}
+        return {"type": ack_type, "text": status}
     if reply:
         at = _parse_iso(row.get("resolved_at") or row.get("created_at"))
         # The agent answered with a follow-up card (still on the deck): that is not a dropped thread.
@@ -1380,6 +1381,8 @@ def _sanitize_ack_entry(raw: Any) -> Optional[Dict[str, Any]]:
     if sender_val and not desk_d.ALERT_ROLE_RE.fullmatch(sender_val):
         sender_val = ""
     out: Dict[str, Any] = {"status": status, "at": at_val or None, "sender": sender_val or None}
+    if isinstance(raw.get("done"), bool):
+        out["done"] = raw["done"]
     proof = _history_clean_text(raw.get("proof"), limit=desk_d.ACK_MAX_PROOF_CHARS)
     if proof and proof != "[redacted]":
         out["proof"] = proof  # `steer done <CODE> --proof`: the evidence the agent closed with

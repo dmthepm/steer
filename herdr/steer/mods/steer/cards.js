@@ -513,7 +513,7 @@ function renderPlaybookTag(v, t, idPrefix, item) {
  * Card header. Feed (`idPrefix === "card"`): a Decision is owner + age only (no DECISION pill, no
  * card code); Action / Alert / FYI lead with their kind badge. Detail keeps the kind pill and code.
  */
-function renderCardHeader(t, sc, idPrefix, item, workspaces, { v = null, badgeLabel, badgeColor, secondaryBadge = "", hintLabel = "", extraChip = null, sev = null }) {
+function renderCardHeader(t, sc, idPrefix, item, workspaces, { v = null, badgeLabel, badgeColor, secondaryBadge = "", hintLabel = "", extraChip = null, sev = null, showCode = idPrefix !== "card" }) {
   const feed = idPrefix === "card";
   const jumpChip = renderJumpChip(t, idPrefix, item, workspaces);
   const pbTag = renderPlaybookTag(v, t, idPrefix, item);
@@ -539,7 +539,7 @@ function renderCardHeader(t, sc, idPrefix, item, workspaces, { v = null, badgeLa
         .child(ownerBadge(t, item.owner, workspaces, { id: `${idPrefix}-owner-${item.code}` }))
         .when(Boolean(modelMark), (el) => el.child(modelMark))
         .when(Boolean(pbTag), (el) => el.child(pbTag))
-        .when(!feed, (el) => el.child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).flex_none().child(String(item.code || ""))))
+        .when(showCode, (el) => el.child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).flex_none().child(String(item.code || ""))))
         .when(Boolean(hintLabel), (el) => el.child(pill(t, hintLabel, { fg: t.muted, bg: t.raised })))
         .when(Boolean(extraChip), (el) => el.child(extraChip)),
     )
@@ -1167,7 +1167,7 @@ export function detailSysButton(v, t, item, workspaces = []) {
     .child(div().text_size(typeScale().sub).font_bold().text_color(t.muted).child(">_"));
 }
 
-export function renderDetailView(v, t, item, { workspaces = [], isParked = false, embedded = false, closeable = false, pad = 16, containerW = 0 } = {}) {
+export function renderDetailView(v, t, item, { workspaces = [], isParked = false, embedded = false, closeable = false, compact = false, pad = 16, containerW = 0 } = {}) {
   const sc = semanticColors(t);
   const code = item.code;
   const alert = isAlertItem(item);
@@ -1210,30 +1210,32 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
     .py(pad)
     .gap(12)
     .overflow_y_scrollbar()
-    .child(
-      h_flex()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .child(
-          embedded && !closeable
-            ? div()
-            : actionButton(t, {
-              id: "steer-detail-back",
-              label: embedded ? "× Close" : "← Back to deck",
-              variant: "secondary",
-              onClick: (_e, cx) => v.closeDetail(cx),
-            }),
-        )
-        .child(
-          h_flex()
-            .gap(6)
-            .items_center()
-            .when(Boolean(detailSysButton(v, t, item, workspaces)), (el) => el.child(detailSysButton(v, t, item, workspaces)))
-            .child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).child(String(code || ""))),
-        ),
+    .when(!compact, (el) =>
+      el.child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .justify_between()
+          .child(
+            embedded && !closeable
+              ? div()
+              : actionButton(t, {
+                id: "steer-detail-back",
+                label: embedded ? "× Close" : "← Back to deck",
+                variant: "secondary",
+                onClick: (_e, cx) => v.closeDetail(cx),
+              }),
+          )
+          .child(
+            h_flex()
+              .gap(6)
+              .items_center()
+              .when(Boolean(detailSysButton(v, t, item, workspaces)), (r) => r.child(detailSysButton(v, t, item, workspaces)))
+              .child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).child(String(code || ""))),
+          ),
+      ),
     )
-    .child(renderCardHeader(t, sc, "detail", item, workspaces, { v, badgeLabel, badgeColor, secondaryBadge, hintLabel, sev }))
+    .child(renderCardHeader(t, sc, "detail", item, workspaces, { v, badgeLabel, badgeColor, secondaryBadge, hintLabel, sev, showCode: !compact }))
     .child(div().text_size(typeScale().title).font_bold().text_color(t.foreground).child(String(item.subject || "(untitled)")));
 
   const ts = typeScale();

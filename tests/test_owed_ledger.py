@@ -259,7 +259,7 @@ class CloseTests(OwedFixture):
         self.d.decide_item(status, "ack", "")
         self.assertEqual(self.waiting(), [code], "a read status notice never closes the ask")
         self.tick()
-        self.d.create_item(owner="ops", kind="notice", subject="Shipped", body="It is live.", parent_code=code, closes_codes=[code])
+        self.ask("Schedule the next release?", parent_code=code, closes_codes=[code])
         self.assertEqual(self.waiting(), [])
 
     def test_same_topic_notice_does_not_close_either(self) -> None:
@@ -287,10 +287,10 @@ class ClosesTests(OwedFixture):
     TOPIC = "rollup:ops"
 
     def closer(self, path: str, closes):
-        """A notice that names ``closes``: a fresh card, or an in-place refresh of the live card on its topic."""
+        """A new decision or an in-place refresh of an identical live decision."""
         if path == "fresh":
-            return self.d.create_item(owner="ops", kind="notice", subject="Shipped", body="It is live.", closes_codes=closes)
-        res = self.d.create_item(owner="ops", kind="notice", subject="Rollup", body=f"Refreshed at {self.now}",
+            return self.d.create_item(owner="ops", kind="question", subject="Publish?", body="Ready.", closes_codes=closes)
+        res = self.d.create_item(owner="ops", kind="question", subject="Rollup", body="Ready.", options=AB,
                                  topic_key=self.TOPIC, closes_codes=closes)
         self.assertTrue(res["updated"], "the existing-topic path: the live card was refreshed in place")
         return res
@@ -302,10 +302,33 @@ class ClosesTests(OwedFixture):
     def keys(self, code):
         return self.meta(f"dismissed_waiting:{code}"), self.meta(f"waiting_closed_by:{code}")
 
+    def test_notice_refuses_whole_bundle_before_insert_or_topic_refresh(self) -> None:
+        owed = self.ask()
+        self.tap(owed)
+        flagged = self.ask("Needs a rewrite")
+        self.d.flag_fix_resend(flagged, "too long")
+        self.d.drain_deliveries()
+        live = self.d.create_item(owner="ops", kind="notice", subject="Original", body="First.", topic_key=self.TOPIC)
+        other = self.d.create_item(owner="ops", kind="notice", subject="Earlier", body="Earlier.")["code"]
+        for target in (owed, flagged):
+            for topic in (None, self.TOPIC):
+                with self.subTest(target=target, topic=topic):
+                    before = self.d.conn.total_changes
+                    with self.assertRaisesRegex(ValueError, f"a notice never closes.*steer ack {target}.*steer done {target}"):
+                        self.d.create_item(owner="ops", kind="notice", subject="Starting", body="Checking.",
+                                           parent_code=target, topic_key=topic, closes_codes=[other, target])
+                    self.assertEqual(self.d.conn.total_changes, before)
+                    self.assertEqual(self.keys(target), (None, None))
+                    self.assertIsNone(self.meta(f"{desk_d.WAITING_CLOSED_AT_META_PREFIX}{target}"))
+                    self.assertCountEqual(self.waiting(), [owed, flagged])
+                    self.assertEqual(self.closed(), [])
+        self.assertEqual(desk_d.resolve_item_row(self.d.conn, live["code"])["subject"], "Original")
+        self.assertEqual(desk_d.resolve_item_row(self.d.conn, other)["status"], "open")
+
     def matrix(self, path: str) -> None:
         live = None
         if path == "existing-topic":
-            live = self.d.create_item(owner="ops", kind="notice", subject="Rollup", body="First.", topic_key=self.TOPIC)["code"]
+            live = self.ask("Rollup", topic_key=self.TOPIC)
         open_q = self.ask("An open decision")
         fyi = self.d.create_item(owner="ops", kind="notice", subject="Build green", body="All checks passed.")["code"]
         self.d.decide_item(fyi, "ack", "")
@@ -319,7 +342,7 @@ class ClosesTests(OwedFixture):
         self.d.ack_item(owner="ops", code=proved, proof="Shipped in 1a2b3c4")
         by_card = self.ask("Closed by a card before")
         self.tap(by_card)
-        first = self.d.create_item(owner="ops", kind="notice", subject="First closer", body="Done.", closes_codes=[by_card])["code"]
+        first = self.ask("Follow up?", closes_codes=[by_card])
         owed = self.ask("Still owed")
         self.tap(owed)
         self.assertEqual(sorted(self.waiting()), sorted([shared, owed]))
@@ -356,7 +379,7 @@ class ClosesTests(OwedFixture):
         for path in ("fresh", "existing-topic"):
             with self.subTest(path=path):
                 if path == "existing-topic":
-                    self.d.create_item(owner="ops", kind="notice", subject="Rollup", body="First.", topic_key=self.TOPIC)
+                    self.ask("Rollup", topic_key=self.TOPIC)
                 flagged = self.ask(f"Badly formatted card ({path})")
                 self.d.flag_fix_resend(flagged, "too long")
                 self.d.drain_deliveries()
@@ -390,7 +413,7 @@ class ClosesTests(OwedFixture):
     def test_a_card_close_is_dated_when_it_happened_and_only_once(self) -> None:
         # Security round on a720ef5: closed_24h dated a card close by the closer card's creation time, so a
         # 26-hour-old topic card refreshed with --closes took today's obligation out of Working and listed nothing.
-        live = self.d.create_item(owner="ops", kind="notice", subject="Rollup", body="First.", topic_key=self.TOPIC)["code"]
+        live = self.ask("Rollup", topic_key=self.TOPIC)
         self.tick(hours=26)
         owed = self.ask("Owed today")
         self.tap(owed)
@@ -1068,6 +1091,56 @@ class OwedViewTests(OwedFixture):
                                 snapshot_base_dir=snap_base or (self.root / "snaps"))
         return rc, out.getvalue(), err.getvalue()
 
+    def test_notice_cli_preflight_protects_local_and_workspace_obligations(self) -> None:
+        _, owed, dump, _, prod = self.seed()
+        flagged = self.ask("Needs correction")
+        self.d.flag_fix_resend(flagged, "too long")
+        self.d.drain_deliveries()
+        argv = ["notice", "--subject", "Progress", "--body", "Checking the release."]
+        snap = self.root / "snaps"
+        (snap / "product").mkdir(parents=True)
+        inbox_sync.export_business_card_snapshots(self.d, snap)
+        with mock.patch("steer_cli.send_via_local_desk") as local, mock.patch("steer_cli.send_via_business_gate") as gate:
+            for code in (owed, dump, flagged, prod):
+                user = "product-agent" if code == prod else None
+                opts = [] if user else ["--db", str(self.db_path), "--owner", "ops"]
+                for flag in ("--dry-run", "--send"):
+                    with self.subTest(code=code, flag=flag):
+                        rc, _, err = self._cli(argv + opts + ["--parent", code, "--closes", code, flag], user=user)
+                        self.assertEqual(rc, 1)
+                        self.assertIn("a notice never closes an owed item", err)
+                        self.assertIn("--until", err)
+                        self.assertIn(f"steer done {code} --proof", err)
+                        self.assertIn(code, self.waiting())
+                        self.assertIsNone(self.meta(f"dismissed_waiting:{code}"))
+                        self.assertIsNone(self.meta(f"waiting_closed_by:{code}"))
+            local.assert_not_called()
+            gate.assert_not_called()
+
+    def test_incomplete_workspace_ledger_allows_only_confirmed_open_folds(self) -> None:
+        snap_dir = self.root / "snaps" / "product"
+        snap_dir.mkdir(parents=True)
+        snap = {"business": "product", "owed": {"complete": False, "truncated": ["owed"], "owed": []},
+                "cards": [{"code": "PS1", "owner": "product", "kind": "notice", "status": "open"}]}
+        (snap_dir / steer_cli.SNAPSHOT_FILENAME).write_text(json.dumps(snap), encoding="utf-8")
+        argv = ["notice", "--subject", "Release news", "--body", "The release is live.", "--dry-run", "--closes"]
+        rc, _, err = self._cli(argv + ["PS1"], user="product-agent")
+        self.assertEqual(rc, 0, err)
+        rc, _, err = self._cli(argv + ["PS1,PS2"], user="product-agent")
+        self.assertEqual(rc, 1)
+        self.assertIn("cannot verify PS2 is open", err)
+
+    def test_notice_cli_still_folds_an_open_unread_notice(self) -> None:
+        old = self.d.create_item(owner="ops", kind="notice", subject="Earlier", body="Earlier.")["code"]
+        with mock.patch("steer_cli.push_new_local_card", return_value={}):
+            rc, out, err = self._cli(["notice", "--subject", "Release news", "--body", "The release is live.",
+                                      "--owner", "ops", "--closes", old, "--db", str(self.db_path), "--send", "--json"])
+        self.assertEqual(rc, 0, err)
+        result = json.loads(out)["delivery"]["result"]
+        self.assertEqual(result["folded"], [old])
+        self.assertEqual(desk_d.resolve_item_row(self.d.conn, old)["folded_into"], result["code"])
+        self.assertIsNone(self.meta(f"waiting_closed_by:{old}"))
+
     def test_cli_owed_json_and_human(self) -> None:
         open_q, owed_q, dump, closed, prod = self.seed()
         rc, out, err = self._cli(["owed", "--workspace", "ops", "--db", str(self.db_path), "--json"])
@@ -1288,7 +1361,7 @@ class OwedViewTests(OwedFixture):
         carded = self.ask("Closed by a card")
         self.tap(carded)
         self.tick(minutes=5)
-        closer = self.d.create_item(owner="ops", kind="notice", subject="Shipped", body="It is live.", closes_codes=[carded])["code"]
+        closer = self.d.create_item(owner="ops", kind="action", subject="Check release", body="Check the release.", closes_codes=[carded])["code"]
         self.tick(minutes=5)
         late = self.ask("Closed with proof later")
         self.tap(late)

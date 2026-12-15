@@ -104,6 +104,35 @@ test("five words: every status renders its shape AND its literal words, worst fi
   assert.match(rowOf(html, "atlas"), /<span class="team-name">Atlas<\/span>/);
 });
 
+test("D619 quiet durations and decay stay on the existing team and role lines", () => {
+  const page = loadPwa();
+  const idle = (owner, name, age) => role(owner, name, "idle", { state_since_ts: NOW - age });
+  const data = snapshot([], [
+    role("garden", "unknown", "idle"), idle("garden", "cold", 2 * DAY),
+    idle("garden", "today", 6 * 3600), idle("garden", "fresh", 120),
+    idle("atlas", "docs", 6 * 3600), idle("ops", "review", 2 * DAY), role("relay", "notes", "idle"),
+  ]);
+  const closed = teamsHtml(page, data);
+  for (const [owner, tier, line] of [
+    ["garden", "fresh", "0 of 4 agents · quiet · 2m"], ["atlas", "today", "0 of 1 agent · quiet · 6h"],
+    ["ops", "cold", "0 of 1 agent · quiet · 2d"], ["relay", "", "0 of 1 agent · quiet"],
+  ]) {
+    const row = rowOf(closed, owner);
+    assert.equal(lineOf(closed, owner), line);
+    assert.ok(row.includes(`aria-label="${page.ctx.ownerName(owner)}: ${line}"`));
+    assert.equal(row.match(/is-idle-(\w+)/)?.[1] || "", tier);
+    assert.doesNotMatch(row, /team-body|team-role/);
+  }
+  open(page, "team:garden", "quiet:garden");
+  const row = rowOf(teamsHtml(page, data), "garden");
+  assert.match(row, /class="team-row is-quiet is-open"/);
+  const roles = [...row.matchAll(/class="team-role is-quiet(?: is-idle-(\w+))?" data-agent-name="(\w+)"[^>]*>(.*?)<\/div>/g)];
+  assert.deepEqual(roles.map(([, tier, name, body]) => [name, tier, body.match(/team-role-meta is-age">([^<]+)/)?.[1]]), [
+    ["fresh", "fresh", "2m"], ["today", "today", "6h"], ["cold", "cold", "2d"], ["unknown", undefined, undefined],
+  ]);
+  assert.doesNotMatch(roles.at(-1)[3], /team-role-meta|—|0m/);
+});
+
 test("Teams · N active counts teams with a working agent, whatever their status word", () => {
   const page = loadPwa();
   // north waits on you with 1 working, ledger is stalled with 1 working, atlas and ops work: four teams.
@@ -412,6 +441,8 @@ test("editor: one inline field (80 chars) with Save and Cancel, and Clear only w
   assert.equal(page.run('openSystemTiles.has("team:north")'), true, "editing opens the row");
   let north = rowOf(page.scroll.innerHTML, "north");
   assert.match(north, /<form class="team-pri-form" data-team-form="north" novalidate><input class="team-pri-input" id="teamPriorityInput" type="text" maxlength="80" [^>]*aria-label="Priority for North" [^>]*value="Get artists through first payout" data-owner="north">/);
+  assert.ok(north.includes('aria-describedby="teamPriorityHelp"'));
+  assert.ok(north.includes('id="teamPriorityHelp" class="team-pri-help">Shared with the team on save, wakes and replies.</span>'));
   assert.equal((page.scroll.innerHTML.match(/id="teamPriorityInput"/g) || []).length, 1, "one field at a time");
   assert.deepEqual([...north.matchAll(/<button class="team-btn[^"]*" type="(submit|button)"(?: data-team-act="([a-z]+)" data-owner="north")?>([^<]*)</g)].map((m) => [m[1], m[2] || "", m[3]]),
     [["submit", "", "Save"], ["button", "cancel", "Cancel"], ["button", "clear", "Clear"]]);
@@ -596,7 +627,7 @@ test("guards: an invalid owner sends nothing, Retry needs a failed request, and 
   await page.ctx.sendTeamPriority("night-shift_2", { renew: true });
   assert.deepEqual(sent, [{ url: "/api/team/night-shift_2/priority", body: '{"renew":true}' }]);
   const src = read("static/js/teams.js");
-  assert.doesNotMatch(src, /\/api\/dump|\/api\/reply|\/api\/workspace\/|steer focus|steer ask/, "saving a priority asks no agent and sends no card");
+  assert.doesNotMatch(src, /\/api\/dump|\/api\/reply|\/api\/workspace\/|steer focus|steer ask/, "the editor only saves the line and leaves delivery to the server");
   assert.equal((src.match(/fetch\(/g) || []).length, 1, "one request in the file: the PUT");
 });
 

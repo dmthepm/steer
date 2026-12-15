@@ -30,6 +30,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 # ---- Shared shapes and caps ----
 
 MAX_OUTBOUND_TEXT = 2000
+MAX_CLOSES_CODES = 10  # Only the first ten --closes targets participate in the transaction.
 MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 # The deck renders at most MAX_CONTEXT_TEXT chars of context; the CLI refuses anything longer instead of
 # letting the server truncate it silently, and tips at CONTEXT_WARN_CHARS (cards over it draw free-text replies).
@@ -48,6 +49,13 @@ TOPIC_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9:._-]{0,63}$")
 ROUTINE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 CARD_CODE_RE = re.compile(r"^[A-Z]{1,3}[1-9][0-9]{0,4}$")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def notice_close_error(code: str) -> str:
+    return (
+        f'a notice never closes an owed item ({code}). While working, use steer ack {code} "<status>" --until <time> --send. '
+        f'When finished, use steer done {code} --proof "<what shipped>". For a follow-up, use steer ask or steer action.'
+    )
 
 
 def code_meta_key_sql(prefix: str, code_col: str = "items.code") -> str:

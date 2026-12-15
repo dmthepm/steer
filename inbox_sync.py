@@ -1096,6 +1096,7 @@ def export_business_card_snapshots(
         businesses = tuple(k for k in desk_d.OWNERS if k != local_owner and SNAPSHOT_BUSINESS_RE.fullmatch(k))
         # Strictly non-secret public palette metadata so workspace agents theme visuals to the operator's PWA.
         operator_theme = daemon.get_operator_theme()
+        priorities = daemon.get_team_priorities()
         for biz in businesses:
             try:
                 biz_fd = os.open(biz, o_flags, dir_fd=base_fd)
@@ -1160,6 +1161,7 @@ def export_business_card_snapshots(
                         "exported_at": exported_at,
                         "open_count": open_count,
                         "operator_theme": operator_theme,
+                        "priority": priorities.get(biz),
                         "focus": focus_state.load_focus_state(daemon.db_path.parent, allowed_owners=[biz]),
                         "owed": _snapshot_owed(daemon.conn, biz, now),
                         "cards": cards,

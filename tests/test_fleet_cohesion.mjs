@@ -58,11 +58,49 @@ test("D248 fleetByTeam: every configured team is one row (no cap), worst status 
   // A bare-shell role is down inside its team; the team's own word stays the server's.
   assert.deepEqual(by.shop.active.map((r) => [r.name, r.status.key]), [["shop-catalog", "down"], ["shop-orchestrator", "working"]]);
   assert.deepEqual(by.personal.active, []);
-  assert.deepEqual(by.personal.quiet.map((r) => r.name), ["personal-orchestrator", "personal-notes"]);
+  assert.deepEqual(by.personal.quiet.map((r) => r.name), ["personal-notes", "personal-orchestrator"]);
   for (const t of teams) {
     assert.deepEqual(Object.keys(t).sort(), ["active", "cards", "isSystem", "letter", "line", "moreCards", "owner", "priority", "pulse", "quiet",
-      "roster", "size", "status", "teamName", "working"], "one team shape for both clients");
+      "quietAgeText", "quietTier", "roster", "size", "status", "teamName", "working"], "one team shape for both clients");
     assert.doesNotMatch(t.line, /\d+ working|ready|standby|Clear/i);
+  }
+});
+
+test("D619 quiet roles sort by age then display label, with missing ages last and tickets intact", () => {
+  const nowSec = 2_000_000;
+  const idle = (name, age, extra) => role("ops", name, "idle", { state_since_ts: nowSec - age, ...extra });
+  const fleet = [
+    role("ops", "Missing", "idle", { working_started_at: nowSec - 10 }),
+    idle("Old", 172800), idle("Recent", 120), idle("Later", 21600),
+    idle("Z", 120, { display_label: "First", ticket_meta: { ticket: "T-7" } }),
+    idle("Ahead", -301, { role_kind: "orchestrator" }),
+  ];
+  const [team] = core.fleetByTeam(fleet, [], { nowSec }).teams;
+  assert.deepEqual(team.quiet.map(r => [r.label, r.idleAgeSec, r.idleTier, r.meta, r.isIdleAge]), [
+    ["First", 120, "fresh", "T-7", false], ["Recent", 120, "fresh", "2m", true],
+    ["Later", 21600, "today", "6h", true], ["Old", 172800, "cold", "2d", true],
+    ["Ahead", null, "unknown", "", false], ["Missing", null, "unknown", "", false],
+  ]);
+  assert.deepEqual([team.line, team.quietTier, team.quietAgeText], ["0 of 6 agents · quiet · 2m", "fresh", "2m"]);
+  const [working] = core.fleetByTeam([...fleet, role("ops", "Busy", "working", { state_since_ts: nowSec - 120 })], [], { nowSec }).teams;
+  assert.deepEqual([working.line, working.quietTier, working.quietAgeText], ["1 of 7 agents · working", "", ""]);
+  assert.deepEqual([working.active[0].idleTier, working.active[0].idleAgeSec, working.active[0].meta], ["", null, "2m"]);
+  const [stale] = core.fleetByTeam(fleet, [], { nowSec, staleAgeSec: 180 }).teams;
+  assert.deepEqual([stale.line, stale.quietTier, stale.quietAgeText, stale.quiet], ["— · last seen 3m ago", "", "", []]);
+});
+
+test("D619 quiet team ages change tier at exactly 2h and 24h and never invent a duration", () => {
+  const nowSec = 2_000_000;
+  for (const [age, tier, text] of [
+    [-300, "fresh", "<1m"], [0, "fresh", "<1m"], [7199, "fresh", "1h"], [7200, "today", "2h"],
+    [86399, "today", "23h"], [86400, "cold", "1d"], [14 * 86400, "cold", "2w"],
+  ]) {
+    const [team] = core.fleetByTeam([role("ops", "Docs", "done", { state_since_ts: nowSec - age })], [], { nowSec }).teams;
+    assert.deepEqual([team.quietTier, team.quietAgeText, team.line], [tier, text, `0 of 1 agent · quiet · ${text}`]);
+  }
+  for (const ts of [undefined, null, 0, -1, "123", NaN, Infinity, nowSec + 301]) {
+    const [team] = core.fleetByTeam([role("ops", "Docs", "idle", { state_since_ts: ts })], [], { nowSec }).teams;
+    assert.deepEqual([team.quietTier, team.quietAgeText, team.line, team.quiet[0].meta], ["", "", "0 of 1 agent · quiet", ""]);
   }
 });
 
@@ -544,6 +582,22 @@ test("PWA Live HS622: each host state paints as approved (healthy, busy, Mem Sta
   assert.deepEqual(mac.map((r) => [r.row, r.cls]), [["Mem Unavailable", "is-unknown"], ["Disk 61%", "is-unknown"], ["Swap Unavailable", "is-unknown"], ["Load 0.5×", "is-ok"]]);
   assert.ok(!mac.some((r) => r.cls.includes("is-word")), "no stall word without PSI");
   assert.ok(!mac.some((r) => r.row.startsWith("Swap 0%")), "no calm 0% swap without a reading");
+});
+
+test("PWA Live shows the triggering full stall and keeps nearly full swap amber", () => {
+  const ctx = loadPwa();
+  const tiles = [
+    { id: "pressure", group: "host", label: "Pressure", value: "1.9%", pct: 1.9, level: "warn",
+      detail: "Full stall · early", more: ["Memory PSI full avg60: 1.9% · some avg60: 2.1%",
+        "Live warns early · host-pressure needs sustained stalls"] },
+    { id: "swap", group: "host", label: "Swap", value: "98.9%", pct: 98.9, level: "warn", detail: "mild stall" },
+  ];
+  vm.runInContext('openSystemTiles.add("band:host"); openSystemTiles.add("local:pressure")', ctx);
+  const html = ctx.renderLiveSegment({ tiles, collected_at: nowIso() }, scopes);
+  assert.deepEqual(hostRows(html).map(r => [r.row, r.cls]), [["Swap 99%", "is-warn"]]);
+  assert.match(html, /tile-value">1\.9%<[\s\S]*width:1\.9%[\s\S]*Full stall · early/);
+  assert.match(html, /full avg60: 1\.9% · some avg60: 2\.1%[\s\S]*host-pressure/);
+  assert.match(html, /tile-value">98\.9%<[\s\S]*mild stall/);
 });
 
 test("PWA Live HS622: a stale or failed reading blanks the host rows, names its age, and blanks expanded Host tiles", () => {

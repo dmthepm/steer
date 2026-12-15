@@ -363,7 +363,7 @@ class TileAdapterTests(unittest.TestCase):
         tiles = {t["id"]: t for t in system_tiles.host_tiles(m)}
         # HS622: memory PSI crit names the Memory row itself: Stalled, red, with the occupancy bar kept.
         self.assertEqual((tiles["memory"]["level"], tiles["memory"]["vital"], tiles["memory"]["pct"]), ("crit", "Stalled", 94.0))
-        self.assertEqual((tiles["pressure"]["level"], tiles["pressure"]["detail"]), ("crit", "High"))
+        self.assertEqual((tiles["pressure"]["level"], tiles["pressure"]["detail"]), ("crit", "Some stall · high"))
         self.assertEqual(tiles["swap"]["level"], "crit")
         self.assertEqual((tiles["disk-scratch"]["level"], tiles["disk-scratch"]["value"]), ("crit", "96%"))
         missing = {t["id"]: t for t in system_tiles.host_tiles({"psi": None, "ram": {}})}
@@ -473,6 +473,69 @@ class TileAdapterTests(unittest.TestCase):
         t = self._host(psi={"level": "warn", "some_avg60": 6.0, "full_avg60": 0.5}, psi_io={"full_avg60": 30.0}, load=[20.0, 1, 1])
         self.assertEqual((t["memory"]["vital"], t["memory"]["level"]), ("Slowing", "warn"))
         self.assertNotIn("vital", t["disk-root"], "a Slowing memory row still wins over IO")
+
+    def test_pressure_names_the_metric_that_reached_the_level(self):
+        cases = [
+            (2.1, 0.9, "ok", 2.1, "Healthy"),
+            (2.1, 1.0, "warn", 1.0, "Full stall · early"),
+            (2.1, 1.9, "warn", 1.9, "Full stall · early"),
+            (5.0, 1.9, "warn", 5.0, "Some stall · early"),
+            (19.9, 5.0, "crit", 5.0, "Full stall · high"),
+            (20.0, 5.0, "crit", 20.0, "Some stall · high"),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "memory"
+            for some, full, level, avg, detail in cases:
+                with self.subTest(some=some, full=full):
+                    path.write_text(f"some avg10=0 avg60={some} avg300=0\nfull avg10=0 avg60={full} avg300=0\n")
+                    psi = system_status.collect_memory_pressure(path)
+                    tile = self._host(psi=psi)["pressure"]
+                    self.assertEqual((tile["level"], tile["value"], tile["pct"], tile["detail"]),
+                                     (level, f"{avg:.1f}%", avg, detail))
+                    self.assertIn(f"some avg60: {some:.1f}%", tile["more"][0])
+                    self.assertIn(f"full avg60: {full:.1f}%", tile["more"][0])
+                    self.assertRegex(tile["more"][1], "early.*host-pressure.*sustained")
+                    if detail.startswith("Full"):
+                        alerts = _collect(_snapshot(machine=_machine(psi=psi)))["alerts"]
+                        self.assertEqual(alerts, [f"{HOST} memory pressure {avg:.1f}% (full stall)"])
+
+    def test_swap_needs_memory_stress_to_go_red(self):
+        for level, ram, pct, expected in [
+            ("warn", {"avail_gb": 15, "used_pct": 53}, 98.9, "warn"),
+            ("warn", {"avail_gb": 4, "used_pct": 85}, 100, "warn"),
+            ("warn", {"avail_gb": 15}, 85, "warn"),
+            ("warn", {"avail_gb": 15}, 84.9, "ok"),
+            ("warn", {"avail_gb": 3.9}, 95, "crit"),
+            ("warn", {"avail_gb": 8, "used_pct": 85.1}, 99, "crit"),
+            ("warn", {"avail_gb": 8, "total_gb": 64}, 99, "crit"),
+            ("warn", {"avail_gb": 8, "avail_pct": 14}, 99, "crit"),
+            ("crit", {"avail_gb": 15}, 95, "crit"),
+            ("crit", {"avail_gb": 15}, 94.9, "warn"),
+            (None, {"avail_gb": 15}, 99, "ok"),
+            (None, {"avail_gb": 3}, 99, "crit"),
+        ]:
+            with self.subTest(level=level, ram=ram, pct=pct):
+                psi = {"level": level, "some_avg60": 6.1, "full_avg60": 5 if level == "crit" else 1.9} if level else None
+                tile = self._host(ram=ram, psi=psi, swap={"used_pct": pct, "cold": False})["swap"]
+                self.assertEqual((tile["level"], tile["pct"]), (expected, pct))
+                if level == expected == "warn":
+                    self.assertIn("mild stall", tile["detail"])
+
+    def test_high_swap_returns_to_cold_when_psi_recovers(self):
+        original = Path.read_text
+
+        def read(path, *args, **kwargs):
+            if str(path) == "/proc/meminfo":
+                return "MemTotal: 33554432 kB\nMemAvailable: 3145728 kB\nSwapTotal: 8388608 kB\nSwapFree: 0 kB\n"
+            if str(path) == "/proc/pressure/memory":
+                return "some avg10=0 avg60=0 avg300=0\nfull avg10=0 avg60=0 avg300=0\n"
+            return original(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", read):
+            machine = system_status.collect_machine({})
+        self.assertTrue(machine["swap"]["cold"])
+        swap = self._host(**machine)["swap"]
+        self.assertEqual((swap["level"], swap["value"], swap["pct"]), ("ok", "Cold", 100))
 
     def test_hs622_disk_stalled_needs_io_pressure_and_a_backed_up_load(self):
         stalled = self._host(load=[30.0, 25.0, 20.0], psi_io={"some_avg60": 40.0, "full_avg60": 30.0})

@@ -489,6 +489,25 @@ test("V04-3. Unified Activity (Working | Later | History), Acked filter, agent-n
   await mod.close(cx);
 });
 
+test("History marks progress with the Working square and reserves the check for Done", () => {
+  const progress = { type: "working", text: "Checking" };
+  assert.deepEqual(core.formatHistoryOutcome(progress),
+    { tone: "working", letter: "", label: "Working", text: "Checking", line: "Working · Checking" });
+  const row = (outcome) => byId(activity.renderHistoryRow({}, THEME, { code: "T9", outcome }), "activity-outcome-T9");
+  const working = row(progress);
+  assert.equal(texts(working), "Working · Checking");
+  assert.equal(working.items[0].props.bg, ui.semanticColors(THEME).rec);
+  assert.equal(working.items[0].props.size, 7);
+  const checks = (el) => findAll(el, (n) => n.props.path?.endsWith("check.svg")).length;
+  assert.equal(checks(working), 0);
+  const choice = row({ type: "chose", letter: "B", text: "Wait", status: "Checking" });
+  assert.match(texts(choice), /Chose B/);
+  assert.equal(checks(choice), 0);
+  const finished = row({ type: "done", text: "Verified" });
+  assert.equal(texts(finished), "Done · Verified");
+  assert.equal(checks(finished), 1);
+});
+
 test("V04-4. Live view: segmented multi-tank Codex quota in the vitals band + full tile on expand, clean host strip", async () => {
   h.reset();
   setStage("triage");
@@ -2555,5 +2574,52 @@ test("V04-21. Mission Deck clears off-list detail on view switch and offers Clos
   mod.refresh(cx);
   await cx.flush();
   assert.equal(mod.detailCode, null, "refresh drops detail when its card leaves open/parked state");
+  await mod.close(cx);
+});
+
+test("V04-22. Compact drill-in deduplicates card code and places >_ terminal button in the back bar", async () => {
+  h.reset();
+  setStage("triage");
+  const card = {
+    code: "PS792",
+    owner: "product",
+    kind: "question",
+    status: "open",
+    subject: "Compact drill-in header check",
+    body: "Verify code renders once in the back bar beside >_.",
+    created_at: new Date().toISOString(),
+  };
+  const workspaces = [
+    { id: "ops", label: "System", kind: "system" },
+    { id: "product", label: "Product" },
+  ];
+  const { mod, cx } = await bootMod("mission", {
+    config: { workspaces },
+    items: [card],
+    parked_actions: [],
+  });
+  // Narrow Mission width triggers compact single-column drill-in.
+  mod.missionWidth = 420;
+  mod.openDetail("PS792", cx);
+  mod.compactDrillOpen = true;
+  await cx.flush();
+
+  const tree = mod.render(cx);
+  const backBar = byId(tree, "mission-compact-back-bar");
+  const detailBody = byId(tree, "detail-body");
+  assert.ok(backBar, "compact back bar renders");
+  assert.ok(detailBody, "detail body renders");
+  assert.match(texts(backBar), /Back to Deck/, "back button sits on left of back bar");
+  assert.match(texts(backBar), /PS792/, "card code sits in back bar");
+  assert.ok(byId(backBar, "steer-detail-sys"), ">_ terminal button sits in compact back bar");
+  assert.equal(byId(detailBody, "steer-detail-sys"), null, "detail-body omits duplicate >_ button in compact mode");
+  assert.doesNotMatch(texts(detailBody), /\bPS792\b/, "detail-body omits duplicate PS792 code in compact drill-in");
+
+  // Non-compact (wide 2-pane split) keeps the detail-body top row intact.
+  mod.missionWidth = 1000;
+  const wideTree = mod.render(cx);
+  assert.equal(byId(wideTree, "mission-compact-back-bar"), null, "no compact back bar in wide split view");
+  assert.ok(byId(byId(wideTree, "detail-body"), "steer-detail-sys"), "wide split view keeps >_ button in detail-body");
+  assert.match(texts(byId(wideTree, "detail-body")), /PS792/, "wide split view keeps card code in detail-body");
   await mod.close(cx);
 });

@@ -2125,7 +2125,11 @@ def test_push(env: Env, cfg: Dict[str, Any]) -> List[Dict[str, str]]:
 
 
 def phase_phone(env: Env) -> List[Dict[str, str]]:
-    import webpush
+    try:
+        import webpush
+    except ModuleNotFoundError:
+        return [check("phone.webpush", "warn", "webpush module not installed on this account (operator server only)",
+                      "run steer doctor --phase roles on workspace accounts")]
     out: List[Dict[str, str]] = []
     cfg, _ = load_config_for_doctor(env)
     cfg_subject = cfg["mail_subject"] if cfg else ""

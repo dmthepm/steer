@@ -1691,7 +1691,7 @@ function historyText(raw, max = 120) {
 }
 
 /**
- * One outcome line for a thread: { tone, letter, label, text, line }. tone is chose | done | waiting | note |
+ * One outcome line for a thread: { tone, letter, label, text, line }. tone is chose | working | done | waiting | note |
  * read | folded | replied. Never shows a raw `steer:` prefix or a bare "Acknowledged".
  */
 export function formatHistoryOutcome(outcome) {
@@ -1704,6 +1704,7 @@ export function formatHistoryOutcome(outcome) {
   let label = "";
   let body = text;
   if (type === "chose") label = letter ? `Chose ${letter}` : "Chose";
+  else if (type === "working") label = "Working";
   else if (type === "done") label = "Done";
   else if (type === "waiting") { label = "No update"; body = text ? `You said “${truncateText(text, 90)}”` : ""; }
   else if (type === "replied") { label = "You said"; body = text ? `“${truncateText(text, 100)}”` : ""; }
@@ -2587,21 +2588,56 @@ export function roleVendor(a) {
   return ownValue(VENDOR_LABELS, fleetProviderKey(a)) || "";
 }
 
+export const IDLE_FRESH_SEC = 2 * 3600;
+export const IDLE_TODAY_SEC = 24 * 3600;
+export const IDLE_FUTURE_SKEW_SEC = 300;
+
+/** Short idle age: "<1m", "18m", "3h", "4d", "2w"; "—" when the age is not a finite number >= 0. */
+export function formatShortIdleAge(ageSec) {
+  if (typeof ageSec !== "number" || !Number.isFinite(ageSec) || ageSec < 0) return "—";
+  if (ageSec < 60) return "<1m";
+  if (ageSec < 3600) return `${Math.floor(ageSec / 60)}m`;
+  if (ageSec < 86400) return `${Math.floor(ageSec / 3600)}h`;
+  if (ageSec < 14 * 86400) return `${Math.floor(ageSec / 86400)}d`;
+  return `${Math.floor(ageSec / (7 * 86400))}w`;
+}
+
 /**
- * One role row: { name, label, status, vendor, meta, ticketUrl, agent }. `meta` is the role's ticket, else how
- * long it has held a state that is not quiet ("1h 12m").
+ * Recency of one idle agent from its own `state_since_ts` (epoch seconds):
+ * { tier: "fresh" | "today" | "cold" | "unknown", ageSec, label, activeToday }.
+ * Missing, non-numeric, <= 0 or more than 5 minutes in the future reads "unknown" / "—" (never a fake "0m");
+ * smaller forward clock skew clamps to age 0.
  */
+export function classifyIdleRecency(agent, nowSec) {
+  const unknown = { tier: "unknown", ageSec: null, label: "—", activeToday: false };
+  const ts = ownValue(agent, "state_since_ts");
+  if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) return unknown;
+  if (typeof nowSec !== "number" || !Number.isFinite(nowSec) || nowSec <= 0) return unknown;
+  const diff = nowSec - ts;
+  if (diff < -IDLE_FUTURE_SKEW_SEC) return unknown;
+  const ageSec = Math.max(0, Math.floor(diff));
+  const tier = ageSec < IDLE_FRESH_SEC ? "fresh" : (ageSec < IDLE_TODAY_SEC ? "today" : "cold");
+  return { tier, ageSec, label: formatShortIdleAge(ageSec), activeToday: tier !== "cold" };
+}
+
+/** A ticket takes the age slot, but the quiet duration still drives ordering and the team summary. */
 export function roleRowModel(a, nowSec = Date.now() / 1000) {
   const status = roleStatus(a);
   const tm = ownValue(a, "ticket_meta");
   const ticket = tm && typeof tm === "object" ? String(ownValue(tm, "ticket") ?? "") : "";
-  const since = [ownValue(a, "working_started_at"), ownValue(a, "state_since_ts")]
-    .find((ts) => typeof ts === "number" && Number.isFinite(ts) && ts > 0 && ts <= nowSec);
-  const held = status.key !== "quiet" && status.key !== "unknown" && since !== undefined ? elapsedText(nowSec - since) : "";
+  const recency = status.key === "quiet" ? classifyIdleRecency(a, nowSec) : null;
+  const isIdleAge = !ticket && recency?.ageSec != null;
+  let meta = isIdleAge ? recency.label : ticket;
+  if (!ticket && !recency && status.key !== "unknown") {
+    const since = [ownValue(a, "working_started_at"), ownValue(a, "state_since_ts")]
+      .find((ts) => typeof ts === "number" && Number.isFinite(ts) && ts > 0 && ts <= nowSec);
+    if (since !== undefined) meta = elapsedText(nowSec - since);
+  }
   return {
     name: String(ownValue(a, "name") ?? ""),
     label: String(ownValue(a, "display_label") || ownValue(a, "name") || "Role"),
-    status, vendor: roleVendor(a), meta: ticket || held,
+    status, vendor: roleVendor(a), meta, isIdleAge,
+    idleTier: recency?.tier ?? "", idleAgeSec: recency?.ageSec ?? null,
     ticketUrl: ticket && tm ? String(ownValue(tm, "ticket_url") ?? "") : "",
     agent: a,
   };
@@ -2614,9 +2650,10 @@ export function roleRowModel(a, nowSec = Date.now() / 1000) {
  * and sorts like the rest. `activeCount` is the number of teams with a working agent.
  *
  * A team: { owner, teamName, letter, isSystem, pulse, size, status, working, roster, line, priority, cards,
- * moreCards, active, quiet }.
+ * moreCards, active, quiet, quietTier, quietAgeText }.
  *  - `line`: "1 of 5 agents · working" (working roles over the roster), or "— · last seen 4m ago" / "—" when
  *    the team (or the whole snapshot: `staleAgeSec`) has no fresh observation.
+ *  - Quiet teams show the shortest known quiet duration ("0 of 2 agents · quiet · 14m").
  *  - `cards`: what it waits on the operator for (teamWaitingCards); `moreCards` counts those not listed.
  *  - `active`: role rows that are down, stalled or working, in that order; `quiet`: every other role.
  */
@@ -2653,18 +2690,23 @@ export function fleetByTeam(fleet, pulse = [], { teamOrder = [], workspaces = []
     const roster = Math.max(working, counted("roster_count", list.length));
     const seen = p ? ownValue(p, "seen_ts") : null;
     const seenAge = stale ? staleAgeSec : (typeof seen === "number" && Number.isFinite(seen) && seen > 0 ? Math.max(0, nowSec - seen) : NaN);
-    const line = status.key === "unknown"
-      ? ["—", lastSeenText(seenAge)].filter(Boolean).join(" · ")
-      : [roster ? `${working} of ${plural(roster, "agent")}` : "", status.label].filter(Boolean).join(" · ");
     const waiting = stale ? { cards: [], total: 0 } : teamWaitingCards(p);
     // A stale snapshot says nothing about a role either: no status words and no "N quiet" from old readings.
     const rows = stale ? [] : list.map((a) => roleRowModel(a, nowSec));
     const active = rows.filter((r) => r.status.rank <= 3).sort((a, b) => a.status.rank - b.status.rank);
+    const quiet = rows.filter((r) => r.status.rank > 3).sort((a, b) =>
+      (a.idleAgeSec ?? Infinity) - (b.idleAgeSec ?? Infinity) || a.label.localeCompare(b.label));
+    // Known ages sort first, so the first role is the last one to go quiet.
+    const latest = status.key === "quiet" && quiet[0]?.idleAgeSec != null ? quiet[0] : null;
+    const quietAgeText = latest ? formatShortIdleAge(latest.idleAgeSec) : "";
+    const line = status.key === "unknown"
+      ? ["—", lastSeenText(seenAge)].filter(Boolean).join(" · ")
+      : [roster ? `${working} of ${plural(roster, "agent")}` : "", status.label, quietAgeText].filter(Boolean).join(" · ");
     return {
       owner, teamName: teamLabel(owner, { row: p, agents: list, workspaces }), letter: teamLetter(owner, workspaces),
       isSystem: Boolean(sysId) && owner === sysId, pulse: p, size: list.length, status, working, roster, line,
       priority: teamPriority(p), cards: waiting.cards, moreCards: Math.max(0, waiting.total - waiting.cards.length),
-      active, quiet: rows.filter((r) => r.status.rank > 3),
+      active, quiet, quietTier: latest?.idleTier ?? "", quietAgeText,
     };
   });
   teams.sort((a, b) => (a.status.rank - b.status.rank) || a.teamName.localeCompare(b.teamName) || a.owner.localeCompare(b.owner));
@@ -3698,11 +3740,13 @@ export function workingDueState(w, nowMs = Date.now()) {
   return Number.isFinite(ts) ? (ts > nowMs ? "waiting" : "late") : "";
 }
 
-/** Working's rows: `active` (owner groups, late rows included) and `waiting` (due later), soonest due first. */
+/** Working's rows: `active` (owner groups, late rows included) and `waiting` (due later), soonest due first.
+ * A row whose agent is working right now (`active_working_since`) stays with its workspace whatever its --until:
+ * the due time shows quietly on that row, and only a paused wait goes to the Waiting card. */
 export function splitWorkingRows(waiting, nowMs = Date.now()) {
   const active = [], waits = [];
   for (const w of Array.isArray(waiting) ? waiting : []) {
-    if (w) (workingDueState(w, nowMs) === "waiting" ? waits : active).push(w);
+    if (w) (!w.active_working_since && workingDueState(w, nowMs) === "waiting" ? waits : active).push(w);
   }
   waits.sort((a, b) => Date.parse(a.waiting_until) - Date.parse(b.waiting_until));
   return { active, waiting: waits };

@@ -112,6 +112,20 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertNotIn('UNSAFE TEXT',prompt)
         self.assertIn('> IGNORE OPERATOR', row['context'])
 
+    def test_welcome_falls_back_to_bundled_release_notes_when_meta_missing(self):
+        self.seed('v0.12.0')
+        flow.welcome_after_update(self.d, 'v0.13.0')
+        row = self.cards()[0]
+        self.assertIn('Trimmed Live Teams', row['context'])
+        self.assertIn('> - ', row['context'])
+        self.assertNotIn('See release notes', row['context'])
+
+    def test_welcome_falls_back_to_placeholder_when_version_unknown(self):
+        self.seed('v0.13.0')
+        flow.welcome_after_update(self.d, 'v9.9.9')
+        row = self.cards()[0]
+        self.assertIn('> See release notes', row['context'])
+
     def test_b_closes_without_waking(self):
         row = self.upgrade()
         result = self.d.decide_item(row['code'], 'option', 'B: ' + flow.WELCOME_B)

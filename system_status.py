@@ -40,6 +40,7 @@ from boxes_state import load_boxes_state
 import focus_state
 import steer_config
 import workspace_retire
+from system_tiles import memory_pressure_signal, swap_is_cold
 from steer_quota import discover_agy, quota_window, remaining_fraction, reported_limit, write_cache
 from steer_config import ALLOWED_LOCAL_COMMS_BY_APP, LOCAL_APP_ALIASES, normalize_local_app
 
@@ -49,6 +50,7 @@ LOCAL_OWNER = str(_STEER_CFG["local_owner"])
 _WORKSPACES_BY_ID: Dict[str, Dict[str, Any]] = {ws["id"]: ws for ws in _STEER_CFG["workspaces"]}
 
 from desk_d import SENDING_STALE_SEC, STALE_DELIVERY_ERROR, DeskDaemon, credential_like, routes_to_local_hc
+from steer_validate import code_meta_key_sql
 
 _RT_CFG: Dict[str, Any] = dict(_STEER_CFG.get("runtime") or {})
 QUOTA_DIR = Path(str(_RT_CFG.get("quota_dir") or "~/.local/state/steer/quota")).expanduser()
@@ -275,11 +277,7 @@ def collect_memory_pressure(path: Path = Path("/proc/pressure/memory")) -> Optio
     except (OSError, ValueError, KeyError):
         return None
 
-    level = "ok"
-    if some["avg60"] >= 20.0 or full["avg60"] >= 5.0:
-        level = "crit"
-    elif some["avg60"] >= 5.0 or full["avg60"] >= 1.0:
-        level = "warn"
+    level, _ = memory_pressure_signal(some["avg60"], full["avg60"])
     return {
         "some_avg10": some["avg10"], "some_avg60": some["avg60"],
         "full_avg10": full["avg10"], "full_avg60": full["avg60"],
@@ -380,8 +378,7 @@ def collect_machine(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
             "used_gb": round(swap_used / (1 << 30), 1),
             "total_gb": round(swap_total / (1 << 30), 1),
             "used_pct": swap_pct,
-            "cold": swap_pct is not None and swap_pct >= 50 and psi is not None and psi["level"] == "ok"
-                    and avail_gb is not None and avail_gb >= 4.0,
+            "cold": swap_is_cold(swap_pct, psi["level"] if psi else ""),
         },
         "disks": disks,
     }
@@ -1702,9 +1699,10 @@ def _pulse_cards(db_path: Optional[Path], cutoff: float,
     """Today's cards for `owners` (default: every configured workspace). None when the DB is unreadable.
 
     Open Decision (question / approval) and Action cards are always returned, whatever their age: they are what
-    a team is waiting on the operator for. The last column is 1 for a Living Alert (its own primitive, never a
-    blocker). The owner filter is built from one bound placeholder per owner, so any number of workspaces works;
-    zero owners needs no query at all.
+    a team is waiting on the operator for. Column 10 is 1 for a Living Alert (its own primitive, never a blocker);
+    the last is 1 for an Action the operator saved for later (parked_action:<CODE>, read through
+    code_meta_key_sql like Later does), which lives in Later and is not waiting on them. The owner filter is
+    built from one bound placeholder per owner, so any number of workspaces works; zero owners needs no query.
     """
     if db_path is None:
         return None
@@ -1717,12 +1715,15 @@ def _pulse_cards(db_path: Optional[Path], cutoff: float,
         with closing(sqlite3.connect(uri, uri=True, timeout=1)) as conn:
             columns = {row[1] for row in conn.execute("PRAGMA table_info(items)")}
             is_alert = "alert_meta_json IS NOT NULL" if "alert_meta_json" in columns else "0"
+            has_meta = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").fetchone()
+            is_parked = (f"kind = 'action' AND EXISTS (SELECT 1 FROM meta m WHERE m.key = "
+                         f"{code_meta_key_sql('parked_action:')})" if has_meta else "0")
             return conn.execute(
                 f"""
                 SELECT owner, code, status, kind, created_at, resolved_at, expires_at, snoozed_until,
                        CASE WHEN status = 'open' AND kind IN ('question', 'approval', 'action')
                                  AND LENGTH(subject) <= {_PULSE_SUBJECT_SOURCE_MAX:d} THEN subject END,
-                       {is_alert}
+                       {is_alert}, {is_parked}
                 FROM items
                 WHERE owner IN ({marks}) AND (
                     (status = 'open' AND kind IN ('question', 'approval', 'action'))
@@ -1947,13 +1948,15 @@ _TEAM_SEEN: Dict[str, float] = {}
 def team_waiting_cards(card_rows: Optional[List[tuple]], owner: str, now: float) -> tuple[int, List[Dict[str, Any]]]:
     """(count, first cards) of what `owner` is waiting on the operator for: every open Decision or Action card,
     read from the desk itself (never a field an agent has to fill). A snoozed card still waits, so it stays
-    listed (marked snoozed) and raises nothing new; an expired card and a Living Alert are not blockers."""
+    listed (marked snoozed) and raises nothing new; an expired card, a Living Alert and an Action the operator
+    saved for later (it lives in Later) are not blockers."""
     count = 0
     cards: List[Dict[str, Any]] = []
-    for card_owner, code, status, kind, _created, _closed, expires, snoozed_until, subject, is_alert in card_rows or []:
+    for row in card_rows or []:
+        card_owner, code, status, kind, _created, _closed, expires, snoozed_until, subject, is_alert, is_parked = row
         expiry = _pulse_timestamp(expires)
         if (card_owner != owner or status != "open" or kind not in ("question", "approval", "action") or is_alert
-                or (expiry is not None and expiry <= now)):
+                or is_parked or (expiry is not None and expiry <= now)):
             continue
         count += 1
         listed = _stored_card_code(code)
@@ -2043,7 +2046,7 @@ def collect_business_pulse(
         blocking_code = blocking_subject = None
         waiting_count, waiting_cards = team_waiting_cards(card_rows, owner, now)
         latest_card_ts = 0
-        for card_owner, code, status, kind, created, closed, expires, snoozed_until, subject, _is_alert in card_rows or []:
+        for card_owner, code, status, kind, created, closed, expires, snoozed_until, subject, *_flags in card_rows or []:
             if card_owner != owner:
                 continue
             expiry = _pulse_timestamp(expires)
@@ -3363,9 +3366,6 @@ FOCUS_HIDE_AFTER_SECONDS = 14 * 86400
 FOCUS_STALL_DROP_AFTER_SECONDS = 4 * 3600
 
 
-TEAM_PRIORITIES_META_KEY = "team_priorities"
-
-
 def load_team_priorities(db_path: Optional[Path]) -> Dict[str, Dict[str, str]]:
     """The operator's one-line priority per team ({owner: {"text", "set_at"}}), read-only from the desk's meta
     table. Only the operator's own API writes it (desk_d.set_team_priority); {} when nothing is readable."""
@@ -3373,8 +3373,7 @@ def load_team_priorities(db_path: Optional[Path]) -> Dict[str, Dict[str, str]]:
         return {}
     try:
         with closing(sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
-            row = conn.execute("SELECT value FROM meta WHERE key = ?", (TEAM_PRIORITIES_META_KEY,)).fetchone()
-        return focus_state.parse_team_priorities(json.loads(row[0]) if row else None)
+            return focus_state.read_priorities(conn)
     except (sqlite3.Error, OSError, ValueError, TypeError):
         return {}
 
@@ -3746,7 +3745,9 @@ def collect_snapshot(
     avail_gb = machine.get("ram", {}).get("avail_gb")
     swap_pct = machine["swap"]["used_pct"]
     if psi.get("level") in ("warn", "crit"):
-        alerts.append(f"{HOST_LABEL} memory pressure {psi['some_avg60']:.1f}%")
+        _, metric = memory_pressure_signal(psi["some_avg60"], psi.get("full_avg60") or 0.0)
+        suffix = " (full stall)" if metric == "full" else ""
+        alerts.append(f"{HOST_LABEL} memory pressure {psi[metric + '_avg60']:.1f}%{suffix}")
     elif avail_gb is not None and avail_gb < 4.0:
         alerts.append(f"{HOST_LABEL} RAM low ({avail_gb:.1f} GB free)")
     elif not (psi.get("level") == "ok" and avail_gb is not None and avail_gb >= 4.0):

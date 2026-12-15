@@ -12,6 +12,7 @@ Subcommands:
   steer fold       Silently fold open unanswered same-owner cards into an active card.
   steer breakdown  Send a living-Alert breakdown notice targeting an existing Alert card.
   steer actions    List open and parked (My Actions) Action cards locally or over HTTPS.
+  steer priority   Read the operator's team priorities locally or over HTTPS.
   steer open       List open (or recent) cards locally or over read-only HTTPS.
   steer show       Inspect one card's details by code locally or over read-only HTTPS.
   steer visual     Lint (check) and offline-render (render) native 390px @3x visuals.
@@ -72,6 +73,7 @@ from steer_validate import (
     CONTROL_CHAR_RE,
     FORBIDDEN_ATTACHMENT_EXTS,
     LOCAL_PATH_RE,
+    MAX_CLOSES_CODES,
     MAX_OUTBOUND_TEXT,
     MAX_SNAPSHOT_BYTES,
     PNG_SIG,
@@ -94,6 +96,7 @@ from steer_validate import (
     decode_inline_video,
     link_path_kind,
     missing_linear_project_link,
+    notice_close_error,
     parse_card_options,
     preflight_card_problem,
     raster_magic_problem,
@@ -2401,6 +2404,40 @@ def _draft_result(args: argparse.Namespace, card: Dict[str, Any], warnings: List
     return out
 
 
+def _preflight_notice_closes(owner: str, codes: List[str], *, caller_biz: Optional[str],
+                              db: Optional[Path], snapshot_base_dir: Path) -> None:
+    """Reject known obligations before exporting or sending. The desk rechecks inside BEGIN IMMEDIATE."""
+    if caller_biz is not None:
+        snap = read_business_snapshot(caller_biz, snapshot_base_dir=snapshot_base_dir)
+        ledger = snap.get("owed")
+        rows = ledger.get("owed") if isinstance(ledger, dict) else None
+        complete = isinstance(rows, list) and ledger.get("complete") is True and not ledger.get("truncated")
+        owed = {str(r.get("code") or "").upper() for r in (rows if isinstance(rows, list) else [])
+                if isinstance(r, dict) and r.get("owner") == owner}
+        # An incomplete ledger can omit a real obligation. Only fold a card the snapshot shows as open.
+        open_codes = {str(r.get("code") or "").upper() for r in snap["cards"]
+                      if isinstance(r, dict) and r.get("owner") == owner and r.get("status") == "open"}
+        for code in codes[:MAX_CLOSES_CODES]:
+            if code in owed:
+                raise SteerError(notice_close_error(code))
+            if not complete and code not in open_codes:
+                raise SteerError(f"cannot verify {code} is open in the incomplete snapshot. A notice never closes owed work.")
+        return
+    desk = _import_local_desk_d()
+    path = Path(db) if db else desk.DEFAULT_DB
+    if not path.is_file():
+        return  # A new desk has no obligations.
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            desk.closes_plan_in_tx(conn, owner, "notice", codes)
+    except ValueError as exc:
+        raise SteerError(str(exc)) from None
+    except sqlite3.Error as exc:
+        raise SteerError(f"cannot check notice --closes ({type(exc).__name__})") from None
+
+
 def handle_ask_or_notice(
     args: argparse.Namespace,
     *,
@@ -2410,6 +2447,7 @@ def handle_ask_or_notice(
     gate_cmd: Optional[str] = None,
     runner: Callable[..., Any] = subprocess.run,
     reply_to: Optional[str] = None,
+    snapshot_base_dir: Path = DEFAULT_SNAPSHOT_BASE_DIR,
 ) -> Dict[str, Any]:
     if args.owner and caller_biz and args.owner != caller_biz:
         raise SteerError(f"business user {caller_user} cannot target owner {args.owner!r}")
@@ -2426,6 +2464,8 @@ def handle_ask_or_notice(
     links = [parse_link_flag(raw) for raw in (args.link or [])]
     context = _resolve_context(args)
     closes_codes = _parse_closes(args.closes)
+    if kind == "notice" and closes_codes:
+        _preflight_notice_closes(owner, closes_codes, caller_biz=caller_biz, db=args.db, snapshot_base_dir=snapshot_base_dir)
 
     action_meta: Optional[Dict[str, Any]] = None
     body_val = args.body if args.body is not None else ""
@@ -3219,6 +3259,53 @@ def _fmt_owed_age(seconds: Any) -> str:
         return f"{hrs}h {rem}m" if rem else f"{hrs}h"
     days, rem_h = divmod(hrs, 24)
     return f"{days}d {rem_h}h" if rem_h else f"{days}d"
+
+
+def handle_priority(
+    args: argparse.Namespace, *, caller_biz: Optional[str], snapshot_base_dir: Path,
+    db_path: Optional[Path], herdr_app_home: Optional[Path], runner: Callable[..., Any],
+) -> Dict[str, Any]:
+    """Only the operator can read across workspaces. Remote IDs belong to the remote desk."""
+    import focus_state
+
+    owner = supplied_owner_filter(args)
+    remote = _is_remote_requested(args)
+    if caller_biz is not None:
+        if remote or args.token_file or args.db:
+            raise SteerError("workspace users can only read their local snapshot")
+        if owner is not None and owner != caller_biz:
+            raise SteerError("cross-workspace lookup refused")
+        snap = read_business_snapshot(caller_biz, snapshot_base_dir=snapshot_base_dir)
+        if "priority" not in snap:
+            raise SteerError("this snapshot does not publish priority yet")
+        record = focus_state.priority_record(snap["priority"])
+        return {"ok": True, "source": "snapshot", "as_of": snap.get("exported_at"),
+                "priorities": {caller_biz: record} if record else {}}
+    if remote:
+        if args.db:
+            raise SteerError("--db cannot be used with a remote lookup")
+        url_info, token, _ = _resolve_remote_context(args, herdr_app_home=herdr_app_home, runner=runner)
+        pulse = remote_get_json(url_info, "/api/system", token=token).get("pulse")
+        if not isinstance(pulse, list):
+            raise SteerError("remote team list unavailable")
+        records = {row["owner"]: focus_state.priority_record(row.get("priority")) for row in pulse
+                   if isinstance(row, dict) and isinstance(row.get("owner"), str)
+                   and _steer_config.WORKSPACE_ID_RE.fullmatch(row["owner"])}
+        owners = records.keys()
+        source = "remote"
+    else:
+        path = Path(args.db) if args.db else (db_path or steer_paths.state_dir() / "desk.db")
+        try:
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+                records = focus_state.read_priorities(conn)
+        except (sqlite3.Error, OSError) as exc:
+            raise SteerError(f"priorities unavailable ({type(exc).__name__})") from None
+        owners = ALL_OWNERS
+        source = "desk.db"
+    if owner is not None and owner not in owners:
+        raise SteerError(f"unknown workspace: {owner!r}")
+    selected = [owner] if owner is not None else sorted(owners)
+    return {"ok": True, "source": source, "priorities": {o: records[o] for o in selected if records.get(o)}}
 
 
 def handle_owed(
@@ -4088,7 +4175,9 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--topic", default=None, help="Living topic_key (^[a-z0-9][a-z0-9:._-]{0,63}$)")
         sp.add_argument("--routine", default=None, help="Playbook/routine slug that spawned this card (^[a-z0-9][a-z0-9._-]{0,63}$)")
         sp.add_argument("--parent", default=None, help="Parent card code for thread linking")
-        sp.add_argument("--closes", action="append", default=[], help="Comma-separated or repeatable same-owner codes to fold")
+        sp.add_argument("--closes", action="append", default=[],
+                        help="Fold open cards only. A notice never closes owed work." if mode == "notice"
+                        else "Comma-separated or repeatable same-owner codes to close or fold")
         sp.add_argument("--keep-open", action="store_true",
                         help="With --parent on a follow-up dump: leave the earlier open card on that thread beside this one (default: it folds into this card)")
         sp.add_argument("--link", action="append", default=[], help="Link 'Label=https://...' or 'Label|https://...' (repeatable)")
@@ -4186,6 +4275,12 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--url", default=None, help="Remote Steer HTTPS URL (or loopback http://127.0.0.1:...) for read-only lookup")
         sp.add_argument("--remote", action="store_true", help="Read remote Steer URL and origin-bound config from ~/.config/herdr-app/steer.json")
         sp.add_argument("--token-file", default=None, help="Explicit 0600 bearer token file for remote HTTPS lookup (never pass tokens in argv)")
+
+    p_priority = sub.add_parser("priority", help="Read the operator's current team priorities")
+    p_priority.add_argument("--owner", action=OwnerSelector, help="Show only this workspace")
+    p_priority.add_argument("--db", help="Local desk database (operator only)")
+    _add_remote_readonly_flags(p_priority)
+    p_priority.add_argument("--json", action="store_true")
 
     p_actions = sub.add_parser("actions", help="List open and parked (My Actions) Action cards (local or read-only HTTPS)")
     p_actions.add_argument("--owner", action=OwnerSelector, default=None, help="Filter owner")
@@ -4382,6 +4477,12 @@ def _print_human(cmd: str, res: Dict[str, Any]) -> None:
         if not res["deliveries"]:
             print("No matching deliveries.")
         return
+    if cmd == "priority":
+        for owner, record in res["priorities"].items():
+            print(f"{owner}: {record['text']}")
+        if not res["priorities"]:
+            print("No team priority set.")
+        return
     if cmd == "actions":
         actions = res.get("actions") or []
         if not actions:
@@ -4526,7 +4627,7 @@ def main(
     try:
         # A blank --owner / --business is refused for every verb, before any default or "no filter" can replace it.
         supplied_owner_filter(args)
-        is_remote_readonly = args.cmd in ("actions", "open", "show", "done") and _is_remote_requested(args) and caller_biz is None
+        is_remote_readonly = args.cmd in ("actions", "open", "show", "done", "priority") and _is_remote_requested(args) and caller_biz is None
         if args.cmd == "done" and caller_biz is not None and getattr(args, "proof", None) is None:
             raise SteerError(
                 "workspace users cannot mark cards done; the operator closes Action cards from Steer or `steer done --remote`"
@@ -4663,7 +4764,8 @@ def main(
         elif args.cmd in ("ask", "notice", "action"):
             kind = "question" if args.cmd == "ask" else args.cmd
             res = handle_ask_or_notice(
-                args, kind=kind, caller_user=caller_user, caller_biz=caller_biz, gate_cmd=gate_cmd, runner=runner
+                args, kind=kind, caller_user=caller_user, caller_biz=caller_biz, gate_cmd=gate_cmd, runner=runner,
+                snapshot_base_dir=snapshot_base_dir,
             )
         elif args.cmd == "reply":
             res = handle_reply(args, caller_user=caller_user, caller_biz=caller_biz, gate_cmd=gate_cmd,
@@ -4695,6 +4797,9 @@ def main(
                 runner=runner,
                 gate_cmd=gate_cmd,
             )
+        elif args.cmd == "priority":
+            res = handle_priority(args, caller_biz=caller_biz, snapshot_base_dir=snapshot_base_dir,
+                                  db_path=db_path, herdr_app_home=herdr_app_home, runner=runner)
         elif args.cmd == "owed":
             res = handle_owed(args, caller_biz=caller_biz, snapshot_base_dir=snapshot_base_dir, db_path=db_path)
         elif args.cmd in ("open", "show"):

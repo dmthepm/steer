@@ -9,6 +9,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import stat
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set
@@ -369,18 +370,42 @@ def validate_team_priority(raw: Any) -> str:
     return _focus_text(clean, TEAM_PRIORITY_MAX) if clean else ""
 
 
+def priority_record(record: Any) -> Optional[Dict[str, str]]:
+    """Keep only the one-line text and server stamp from a stored or published priority."""
+    if not isinstance(record, dict):
+        return None
+    try:
+        text = validate_team_priority(record.get("text"))
+    except ValueError:
+        return None
+    if not text:
+        return None
+    stamp = record.get("set_at")
+    return {"text": text, "set_at": stamp if isinstance(stamp, str) and TEAM_PRIORITY_STAMP_RE.fullmatch(stamp) else ""}
+
+
 def parse_team_priorities(raw: Any) -> Dict[str, Dict[str, str]]:
     """Tolerant read of the stored map: {owner: {"text", "set_at"}}; anything malformed is dropped."""
     out: Dict[str, Dict[str, str]] = {}
     for owner, record in (raw.items() if isinstance(raw, dict) else []):
-        if not isinstance(owner, str) or not _OWNER_RE.fullmatch(owner) or not isinstance(record, dict):
+        if not isinstance(owner, str) or not _OWNER_RE.fullmatch(owner):
             continue
-        text = _clean_str(record.get("text"), TEAM_PRIORITY_MAX)
-        stamp = record.get("set_at")
-        if text:
-            out[owner] = {"text": text,
-                          "set_at": stamp if isinstance(stamp, str) and TEAM_PRIORITY_STAMP_RE.fullmatch(stamp) else ""}
+        if clean := priority_record(record):
+            out[owner] = clean
     return out
+
+
+def read_priorities(conn: sqlite3.Connection) -> Dict[str, Dict[str, str]]:
+    """Read in the caller's transaction. Let SQLite errors reach the writer to prevent a blind overwrite."""
+    row = conn.execute("SELECT value FROM meta WHERE key = 'team_priorities'").fetchone()
+    try:
+        return parse_team_priorities(json.loads(row[0]) if row else None)
+    except (ValueError, TypeError, RecursionError):
+        return {}
+
+
+def priority_suffix(record: Optional[Dict[str, str]]) -> str:
+    return f"\nCurrent team priority: {record['text']}" if record else ""
 
 
 # ---- Project rows: a business's own collector publishes facts per project, beside (never inside) the headline ----

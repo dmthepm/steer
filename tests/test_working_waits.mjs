@@ -43,6 +43,36 @@ test("the pill reads N working · M waiting, and the counts keep the pane total"
   assert.equal(core.homePillState({}, { working: 3 }).label, "3 working", "no waits: the pill is unchanged");
 });
 
+test("an agent working right now stays in Working whatever its --until; only a paused wait goes to Waiting", () => {
+  const live = { code: "OP5", owner: "ops", subject: "Lane running", delivery_status: "delivered",
+    active_working_since: iso(-3), waiting_ack: { status: "Lane is running; PR by 17:00", at: iso(-3), until: iso(90) },
+    waiting_until: iso(90) };
+  const paused = rows()[3];
+  const split = core.splitWorkingRows([live, paused]);
+  assert.deepEqual(split.active.map((w) => w.code), ["OP5"], "a live agent is working, not waiting");
+  assert.deepEqual(split.waiting.map((w) => w.code), ["PR4"], "a wait with no live agent is a wait");
+  const all = [...rows(), live];
+  const c = core.activityCounts({ waiting: all, parkedActions: [], snoozed: [] });
+  const s = core.splitWorkingRows(all);
+  assert.deepEqual([c.working, c.active, c.waiting, c.live], [5, 3, 2, 1]);
+  assert.deepEqual([c.active, c.waiting], [s.active.length, s.waiting.length], "the pill counts what the pane shows");
+  assert.equal(core.workingPillLabel(c), "3 working · 2 waiting");
+  const { ctx, list } = loadActivity();
+  ctx.waitingItems = all;
+  ctx.renderWaitingList();
+  const html = list.innerHTML, at = html.indexOf('data-owner=":waiting"');
+  const ops = html.slice(html.indexOf('data-owner="ops"'), html.indexOf('data-owner="product"'));
+  assert.match(ops, /data-card-code="OP5"/);
+  assert.match(ops, /<span class="wait-active">Working<\/span>/);
+  assert.match(ops, /<span>until [^<]+<\/span>/, "the due time shows quietly on the Working row");
+  assert.doesNotMatch(html.slice(at), /OP5/);
+  assert.match(html.slice(at), /aria-label="Waiting, 2 waiting"/);
+});
+
+test("the Herdr mirror of steer_core.js is byte-identical", () => {
+  assert.equal(read("shared/steer_core.js"), read("herdr/steer/mods/steer/steer_core.js"));
+});
+
 test("the due label names the local day and time", () => {
   const base = new Date(2027, 0, 5, 10, 30).getTime();
   const at = (d, h, m = 0) => new Date(2027, 0, 5 + d, h, m).toISOString();

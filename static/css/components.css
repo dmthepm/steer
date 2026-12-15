@@ -2762,6 +2762,7 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 }
 .team-face:active, .team-card:active, .team-quiet-btn:active { background: var(--accent-wash); }
 .team-face:focus-visible, .team-card:focus-visible, .team-quiet-btn:focus-visible { outline: 2px solid var(--approve); outline-offset: -2px; }
+.team-quiet-btn:focus-visible { outline-offset: 2px; }
 .team-face-top { display: flex; align-items: center; gap: 9px; min-width: 0; }
 .team-name {
   flex: 0 1 auto; min-width: 0; font-size: 15px; font-weight: 650; line-height: 1.25; color: var(--ink);
@@ -2813,6 +2814,7 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
   width: 100%; min-height: 44px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--r-btn);
   background: var(--bg); color: var(--ink); font: inherit; font-size: 16px;
 }
+.team-pri-help { font-size: 12px; line-height: 1.4; color: var(--muted); }
 .team-pri-btns { display: flex; flex-wrap: wrap; gap: 8px; }
 .team-btn {
   min-height: 44px; padding: 0 16px; border: 1px solid var(--border); border-radius: var(--r-btn);
@@ -2846,6 +2848,11 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 .team-role.is-quiet .team-role-state, .team-role.is-unknown .team-role-state { color: var(--muted); }
 .team-role-meta { justify-self: end; font-size: 12px; color: var(--muted); font-variant-numeric: lining-nums tabular-nums; white-space: nowrap; }
 a.team-role-meta { color: var(--ink); text-decoration: underline; text-decoration-color: var(--accent-line); text-underline-offset: 3px; }
+/* Quiet names step from ink to body to muted. Only the age takes amber, never a ticket or status. */
+.team-row.is-idle-today .team-name, .team-role.is-idle-today .team-role-name { color: var(--body); }
+.team-row.is-idle-cold .team-name, .team-role.is-idle-cold .team-role-name { color: var(--muted); }
+.team-role.is-idle-fresh .team-role-meta.is-age { color: var(--ink); }
+.team-role.is-idle-cold .team-role-meta.is-age { color: var(--alert-watch-ink); }
 .team-quiet-btn {
   display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 44px; padding: 0;
   border: 0; background: none; color: var(--muted); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer;
@@ -3406,7 +3413,9 @@ div.vitals-col:active { background: transparent; }
   font-size: 11px; font-weight: 800; line-height: 1; font-variant-numeric: lining-nums tabular-nums;
 }
 .hist-mark { margin-right: 5px; color: var(--body); font-weight: 700; }
-.hist-dot { display: inline-block; width: 7px; height: 7px; margin-right: 6px; vertical-align: 1px; border-radius: 50%; background: var(--warn); }
+.hist-square, .hist-dot { display: inline-block; width: 7px; height: 7px; margin-right: 6px; vertical-align: 1px; }
+.hist-square { background: var(--meter); }
+.hist-dot { border-radius: 50%; background: var(--warn); }
 .hist-out.is-waiting .hist-out-l { color: var(--pulse-warn-ink); }
 @media (prefers-reduced-motion: reduce) { .hist-pill { transition: none; } }
 

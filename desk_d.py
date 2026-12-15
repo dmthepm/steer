@@ -84,6 +84,7 @@ from steer_validate import (
     FORBIDDEN_ATTACHMENT_EXTS,
     LINK_AUTHORITY_RE,
     LOCAL_PATH_RE,
+    MAX_CLOSES_CODES,
     MAX_CONTEXT_CODE_BLOCK_CHARS,
     MAX_CONTEXT_COPY_BLOCK_CHARS,
     MAX_CONTEXT_TEXT,
@@ -99,6 +100,7 @@ from steer_validate import (
     fenced_block_limit,
     is_project_link,
     missing_linear_project_link,
+    notice_close_error,
     screen_link_url,
     validate_action_meta,
     WAIT_UNTIL_MAX_DAYS,
@@ -130,8 +132,6 @@ DEFAULT_DB = steer_paths.state_dir() / "desk.db"
 MAX_RAW_CONTEXT_CHARS = 250000
 MAX_INBOUND_DUMP_TEXT = 16000
 MAX_TEXT = MAX_OUTBOUND_TEXT
-# A card acts on at most this many --closes codes; the rest are ignored.
-MAX_CLOSES_CODES = 10
 # Links pasted into a Steer composer travel as attachments, never as body text.
 MAX_ATTACHED_LINKS = 10
 MAX_ATTACHED_LINK_CHARS = 2048
@@ -1327,18 +1327,14 @@ def format_steer_reply_hint(code: str, *, owner: Optional[str] = None, include_o
     """Concise 1-line Steer CLI footer appended to outbound agent reply/dump/nudge envelopes."""
     clean_code = str(code or "").strip().upper()
     c = clean_code if CARD_CODE_RE.fullmatch(clean_code) else "<CODE>"
-    ack_cmd = (
-        f'steer ack {c} "<plain 1-line update>" --title "<5-6 word title>" --send'
-        if is_dump
-        else f'steer ack {c} "<plain 1-line update>" --send'
-    )
+    title = ' --title "<5-6 word title>"' if is_dump else ""
     owner_flag = f" --owner {owner}" if include_owner and owner and re.fullmatch(r"[a-z][a-z0-9-]{0,23}", owner) else ""
-    ack_cmd += owner_flag
-    # ACK first: the cheapest useful move is a live progress line on the Working row, before any reply card.
     return (
-        f"ACK: {ack_cmd} (plain English, max 140 chars, no SHAs/jargon; add --until <time> while work/PRs/lanes are running; use --done only when finished). "
-        f"Steer reply: steer ask|action|notice --parent {c} --topic <slug> --send{owner_flag} (add --closes for bundled items). "
-        f'Owed until finished (never on plan/kickoff): steer done {c} --proof "<what shipped, where to check>"{owner_flag} or a card with --closes {c}.'
+        f'ACK: steer ack {c} "<plain 1-line update>"{title} --send{owner_flag} '
+        "(plain English, max 140 chars, no SHAs/jargon; add --until <time> only when paused waiting on an external event or later window; use --done only when finished). "
+        f"Follow-up: steer ask|action --parent {c} --topic <slug> --send{owner_flag} (only ask/action can bundle owed items with --closes {c}). "
+        f"FYI only: steer notice --parent {c} --send{owner_flag} (never closes it). "
+        f'Finished (never on plan/kickoff): steer done {c} --proof "<what shipped, where to check>"{owner_flag}.'
     )
 
 
@@ -2389,6 +2385,62 @@ WAITING_CLOSED_SQL = (
 WAITING_TAKEOVER_SQL = f"child.kind != 'notice' AND (({WAITING_CHILD_SQL}) OR ({WAITING_TOPIC_SQL}))"
 
 
+def _owed_in_tx(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
+    """Is ``row`` an obligation an agent can close right now: owed by Working's own rule (WAITING_OWED_SQL), not
+    closed or dismissed, and not carried on by a later card."""
+    return conn.execute(
+        f"SELECT 1 FROM {WAITING_FROM_SQL} WHERE i.id = ? AND {WAITING_OWED_SQL} AND NOT {WAITING_CLOSED_SQL} "
+        f"AND NOT EXISTS (SELECT 1 FROM items child WHERE {WAITING_TAKEOVER_SQL})",
+        (row["id"],),
+    ).fetchone() is not None
+
+
+def _close_mode_in_tx(conn: sqlite3.Connection, owner: str, code: Any) -> Optional[str]:
+    """What a new card may do to the card ``code`` that it names with --closes or --parent. Judged once, at the
+    start of the new card's transaction, before that card exists and can itself stand in for a row; both
+    flags read this one answer, and each target gets exactly one outcome. None when the code does not name
+    exactly one row of this workspace (a code two rows share is touched by nothing). Otherwise:
+
+    - ``close``: the row was owed. The new card may be recorded as what closed it (_stamp_closed_by_in_tx);
+      this is the only outcome the ledger lists as completed.
+    - ``replace``: the row is in Working only because the operator flagged it Fix & resend before answering
+      it (the flag is its decision). The corrected card takes its Working row away; no work was completed.
+    - ``fold``: anything else. If it is still an open, unanswered card the new card may replace it (a fold);
+      a read FYI, an answered card nobody owes and a row already closed are left exactly as they are."""
+    try:
+        row = resolve_item_row(conn, code)
+    except AmbiguousCardCode:
+        return None
+    if row is None or row["owner"] != owner:
+        return None
+    if not _owed_in_tx(conn, row):
+        return "fold"
+    flag = conn.execute(
+        "SELECT value FROM meta WHERE key = ?", (f"fix_resend:{str(row['code']).upper()}",)
+    ).fetchone()
+    try:
+        flag_decision = json.loads(flag["value"]).get("decision_id") if flag is not None else None
+    except (ValueError, AttributeError):
+        flag_decision = None
+    return "replace" if flag_decision and flag_decision == row["decision_id"] else "close"
+
+
+def closes_plan_in_tx(conn: sqlite3.Connection, owner: str, kind: str, closes_codes: Any) -> List[Tuple[str, str]]:
+    """--closes as (code, _close_mode_in_tx) for each of the first MAX_CLOSES_CODES codes that names exactly one
+    row of this workspace."""
+    plan: List[Tuple[str, str]] = []
+    for raw in (closes_codes[:MAX_CLOSES_CODES] if isinstance(closes_codes, list) else []):
+        cand = str(raw or "").strip().upper()
+        if not cand or any(cand == c for c, _ in plan) or not CARD_CODE_RE.fullmatch(cand):
+            continue
+        mode = _close_mode_in_tx(conn, owner, cand)
+        if kind == "notice" and mode in ("close", "replace"):
+            raise ValueError(notice_close_error(cand))
+        if mode is not None:
+            plan.append((cand, mode))
+    return plan
+
+
 class DeskDaemon:
     """Core state machine for Desk items, inbound routing, and reliable hc delivery."""
 
@@ -2548,14 +2600,10 @@ class DeskDaemon:
         """The operator's one-line priority per team: {owner: {"text", "set_at"}}."""
         import focus_state
 
-        row = self.conn.execute("SELECT value FROM meta WHERE key = 'team_priorities'").fetchone()
-        try:
-            return focus_state.parse_team_priorities(json.loads(row[0]) if row else None)
-        except (ValueError, TypeError):
-            return {}
+        return focus_state.read_priorities(self.conn)
 
-    def set_team_priority(self, owner: Any, *, text: Any = None, renew: bool = False) -> Optional[Dict[str, str]]:
-        """Save, clear or renew one team's priority line and return what is stored (None once cleared).
+    def set_team_priority(self, owner: Any, *, text: Any = None, renew: bool = False) -> Tuple[Optional[Dict[str, str]], bool]:
+        """Return the committed record (None once cleared) and whether its words changed under the write lock.
 
         `text` is one line of at most 80 characters ("" clears); `renew` keeps the stored words and only moves
         the stamp, so a line the operator still means stays out of the fade. The stamp is this server's clock.
@@ -2570,6 +2618,7 @@ class DeskDaemon:
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             stored = {key: value for key, value in self.get_team_priorities().items() if key in OWNERS}
+            previous = stored.get(owner, {}).get("text", "")
             if renew and owner not in stored:
                 raise ValueError("no priority to renew")
             if clean == "":
@@ -2583,7 +2632,7 @@ class DeskDaemon:
             if self.conn.in_transaction:
                 self.conn.execute("ROLLBACK")
             raise
-        return stored.get(owner)
+        return stored.get(owner), not renew and clean != previous
 
     def balance_deck_stats(self, *, days: int = 7, deck_path: Optional[Path] = None) -> Dict[str, Any]:
         """Read-only Balance Deck signal; the deck defaults to balance-deck/deck.json beside the DB."""
@@ -2906,7 +2955,7 @@ class DeskDaemon:
             # A close is written once, with its evidence, by the ack that closed the row while it was owed
             # (closed_at). After that the record only grows: later statuses join the history, nothing replaces it.
             closed = prev_obj if isinstance(prev_obj, dict) and prev_obj.get("closed_at") else None
-            closes = bool(done and closed is None and self._owed_in_tx(row))
+            closes = bool(done and closed is None and _owed_in_tx(self.conn, row))
             replay = bool(clean_proof and closed is not None and closed.get("proof") == clean_proof)
             if clean_proof and not closes and not replay:
                 # A plain status ack is itself an owed marker, so a thank-you sent after this refusal would put the card
@@ -3038,59 +3087,8 @@ class DeskDaemon:
             raise ValueError(f"ack until must be in the future and at most {WAIT_UNTIL_MAX_DAYS} days away")
         return iso_utc(at)
 
-    def _owed_in_tx(self, row: sqlite3.Row) -> bool:
-        """Is ``row`` an obligation an agent can close right now: owed by Working's own rule (WAITING_OWED_SQL), not
-        closed or dismissed, and not carried on by a later card."""
-        return self.conn.execute(
-            f"SELECT 1 FROM {WAITING_FROM_SQL} WHERE i.id = ? AND {WAITING_OWED_SQL} AND NOT {WAITING_CLOSED_SQL} "
-            f"AND NOT EXISTS (SELECT 1 FROM items child WHERE {WAITING_TAKEOVER_SQL})",
-            (row["id"],),
-        ).fetchone() is not None
-
-    def _close_mode_in_tx(self, owner: str, code: Any) -> Optional[str]:
-        """What a new card may do to the card ``code`` that it names with --closes or --parent. Judged once, at the
-        start of the new card's transaction, before that card exists and can itself stand in for a row; both
-        flags read this one answer, and each target gets exactly one outcome. None when the code does not name
-        exactly one row of this workspace (a code two rows share is touched by nothing). Otherwise:
-
-        - ``close``: the row was owed. The new card may be recorded as what closed it (_stamp_closed_by_in_tx);
-          this is the only outcome the ledger lists as completed.
-        - ``replace``: the row is in Working only because the operator flagged it Fix & resend before answering
-          it (the flag is its decision). The corrected card takes its Working row away; no work was completed.
-        - ``fold``: anything else. If it is still an open, unanswered card the new card may replace it (a fold);
-          a read FYI, an answered card nobody owes and a row already closed are left exactly as they are."""
-        try:
-            row = resolve_item_row(self.conn, code)
-        except AmbiguousCardCode:
-            return None
-        if row is None or row["owner"] != owner:
-            return None
-        if not self._owed_in_tx(row):
-            return "fold"
-        flag = self.conn.execute(
-            "SELECT value FROM meta WHERE key = ?", (f"fix_resend:{str(row['code']).upper()}",)
-        ).fetchone()
-        try:
-            flag_decision = json.loads(flag["value"]).get("decision_id") if flag is not None else None
-        except (ValueError, AttributeError):
-            flag_decision = None
-        return "replace" if flag_decision and flag_decision == row["decision_id"] else "close"
-
-    def _closes_plan_in_tx(self, owner: str, closes_codes: Any) -> List[Tuple[str, str]]:
-        """--closes as (code, _close_mode_in_tx) for each of the first MAX_CLOSES_CODES codes that names exactly one
-        row of this workspace."""
-        plan: List[Tuple[str, str]] = []
-        for raw in (closes_codes[:MAX_CLOSES_CODES] if isinstance(closes_codes, list) else []):
-            cand = str(raw or "").strip().upper()
-            if not cand or any(cand == c for c, _ in plan) or not CARD_CODE_RE.fullmatch(cand):
-                continue
-            mode = self._close_mode_in_tx(owner, cand)
-            if mode is not None:
-                plan.append((cand, mode))
-        return plan
-
     def _apply_closes_in_tx(self, owner: str, plan: List[Tuple[str, str]], into_code: str, now_str: str, skip: Collection[str]) -> List[str]:
-        """Carry out a _closes_plan_in_tx for the card ``into_code``; returns the codes it folded. ``skip``: codes
+        """Carry out a closes_plan_in_tx for the card ``into_code``; returns the codes it folded. ``skip``: codes
         the caller has already dealt with (the card itself, a card it just superseded)."""
         folded: List[str] = []
         for code, mode in plan:
@@ -3280,7 +3278,7 @@ class DeskDaemon:
 
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            closes_plan = self._closes_plan_in_tx(owner, closes_codes)
+            closes_plan = closes_plan_in_tx(self.conn, owner, kind, closes_codes)
             if reply_parent is not None:
                 parents = self.conn.execute(
                     "SELECT code, owner, status, folded_into, target_agent FROM items WHERE UPPER(code) = ?", (reply_parent,)
@@ -3533,7 +3531,7 @@ class DeskDaemon:
             verified_closes: List[str] = [c for c, _ in closes_plan]
             # --parent reads the same classification as --closes, for the same reason before the child row exists.
             # A code named by both gets its one outcome from closes_plan; the takeover below then leaves it alone.
-            parent_mode = None if not given_parent or given_parent in verified_closes else self._close_mode_in_tx(owner, given_parent)
+            parent_mode = None if not given_parent or given_parent in verified_closes else _close_mode_in_tx(self.conn, owner, given_parent)
 
             # Generated Steer codes use disjoint <LETTER>S prefix (e.g. OS1, PS1) so they never collide with legacy IDs
             assigned_code = (code or _next_code(self.conn, f"{letter}S")).upper()
@@ -3633,8 +3631,7 @@ class DeskDaemon:
           the parent's Waiting row is recorded as closed by it.
         - ``replace`` (in Working only through a Fix & resend flag): the same child takes the flagged card's
           Working row away, and nothing is recorded as closed.
-        A notice child never closes or replaces an answered parent (that takes --closes or `steer done`);
-        Waiting only hides the parent while that notice is unread.
+        A notice never closes or replaces an answered parent, even with --closes.
         """
         try:
             # Unbound on purpose: the takeover is recorded under the bare code (waiting_closed_by:<CODE>), so a
@@ -4654,7 +4651,7 @@ class DeskDaemon:
             )
             if welcome_pick == "A":
                 from release_flow import WELCOME_PROMPT
-                base_prompt = WELCOME_PROMPT
+                base_prompt = WELCOME_PROMPT + self._priority_suffix(row["owner"])
             local_block = ""
             if effective_attachments and row["owner"] == LOCAL_OWNER:
                 paths_line = "\n".join(f"  - {f['path']}" for f in effective_attachments)
@@ -5385,7 +5382,7 @@ class DeskDaemon:
                 except ValueError:
                     ack_obj = None
                 due_now = ack_obj.get("until") if isinstance(ack_obj, dict) else None
-                if due_now != late_due or late_due > now_str or not self._owed_in_tx(row):
+                if due_now != late_due or late_due > now_str or not _owed_in_tx(self.conn, row):
                     self.conn.execute("ROLLBACK")
                     return {"code": code, "owner": owner, "target_agent": target, "coalesced": True, "reason": "late_stale"}
             meta_key = f"nudge_sent:{code}"
@@ -5570,7 +5567,8 @@ class DeskDaemon:
                 f"{OWNER_NAME} flagged {label} for formatting or protocol quality.{note_line} "
                 "Use skill steer-card (subject, <=320c body, structured context, options, kind='action', or kind='notice', "
                 f"visuals via steer-visual), coordinate with {tools_slug} if the rule is unclear, "
-                f"and resend a clean card via steer with closes_codes=['{key}']."
+                f"and resend a corrected ask/action with --closes {key}. For an FYI, use steer notice --parent {key} "
+                f"then steer done {key} --proof \"<what you corrected>\" after sending."
             )
             tools_prompt = sanitize_gate_prompt(
                 f"Desk fix & resend for {OWNER_NAME} ({key}). {NON_AUTH_HEADER} "
@@ -5769,7 +5767,7 @@ class DeskDaemon:
             settle_over = clean_waiting[closes_room:]
             settle_step = (
                 "0) Settle each Waiting item before the rollup: finished and verified this turn -> "
-                "steer done CODE --proof \"<what shipped, where to check>\"; carried on by a later card -> add it to "
+                "steer done CODE --proof \"<what shipped, where to check>\"; carried on by a new ask/action -> add it to "
                 f"the rollup's --closes after {code} (at most {MAX_CLOSES_CODES} codes in all; candidates: "
                 f"{','.join(settle_cands)})"
                 + (
@@ -5815,35 +5813,39 @@ class DeskDaemon:
                     "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                     (f"{CATCHUP_EXEC_META_PREFIX}{code.upper()}", exec_payload),
                 )
+            rollup_instructions = (
+                f"If {OWNER_NAME} must decide, link existing cards by code or send steer ask with A/B/C (rec marked). "
+                f"For steer ask use --topic {catchup_topic}{parent_flag} --closes {code}. "
+                'Otherwise start the FYI with "Nothing needs you." '
+                f"For steer notice use --topic {catchup_topic} --parent {code} without --closes, "
+                f'then steer done {code} --proof "<where to check the rollup>" once sent. '
+            )
             if skill_slug:
                 prompt = sanitize_gate_prompt(
                     f"Desk catch-up for {OWNER_NAME} ({code}, {own}, {hhmm}Z). {NON_AUTH_HEADER} "
                     f"{OWNER_NAME} tapped Catch me up for {own}. {since_line}{waiting_line}{alert_line}\n"
                     f"{settle_step}1) Follow your workspace `{skill_slug}` skill (SKILL.md) for which sources to check, "
                     "how to structure the status rollup, and what visual to attach.\n"
-                    f"2) Send ONE card with --topic {catchup_topic}{parent_flag} --closes {code}. "
-                    f"If anything is on {OWNER_NAME}: steer ask with A/B/C options (rec marked) or link existing "
-                    "decision cards by code. If nothing: steer notice whose body starts \"Nothing needs you.\"\n"
-                    f"ACK: steer ack {code} \"<plain 1-sentence update>\" --send while checking (plain English — no commit SHAs or jargon). "
+                    f"2) Send ONE card. {rollup_instructions}\n"
+                    f"ACK: steer ack {code} \"<plain 1-sentence update>\" --until <time> --send while checking (plain English, no SHAs or jargon). "
                     "Never one card per item."
                 )
             else:
                 prompt = sanitize_gate_prompt(
                     f"Desk catch-up for {OWNER_NAME} ({code}, {own}, {hhmm}Z). {NON_AUTH_HEADER} "
                     f"{OWNER_NAME} tapped Catch me up for {own}. {since_line}{waiting_line}{alert_line}\n"
-                    f"{settle_step}1) Re-check live state now (PRs, project tracker and deadlines, prod health, your leads' latest "
-                    "acks, teammate pings). Drop or mark \"unverified\" anything you did not re-check this turn.\n"
-                    f"2) Send ONE card, --topic {catchup_topic}{parent_flag}, in this order: \"As of HH:MMZ\" -> "
-                    "On you (each item: what you need + your recommended choice) -> Shipped / Moving vs plan "
+                    f"{settle_step}1) Re-check live state now (PRs, tracker, deadlines, prod health, leads' "
+                    "acks, team pings). Drop or mark \"unverified\" anything unchecked.\n"
+                    "2) Send ONE card in this order: \"As of HH:MMZ\" -> "
+                    "On you (need + recommendation) -> Shipped / Moving vs plan "
                     "(project, milestone, deadline) -> Next / Watch (what lands next, who else we wait on, what "
                     "teammates raised and how we answered).\n"
-                    f"3) If anything is on {OWNER_NAME}: steer ask with A/B/C options, rec marked, or link the existing "
-                    "decision cards by code. If nothing: steer notice whose body starts \"Nothing needs you.\" "
+                    f"3) {rollup_instructions}"
                     "Teammate-owned waits go in Next / Watch, never On you.\n"
                     "4) Attach a 390px status-rollup visual (skill steer-visual, Status rollup blueprint): marks "
                     "against plan and real UI where relevant, never a text recap rendered to PNG.\n"
-                    "Plain English: name things in words; ticket and PR numbers only as secondary labels. "
-                    f"ACK: steer ack {code} \"<plain 1-sentence update>\" --send while checking (plain English — no commit SHAs or jargon). "
+                    "Use words first, ticket and PR numbers second. "
+                    f"ACK: steer ack {code} \"<plain 1-sentence update>\" --until <time> --send while checking (plain English, no SHAs or jargon). "
                     "Never one card per item."
                 )
             self.conn.execute(
@@ -7029,6 +7031,11 @@ class DeskDaemon:
         include_owner = isinstance(self.transport, HCTransport) and self.transport.single_user and bool(owner) and owner != LOCAL_OWNER
         return format_steer_reply_hint(code, owner=owner, include_owner=include_owner, is_dump=is_dump)
 
+    def _priority_suffix(self, owner: Optional[str]) -> str:
+        import focus_state
+
+        return focus_state.priority_suffix(self.get_team_priorities().get(owner)) if owner else ""
+
     def _owner_flag(self, owner: Optional[str]) -> str:
         """" --owner <workspace>" where a single-user host runs every workspace's agents (as in _reply_hint)."""
         single = isinstance(self.transport, HCTransport) and self.transport.single_user
@@ -7063,7 +7070,7 @@ class DeskDaemon:
         parts.append(f"{OWNER_NAME} replied: {reply_text}")
         if review_line:
             parts.append(review_line)
-        return " ".join(parts) + " " + self._reply_hint(code, owner)
+        return " ".join(parts) + " " + self._reply_hint(code, owner) + self._priority_suffix(owner)
 
     def _review_chain_in_tx(self, row: Any) -> List[Dict[str, Any]]:
         """The card then its same-owner ancestors (parent_code, else folded_into), for review routing."""
@@ -7097,6 +7104,7 @@ class DeskDaemon:
             f"If you open a follow-up Steer card for this, include parent_code={code} so it threads cleanly. "
             f"{OWNER_NAME} wrote: {body} "
             f"{self._reply_hint(code, owner, is_dump=True)}"
+            f"{self._priority_suffix(owner)}"
         )
 
     def _apply_item_reply(
@@ -7136,7 +7144,7 @@ class DeskDaemon:
             from release_flow import welcome_choice, WELCOME_PROMPT
             pick = welcome_choice(fresh, "option", reply_text)
             if pick == "A":
-                prompts = [WELCOME_PROMPT]
+                prompts = [WELCOME_PROMPT + self._priority_suffix(fresh["owner"])]
             elif pick == "B":
                 prompts = []
             cur = self.conn.execute(

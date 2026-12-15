@@ -1961,14 +1961,14 @@ test("S2-28. [D184] Herdr N quiet fold: quiet roles sit behind one toggle; down,
   assert.deepEqual(ids, model.quiet.map((r) => r.name), "the core's order");
   assert.deepEqual([...ids].sort(), ["product-docs", "product-proj-a", "product-proj-b", "product-research"]);
   const rowText = (name) => texts(byId(tree, `sys-product-idle-agent-${name}`));
-  // label · vendor (a small word) · the status word; a quiet role shows no held time.
-  assert.equal(rowText("product-proj-a"), "Alpha PM claude quiet");
-  assert.equal(rowText("product-proj-b"), "Bravo PM codex quiet");
-  assert.equal(rowText("product-research"), "Research antigravity quiet");
+  // Quiet durations sit beside the status when known.
+  assert.equal(rowText("product-proj-a"), "Alpha PM claude quiet 18m");
+  assert.equal(rowText("product-proj-b"), "Bravo PM codex quiet 3h");
+  assert.equal(rowText("product-research"), "Research antigravity quiet 4d");
   assert.equal(rowText("product-docs"), "Docs quiet");
   let quietName = null;
   walk(byId(tree, "sys-product-idle-agent-product-research"), (n) => { if (!quietName && n.items.includes("Research")) quietName = n; });
-  assert.equal(quietName.props.text_color, THEME.muted, "quiet roles read in muted ink");
+  assert.equal(quietName.props.text_color, THEME.muted, "cold roles read in muted ink");
   // Roles outside the fold: worst first, each with its status word and how long it has held it.
   const roles = byId(tree, "sys-team-roles-product").items.map((n) => n.nodeId);
   assert.deepEqual(roles.slice(0, 3), ["sys-product-agent-product-blocker", "sys-product-agent-product-orchestrator", "sys-idle-toggle-product"]);
@@ -3171,6 +3171,48 @@ test('D454 R5 Desktop: hidden completion releases the old drain despite collapse
   assert.equal(mod.activity.failed, false);
   assert.equal(mod.activity.more.product.before, 'p1');
   assert.equal(calls.some(c => c.path.includes('owner=product')), false);
+  await mod.close(cx);
+});
+
+test("HS806. Live keeps high swap amber on an early full stall, including pre-tiles hosts", async () => {
+  h.reset();
+  setStage("triage");
+  const payload = tilePayload();
+  const { mod, cx } = await bootSteer("mission", missionState(), {
+    routes: (m, p) => p.startsWith("/api/system") ? { body: payload } : null,
+  });
+  mod.setMissionView("live", cx);
+  await cx.flush();
+  const pressure = mod.system.data.tiles.find(t => t.id === "pressure");
+  const swap = mod.system.data.tiles.find(t => t.id === "swap");
+  Object.assign(pressure, { level: "warn", value: "1.9%", pct: 1.9, detail: "Full stall · early",
+    more: ["Memory PSI full avg60: 1.9% · some avg60: 2.1%", "Live warns early · host-pressure needs sustained stalls"] });
+  Object.assign(swap, { level: "warn", value: "98.9%", pct: 98.9, detail: "mild stall" });
+  click(mod.render(cx), "sys-band-host", cx);
+  click(mod.render(cx), "sys-psi", cx);
+  const tree = mod.render(cx);
+  assert.match(texts(byId(tree, "sys-psi")), /1.9% Full stall · early .*some avg60: 2.1% .*host-pressure/);
+  assert.match(texts(byId(tree, "sys-swap")), /98.9% mild stall/);
+  assert.equal(byId(tree, "sys-band-swap-meter").items[0].props.bg, THEME.ansi3);
+  delete mod.system.data.tiles;
+  const machine = mod.system.data.machine;
+  machine.ram = { avail_gb: 15, used_pct: 53 };
+  machine.swap = { used_pct: 98.9, total_gb: 8, used_gb: 7.9, cold: false };
+  machine.psi = { level: "warn", some_avg60: 2.1, full_avg60: 1.9 };
+  const legacy = mod.render(cx);
+  assert.match(texts(byId(legacy, "sys-psi")), /1.9% · Full stall · early/);
+  assert.match(texts(byId(legacy, "sys-swap")), /98.9% · mild stall/);
+  const ink = () => byId(mod.render(cx), "sys-swap").items[0].items[1].props.text_color;
+  assert.equal(ink(), THEME.ansi11);
+  machine.ram.used_pct = 86;
+  assert.equal(ink(), THEME.ansi1);
+  machine.ram.used_pct = 53;
+  machine.psi = { level: "crit", some_avg60: 10, full_avg60: 5 };
+  assert.match(texts(byId(mod.render(cx), "sys-psi")), /5.0% · Full stall · high/);
+  assert.equal(ink(), THEME.ansi1);
+  machine.psi = { level: "ok", some_avg60: 2, full_avg60: 0.1 };
+  assert.match(texts(byId(mod.render(cx), "sys-swap")), /Cold swap/);
+  assert.equal(ink(), THEME.muted);
   await mod.close(cx);
 });
 

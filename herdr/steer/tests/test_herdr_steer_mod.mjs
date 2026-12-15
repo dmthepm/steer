@@ -2692,6 +2692,41 @@ test("T13-1. Live Teams: the five states read their mark and literal label, wors
   }
 });
 
+test("D619. Live Teams carries quiet ages and ink from closed teams into the sorted quiet fold", async () => {
+  const origFetch = globalThis.fetch;
+  const origStorage = globalThis.localStorage;
+  try {
+    globalThis.localStorage = createMockLocalStorage();
+    const now = Date.now() / 1000;
+    const idle = (owner, name, age) => ({ owner, name, state: "idle", state_since_ts: now - age });
+    const t = await bootTeams(teamsPayload({ fleet: [
+      { owner: "alpha", name: "missing", state: "idle" }, idle("alpha", "cold", 2 * DAY),
+      idle("alpha", "today", 6 * 3600), idle("alpha", "fresh", 120),
+      idle("bravo", "docs", 6 * 3600), idle("charlie", "review", 2 * DAY),
+      { owner: "delta", name: "notes", state: "idle" },
+    ] }));
+    const { foreground, muted } = harness.themeTokens;
+    const { body, watchInk } = ui.semanticColors(harness.themeTokens);
+    for (const [owner, line, ink] of [
+      ["alpha", "0 of 4 agents · quiet · 2m", foreground], ["bravo", "0 of 1 agent · quiet · 6h", body],
+      ["charlie", "0 of 1 agent · quiet · 2d", muted], ["delta", "0 of 1 agent · quiet", foreground],
+    ]) {
+      assert.equal(t.text(`sys-team-line-${owner}`), line);
+      assert.equal(t.node(`sys-team-head-${owner}`).items[0].items[1].items[0].props.text_color, ink, owner);
+    }
+    click(t.mod.render(t.cx), "sys-team-head-alpha", t.cx);
+    click(t.mod.render(t.cx), "sys-idle-toggle-alpha", t.cx);
+    const rows = t.node("sys-team-roles-alpha").items.slice(1);
+    assert.deepEqual(rows.map(r => collectText(r).join(" ")), ["fresh quiet 2m", "today quiet 6h", "cold quiet 2d", "missing quiet"]);
+    assert.deepEqual(rows.slice(0, 3).map(r => r.items[0].props.text_color), [foreground, body, muted]);
+    assert.deepEqual(rows.slice(0, 3).map(r => r.items.at(-1).props.text_color), [foreground, muted, watchInk]);
+    assert.equal(t.node("sys-alpha-idle-meta-missing"), null);
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.localStorage = origStorage;
+  }
+});
+
 test("T13-2. Live Teams: priority line at 6 days (ink), 7 days (dim + Keep this week when open), 14 days (hidden closed)", async () => {
   const origFetch = globalThis.fetch;
   const origStorage = globalThis.localStorage;
@@ -2850,7 +2885,7 @@ test("T13-5. Priority editor: Save, Clear and Keep this week send one exact PUT;
     const field = t.node("sys-team-priority-editor-bravo");
     assert.equal(field.items[0].tag, "Input");
     assert.equal(field.items[0].props.h, 34, "single line");
-    assert.equal(t.text("sys-team-priority-editor-bravo"), "Save Cancel");
+    assert.equal(t.text("sys-team-priority-editor-bravo"), "Shared with the team on save, wakes and replies. Save Cancel");
     assert.equal(t.node("sys-team-priority-edit-bravo"), null, "the editor replaces Add priority");
 
     // Over the limit: nothing is sent, the draft stays.
@@ -2886,7 +2921,7 @@ test("T13-5. Priority editor: Save, Clear and Keep this week send one exact PUT;
     // Edit: seeded with the saved line, and now Clear is offered. Enter saves, Escape cancels.
     click(t.mod.render(t.cx), "sys-team-priority-edit-bravo", t.cx);
     assert.equal(ed().input.value(), "Land the importer");
-    assert.equal(t.text("sys-team-priority-editor-bravo"), "Save Cancel Clear");
+    assert.equal(t.text("sys-team-priority-editor-bravo"), "Shared with the team on save, wakes and replies. Save Cancel Clear");
     ed().input.set_value("Ship the importer");
     t.node("sys-team-priority-editor-bravo").handlers.key_down({ key: "enter" }, t.cx);
     await t.cx.flush();

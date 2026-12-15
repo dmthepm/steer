@@ -30,12 +30,16 @@ function _teamPriorityLineHtml(p) {
     + (p.ageText ? `<span class="team-pri-age">${esc(p.ageText)}</span>` : "") + `</span>`;
 }
 
+function _idleClass(tier) {
+  return tier && tier !== "unknown" ? ` is-idle-${esc(tier)}` : "";
+}
+
 function _teamRoleHtml(r) {
   const url = r.ticketUrl && typeof safeHttpUrl === "function" ? safeHttpUrl(r.ticketUrl) : "";
   const meta = !r.meta ? "" : url
     ? `<a class="team-role-meta" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(r.meta)}</a>`
-    : `<span class="team-role-meta">${esc(r.meta)}</span>`;
-  return `<div class="team-role is-${esc(r.status.tone)}" data-agent-name="${esc(r.name)}" title="${esc(r.name)}">`
+    : `<span class="team-role-meta${r.isIdleAge ? " is-age" : ""}">${esc(r.meta)}</span>`;
+  return `<div class="team-role is-${esc(r.status.tone)}${_idleClass(r.idleTier)}" data-agent-name="${esc(r.name)}" title="${esc(r.name)}">`
     + `<span class="team-role-who"><span class="team-role-name">${esc(r.label)}</span>`
     + (r.vendor ? `<span class="team-role-vendor">${esc(r.vendor)}</span>` : "") + `</span>`
     + `<span class="team-role-state">${esc(r.status.label)}</span>${meta}</div>`;
@@ -52,7 +56,8 @@ function _teamPriorityHtml(team) {
     const busy = edit.saving ? " disabled" : "";
     return `<form class="team-pri-form" data-team-form="${own}" novalidate>`
       + `<input class="team-pri-input" id="teamPriorityInput" type="text" maxlength="${window.SteerCore.PRIORITY_MAX_CHARS}" autocomplete="off" autocapitalize="sentences" enterkeyhint="done"`
-      + ` aria-label="${esc(`Priority for ${team.teamName}`)}" placeholder="One line: what matters most this week" value="${esc(edit.text)}" data-owner="${own}"${busy}>`
+      + ` aria-label="${esc(`Priority for ${team.teamName}`)}" aria-describedby="teamPriorityHelp" placeholder="What matters most this week?" value="${esc(edit.text)}" data-owner="${own}"${busy}>`
+      + `<span id="teamPriorityHelp" class="team-pri-help">Shared with the team on save, wakes and replies.</span>`
       + `<div class="team-pri-btns"><button class="team-btn is-primary" type="submit"${busy}>${edit.saving ? "Saving…" : "Save"}</button>`
       + `<button class="team-btn" type="button" data-team-act="cancel" data-owner="${own}"${busy}>Cancel</button>`
       + (p ? `<button class="team-btn" type="button" data-team-act="clear" data-owner="${own}"${busy}>Clear</button>` : "")
@@ -94,7 +99,8 @@ function teamRowHtml(team) {
   // 14 days and older: the line leaves the closed row, and stays readable and editable inside the open one.
   const shown = p && !(p.hidden && !open);
   const aria = `${team.teamName}: ${team.line}${shown ? `. Priority: ${p.text}${p.ageText ? `, set ${p.ageText === "today" ? "today" : `${p.ageText} ago`}` : ""}` : ""}`;
-  return `<div class="team-row is-${esc(team.status.tone)}${open ? " is-open" : ""}${team.isSystem ? " is-system" : ""}" id="sys-team-${own}" data-team="${own}" data-status="${esc(team.status.key)}">`
+  const stateClass = open ? " is-open" : _idleClass(team.quietTier);
+  return `<div class="team-row is-${esc(team.status.tone)}${stateClass}${team.isSystem ? " is-system" : ""}" id="sys-team-${own}" data-team="${own}" data-status="${esc(team.status.key)}">`
     + `<button class="team-face" type="button" data-tile-key="team:${own}" aria-expanded="${open ? "true" : "false"}"${open ? ` aria-controls="sys-team-body-${own}"` : ""} aria-label="${esc(aria)}" onclick="toggleSystemTile(this)">`
     + `<span class="team-face-top">${teamStatusMarkHtml(team.status)}${name}${TEAM_CHEV}</span>`
     + `<span class="team-line">${esc(team.line)}</span>`
@@ -135,7 +141,7 @@ function demoCatalogTeamsHtml() {
 }
 
 
-// ---- Priority: the operator's own line. Saved straight to the shared team record; no agent is asked. ----
+// ---- Priority: the operator's own line. The server shares changes with the team. ----
 
 function _teamPulseRow(owner) {
   const rows = lastSystemData && Array.isArray(lastSystemData.pulse) ? lastSystemData.pulse : [];

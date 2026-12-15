@@ -596,20 +596,34 @@ function renderVitals(v, t, sc, data) {
     pct: Number(ram.used_pct) || 0,
     level: lowRam || Number(ram.used_pct) >= 88 ? "warn" : "",
   }));
+  // Pre-tiles servers only send raw vitals. Mirror system_tiles.host_tiles here.
   const pLevel = psi?.level === "crit" ? "crit" : psi?.level === "warn" ? "warn" : "";
+  const some = Number(psi?.some_avg60) || 0;
+  const full = Number(psi?.full_avg60) || 0;
+  const useFull = pLevel === "crit" ? some < 20 && full >= 5 : pLevel === "warn" && some < 5 && full >= 1;
+  const avg = useFull ? full : some;
+  const detail = pLevel ? `${useFull ? "Full" : "Some"} stall · ${pLevel === "crit" ? "high" : "early"}` : "Healthy";
   el.child(meterRow(t, sc, {
     id: "sys-psi",
     label: "Memory pressure (PSI)",
-    sub: psi ? `${(Number(psi.some_avg60) || 0).toFixed(1)}% · ${pLevel === "crit" ? "High" : pLevel === "warn" ? "Elevated" : "Healthy"}` : "Unavailable",
-    pct: psi ? Number(psi.some_avg60) || 0 : 0,
+    sub: psi ? `${avg.toFixed(1)}% · ${detail}` : "Unavailable",
+    pct: psi ? avg : null,
     level: pLevel,
   }));
+  const availPct = ram.avail_pct ?? (ram.used_pct != null ? 100 - ram.used_pct
+    : ram.avail_gb != null && ram.total_gb > 0 ? 100 * ram.avail_gb / ram.total_gb : null);
+  const stress = pLevel === "crit" || lowRam || (availPct != null && availPct < 15);
+  const cold = swap.cold || (psi?.level === "ok" && swap.used_pct >= 50);
+  const mild = !cold && !stress && pLevel === "warn" && swap.used_pct >= 85;
+  const off = swap.total_gb === 0 && swap.used_pct === 0;
+  const usage = `${gb(swap.used_gb)} / ${gb(swap.total_gb)} GB`;
   el.child(meterRow(t, sc, {
     id: "sys-swap",
-    label: swap.cold ? "Cold swap" : "Swap",
-    sub: `${gb(swap.used_gb)} / ${gb(swap.total_gb)} GB (${swap.cold ? "no pressure" : `${Math.round(Number(swap.used_pct) || 0)}%`})`,
-    pct: Number(swap.used_pct) || 0,
-    level: swap.cold ? "" : (pLevel || lowRam ? meterLevel(swap.used_pct) : ""),
+    label: cold ? "Cold swap" : "Swap",
+    sub: swap.used_pct == null ? "Unavailable" : off ? "Off" : cold ? `${usage} (no pressure)`
+      : `${swap.used_pct}% · ${mild ? "mild stall" : usage}`,
+    pct: off ? null : swap.used_pct ?? null,
+    level: mild ? "warn" : !cold && stress ? meterLevel(swap.used_pct) : "",
   }));
   (Array.isArray(m.disks) ? m.disks : []).forEach((dk, idx) => {
     const used = dk.used_gb !== undefined && dk.total_gb !== undefined ? `${dk.used_gb} / ${dk.total_gb} GB · ` : "";
@@ -690,7 +704,7 @@ export function openPriorityEditor(v, owner, cx) {
   if (!TEAM_OWNER_RE.test(String(owner || "")) || s.priorityBusy) return false;
   if (s.priorityEdit) closePriorityEditor(v, cx, { quiet: true });
   const current = teamPriority(priorityRow(s, owner));
-  const input = InputState.new({ value: current ? current.text : "", placeholder: "One line: what matters most this week" });
+  const input = InputState.new({ value: current ? current.text : "", placeholder: "What matters most this week?" });
   s.priorityEdit = { owner, input, note: "" };
   if (s.priorityFailed?.owner === owner) s.priorityFailed = null;
   if (typeof input.focus === "function") input.focus();
@@ -777,10 +791,17 @@ export function onPriorityEditorKey(v, e, cx) {
   return true;
 }
 
+function quietNameInk(t, sc, tier) {
+  if (tier === "today") return sc.body;
+  if (tier === "cold") return t.muted;
+  return t.foreground;
+}
+
 /** One role line: label · vendor · status · ticket or held time. A click focuses the role's terminal. */
 function renderRoleRow(v, t, sc, role, idPrefix) {
   const ts = typeScale();
   const a = role.agent;
+  const nameInk = role.status.key === "unknown" ? t.muted : quietNameInk(t, sc, role.idleTier);
   const ticketUrl = role.ticketUrl ? safeHttpUrl(role.ticketUrl) : "";
   const row = h_flex()
     .id(`${idPrefix}-agent-${role.name}`)
@@ -793,13 +814,16 @@ function renderRoleRow(v, t, sc, role, idPrefix) {
     .cursor_pointer()
     .hover((s) => s.bg(t.hover || t.raised))
     .on_click(() => focusFleetAgent(v, a))
-    .child(div().flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(role.status.key === "quiet" || role.status.key === "unknown" ? t.muted : t.foreground).truncate().child(role.label));
+    .child(div().flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(nameInk).truncate().child(role.label));
   if (role.vendor) row.child(div().flex_none().text_size(ts.pill).text_color(t.muted).child(role.vendor));
   row.child(div().flex_none().text_size(ts.pill).font_semibold().text_color(statusInk(t, sc, role.status.key)).child(role.status.label));
   if (role.meta && ticketUrl) {
     row.child(actionButton(t, { id: `${idPrefix}-ticket-${role.name}`, label: `${role.meta} ↗`, variant: "subtle", compact: true, onClick: () => openExternalUrl(ticketUrl) }));
   } else if (role.meta) {
-    row.child(div().id(`${idPrefix}-meta-${role.name}`).flex_none().text_size(ts.pill).text_color(t.muted).child(role.meta));
+    let ink = t.muted;
+    if (role.isIdleAge && role.idleTier === "fresh") ink = t.foreground;
+    if (role.isIdleAge && role.idleTier === "cold") ink = sc.watchInk;
+    row.child(div().id(`${idPrefix}-meta-${role.name}`).flex_none().text_size(ts.pill).text_color(ink).child(role.meta));
   }
   return row;
 }
@@ -816,6 +840,7 @@ function renderPriorityEditor(v, t, sc, team) {
     .gap(8)
     .on_key_down((e, cx) => onPriorityEditorKey(v, e, cx))
     .child(styledInputField(t, Input.new(ed.input), { height: 34 }))
+    .child(div().text_size(ts.sub).text_color(t.muted).child("Shared with the team on save, wakes and replies."))
     .child(
       h_flex()
         .gap(8)
@@ -930,6 +955,7 @@ function renderTeamRow(v, t, sc, team, idx) {
   const key = `team:${team.owner}`;
   const open = v.system.openTiles.has(key);
   const st = team.status;
+  const nameInk = open ? t.foreground : quietNameInk(t, sc, team.quietTier);
   const pr = team.priority;
   const face = v_flex()
     .id(`sys-team-head-${team.owner}`)
@@ -954,8 +980,8 @@ function renderTeamRow(v, t, sc, team, idx) {
         .child(h_flex().id(`sys-team-dot-${team.owner}`).w(12).flex_none().justify_center()
           .child(div().text_size(ts.body).font_bold().text_color(statusMarkColor(t, sc, st.key)).child(st.mark)))
         .child(h_flex().flex_1().min_w(0).child(team.isSystem
-          ? ownerBadge(t, team.owner, v.workspaces || [], { size: ts.body, id: `sys-team-mark-${team.owner}` })
-          : div().min_w(0).text_size(ts.body).font_semibold().text_color(t.foreground).truncate().child(team.teamName)))
+          ? ownerBadge({ ...t, foreground: nameInk }, team.owner, v.workspaces || [], { size: ts.body, id: `sys-team-mark-${team.owner}` })
+          : div().min_w(0).text_size(ts.body).font_semibold().text_color(nameInk).truncate().child(team.teamName)))
         .child(div().id(`sys-team-chev-${team.owner}`).flex_none().text_size(ts.body).text_color(t.muted).child(open ? "⌄" : "›")),
     )
     .child(

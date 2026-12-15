@@ -21,10 +21,12 @@ const own = (m) => (m && typeof m === "object" ? { ...m } : m);
 
 // ---- Shared view model ----------------------------------------------------------------------------
 
-test("formatHistoryOutcome: chose / done / waiting / note / read / folded / replied; never steer: or Acknowledged", () => {
+test("formatHistoryOutcome: chose / working / done / waiting / note / read / folded / replied; never steer: or Acknowledged", () => {
   const f = core.formatHistoryOutcome;
   assert.deepEqual(f({ type: "chose", letter: "a", text: "steer: Edge cache" }),
     { tone: "chose", letter: "A", label: "Chose A", text: "Edge cache", line: "Chose A · Edge cache" });
+  assert.deepEqual(f({ type: "working", text: "Checking" }),
+    { tone: "working", letter: "", label: "Working", text: "Checking", line: "Working · Checking" });
   assert.equal(f({ type: "done", text: "Promoted" }).line, "Done · Promoted");
   assert.equal(f({ type: "waiting", text: "steer: check first" }).line, "No update · You said “check first”");
   assert.equal(f({ type: "replied", text: "go" }).line, "You said · “go”");
@@ -373,6 +375,19 @@ const ROWS = [
   { code: "PS10", root_code: "PS10", owner: "product", title: "Sunset export?", turns: 1, last_at: new Date(Date.now() - 2 * 3600e3).toISOString(), outcome: { type: "waiting", text: "steer: check accounts" } },
   { code: "OS4", root_code: "OS4", owner: "ops", title: "Prune routine live", turns: 3, last_at: new Date(Date.now() - 9 * 60e3).toISOString(), outcome: { type: "read", text: "Acknowledged" } },
 ];
+
+test("PWA History distinguishes working, completed and chosen rows", () => {
+  const { ctx } = loadPwa();
+  const row = (outcome) => ctx._histRowHtml({ ...ROWS[0], outcome }, NOW);
+  const progress = row({ type: "working", text: "Checking" });
+  assert.match(progress, /aria-label="[^"]*Working · Checking,/);
+  assert.ok(progress.includes('<span class="hist-square" aria-hidden="true"></span><span class="hist-out-l">Working</span> · Checking'));
+  assert.doesNotMatch(progress, /✓|Done/);
+  assert.match(row({ type: "done", text: "Verified" }), /✓.*Done.* · Verified/);
+  const choice = row({ ...ROWS[0].outcome, status: "Checking" });
+  assert.match(choice, /Chose B/);
+  assert.doesNotMatch(choice, /✓|Done/);
+});
 
 test("PWA ledger: System card pinned, hairline, one button per thread opening the root, outcome line, no leaks", () => {
   const { ctx, els } = loadPwa();

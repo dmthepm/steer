@@ -457,6 +457,34 @@ PRESSURE_WORDS = {"warn": "Slowing", "crit": "Stalled"}
 _LEVEL_RANK = {"unknown": 0, "ok": 1, "warn": 2, "crit": 3}
 
 
+def memory_pressure_signal(some: float, full: float) -> tuple[str, str]:
+    """Return the highest avg60 level and its metric. Prefer some on ties."""
+    for level, some_limit, full_limit in (("crit", 20.0, 5.0), ("warn", 5.0, 1.0)):
+        if some >= some_limit:
+            return level, "some"
+        if full >= full_limit:
+            return level, "full"
+    return "ok", "some"
+
+
+def swap_is_cold(swap_pct: Optional[float], psi_level: str) -> bool:
+    """High swap alone is harmless while PSI is healthy."""
+    return swap_pct is not None and swap_pct >= 50 and psi_level == "ok"
+
+
+def _low_ram(ram: dict, avail: Optional[float], used_pct: Optional[float]) -> bool:
+    """A large machine can be short on RAM even with several GB available."""
+    if avail is not None and avail < 4.0:
+        return True
+    avail_pct = _num(ram.get("avail_pct"))
+    if avail_pct is not None:
+        return avail_pct < 15
+    if used_pct is not None:
+        return used_pct > 85
+    total = _num(ram.get("total_gb"))
+    return avail is not None and total is not None and avail < 0.15 * total
+
+
 def load_multiple_text(ratio: float) -> str:
     """``0.2×`` / ``2.9×`` with one decimal below 10x, whole numbers from 10x (``12×``)."""
     r = max(0.0, ratio)
@@ -519,19 +547,27 @@ def host_tiles(machine: Any) -> List[Dict[str, Any]]:
     if psi is None:
         out.append(make_tile(id="pressure", group="host", label="Pressure", value="Unavailable", level="unknown"))
     else:
-        avg = _num(psi.get("some_avg60")) or 0.0
+        some = _num(psi.get("some_avg60")) or 0.0
+        full = _num(psi.get("full_avg60"))
+        _, metric = memory_pressure_signal(some, full or 0.0)
+        avg = full if metric == "full" else some
         level = psi_level if psi_level in ("warn", "crit") else "ok"
+        detail = "Healthy"
+        if level != "ok":
+            detail = f"{metric.title()} stall · {'high' if level == 'crit' else 'early'}"
+        full_text = f"{full:.1f}%" if full is not None else "—"
         out.append(make_tile(
             id="pressure", group="host", label="Pressure",
             value=f"{avg:.1f}%",
             pct=avg,
             level=level,
-            detail="High" if level == "crit" else ("Elevated" if level == "warn" else "Healthy"),
-            more=["Memory PSI some avg60"],
+            detail=detail,
+            more=[f"Memory PSI full avg60: {full_text} · some avg60: {some:.1f}%",
+                  "Live warns early · host-pressure needs sustained stalls"],
         ))
 
     raw_swap_pct = _pct(swap.get("used_pct"))
-    cold = swap.get("cold") is True
+    cold = swap.get("cold") is True or swap_is_cold(raw_swap_pct, psi_level)
     swap_total = _num(swap.get("total_gb"))
     if raw_swap_pct is None and not cold:
         out.append(make_tile(id="swap", group="host", label="Swap", value="Unavailable", level="unknown"))
@@ -540,13 +576,17 @@ def host_tiles(machine: Any) -> List[Dict[str, Any]]:
         out.append(make_tile(id="swap", group="host", label="Swap", value="Off", level="ok", detail="no swap configured"))
     else:
         swap_pct = raw_swap_pct if raw_swap_pct is not None else 0.0
-        pressured = psi_level in ("warn", "crit") or (avail is not None and avail < 4.0)
+        usage = f"{_gb(swap.get('used_gb'))} / {_gb(swap.get('total_gb'))} GB"
+        stress = psi_level == "crit" or _low_ram(ram, avail, used_pct)
+        mild = not cold and not stress and psi_level == "warn" and swap_pct >= 85
+        level = pct_level(swap_pct) if stress and not cold else "ok"
         out.append(make_tile(
             id="swap", group="host", label="Swap",
             value="Cold" if cold else _fmt_pct(swap_pct),
             pct=swap_pct if raw_swap_pct is not None else None,
-            level="ok" if cold or not pressured else pct_level(swap_pct),
-            detail="no pressure" if cold else f"{_gb(swap.get('used_gb'))} / {_gb(swap.get('total_gb'))} GB",
+            level="warn" if mild else level,
+            detail="no pressure" if cold else ("mild stall" if mild else usage),
+            more=[usage] if mild else [],
         ))
 
     # The tile id stays "cpu" so existing context refs and legacy ids survive; it is labelled Load.

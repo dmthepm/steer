@@ -87,8 +87,8 @@ class LedgerFixture(unittest.TestCase):
         self.d.conn.commit()
         return it["code"]
 
-    def ack(self, code, status_text):
-        payload = {"status": status_text, "at": ago(minutes=1), "history": [{"status": status_text, "at": ago(minutes=1)}]}
+    def ack(self, code, status_text, *, done=False):
+        payload = {"status": status_text, "done": done, "at": ago(minutes=1), "history": [{"status": status_text, "at": ago(minutes=1)}]}
         self.d.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (f"waiting_ack:{code}", json.dumps(payload)))
         self.d.conn.commit()
 
@@ -819,7 +819,7 @@ class SharedCodeAckAndThreadTests(RoundFourFixture):
         self.assertEqual([it["waiting_ack"] for it in detail], [None, None])
         self.assertNotIn(self.SECRET, json.dumps([rows, flat, per_owner, detail]))
         self.assertEqual(self.app.get_item(self.solo)["waiting_ack"]["status"], "Booked", "a code of one card keeps its status")
-        self.assertEqual(next(r["outcome"] for r in rows if r["code"] == self.solo), {"type": "done", "text": "Booked"})
+        self.assertEqual(next(r["outcome"] for r in rows if r["code"] == self.solo), {"type": "working", "text": "Booked"})
         self.assertEqual(deck_views.shared_codes(self.d.conn, [self.code, self.code.lower(), self.solo]), {self.code})
 
     def test_the_working_list_follows_the_same_rule(self) -> None:
@@ -1275,12 +1275,23 @@ class OutcomeTests(LedgerFixture):
         self.assertNotIn("steer:", json.dumps(o))
 
     def test_ack_status_replaces_acknowledged(self) -> None:
-        ack = {"status": "Promoted to production"}
+        ack = {"status": "Promoted to production", "done": True}
         self.assertEqual(self.out({"reply_text": "Acknowledged", "kind": "notice"}, ack), {"type": "read", "text": "Promoted to production"})
         self.assertEqual(self.out({"reply_text": "Acknowledged", "kind": "notice"}), {"type": "read", "text": ""})
         self.assertEqual(self.out({"reply_text": "steer: do it", "resolved_at": ago(hours=3)}, ack), {"type": "done", "text": "Promoted to production"})
         self.assertEqual(self.out({"reply_text": "A: Go"}, ack)["status"], "Promoted to production")
         self.assertEqual(self.out({"reply_text": "Done"}), {"type": "done", "text": ""})
+
+    def test_progress_and_completion_for_dumps_replies_and_actions(self) -> None:
+        action = {"kind": "action", "reply_text": "Done"}
+        self.assertEqual(self.out(action), {"type": "done", "text": ""})
+        for row in ({"kind": "dump"}, {"kind": "question", "reply_text": "steer: go"}, action):
+            with self.subTest(row=row):
+                for flags in ({"done": False}, {}):
+                    self.assertEqual(self.out(row, {"status": "Checking", **flags}), {"type": "working", "text": "Checking"})
+                self.assertEqual(self.out(row, {"status": "Verified", "done": True}), {"type": "done", "text": "Verified"})
+        self.assertEqual(self.out({"reply_text": "A: Go"}, {"status": "Checking", "done": False}),
+                         {"type": "chose", "letter": "A", "text": "Go", "status": "Checking"})
 
     def test_waiting_after_30_minutes_without_ack_or_follow_up(self) -> None:
         row = {"reply_text": "steer: check first", "resolved_at": ago(minutes=31)}
@@ -1301,7 +1312,7 @@ class OutcomeTests(LedgerFixture):
     def test_waiting_acks_load_in_one_batch_query(self) -> None:
         codes = [self.card(subject=f"T{i}", reply="steer: go", at=ago(minutes=40 + i)) for i in range(12)]
         for c in codes[::2]:
-            self.ack(c, f"status {c}")
+            self.ack(c, f"status {c}", done=c == codes[2])
         seen = []
         self.d.conn.set_trace_callback(seen.append)
         try:
@@ -1312,10 +1323,11 @@ class OutcomeTests(LedgerFixture):
         meta_reads = [s for s in seen if "FROM meta" in s and "waiting_ack" in s]
         self.assertEqual(len(meta_reads), 2, "one batched waiting_ack read per request (thread + flat)")
         self.assertTrue(all(" IN (" in s for s in meta_reads))
-        types = {it["code"]: it["outcome"]["type"] for it in out["items"]}
-        self.assertEqual(types[codes[0]], "done")
-        self.assertEqual(types[codes[1]], "waiting")
-        self.assertTrue(all("outcome" in it for it in flat["items"]))
+        for page in (out, flat):
+            types = {it["code"]: it["outcome"]["type"] for it in page["items"]}
+            self.assertEqual(types[codes[0]], "working")
+            self.assertEqual(types[codes[1]], "waiting")
+            self.assertEqual(types[codes[2]], "done")
 
 
 class AmbiguousAckTests(LedgerFixture):
@@ -1330,7 +1342,7 @@ class AmbiguousAckTests(LedgerFixture):
         self.d.conn.commit()
         self.ack(self.p_code, self.SECRET)
         self.u_code = self.card(owner="product", subject="Unique card", reply="steer: go", at=ago(minutes=40))
-        self.ack(self.u_code, "Unique status shipped")
+        self.ack(self.u_code, "Unique status shipped", done=True)
 
     def _assert_hidden(self, items, owners):
         seen = {it["owner"] for it in items if str(it["code"]).upper() == self.p_code}

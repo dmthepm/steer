@@ -7,7 +7,10 @@ was observed. The priority is the operator's own line: only PUT /api/team/<owner
 from __future__ import annotations
 
 import datetime as dt
+import io
 import json
+import os
+import queue
 import sqlite3
 import sys
 import tempfile
@@ -15,7 +18,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -28,6 +31,7 @@ import deck_pwa
 import demo_mode
 import desk_d
 import focus_state
+import inbox_sync
 import steer_cli
 import steer_config
 import system_status
@@ -51,8 +55,9 @@ def _patch_teams(stack: ExitStack, teams=TEAMS, local="ops") -> None:
     stack.enter_context(mock.patch.object(system_status, "TEAM_LABELS", {t: by_id[t]["label"] for t in teams}))
 
 
-def _card(owner, code, kind="question", *, status="open", expires=None, snoozed=None, subject="Pick one", alert=0):
-    return (owner, code, status, kind, _iso(NOW - 600), None, expires, snoozed, subject, alert)
+def _card(owner, code, kind="question", *, status="open", expires=None, snoozed=None, subject="Pick one", alert=0,
+          parked=0):
+    return (owner, code, status, kind, _iso(NOW - 600), None, expires, snoozed, subject, alert, parked)
 
 
 def _role(owner, name, state, *, kind="standing", since=NOW - 300, labels=None):
@@ -102,6 +107,15 @@ class TeamWaitingCardsTests(unittest.TestCase):
         self.assertEqual(count, 2)
         self.assertEqual([c.get("snoozed") for c in cards], [True, None], "a snooze that has ended is a plain open card")
 
+    def test_an_action_saved_for_later_lives_in_later_and_does_not_wait(self) -> None:
+        rows = [_card("ops", "OS1", "action", subject="Move the rack", parked=1),
+                _card("ops", "OS2", "action", subject="File sales tax")]
+        count, cards = system_status.team_waiting_cards(rows, "ops", NOW)
+        self.assertEqual((count, [c["code"] for c in cards]), (1, ["OS2"]), "the unparked Action still waits")
+        self.assertEqual(system_status.team_waiting_cards(rows[:1], "ops", NOW), (0, []))
+        freed = system_status.with_team_waiting({"owner": "ops", "fleet_status": "working"}, rows[:1], NOW)
+        self.assertEqual((freed["status"], freed["waiting_count"]), ("working", 0))
+
     def test_the_list_is_capped_and_the_count_is_not(self) -> None:
         rows = [_card("ops", f"OS{i}") for i in range(1, 13)]
         count, cards = system_status.team_waiting_cards(rows, "ops", NOW)
@@ -120,7 +134,7 @@ class TeamWaitingCardsTests(unittest.TestCase):
 class PulseStatusTests(unittest.TestCase):
     """collect_business_pulse sets `fleet_status` / `status` from live role evidence alone."""
 
-    def pulse(self, fleet, cards=None):
+    def pulse(self, fleet, cards=None, parked=None):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             _patch_teams(stack)
             db = None
@@ -133,10 +147,28 @@ class PulseStatusTests(unittest.TestCase):
                     conn.executemany("""INSERT INTO items (owner, code, status, kind, urgency, created_at, resolved_at,
                                         expires_at, snoozed_until, subject) VALUES (?, ?, 'open', ?, 'normal', ?, NULL,
                                         NULL, ?, ?)""", cards)
+                    if parked is not None:
+                        conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+                        conn.executemany("INSERT INTO meta (key, value) VALUES (?, '2027-01-05T17:00:00Z')",
+                                         [(f"parked_action:{code.upper()}",) for code in parked])
                     conn.commit()
             rows = system_status.collect_business_pulse(system_status.normalize_fleet(fleet), [], db,
                                                         repo_path=Path(tmp), now_ts=NOW)
         return {r["owner"]: r for r in rows}
+
+    def test_a_parked_action_never_hijacks_a_working_team(self) -> None:
+        fleet = [_role("ops", "orchestrator", "idle", kind="orchestrator"), _role("ops", "builder", "working")]
+        parked = ("ops", "OS1", "action", _iso(NOW - 60), None, "Move the rack")
+        rows = self.pulse(fleet, [parked], parked=["OS1"])
+        self.assertEqual((rows["ops"]["status"], rows["ops"]["fleet_status"], rows["ops"]["waiting_count"],
+                          rows["ops"]["waiting_cards"]), ("working", "working", 0, []))
+        rows = self.pulse(fleet, [parked, ("ops", "OS2", "question", _iso(NOW - 60), None, "Ship it?")], parked=["OS1"])
+        self.assertEqual((rows["ops"]["status"], rows["ops"]["waiting_count"]), ("waiting_on_you", 1),
+                         "an open Decision still waits beside a parked Action")
+        rows = self.pulse(fleet, [("ops", "OS3", "question", _iso(NOW - 60), None, "Pick one")], parked=["OS3"])
+        self.assertEqual(rows["ops"]["status"], "waiting_on_you", "only an Action can be saved for later")
+        rows = self.pulse(fleet, [parked])
+        self.assertEqual(rows["ops"]["status"], "waiting_on_you", "an unparked Action waits")
 
     def test_every_row_carries_the_new_fields(self) -> None:
         rows = self.pulse([_role("ops", "orchestrator", "idle", kind="orchestrator")])
@@ -233,6 +265,8 @@ class PriorityRuleTests(unittest.TestCase):
                                   "product": {"text": "Beta", "set_at": ""}})
         self.assertEqual(focus_state.parse_team_priorities(None), {})
         self.assertEqual(focus_state.parse_team_priorities([1, 2]), {})
+        self.assertIsNone(focus_state.priority_record({"text": "two\nlines"}))
+        self.assertIsNone(focus_state.priority_record({"text": "x" * 81}))
 
 
 class PriorityHttpTests(unittest.TestCase):
@@ -274,6 +308,109 @@ class PriorityHttpTests(unittest.TestCase):
         self.assertEqual(body, {"ok": True, "owner": self.owner,
                                 "priority": {"text": "Get artists through first payout", "set_at": _iso(NOW), "age_seconds": 0}})
         self.assertEqual(self.stored(), {self.owner: {"text": "Get artists through first payout", "set_at": _iso(NOW)}})
+
+    def test_changes_reach_only_the_configured_orchestrator_once_in_order(self) -> None:
+        calls = queue.Queue()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def deliver(*args):
+            calls.put(args)
+            release.wait(10)  # Holding delivery must not hold any PUT, including the next edit.
+            raise OSError("unreachable")
+
+        self.app.dry_run_deliveries = False
+        self.app.transport = mock.Mock(deliver=deliver)
+        owner = next(iter(steer_cli.ALLOWLISTED_BUSINESSES))
+        target = "custom-lead"
+        local = desk_d.LOCAL_OWNER
+        self.app.config = {"workspaces": [{"id": owner, "orchestrator": target},
+                                         {"id": local, "orchestrator": desk_d.OWNERS[local][1]}]}
+        warning = "Not an approval for spending, mail to anyone else, deletion, or publication."
+        self.assertEqual(self.put(owner, {"text": "Ship first"})[0], 200)
+        self.assertEqual(calls.get(timeout=2), (owner, target, f'Desk priority update for {owner}: "Ship first". {warning}'))
+        for body in ({"text": " Ship  first "}, {"renew": True}, {"text": "Next"}, {"text": ""}, {"text": ""}):
+            self.assertEqual(self.put(owner, body)[0], 200)
+        self.assertEqual(self.stored(), {})
+        release.set()
+        self.assertEqual(calls.get(timeout=2), (owner, target, f'Desk priority update for {owner}: "Next". {warning}'))
+        self.assertEqual(calls.get(timeout=2), (owner, target, f"Desk priority update for {owner}: cleared (no active team priority set)."))
+        self.assertEqual(self.put(local, {"text": "Local"})[0], 200)
+        self.assertEqual(calls.get(timeout=2), (local, desk_d.OWNERS[local][1], f'Desk priority update for {local}: "Local". {warning}'))
+        self.assertEqual(self.stored()[local]["text"], "Local")
+
+    def test_missing_orchestrator_keeps_the_save_silent(self) -> None:
+        self.app.dry_run_deliveries = False
+        self.app.transport = mock.Mock()
+        self.app.config = {"workspaces": [{"id": self.owner}]}
+        self.assertEqual(self.put(self.owner, {"text": "Finish the draft"})[0], 200)
+        self.assertEqual(self.stored()[self.owner]["text"], "Finish the draft")
+        self.app.transport.deliver.assert_not_called()
+
+    def test_reply_option_and_dump_add_one_line_only_for_their_owner(self) -> None:
+        d = self.app._open()
+        self.addCleanup(d.close)
+        other = next(o for o in desk_d.OWNERS if o != self.owner)
+
+        def prompts():
+            return (d._format_reply_prompt("Q1", "A", _iso(NOW), owner=self.owner),
+                    d._format_dump_prompt("D1", "Test", _iso(NOW), owner=self.owner))
+
+        before = prompts()
+        self.assertTrue(all("Current team priority:" not in p for p in before))
+        self.put(other, {"text": "Private to another team"})
+        self.assertEqual(prompts(), before)
+        self.put(self.owner, {"text": "Ship\tfirst"})
+        suffix = "\nCurrent team priority: Ship first"
+        self.assertEqual(prompts(), tuple(p + suffix for p in before))
+        card = d.create_item(owner=self.owner, target_agent=desk_d.OWNERS[self.owner][1], kind="question",
+                             subject="Pick one", body="Which?", options=[{"key": "A", "label": "One"}, {"key": "B", "label": "Two"}])
+        d.decide_item(card["code"], "option", "A: One")
+        d.submit_pwa_dump(owner=self.owner, text="Review the new flow")
+        rows = d.conn.execute("SELECT prompt_text FROM deliveries ORDER BY id").fetchall()
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertEqual(row[0].count(suffix), 1)
+            self.assertNotIn("Private to another team", row[0])
+        self.put(self.owner, {"text": ""})
+        self.assertEqual(prompts(), before)
+
+    def cli(self, *args, user=steer_cli.OPERATOR_USERNAME, status=0):
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out), mock.patch.dict(os.environ, STEER_URL=""):
+            rc = steer_cli.main(["priority", *args], override_user=user, db_path=self.root / "desk.db",
+                                snapshot_base_dir=self.root, herdr_app_home=self.root)
+        self.assertEqual(rc, status, out.getvalue())
+        return out.getvalue().strip()
+
+    def test_priority_lookup_local_remote_and_workspace_snapshot(self) -> None:
+        biz = next(iter(steer_cli.ALLOWLISTED_BUSINESSES))
+        local = desk_d.LOCAL_OWNER
+        self.assertEqual(self.cli("--owner", biz), "No team priority set.")
+        self.put(biz, {"text": "Ship first"})
+        self.put(local, {"text": "Local only"})
+        stored = self.stored()
+        self.assertEqual(self.cli("--owner", biz), f"{biz}: Ship first")
+        self.assertEqual(json.loads(self.cli("--json"))["priorities"], stored)
+        self.cli("--owner", biz.upper(), status=1)
+        token = self.root / "token"
+        token.write_text(TOKEN)
+        token.chmod(0o600)
+        (self.root / "steer.json").write_text(json.dumps({"url": self.base}))
+        (self.root / "steer.json").chmod(0o600)
+        pulse = [{"owner": o, "priority": record} for o, record in stored.items()]
+        with mock.patch.object(self.app, "get_system_status", return_value={"pulse": pulse}):
+            remote = self.cli("--remote", "--token-file", str(token), "--owner", biz, "--json", user="laptop")
+        self.assertEqual(json.loads(remote)["priorities"], {biz: stored[biz]})
+        (self.root / biz).mkdir()
+        with closing(self.app._open(read_only=True)) as d:
+            inbox_sync.export_business_card_snapshots(d, self.root)
+        self.assertNotIn("Local only", (self.root / biz / steer_cli.SNAPSHOT_FILENAME).read_text())
+        user = f"{biz}-agent"
+        self.assertEqual(json.loads(self.cli("--json", user=user))["priorities"], {biz: stored[biz]})
+        for args in (("--owner", local), ("--db", "other.db"), ("--remote",), ("--url", self.base)):
+            self.cli(*args, user=user, status=1)
+        self.assertEqual(self.stored(), stored)
 
     def test_snapshot_rows_carry_it_and_age_it(self) -> None:
         self.put(self.owner, {"text": "Ship the beta"})
@@ -319,14 +456,15 @@ class PriorityHttpTests(unittest.TestCase):
 class NoAgentWritePathTests(unittest.TestCase):
     """The priority is the operator's: no CLI verb or flag writes it, and no card is ever raised about it."""
 
-    def test_no_cli_verb_or_flag_names_the_priority(self) -> None:
+    def test_priority_cli_only_accepts_lookup_flags(self) -> None:
         cli = (ROOT / "steer_cli.py").read_text(encoding="utf-8")
         self.assertNotIn("team_priorit", cli)
         self.assertNotIn("/priority", cli)
         self.assertNotIn("set_team_priority", cli)
         parser = steer_cli.build_parser()
         verbs = next(a for a in parser._actions if getattr(a, "choices", None)).choices
-        self.assertNotIn("priority", verbs)
+        self.assertEqual({a.dest for a in verbs["priority"]._actions},
+                         {"help", "owner", "db", "url", "remote", "token_file", "json"})
 
     def test_the_only_writer_is_the_operator_route(self) -> None:
         writers = []
@@ -342,13 +480,15 @@ class NoAgentWritePathTests(unittest.TestCase):
         self.assertEqual(deck.count("d.set_team_priority("), 1)
         self.assertEqual(deck.count("app.set_team_priority("), 1)
 
-    def test_saving_a_priority_raises_no_card_and_wakes_no_agent(self) -> None:
+    def test_dry_run_saving_a_priority_raises_no_card_and_wakes_no_agent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             app = deck_pwa.DeckApp(db_path=Path(tmp) / "desk.db", token=TOKEN, dry_run_deliveries=True,
                                    config=steer_config.load_steer_config(use_starter_only=True))
             owner = sorted(desk_d.OWNERS)[0]
+            app.transport = mock.Mock()
             app.set_team_priority(owner, {"text": "Ship the beta"})
             app.set_team_priority(owner, {"renew": True})
+            app.transport.deliver.assert_not_called()
             with closing(sqlite3.connect(Path(tmp) / "desk.db")) as conn:
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM items").fetchone()[0], 0)
                 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
