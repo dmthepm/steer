@@ -1202,7 +1202,9 @@ async function togglePush() {
     const perm = await Notification.requestPermission();
     if (perm !== "granted") {
       _pushUi("failed");
-      toast("Notifications blocked in iOS Settings");
+      toast(typeof pushPlatform === "function" && pushPlatform().ios
+        ? "Notifications blocked in iOS Settings"
+        : "Allow notifications for this site in your browser settings");
       return;
     }
     const kr = await fetch("/api/push/key");

@@ -331,7 +331,7 @@ class IndexAssetTests(unittest.TestCase):
 # fails until someone reviews it and moves the baseline on purpose.
 JS_SIZE_BASELINE_BYTES = {
     "activity.js": 22_000,  # D454 R2: visible-only paging, foreground resume and local Retry
-    "api.js": 52_000,  # D441 (session gate, sign-out blanking, boot frame, page-authorized shell recovery) on D455's guard and D463's reply drafts; D477: dump Undo confirmed by the server and bound to its sign-in
+    "api.js": 54_000,  # moved on review for v0.14.1: feed_rev/deck_rev unchanged-poll caching + platform-aware push toast
     "app.js": 20_100,  # moved on review for v0.13: one line that places the catalog's Team Status sample (teams.js draws it)
     "context_composer.js": 20_000,  # moved on review for D477: Undo-recovered ask text kept per team + context
     "deck.js": 54_000,

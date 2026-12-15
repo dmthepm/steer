@@ -467,7 +467,7 @@ test("the same deploy while a draft is open: the worker's notice does not reload
     inp.blur();
     return handleForegroundResume();
   })()`);
-  await b.until(`document.documentElement.getAttribute("data-shell") === ${JSON.stringify(shell2)} && typeof steerBusyReason === "function"`, "the new release after a return at rest");
+  await b.until(`document.readyState === "complete" && document.documentElement.getAttribute("data-shell") === ${JSON.stringify(shell2)} && typeof steerBusyReason === "function"`, "the new release after a return at rest");
   assert.equal(b.documents.at(-1).fromWorker, true);
   assert.deepEqual(await b.list("d441_docs"), [oldShell, shell2]);
   assert.deepEqual([...new Set(await ranIn(b))], [`1:${shell2}`]);
