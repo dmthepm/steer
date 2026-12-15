@@ -1,7 +1,7 @@
 // HS94: /api/state carries the Balance Deck with hidden cards already removed on the server.
 // A poll that echoes our rev comes back without cards, so the text is only sent when the deck changes.
 function ingestBalanceDeck(bd) {
-  if (!bd || typeof bd !== "object") return;
+  if (!bd || typeof bd !== "object" || bd.unchanged) return;
   const total = Number(bd.total);
   balanceDeckTotal = Number.isFinite(total) && total > 0 ? total : 0;
   if (!Array.isArray(bd.cards)) return;

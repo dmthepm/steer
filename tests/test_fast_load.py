@@ -206,6 +206,17 @@ class ShellServingTests(unittest.TestCase):
         self.assertNotIn(token, session)
         self.assertNotEqual(session, hashlib.sha256(token.encode()).hexdigest()[:16])
 
+    def test_state_poll_honors_deck_header_and_feed_query_independently(self) -> None:
+        url = f"{self.base}/api/state"
+        full = json.loads(_get(url)[2])
+        deck, feed = full["balance_deck"]["rev"], full["feed_rev"]
+        headers = {"X-Steer-Deck-Rev": deck}
+        poll = json.loads(_get(f"{url}?feed_rev={feed}", headers)[2])
+        self.assertEqual(poll["balance_deck"], {"unchanged": True, "rev": deck})
+        self.assertEqual(poll["feed_items"], {"unchanged": True, "rev": feed})
+        legacy = json.loads(_get(url, headers)[2])
+        self.assertEqual(legacy["feed_items"], full["feed_items"])
+
     def test_session_id_follows_the_token(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             db = Path(td) / "a.db"

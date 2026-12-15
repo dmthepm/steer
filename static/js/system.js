@@ -49,26 +49,50 @@ function openFleetFromDoor() {
   return openSystemPage(false, "", "agents");
 }
 
-async function refreshSystemDot() {
+// A door opening during boot joins that read. Manual refresh supersedes any older read,
+// including one whose HTTP response arrived but whose JSON is still being decoded.
+let systemRequest = null;
+function requestSystem(force, doorEpoch = null) {
+  if (!force && systemRequest) {
+    if (doorEpoch !== null) systemRequest.doorEpoch = doorEpoch;
+    return systemRequest.promise;
+  }
+  const request = { doorEpoch };
+  systemRequest = request;
+  request.promise = readSystem(request, force).finally(() => {
+    if (systemRequest === request) systemRequest = null;
+  });
+  return request.promise;
+}
+
+async function readSystem(request, force) {
+  let data, failure;
   try {
-    const res = await fetch("/api/system");
+    const res = await fetch(force ? "/api/system?refresh=1" : "/api/system");
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    lastSystemData = data;
-    systemFetchFailed = false;
-    repaintLiveHost();
-    updateDoors(data);
-    if (systemSegment === "agents" && document.getElementById("sysPage")?.classList.contains("open")) renderSystemPage(data);
-    if (typeof document !== "undefined" && document.querySelector && document.querySelector(".pb-tag:not(.is-live)") && typeof renderDeck === "function") {
-      renderDeck();
-    }
-    if (data.incident_watch) setQuietAlerts(_collectSystemActiveAlerts(data.incident_watch));
-    return data;
-  } catch (_) {
-    systemFetchFailed = true;
-    repaintLiveHost();
+    data = await res.json();
+  } catch (error) {
+    failure = error;
+  }
+  const door = request.doorEpoch !== null;
+  if (systemRequest !== request || (door && request.doorEpoch !== viewEpoch)) return null;
+  systemFetchFailed = !data;
+  if (!data) {
+    if (!lastSystemData && isFleetPageOpen()) renderSystemPage(null);
+    else repaintLiveHost();
+    if (door && lastSystemData) toast("Fleet telemetry error: " + failure?.message);
     return null;
   }
+  lastSystemData = data;
+  updateDoors(data);
+  if (isFleetPageOpen() && (door || !repaintLiveHost())) renderSystemPage(data);
+  if (document.querySelector?.(".pb-tag:not(.is-live)") && typeof renderDeck === "function") renderDeck();
+  if (data.incident_watch) setQuietAlerts(_collectSystemActiveAlerts(data.incident_watch));
+  return data;
+}
+
+async function refreshSystemDot() {
+  return requestSystem(false);
 }
 
 // HS622: each background poll (answered or failed) repaints only the open Machine band and its expanded Host
@@ -706,7 +730,8 @@ function renderSystemPage(data) {
   const bar = document.getElementById("sysSegBar");
   if (bar) bar.innerHTML = systemSegmentBarHtml(data);
   if (!scroll) return;
-  if (!data && systemSegment === "machine") {
+  const unavailable = !data && systemFetchFailed;
+  if (!data && !unavailable && systemSegment === "machine") {
     scroll.dataset.segment = systemSegment;
     scroll.innerHTML = '<div class="detail-inner"><p class="meter-sub">Loading live telemetry…</p></div>';
     return;
@@ -717,7 +742,14 @@ function renderSystemPage(data) {
   const focusId = focus?.querySelector(".needs-face")?.dataset.needsId;
   const focusIndex = focus ? [...document.querySelectorAll(".needs-row")].indexOf(focus) : -1;
   const typing = teamsBeforeRender();
-  const body = systemSegment === "machine" ? renderMachineSegment(data) : agentsSegmentHtml(data);
+  let body;
+  if (unavailable) {
+    body = '<div class="hist-load-status" role="status"><button type="button" class="hist-retry-btn" onclick="refreshSystemManual()">Live telemetry unavailable · Retry</button></div>';
+    // Working still comes from state, independently of telemetry.
+    if (systemSegment === "agents" && waitingItems.length) body += agentsSegmentHtml(null);
+  } else {
+    body = systemSegment === "machine" ? renderMachineSegment(data) : agentsSegmentHtml(data);
+  }
   scroll.innerHTML = `<div class="detail-inner sys-${systemSegment}" id="sysSegment-${systemSegment}">${body}</div>`;
   scroll.scrollTop = keepTop;
   teamsAfterRender(typing);
@@ -778,32 +810,14 @@ async function openSystemPage(force = false, team = "", segment = "") {
   if (!wasOpen || prevSegment !== systemSegment || systemSegment === "agents") renderSystemPage(lastSystemData);
   _startHostAgeTicker();
   _syncBodyOverflow();
-  try {
-    const res = await fetch(force ? "/api/system?refresh=1" : "/api/system");
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    lastSystemData = data;
-    systemFetchFailed = false;
-    updateDoors(data);
-    if (typeof document !== "undefined" && document.querySelector && document.querySelector(".pb-tag:not(.is-live)") && typeof renderDeck === "function") {
-      renderDeck();
-    }
-    if (reqEpoch !== viewEpoch || !page.classList.contains("open")) return;
-    renderSystemPage(data);
-    if (team === "__alerts__") {
-      focusSystemActiveAlerts();
-    } else if (team) {
-      document.getElementById("sys-team-" + team)?.scrollIntoView({ block: "start" });
-    }
-    return true;
-  } catch (e) {
-    systemFetchFailed = true;
-    if (reqEpoch === viewEpoch) {
-      repaintLiveHost();
-      toast("Fleet telemetry error: " + e.message);
-    }
-    return false;
+  const data = await requestSystem(force, reqEpoch);
+  if (!data || reqEpoch !== viewEpoch || !page.classList.contains("open")) return false;
+  if (team === "__alerts__") {
+    focusSystemActiveAlerts();
+  } else if (team) {
+    document.getElementById("sys-team-" + team)?.scrollIntoView({ block: "start" });
   }
+  return true;
 }
 
 function closeSystemPage() {

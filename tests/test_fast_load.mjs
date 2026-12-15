@@ -881,3 +881,33 @@ test("the core is imported by the stamped URL the shell preloads", () => {
   assert.match(read("static/js/app.js"), /import\(steerCoreUrl\(\)\)\.then\(startSteer, showSteerBootError\);/);
   assert.match(read("static/index.html"), /<link rel="modulepreload" href="\/shared\/steer_core\.js" id="steerCoreLink" \/>/);
 });
+
+test("state polls send both revisions and keep full offline and live sections through edits", async () => {
+  const { ctx, val } = loadApi();
+  const calls = [], saved = [];
+  vm.runInContext("let familyNotes = [], balanceDeckTotal = 0;" +
+    read("static/js/app.js").split("function visibleFamilyNotes")[0], ctx);
+  ctx.ingestQueueZeroMix = (_, items) => { ctx.feed = items; };
+  ctx.saveOfflineSnapshot = async data => { saved.push(data); };
+  let payload;
+  ctx.fetch = async (url, { headers }) => {
+    calls.push({ url, headers });
+    return { ok: true, headers: { get: () => "0123456789abcdef" }, json: async () => ({ items: [], ...payload }) };
+  };
+  for (const label of ["first", "edited"]) {
+    const deck = { rev: stampOf(label), total: 1, cards: [{ id: "note", text: label }] };
+    const feed = [{ id: "story", title: label }];
+    const rev = stampOf("feed-" + label);
+    payload = { balance_deck: deck, feed_items: feed, feed_rev: rev };
+    await ctx.loadState();
+    payload = { balance_deck: { rev: deck.rev, unchanged: true }, feed_items: { rev, unchanged: true }, feed_rev: rev };
+    await ctx.loadState();
+    assert.equal(calls.at(-1).headers["X-Steer-Deck-Rev"], deck.rev);
+    assert.equal(calls.at(-1).url, "/api/state?feed_rev=" + rev);
+    assert.equal(saved.at(-1).balance_deck, deck);
+    assert.equal(saved.at(-1).feed_items, feed);
+    assert.equal(val("balanceDeckTotal"), 1);
+    assert.equal(val("familyNotes[0].text"), label);
+    assert.equal(ctx.feed[0].title, label);
+  }
+});

@@ -307,3 +307,55 @@ test("CSS: fixed doors with 44px hits and focus rings; round Dither dot only whe
   assert.match(css, /prefers-reduced-motion: reduce\)[^@]*\.door-btn/);
   assert.ok(reduced.length > 0);
 });
+
+test("boot, poll and Fleet share a read, and manual refresh supersedes slow JSON and errors", async () => {
+  for (const fail of [false, true]) {
+    const { ctx, run } = loadPwa();
+    const calls = [];
+    let finish;
+    const slow = new Promise((resolve, reject) => {
+      finish = () => fail ? reject(new Error("late")) : resolve(ALERT);
+    });
+    ctx.fetch = async url => {
+      calls.push(url);
+      return { ok: true, json: () => url.includes("?") ? CRIT2 : slow };
+    };
+    const boot = ctx.refreshSystemDot();
+    const door = ctx.openFleetFromDoor();
+    const poll = ctx.refreshSystemDot();
+    assert.deepEqual(calls, ["/api/system"]);
+    await ctx.openSystemPage(true);
+    assert.deepEqual(calls, ["/api/system", "/api/system?refresh=1"]);
+    finish();
+    await Promise.all([boot, door, poll]);
+    assert.equal(run("lastSystemData"), CRIT2);
+    assert.equal(run("systemFetchFailed"), false);
+  }
+});
+
+test("a closed Fleet view cannot publish its delayed snapshot", async () => {
+  const { ctx, run } = loadPwa({ system: ALERT });
+  const opening = ctx.openFleetFromDoor();
+  ctx.closeSystemPage();
+  await opening;
+  assert.equal(run("lastSystemData"), null);
+});
+
+test("first 503 offers Retry on both tabs and Machine recovers on retry or poll", async () => {
+  for (const manual of [true, false]) {
+    const { ctx, els } = loadPwa();
+    const scroll = els.get("sysScroll");
+    ctx.fetch = async () => ({ ok: false, status: 503 });
+    await ctx.openFleetFromDoor();
+    assert.match(scroll.innerHTML, /unavailable · Retry/);
+    assert.doesNotMatch(scroll.innerHTML, /Loading teams/);
+    ctx.setSystemSegment("machine");
+    assert.match(scroll.innerHTML, /onclick="refreshSystemManual\(\)">Live telemetry unavailable · Retry/);
+    assert.doesNotMatch(scroll.innerHTML, /Loading live/);
+    ctx.fetch = async () => ({ ok: true, json: async () => ALERT });
+    if (manual) await ctx.openSystemPage(true);
+    else await ctx.refreshSystemDot();
+    assert.match(scroll.innerHTML, /id="sysSegment-machine"/);
+    assert.doesNotMatch(scroll.innerHTML, /Loading live|unavailable · Retry/);
+  }
+});

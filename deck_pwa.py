@@ -822,11 +822,9 @@ class DeckApp:
         rev = hashlib.sha256(
             json.dumps([catalog["pillar"], len(catalog["cards"]), visible], sort_keys=True).encode("utf-8")
         ).hexdigest()[:16]
-        out: Dict[str, Any] = {"pillar": catalog["pillar"], "total": len(catalog["cards"]), "rev": rev}
-        # The 10 s poll skips the card text when the client already holds this exact deck.
-        if client_rev != rev:
-            out["cards"] = visible
-        return out
+        if client_rev == rev:
+            return {"rev": rev, "unchanged": True}
+        return {"pillar": catalog["pillar"], "total": len(catalog["cards"]), "rev": rev, "cards": visible}
 
     def balance_vote(self, payload: Any) -> Dict[str, Any]:
         """Record the operator's up/down vote on a Balance Deck card. Errors never echo the note."""
@@ -1019,7 +1017,9 @@ class DeckApp:
                 d.close()
         return {"ok": True, "item_id": photo_id, "kind": "photo", "vote": vote, "hidden": vote == "down"}
 
-    def get_state(self, *, endpoint: Optional[str] = None, deck_rev: Optional[str] = None) -> Dict[str, Any]:
+    def get_state(
+        self, *, endpoint: Optional[str] = None, deck_rev: Optional[str] = None, feed_rev: Optional[str] = None,
+    ) -> Dict[str, Any]:
         if self.legacy_ledger and legacy_bridge is not None:
             with self.lock:
                 d = self._open()
@@ -1052,6 +1052,9 @@ class DeckApp:
             )
             pending_in_app = webpush.list_pending_in_app(d.conn, endpoint, _ensure=False) if endpoint else []
             from release_flow import release_update
+            # Hash the visible rows so votes and mutes invalidate the revision even without a file edit.
+            feed = self._feed_items_state(d)
+            rev = hashlib.sha256(json.dumps(feed, sort_keys=True).encode("utf-8")).hexdigest()[:16]
             state = {
                 "release_update": release_update(d),
                 # D455: the shell on disk now; a page that loaded an older one reloads on its next quiet return.
@@ -1068,7 +1071,8 @@ class DeckApp:
                 "banner": self.banner,
                 "balance_deck": self._balance_deck_state(d, deck_rev),
                 "queue_zero_mix": d.get_queue_zero_mix(),
-                "feed_items": self._feed_items_state(d),
+                "feed_rev": rev,
+                "feed_items": {"rev": rev, "unchanged": True} if feed_rev == rev else feed,
                 "mix_photos": self.list_mix_photos(d),
                 "config": self.get_client_config(),
                 "appearance": self._read_appearance_from_conn(d.conn),
@@ -2475,13 +2479,15 @@ def make_handler(app: DeckApp):
                 return
             if path in ("/api/state", "/api/deck"):
                 ep_hdr = (self.headers.get("X-Steer-Push-Endpoint") or "").strip() or None
-                rev_hdr = (self.headers.get("X-Steer-Deck-Rev") or "").strip()
+                qs = parse_qs(parsed.query)
+                rev_hdr = (self.headers.get("X-Steer-Deck-Rev") or qs.get("deck_rev", [""])[0]).strip()
+                feed_rev = qs.get("feed_rev", [""])[0]
                 deck_rev = rev_hdr if BALANCE_DECK_REV_RE.fullmatch(rev_hdr) else None
                 # Never compressed: the payload mixes private fields with text other people submitted.
                 # X-Steer-Session lets the device tie its stored copy of this deck to the sign-in that fetched it.
                 self._send_json(
                     HTTPStatus.OK,
-                    app.get_state(endpoint=ep_hdr, deck_rev=deck_rev),
+                    app.get_state(endpoint=ep_hdr, deck_rev=deck_rev, feed_rev=feed_rev),
                     extra_headers={"X-Steer-Session": app.session_id},
                 )
                 return

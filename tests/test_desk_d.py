@@ -652,12 +652,45 @@ class SchemaDurabilityTests(unittest.TestCase):
         self.assertIn('CREATE TABLE items_migrated (""" + ITEMS_COLUMNS_SQL + """)', src)
         for col in ("undo_token", "snooze_token", "alert_key", "folded_into"):
             self.assertIn(f"    {col} ", desk_d.ITEMS_COLUMNS_SQL)
-        self.assertEqual(len(desk_d.ITEMS_INDEX_DDL), 7)
+        self.assertEqual(len(desk_d.ITEMS_INDEX_DDL), 8)
         # Every additive column is already in the fresh tables, so a new database needs no ALTER.
         with tempfile.TemporaryDirectory() as td:
             cols, _ = self._fresh_schema(td)
             for table, column, _decl in desk_d.ADDITIVE_COLUMNS:
                 self.assertIn(column, cols[table], f"{table}.{column} missing from TABLES_SQL")
+
+    def test_poll_indexes_on_fresh_and_existing_databases_preserve_thread_order(self) -> None:
+        import deck_views
+
+        indexes = {"idx_deliveries_item_id", "idx_items_owner_topic_id"}
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "desk.db"
+            d = desk_d.DeskDaemon(db_path=db)
+            self.assertTrue(indexes <= self._schema(db)[1])
+            with d.conn:
+                for name in indexes:
+                    d.conn.execute(f"DROP INDEX {name}")
+                d.conn.executemany("""
+                    INSERT INTO items(code, status, parent_code, owner, target_agent, kind, urgency,
+                                      topic_key, body, created_at)
+                    VALUES (?, ?, ?, 'ops', 'ops', 'question', 'normal', 'topic', '', '2026-01-01T00:00:00Z')
+                """, [("A1", "delivered", None), ("A2", "answered", "A1"), ("A3", "open", "A2")])
+
+            def threads(daemon):
+                rows = daemon.conn.execute(
+                    "SELECT id, owner FROM items WHERE owner = 'ops' AND topic_key = 'topic' ORDER BY id DESC"
+                ).fetchall()
+                return [deck_views.attach_thread(daemon, dict(row))["thread"] for row in rows]
+
+            before = threads(d)
+            d.close()
+            self.assertEqual([[turn["code"] for turn in thread] for thread in before], [["A1", "A2", "A3"]] * 3)
+            d = desk_d.DeskDaemon(db_path=db)
+            try:
+                self.assertTrue(indexes <= self._schema(db)[1])
+                self.assertEqual(threads(d), before)
+            finally:
+                d.close()
 
     def test_pre_alert_key_legacy_db_migrates_cleanly_to_the_current_schema(self) -> None:
         with tempfile.TemporaryDirectory() as td:

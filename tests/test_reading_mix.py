@@ -254,6 +254,8 @@ class ReadingMixBackendTests(unittest.TestCase):
             self.assertEqual(state["feed_items"][0]["id"], "story-alpha")
             self.assertTrue(state["feed_items"][0]["seen"])
             self.assertEqual(state["feed_items"][0]["vote"], "up")
+            poll = f"/api/state?feed_rev={state['feed_rev']}"
+            self.assertEqual(_req("GET", poll)[1]["feed_items"], {"unchanged": True, "rev": state["feed_rev"]})
             payload = {"item_id": "story-alpha", "kind": "news"}
             for bad in (
                 {"vote": "dismiss"}, {"vote": ["down"]}, {"vote": "down", "reason": "unknown"},
@@ -264,7 +266,7 @@ class ReadingMixBackendTests(unittest.TestCase):
             ):
                 self.assertEqual(_req("POST", "/api/feed-vote", {**payload, **bad})[0], 400, bad)
             self.assertEqual(_req("POST", "/api/feed-vote", {**payload, "vote": "clear"})[0], 200)
-            item = _req("GET", "/api/state")[1]["feed_items"][0]
+            item = _req("GET", poll)[1]["feed_items"][0]
             self.assertIsNone(item["vote"])
             self.assertTrue(item["seen"])
             for detail in ({"reason": "topic"}, {"quality_flag": "broken_text"}, {"reason": "hide"}):
@@ -284,6 +286,33 @@ class ReadingMixBackendTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_poll_revisions_skip_large_sections_until_their_files_change(self) -> None:
+        app = deck_pwa.DeckApp(self.db_path, token=self.token, dry_run_deliveries=True, now_fn=self.clock)
+        self.addCleanup(app.close)
+        app.balance_deck_file.parent.mkdir(exist_ok=True)
+
+        def write_files(label):
+            self._write_feed([{"id": f"story-{i}", "kind": "news", "title": label,
+                               "url": f"https://example.org/{i}", "body_md": "word " * 500} for i in range(40)])
+            app.balance_deck_file.write_text(json.dumps({
+                "schema": "balance-deck.v1", "cards": [{"id": "quote-1", "text": label}],
+            }))
+            app.balance_deck_file.chmod(0o600)
+
+        write_files("First")
+        full = app.get_state()
+        revs = {"feed_rev": full["feed_rev"], "deck_rev": full["balance_deck"]["rev"]}
+        poll = app.get_state(**revs)
+        self.assertEqual(poll["feed_items"], {"rev": revs["feed_rev"], "unchanged": True})
+        self.assertEqual(poll["balance_deck"], {"rev": revs["deck_rev"], "unchanged": True})
+        self.assertLess(len(json.dumps(poll)), len(json.dumps(full)) // 4)
+        write_files("Other")
+        updated = app.get_state(**revs)
+        self.assertNotEqual(updated["feed_rev"], revs["feed_rev"])
+        self.assertNotEqual(updated["balance_deck"]["rev"], revs["deck_rev"])
+        self.assertEqual(updated["feed_items"][0]["title"], "Other")
+        self.assertEqual(updated["balance_deck"]["cards"][0]["text"], "Other")
 
     def test_photo_votes_stay_out_of_reading_items_and_latest_photo_vote_wins(self) -> None:
         self._write_feed({"schema": "feed-items.v1", "items": [{

@@ -830,6 +830,9 @@ async function fetchHistoryLedger(opts) {
   return res.json();
 }
 
+// Keep the exact sections advertised by each request, even if another poll finishes first.
+let pollSections = {};
+
 // askedAt: when the deck's read was sent (0 if unknown); seq: its live read number (0 for a stored deck).
 async function _applyStatePayload(data, { fromCache = false, photoRead = 0, seq = 0, askedAt = 0, session = "" } = {}) {
   if (steerSignedOut) return;
@@ -838,6 +841,11 @@ async function _applyStatePayload(data, { fromCache = false, photoRead = 0, seq 
   ingestReleaseUpdate(data.release_update);
   if (!fromCache) noteServerShell(data.shell_rev);
   ingestBalanceDeck(data.balance_deck);
+  pollSections = {
+    deck: Array.isArray(data.balance_deck?.cards) ? data.balance_deck : null,
+    feed: data.feed_items,
+    feedRev: Array.isArray(data.feed_items) ? data.feed_rev : "",
+  };
   if (typeof ingestMixPhotos === "function") ingestMixPhotos(data.mix_photos, { live: !fromCache, read: photoRead });
   if (typeof ingestQueueZeroMix === "function") ingestQueueZeroMix(data.queue_zero_mix, data.feed_items);
   businessPulse = data.pulse || [];
@@ -979,6 +987,7 @@ function onAuthRevoked() {
   steerSignedOut = true;
   if (typeof forgetHomeAttempt === "function") forgetHomeAttempt();
   steerSession = "";
+  pollSections = {};
   if (typeof steerBootState !== "undefined") steerBootState = null;
   if (typeof clearDecided === "function") clearDecided();
   try {
@@ -1028,7 +1037,9 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
 async function loadState(silent = false) {
   if (steerSignedOut || (document.hidden && !silent)) return;
   const headers = pushEndpoint ? { "X-Steer-Push-Endpoint": pushEndpoint } : {};
-  if (balanceDeckRev) headers["X-Steer-Deck-Rev"] = balanceDeckRev;
+  const { deck, feed, feedRev } = pollSections;
+  if (balanceDeckRev && deck?.rev === balanceDeckRev) headers["X-Steer-Deck-Rev"] = balanceDeckRev;
+  const stateUrl = feedRev ? "/api/state?feed_rev=" + encodeURIComponent(feedRev) : "/api/state";
   const authGen = () => (typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0);
 
   const hydrateOffline = async () => {
@@ -1067,7 +1078,7 @@ async function loadState(silent = false) {
   const photoRead = early || typeof mixPhotoReadMark !== "function" ? 0 : mixPhotoReadMark();
   let res;
   try {
-    res = early ? await early.res : await fetch("/api/state", { headers });
+    res = early ? await early.res : await fetch(stateUrl, { headers });
   } catch (netErr) {
     if (!current()) return;
     await hydrateOffline();
@@ -1105,6 +1116,9 @@ async function loadState(silent = false) {
   if (!/^[0-9a-f]{16}$/.test(session) || !data || !Array.isArray(data.items)) return;
   await confirmOpen();
   if (!current()) return;
+  // Offline snapshots must be self-contained, including after an unchanged poll.
+  if (data.balance_deck?.unchanged && data.balance_deck.rev === deck?.rev) data.balance_deck = deck;
+  if (data.feed_items?.unchanged && data.feed_items.rev === feedRev) data.feed_items = feed;
   stateReadTop = seq;
   const photoOk = [dev, session].includes(devSlot());
   rememberSession(session);
