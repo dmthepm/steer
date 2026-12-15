@@ -453,18 +453,64 @@ class FakeFn:
         return self.fn(*args)
 
 
+def region_vnode(path_or_stat, *, address=0x1_0000_0000, size=0x4000, prot=hc_transport.VM_PROT_EXECUTE | 1,
+                 vtype=hc_transport.VREG, **stat_overrides):
+    st = path_or_stat if isinstance(path_or_stat, os.stat_result) else os.stat(path_or_stat)
+    rec = hc_transport.ProcRegionWithPathInfo()
+    rec.prp_prinfo.pri_protection = prot
+    rec.prp_prinfo.pri_address = address
+    rec.prp_prinfo.pri_size = size
+    vst = rec.prp_vip.vip_vi.vi_stat
+    vst.vst_dev = stat_overrides.get("vst_dev", st.st_dev & 0xFFFFFFFF)
+    vst.vst_mode = stat_overrides.get("vst_mode", st.st_mode & 0xFFFF)
+    vst.vst_nlink = stat_overrides.get("vst_nlink", st.st_nlink)
+    vst.vst_ino = stat_overrides.get("vst_ino", st.st_ino)
+    vst.vst_uid = stat_overrides.get("vst_uid", st.st_uid)
+    vst.vst_gid = stat_overrides.get("vst_gid", st.st_gid)
+    rec.prp_vip.vip_vi.vi_type = vtype
+    if isinstance(path_or_stat, (str, Path)):
+        rec.prp_vip.vip_path = os.fsencode(os.path.realpath(path_or_stat))[: hc_transport.MAXPATHLEN - 1]
+    return rec
+
+
 class FakeLibproc:
     """proc_pidinfo/proc_pidpath answering from tables. procs[pid] is a list of proc_bsdinfo field dicts, one per
     call (the last repeats), each optionally with "_size" for the byte count the kernel claims; paths[pid] is the
-    executable path bytes."""
+    executable path bytes; regions[pid] is an optional list of ProcRegionWithPathInfo (defaults to a PAGEZERO +
+    live __TEXT region from stat(paths[pid]))."""
 
-    def __init__(self, procs, paths=None):
+    def __init__(self, procs, paths=None, regions=None):
         self.procs = {pid: list(recs) for pid, recs in procs.items()}
         self.paths = dict(paths or {})
+        self.regions = None if regions is None else {pid: list(recs) for pid, recs in regions.items()}
         self.proc_pidinfo = FakeFn(self._pidinfo)
         self.proc_pidpath = FakeFn(self._pidpath)
 
+    def _default_regions(self, pid):
+        raw = self.paths.get(pid)
+        if not raw or b"\0" in raw or not raw.startswith(b"/"):
+            return []
+        try:
+            resolved = Path(os.fsdecode(raw)).resolve(strict=True)
+            st = os.stat(resolved)
+        except (OSError, RuntimeError, ValueError):
+            return []
+        pagezero = hc_transport.ProcRegionWithPathInfo()
+        pagezero.prp_prinfo.pri_address = 0
+        pagezero.prp_prinfo.pri_size = 0x1_0000_0000
+        return [pagezero, region_vnode(st)]
+
     def _pidinfo(self, pid, flavor, arg, buf, size):
+        if flavor == hc_transport.PROC_PIDREGIONPATHINFO:
+            assert size == hc_transport.PROC_REGIONWITHPATHINFO_SIZE
+            recs = self._default_regions(pid) if self.regions is None else self.regions.get(pid, [])
+            for rec in recs:
+                end = rec.prp_prinfo.pri_address + rec.prp_prinfo.pri_size
+                if end > arg or (rec.prp_prinfo.pri_size == 0 and rec.prp_prinfo.pri_address >= arg):
+                    claimed = getattr(rec, "_size", hc_transport.PROC_REGIONWITHPATHINFO_SIZE)
+                    ctypes.memmove(buf, ctypes.addressof(rec), min(claimed, size))
+                    return claimed
+            return 0
         assert (flavor, arg, size) == (hc_transport.PROC_PIDTBSDINFO, 0, hc_transport.PROC_BSDINFO_SIZE)
         recs = self.procs.get(pid)
         if not recs:
@@ -559,13 +605,28 @@ class DarwinLibprocTests(unittest.TestCase):
                 self.use(FakeLibproc({self.PID: [rec]}))
                 self.assertIsNone(hc_transport._proc_uid_and_start(self.PID))
 
+    def test_proc_regionwithpathinfo_layout_matches_the_darwin_header(self):
+        # <sys/proc_info.h> on LP64: proc_regioninfo (96) + vnode_info (152) + vip_path[1024] = 1272.
+        self.assertEqual(struct.calcsize("=4IQ14I2Q"), hc_transport.PROC_REGIONINFO_SIZE)
+        self.assertEqual(struct.calcsize("=IHHQII10qiIII2q"), hc_transport.VINFO_STAT_SIZE)
+        self.assertEqual(ctypes.sizeof(hc_transport.ProcRegionWithPathInfo), 1272)
+        self.assertEqual(hc_transport.ProcRegionWithPathInfo.prp_vip.offset, 96)
+        self.assertEqual(hc_transport.VnodeInfo.vi_type.offset, 136)
+        self.assertEqual(hc_transport.VnodeInfoPath.vip_path.offset, 152)
+
     def test_self_test_refuses_a_libproc_that_misreads_this_process(self):
         me = os.getpid()
-        for label, rec, ok in (("matches", bsd(me), True),
-                               ("wrong pid", bsd(me + 1), False),
-                               ("wrong uid", bsd(me, uid=os.getuid() + 1), False)):
+        me_exe = os.fsencode(self.exe)
+        wrong_vnode = region_vnode(self.exe, vst_ino=self.exe.stat().st_ino + 1)
+        for label, rec, paths, regions, ok in (
+            ("matches", bsd(me), {me: me_exe}, None, True),
+            ("wrong pid", bsd(me + 1), {me: me_exe}, None, False),
+            ("wrong uid", bsd(me, uid=os.getuid() + 1), {me: me_exe}, None, False),
+            ("missing pidpath", bsd(me), {}, None, False),
+            ("mismatched vnode", bsd(me), {me: me_exe}, {me: [wrong_vnode]}, False),
+        ):
             with self.subTest(case=label):
-                lib = FakeLibproc({me: [rec]})
+                lib = FakeLibproc({me: [rec]}, paths, regions)
                 with mock.patch.object(hc_transport, "_LIBPROC_LOADED", False), \
                         mock.patch.object(hc_transport, "_LIBPROC", None), \
                         mock.patch.object(hc_transport.ctypes, "CDLL", return_value=lib) as cdll, \
@@ -600,6 +661,30 @@ class DarwinLibprocTests(unittest.TestCase):
         self.assertEqual(self.check(), (None, "process changed while its executable was read"))
         self.use(FakeLibproc({}, {self.PID: os.fsencode(self.exe)}))  # gone before its identity could be read
         self.assertEqual(self.check(), (None, "executable unreadable"))
+
+    def test_replaced_or_unlinked_executable_while_process_is_alive_is_refused(self):
+        old_vnode = region_vnode(self.exe)
+        replacement = self.make_exe(self.install / "bin/claude.new")
+        os.replace(replacement, self.exe)  # new inode at the same pathname while the live process maps the old vnode
+        self.use(FakeLibproc({self.PID: [bsd(self.PID)]}, {self.PID: os.fsencode(self.exe)},
+                             {self.PID: [old_vnode]}))
+        self.assertEqual(self.check(), (None, "live executable vnode does not match file on disk"))
+
+        for label, bad_region, expected in (
+            ("unlinked live vnode", region_vnode(self.exe, vst_nlink=0),
+             "live executable vnode does not match file on disk"),
+            ("vnode mode drift", region_vnode(self.exe, vst_mode=0o100777),
+             "live executable vnode does not match file on disk"),
+            ("vnode uid drift", region_vnode(self.exe, vst_uid=os.getuid() + 1),
+             "live executable vnode does not match file on disk"),
+            ("no executable region", [region_vnode(self.exe, prot=0)], "live executable vnode unreadable"),
+            ("zero-size stalled region", [region_vnode(self.exe, prot=0, size=0)], "live executable vnode unreadable"),
+        ):
+            with self.subTest(case=label):
+                regs = bad_region if isinstance(bad_region, list) else [bad_region]
+                self.use(FakeLibproc({self.PID: [bsd(self.PID)]}, {self.PID: os.fsencode(self.exe)},
+                                     {self.PID: regs}))
+                self.assertEqual(self.check(), (None, expected))
 
     def test_same_executable_checks_as_linux(self):
         cases = {
@@ -732,6 +817,50 @@ class StrictRootRealProcessTests(unittest.TestCase):
         exe.parent.chmod(0o775)
         self.addCleanup(exe.parent.chmod, 0o755)
         self.assertEqual(check(), (None, f"install folder {exe.parent} is group- or world-writable"))
+
+    def test_replaced_executable_while_process_is_alive_is_never_verified_as_replacement(self):
+        compiler = shutil.which("cc")
+        if not compiler:
+            self.skipTest("the agent executable fixture needs a C compiler")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(os.path.realpath(tmp.name)) / "brew"
+        exe = root / "bin/claude"
+        replacement = root / "bin/claude.new"
+        exe.parent.mkdir(parents=True)
+        for folder in (root, exe.parent):
+            folder.chmod(0o755)
+        src = "#include <unistd.h>\nint main(void) { for (;;) pause(); }\n"
+        for target in (exe, replacement):
+            subprocess.run([compiler, "-x", "c", "-o", str(target), "-"], check=True, capture_output=True,
+                           text=True, input=src)
+            target.chmod(0o755)
+        st_old = exe.stat()
+        st_new = replacement.stat()
+        self.assertNotEqual((st_old.st_dev, st_old.st_ino), (st_new.st_dev, st_new.st_ino))
+        proc = subprocess.Popen([str(exe)])
+        self.addCleanup(lambda: (proc.terminate(), proc.wait(timeout=5)))
+        for _ in range(200):
+            found, _ = hc_transport._proc_exe(proc.pid)
+            if found and os.path.realpath(found[0]) == str(exe):
+                break
+            threading.Event().wait(0.01)
+
+        def check():
+            return hc_transport._check_local_agent_exe(proc.pid, "claude", {"claude": (root,)},
+                                                       trusted_root_prefix="", versioned_roots={},
+                                                       strict_roots={root})
+
+        self.assertEqual(check(), ((str(exe), (st_old.st_dev, st_old.st_ino)), ""))
+        os.replace(replacement, exe)
+        res, why = check()
+        if hc_transport.PROC_BACKEND == "libproc":
+            self.assertIsNone(res)
+            self.assertEqual(why, "live executable vnode does not match file on disk")
+        else:
+            self.assertIsNotNone(res)
+            self.assertEqual(res[1], (st_old.st_dev, st_old.st_ino))
+            self.assertNotEqual(res[1], (st_new.st_dev, st_new.st_ino))
 
 
 class DaemonHandoffTests(unittest.TestCase):

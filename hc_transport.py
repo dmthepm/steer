@@ -128,10 +128,17 @@ def _clean_hc_env() -> Dict[str, str]:
 PROC_BACKEND = "libproc" if sys.platform == "darwin" else "procfs"
 
 # <sys/proc_info.h>, identical on arm64 and x86_64 (LP64, all fixed-width fields): PROC_PIDTBSDINFO answers a
-# struct proc_bsdinfo of 136 bytes. Offsets are asserted below so a wrong layout fails at import, not silently.
+# struct proc_bsdinfo of 136 bytes, and PROC_PIDREGIONPATHINFO answers a struct proc_regionwithpathinfo of
+# 1272 bytes carrying the live mapped vnode (dev, ino, uid, mode, nlink). Offsets are verified at import so a
+# wrong layout fails immediately, never silently.
 PROC_PIDTBSDINFO = 3
+PROC_PIDREGIONPATHINFO = 8
 PROC_PIDPATHINFO_MAXSIZE = 4096  # 4 * MAXPATHLEN
 MAXCOMLEN = 16
+MAXPATHLEN = 1024
+VM_PROT_EXECUTE = 0x4
+VREG = 1
+MAX_DARWIN_REGION_STEPS = 256
 
 
 class ProcBsdInfo(ctypes.Structure):
@@ -161,13 +168,104 @@ class ProcBsdInfo(ctypes.Structure):
     ]
 
 
+class ProcRegionInfo(ctypes.Structure):
+    _fields_ = [
+        ("pri_protection", ctypes.c_uint32),
+        ("pri_max_protection", ctypes.c_uint32),
+        ("pri_inheritance", ctypes.c_uint32),
+        ("pri_flags", ctypes.c_uint32),
+        ("pri_offset", ctypes.c_uint64),
+        ("pri_behavior", ctypes.c_uint32),
+        ("pri_user_wired_count", ctypes.c_uint32),
+        ("pri_user_tag", ctypes.c_uint32),
+        ("pri_pages_resident", ctypes.c_uint32),
+        ("pri_pages_shared_now_private", ctypes.c_uint32),
+        ("pri_pages_swapped_out", ctypes.c_uint32),
+        ("pri_pages_dirtied", ctypes.c_uint32),
+        ("pri_ref_count", ctypes.c_uint32),
+        ("pri_shadow_depth", ctypes.c_uint32),
+        ("pri_share_mode", ctypes.c_uint32),
+        ("pri_private_pages_resident", ctypes.c_uint32),
+        ("pri_shared_pages_resident", ctypes.c_uint32),
+        ("pri_obj_id", ctypes.c_uint32),
+        ("pri_depth", ctypes.c_uint32),
+        ("pri_address", ctypes.c_uint64),
+        ("pri_size", ctypes.c_uint64),
+    ]
+
+
+class VinfoStat(ctypes.Structure):
+    _fields_ = [
+        ("vst_dev", ctypes.c_uint32),
+        ("vst_mode", ctypes.c_uint16),
+        ("vst_nlink", ctypes.c_uint16),
+        ("vst_ino", ctypes.c_uint64),
+        ("vst_uid", ctypes.c_uint32),
+        ("vst_gid", ctypes.c_uint32),
+        ("vst_atime", ctypes.c_int64),
+        ("vst_atimensec", ctypes.c_int64),
+        ("vst_mtime", ctypes.c_int64),
+        ("vst_mtimensec", ctypes.c_int64),
+        ("vst_ctime", ctypes.c_int64),
+        ("vst_ctimensec", ctypes.c_int64),
+        ("vst_birthtime", ctypes.c_int64),
+        ("vst_birthtimensec", ctypes.c_int64),
+        ("vst_size", ctypes.c_int64),
+        ("vst_blocks", ctypes.c_int64),
+        ("vst_blksize", ctypes.c_int32),
+        ("vst_flags", ctypes.c_uint32),
+        ("vst_gen", ctypes.c_uint32),
+        ("vst_rdev", ctypes.c_uint32),
+        ("vst_qspare", ctypes.c_int64 * 2),
+    ]
+
+
+class VnodeInfo(ctypes.Structure):
+    _fields_ = [
+        ("vi_stat", VinfoStat),
+        ("vi_type", ctypes.c_int32),
+        ("vi_pad", ctypes.c_int32),
+        ("vi_fsid", ctypes.c_int32 * 2),
+    ]
+
+
+class VnodeInfoPath(ctypes.Structure):
+    _fields_ = [
+        ("vip_vi", VnodeInfo),
+        ("vip_path", ctypes.c_char * MAXPATHLEN),
+    ]
+
+
+class ProcRegionWithPathInfo(ctypes.Structure):
+    _fields_ = [
+        ("prp_prinfo", ProcRegionInfo),
+        ("prp_vip", VnodeInfoPath),
+    ]
+
+
 PROC_BSDINFO_SIZE = 136
+PROC_REGIONINFO_SIZE = 96
+VINFO_STAT_SIZE = 136
+VNODE_INFO_SIZE = 152
+PROC_REGIONWITHPATHINFO_SIZE = 1272
 if ctypes.sizeof(ProcBsdInfo) != PROC_BSDINFO_SIZE or (
         ProcBsdInfo.pbi_pid.offset, ProcBsdInfo.pbi_uid.offset, ProcBsdInfo.pbi_ruid.offset,
         ProcBsdInfo.pbi_svuid.offset, ProcBsdInfo.pbi_comm.offset, ProcBsdInfo.pbi_nfiles.offset,
         ProcBsdInfo.pbi_nice.offset, ProcBsdInfo.pbi_start_tvsec.offset,
         ProcBsdInfo.pbi_start_tvusec.offset) != (12, 20, 28, 36, 48, 96, 116, 120, 128):
     raise ImportError("struct proc_bsdinfo layout does not match <sys/proc_info.h>")  # never guess a layout
+if (ctypes.sizeof(ProcRegionInfo) != PROC_REGIONINFO_SIZE
+        or ctypes.sizeof(VinfoStat) != VINFO_STAT_SIZE
+        or ctypes.sizeof(VnodeInfo) != VNODE_INFO_SIZE
+        or ctypes.sizeof(ProcRegionWithPathInfo) != PROC_REGIONWITHPATHINFO_SIZE
+        or (ProcRegionInfo.pri_offset.offset, ProcRegionInfo.pri_depth.offset,
+            ProcRegionInfo.pri_address.offset, ProcRegionInfo.pri_size.offset) != (16, 76, 80, 88)
+        or (VinfoStat.vst_dev.offset, VinfoStat.vst_mode.offset, VinfoStat.vst_nlink.offset,
+            VinfoStat.vst_ino.offset, VinfoStat.vst_uid.offset, VinfoStat.vst_size.offset) != (0, 4, 6, 8, 16, 88)
+        or (VnodeInfo.vi_type.offset, VnodeInfo.vi_fsid.offset) != (136, 144)
+        or VnodeInfoPath.vip_path.offset != 152
+        or ProcRegionWithPathInfo.prp_vip.offset != 96):
+    raise ImportError("struct proc_regionwithpathinfo layout does not match <sys/proc_info.h>")
 
 _LIBPROC: Any = None
 _LIBPROC_LOADED = False
@@ -186,9 +284,50 @@ def _bsdinfo(lib: Any, pid: int) -> Optional[ProcBsdInfo]:
     return info if info.pbi_pid == pid else None
 
 
+def _darwin_pidpath(lib: Any, pid: int) -> Optional[str]:
+    buf = ctypes.create_string_buffer(PROC_PIDPATHINFO_MAXSIZE)
+    try:
+        got = int(lib.proc_pidpath(int(pid), buf, PROC_PIDPATHINFO_MAXSIZE))
+    except (OSError, ValueError, TypeError, ctypes.ArgumentError):
+        return None
+    raw = buf.raw[:got] if 0 < got < PROC_PIDPATHINFO_MAXSIZE else b""
+    if not raw or b"\0" in raw or not raw.startswith(b"/"):
+        return None
+    try:
+        return os.fsdecode(raw)
+    except ValueError:
+        return None
+
+
+def _darwin_exe_vnode(lib: Any, pid: int) -> Optional[Tuple[int, int, int, int, int]]:
+    """Return (dev, ino, uid, mode, nlink) of PID's first live mapped executable regular-file vnode (__TEXT).
+
+    Walking PROC_PIDREGIONPATHINFO from address 0 binds the running image's kernel vnode directly to the file
+    verified on disk, so replacing or unlinking the binary at proc_pidpath's pathname cannot fool the stat check."""
+    buf = ctypes.create_string_buffer(PROC_REGIONWITHPATHINFO_SIZE)
+    addr = 0
+    for _ in range(MAX_DARWIN_REGION_STEPS):
+        try:
+            got = int(lib.proc_pidinfo(int(pid), PROC_PIDREGIONPATHINFO, addr, buf, PROC_REGIONWITHPATHINFO_SIZE))
+        except (OSError, ValueError, TypeError, ctypes.ArgumentError):
+            return None
+        if got != PROC_REGIONWITHPATHINFO_SIZE:
+            return None
+        reg = ProcRegionWithPathInfo.from_buffer_copy(buf.raw)
+        if (reg.prp_prinfo.pri_protection & VM_PROT_EXECUTE) and reg.prp_vip.vip_vi.vi_type == VREG:
+            vst = reg.prp_vip.vip_vi.vi_stat
+            return int(vst.vst_dev), int(vst.vst_ino), int(vst.vst_uid), int(vst.vst_mode), int(vst.vst_nlink)
+        size = int(reg.prp_prinfo.pri_size)
+        next_addr = int(reg.prp_prinfo.pri_address) + size
+        if size <= 0 or next_addr <= addr:
+            return None
+        addr = next_addr
+    return None
+
+
 def _load_libproc() -> Any:
     """libSystem's libproc, typed, once per process; None (every check then fails closed) unless it reads this
-    very process back with the right pid and uids."""
+    very process back with matching pid, uids, and live executable vnode identity."""
     global _LIBPROC, _LIBPROC_LOADED
     if _LIBPROC_LOADED:
         return _LIBPROC
@@ -201,8 +340,20 @@ def _load_libproc() -> Any:
         lib.proc_pidpath.restype = ctypes.c_int
     except (OSError, AttributeError):
         return None
-    me = _bsdinfo(lib, os.getpid())
+    me_pid = os.getpid()
+    me = _bsdinfo(lib, me_pid)
     if me is None or (me.pbi_ruid, me.pbi_uid) != (os.getuid(), os.geteuid()):
+        return None
+    my_path = _darwin_pidpath(lib, me_pid)
+    if not my_path:
+        return None
+    try:
+        my_stat = os.stat(Path(my_path).resolve(strict=True))
+    except (OSError, RuntimeError):
+        return None
+    my_vnode = _darwin_exe_vnode(lib, me_pid)
+    if my_vnode is None or my_vnode[4] <= 0 or my_vnode[:4] != (
+            my_stat.st_dev, my_stat.st_ino, my_stat.st_uid, my_stat.st_mode):
         return None
     _LIBPROC = lib
     return lib
@@ -257,8 +408,9 @@ def _proc_exe(pid: int) -> Tuple[Optional[Tuple[str, os.stat_result]], str]:
     """The executable PID runs, as (kernel's path for it, its stat), or (None, reason).
 
     Linux reads /proc/<pid>/exe, whose stat is the running image itself, and may end in " (deleted)". macOS asks
-    proc_pidpath for the kernel's path of the text vnode, then stats that path, and proves PID kept the same owner
-    and start time across both reads so a recycled PID cannot lend its path to another process."""
+    proc_pidpath for the text vnode's path, resolves and stats it, then proves via PROC_PIDREGIONPATHINFO that
+    PID's live mapped executable vnode has the exact same (dev, ino, uid, mode) with nlink > 0 while PID keeps
+    the same owner and start time across the whole check."""
     if PROC_BACKEND != "libproc":
         exe_link = Path(f"/proc/{pid}/exe")
         try:
@@ -269,22 +421,24 @@ def _proc_exe(pid: int) -> Tuple[Optional[Tuple[str, os.stat_result]], str]:
     before = _libproc_uid_and_start(pid)
     if lib is None or before is None:
         return None, "executable unreadable"
-    buf = ctypes.create_string_buffer(PROC_PIDPATHINFO_MAXSIZE)
-    try:
-        got = int(lib.proc_pidpath(int(pid), buf, PROC_PIDPATHINFO_MAXSIZE))
-    except (OSError, ValueError, TypeError, ctypes.ArgumentError):
-        return None, "executable unreadable"
-    raw = buf.raw[:got] if 0 < got < PROC_PIDPATHINFO_MAXSIZE else b""
-    if not raw or b"\0" in raw or not raw.startswith(b"/"):
+    target = _darwin_pidpath(lib, pid)
+    if not target:
         return None, "executable unreadable"
     try:
-        target = os.fsdecode(raw)
-        st_exe = os.stat(target)
-    except (OSError, ValueError):
+        resolved = Path(target).resolve(strict=True)
+        st_exe = os.stat(resolved)
+    except (OSError, RuntimeError, ValueError):
         return None, "executable unreadable"
+    vnode = _darwin_exe_vnode(lib, pid)
+    if vnode is None:
+        return None, "live executable vnode unreadable"
+    v_dev, v_ino, v_uid, v_mode, v_nlink = vnode
+    if v_nlink <= 0 or (v_dev, v_ino, v_uid, v_mode) != (
+            st_exe.st_dev, st_exe.st_ino, st_exe.st_uid, st_exe.st_mode):
+        return None, "live executable vnode does not match file on disk"
     if _libproc_uid_and_start(pid) != before:
         return None, "process changed while its executable was read"
-    return (target, st_exe), ""
+    return (str(resolved), st_exe), ""
 
 
 EXE_OUTSIDE_ROOTS = "executable is outside every allowed install folder"
