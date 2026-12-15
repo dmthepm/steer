@@ -245,7 +245,7 @@ class TileAdapterTests(unittest.TestCase):
             ("service", "attachments", "Attachments", "OK", None, "ok", "0 uncertain · 0 failed"),
             ("other", "box-0-backup-nas", "backup-nas", "Online", None, "ok", "Disk 61% · 840.0 GB free"),
             ("other", "box-1-work-laptop", "work-laptop", "Sleeping", None, "ok", "Expected offline"),
-            ("other", "box-2-edge-relay", "edge-relay", "Needs attention", None, "warn", "2 security"),
+            ("other", "box-2-edge-relay", "edge-relay", "Needs attention", None, "warn", "2 security updates"),
         ])
         keys = {"id", "group", "source", "label", "value", "unit", "pct", "pace_pct", "level", "detail", "more",
                 "reset_at", "provider", "stale", "age_sec", "action"}

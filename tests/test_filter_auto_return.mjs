@@ -80,7 +80,7 @@ test("clearing last card in filtered workspace returns to All with a single toas
 
   assert.equal(env.ctx.activeOwner, "all");
   assert.deepEqual(env.toasts, ["Ops clear · Back to All"]);
-  assert.match(env.filtersEl.innerHTML, /class="chip active" data-owner="all">All · 2 ↓/);
+  assert.match(env.filtersEl.innerHTML, /class="chip active" type="button" aria-pressed="true" aria-label="[^"]*" data-owner="all">All · 2 ↓/);
   assert.match(env.deckEl.innerHTML, /card-PS1/);
   assert.match(env.deckEl.innerHTML, /card-SA1/);
   assert.equal(env.getEmptyFamilyCalls(), 0);
@@ -107,7 +107,7 @@ test("filtered workspace stays active when it still has cards alongside other wo
 
   assert.equal(env.ctx.activeOwner, "ops");
   assert.deepEqual(env.toasts, []);
-  assert.match(env.filtersEl.innerHTML, /class="chip active" data-owner="ops">Ops · 1 ↓/);
+  assert.match(env.filtersEl.innerHTML, /class="chip active" type="button" aria-pressed="true" aria-label="[^"]*" data-owner="ops">Ops · 1 ↓/);
   assert.match(env.deckEl.innerHTML, /card-OP1/);
   assert.doesNotMatch(env.deckEl.innerHTML, /card-PS1/);
 });
@@ -122,7 +122,7 @@ test("when only the filtered workspace remains, silently resets to All so the si
 
   assert.equal(env.ctx.activeOwner, "all");
   assert.deepEqual(env.toasts, []);
-  assert.match(env.filtersEl.innerHTML, /class="chip active" data-owner="all">All · 2 ↓/);
+  assert.match(env.filtersEl.innerHTML, /class="chip active" type="button" aria-pressed="true" aria-label="[^"]*" data-owner="all">All · 2 ↓/);
 });
 
 test("renderDeck alone reconciles an orphaned activeOwner and syncs the chip bar", () => {
@@ -134,7 +134,7 @@ test("renderDeck alone reconciles an orphaned activeOwner and syncs the chip bar
 
   assert.equal(env.ctx.activeOwner, "all");
   assert.deepEqual(env.toasts, ["Ops clear · Back to All"]);
-  assert.match(env.filtersEl.innerHTML, /class="chip active" data-owner="all">All · 2 ↓/);
+  assert.match(env.filtersEl.innerHTML, /class="chip active" type="button" aria-pressed="true" aria-label="[^"]*" data-owner="all">All · 2 ↓/);
   assert.match(env.deckEl.innerHTML, /card-PS1/);
 });
 
@@ -239,7 +239,7 @@ test("reconciliation during an active pending Undo resets filter without clobber
   assert.equal(toastEl.classList.contains("has-undo"), true);
   assert.equal(toastEl.classList.contains("has-countdown"), true);
   assert.equal(toastEl.children[0].textContent, "Answered OP1");
-  assert.match(filtersEl.innerHTML, /class="chip active" data-owner="all">All · 2 ↓/);
+  assert.match(filtersEl.innerHTML, /class="chip active" type="button" aria-pressed="true" aria-label="[^"]*" data-owner="all">All · 2 ↓/);
 
   // Clicking the Undo button still fires onUndo cleanly
   const undoBtn = toastEl.querySelector(".toast-undo");

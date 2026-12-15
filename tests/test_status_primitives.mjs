@@ -60,9 +60,11 @@ function teamCardsHtml(ctx, row) {
 
 test("Pulse strip owns fleet + today: explicit team noun, no request count, no 'working'/'waiting'", () => {
   const s = core.summarizeQuietPulseStrip({ pulse: PULSE, parkedCount: 1, waitingCount: 9, completedToday: 47 });
-  assert.equal(s.text, "2 teams active · 1 parked · 47 done");
+  // Caught up, the line is today only: "teams active" folds behind the chevron, never beside "N working".
+  assert.equal(s.text, "1 parked · 47 done today");
   assert.equal(s.tone, "active");
-  assert.equal(core.summarizeQuietPulseStrip({ pulse: [PULSE[0]] }).text, "1 team active");
+  assert.equal(core.summarizeQuietPulseStrip({ pulse: [PULSE[0]] }).text, "All calm");
+  assert.doesNotMatch(s.text, /active/);
   assert.doesNotMatch(s.text, /working|waiting/);
   assert.deepEqual(s.segments.map((x) => x.key), ["active", "parked", "done"]);
 });
@@ -391,7 +393,7 @@ test("PWA Home: one screen, one 'working' (the Agents shortcut), matching Fleet 
   const ctx = loadPwa();
   const html = ctx.renderQuietPulseStrip();
   const line = html.match(/<span class="quiet-line">([^<]*)<\/span>/)[1];
-  assert.equal(line, "2 teams active · 1 parked · 47 done");
+  assert.equal(line, "1 parked · 47 done today", "caught up: today only; teams active folds behind the chevron");
   assert.match(html, /<span class="pulse-summary" title="1 agent">1 agent<\/span>/);
   assert.match(html, /<span class="pulse-summary" title="2 agents">2 agents<\/span>/);
   assert.doesNotMatch(html, /23 new|23 done|16 new|17 done|No updates reported/);

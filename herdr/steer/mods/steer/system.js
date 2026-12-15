@@ -1206,9 +1206,30 @@ function renderInfraFooter(v, t, sc, groups, columns, ids) {
     .hover((st) => st.bg(t.hover || t.raised))
     .on_click((_e, cx) => toggleTile(v, loud ? BAND_INFRA_HIDE : BAND_INFRA, cx))
     .child(squareDot(color))
-    .child(div().flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(sum.level === "crit" ? sc.urgentInk : loud ? sc.watchInk : t.muted).truncate().child(sum.text))
+    // The fold row always names its section; a loud tile rides below as its own row (never the fold label).
+    .child(div().flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(loud ? t.foreground : t.muted).truncate().child(sum.label || "Watchers · Service · Boxes"))
+    .when(!loud && Boolean(sum.status), (el) => el.child(div().flex_none().text_size(ts.pill).text_color(t.muted).child(sum.status)))
     .child(div().flex_none().text_size(ts.pill).text_color(t.dim || t.muted).child(open ? "▾" : "▸"));
   const el = v_flex().id("sys-infra-sec").w_full().gap(12).child(row);
+  if (loud && sum.alert) {
+    // Tapping the alert opens the section (never folds it) so the tile it names is in view.
+    el.child(
+      h_flex()
+        .id("sys-infra-alert")
+        .w_full()
+        .px(12)
+        .py(8)
+        .items_center()
+        .rounded(8)
+        .bg(tint(color, "14"))
+        .cursor_pointer()
+        .hover((st) => st.bg(t.hover || t.raised))
+        .on_click((_e, cx) => {
+          if (v.system.openTiles.has(BAND_INFRA_HIDE)) toggleTile(v, BAND_INFRA_HIDE, cx);
+        })
+        .child(div().flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(sum.level === "crit" ? sc.urgentInk : sc.watchInk).truncate().child(sum.alert)),
+    );
+  }
   if (open) {
     el.children(sum.groups.map((g) => renderTileGroup(v, t, sc, g, columns, ids)));
     // No watcher has ever reported: the unfolded footer offers the 1-click watchers setup.

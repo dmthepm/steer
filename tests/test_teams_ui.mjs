@@ -717,3 +717,32 @@ test("a failed Keep this week leaves no hidden hold: folding its row drops the e
   page.ctx.renderSystemPage(page.ctx.__data);
   assert.equal(edit().text, "Ship the payout flow");
 });
+
+test("Clear waits out the shared Undo window: the line leaves at once, Undo puts it back, commit sends {text: \"\"}", async () => {
+  const { page, sent, edit, row } = editorPage(() => ok(null));
+  const undos = [];
+  page.ctx.scheduleUndoable = (summary, opts) => { undos.push({ summary, opts }); return undos.length; };
+  open(page, "team:north");
+  page.ctx.editTeamPriority("north");
+  page.handlers.click({ target: { closest: () => ({ dataset: { teamAct: "clear", owner: "north" } }) }, preventDefault() {} });
+  await settle();
+  assert.equal(sent.length, 0, "nothing is sent inside the Undo window");
+  assert.equal(undos.length, 1);
+  assert.match(undos[0].summary, /priority cleared$/, "a crisp toast like every other action");
+  assert.doesNotMatch(rowOf(page.scroll.innerHTML, "north"), /Get artists through first payout|teamPriorityInput/, "the line leaves at once");
+  // A second tap during the window does not stack another Undo.
+  page.ctx.clearTeamPriority("north");
+  assert.equal(undos.length, 1);
+  // Undo: the line and the open editor come back; nothing was sent.
+  undos[0].opts.onUndo();
+  assert.match(rowOf(page.scroll.innerHTML, "north"), /value="Get artists through first payout"/);
+  assert.equal(edit().editing, true);
+  assert.equal(sent.length, 0);
+  // Clear again and let it commit: exactly one PUT {text: ""}, and the row loses its priority.
+  page.ctx.clearTeamPriority("north");
+  assert.equal(undos.length, 2);
+  await undos[1].opts.onCommit(() => true);
+  assert.deepEqual(sent.map((s) => s.body), ['{"text":""}']);
+  assert.equal(row("north").priority, undefined);
+  assert.doesNotMatch(rowOf(page.scroll.innerHTML, "north"), /Get artists through first payout/);
+});

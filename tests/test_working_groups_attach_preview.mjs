@@ -74,7 +74,7 @@ test("a paused wait leaves its workspace card for one Waiting card; minimizing i
   const { ctx, html, store } = loadAgents();
   let out = html();
   assert.doesNotMatch(cardHtml(out, "ops"), /data-card-code="OP2"/);
-  assert.match(out, /<section class="wait-group is-waits" data-owner=":waiting">[\s\S]*aria-label="Waiting, 1 waiting"[\s\S]*data-card-code="OP2"/);
+  assert.match(out, /<section class="wait-group is-waits" data-owner=":waiting">[\s\S]*aria-label="Paused, 1 paused"[\s\S]*data-card-code="OP2"/);
   ctx.toggleWaitGroup(":waiting");
   assert.equal(store.get("steer_activity_collapsed_v1"), JSON.stringify([":waiting"]));
   for (let i = 0; i < 2; i++) {

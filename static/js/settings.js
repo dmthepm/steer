@@ -233,10 +233,28 @@ function syncPushUi() {
   if (row) row.outerHTML = renderPushRowHtml();
 }
 
+// iOS / iPadOS Safari only gets Web Push from a Home Screen app; everywhere else it is a browser setting.
+function pushPlatform() {
+  const nav = typeof navigator !== "undefined" && navigator ? navigator : {};
+  const ua = String(nav.userAgent || "");
+  const ios = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && Number(nav.maxTouchPoints) > 1);
+  const standalone = nav.standalone === true
+    || (typeof matchMedia === "function" && matchMedia("(display-mode: standalone)").matches);
+  return { ios, standalone };
+}
+
 function pushStatusText() {
   if (pushUiState === "on") return "On · this device";
   if (pushUiState === "failed") return "Couldn't turn on · tap to retry";
-  if (pushUiState === "unsupported") return "Add Steer to your Home Screen to enable push";
+  const { ios, standalone } = pushPlatform();
+  const denied = typeof Notification !== "undefined" && Notification && Notification.permission === "denied";
+  if (denied) {
+    return ios ? "Blocked · allow Steer in iOS Settings › Notifications"
+      : "Blocked · allow notifications for this site in your browser settings";
+  }
+  if (pushUiState === "unsupported") {
+    return ios && !standalone ? "Add Steer to your Home Screen to enable push" : "This browser can't receive push";
+  }
   return "Off";
 }
 

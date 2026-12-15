@@ -189,7 +189,7 @@ class BoxesTileTests(unittest.TestCase):
                "disk_free_gb": 8.4, "mem_pct": 50, "upgradable_count": 5,
                "security_upgradable_count": 2, "reboot_required": True, "failed_units": 1}
         tile, = self.tiles(box, system_owner="ops", pulse=[{"owner": "product"}])
-        self.assertEqual(tile["detail"], "2 security · reboot pending · 1 failed units")
+        self.assertEqual(tile["detail"], "2 security updates · reboot pending · 1 failed units")
         self.assertEqual(len(tile["more"]), 4)
         self.assertEqual(tile["action"], {"kind": "steer", "label": "Review box", "owner": "ops",
                                           "prefill": "Check status and pending updates for worker."})

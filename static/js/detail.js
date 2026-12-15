@@ -139,7 +139,8 @@ function openDetail(code, fetchedItem = null, opts = null) {
     ? String(item.folded_into).toUpperCase() : "";
   const replyReceipt = (isClosed && !isDump && !foldedIntoCode) ? _formatReplyReceipt(item) : null;
   const replyText = replyReceipt ? (replyReceipt.clean_text || "") : "";
-  const dumpTarget = item.target_agent || ownerName(item.owner);
+  const humanRole = id => (window.SteerCore && typeof window.SteerCore.humanRoleLabel === "function" ? window.SteerCore.humanRoleLabel(id) : id);
+  const dumpTarget = item.target_agent ? humanRole(item.target_agent) : ownerName(item.owner);
   const closedBannerHtml = isDump ? renderReceiptCard({
       actor: "You sent",
       meta: `${item.status === "delivered" ? `✓ Delivered to ${dumpTarget}` : `Queued for ${dumpTarget}`}${resolvedWhen ? ` · ${resolvedWhen}` : ""}`,
@@ -172,7 +173,7 @@ function openDetail(code, fetchedItem = null, opts = null) {
   const ackWhen = (ackStatusTxt && ackObj.at) ? relAge(ackObj.at) : "";
   const ackSender = (ackStatusTxt && typeof ackObj.sender === "string") ? ackObj.sender.trim() : "";
   const ackMetaParts = ["Agent update"];
-  if (ackSender) ackMetaParts.push(ackSender);
+  if (ackSender) ackMetaParts.push(/^[a-z0-9]+(?:[-_][a-z0-9]+)+$/.test(ackSender) ? humanRole(ackSender) : ackSender);
   if (ackWhen) ackMetaParts.push(ackWhen);
   const ackHistory = (ackObj && Array.isArray(ackObj.history))
     ? ackObj.history.filter(h => h && typeof h.status === "string" && h.status.trim())
@@ -264,8 +265,8 @@ function openDetail(code, fetchedItem = null, opts = null) {
   const rightNavHtml = `<div class="nav-right">${navSys}${isClosed
     ? ""
     : (isSnoozed
-        ? `<button class="nav-snooze" type="button" onclick="unsnoozeCard('${esc(item.code)}');closeDetail()">Wake</button>`
-        : `<button class="nav-snooze" type="button" aria-label="Snooze" onclick="openSnooze('${esc(item.code)}')">${CLOCK_ICON}<span class="snooze-lbl"> Snooze</span></button>`)}</div>`;
+        ? `<button class="nav-snooze" type="button" data-code="${esc(item.code)}" onclick="unsnoozeCard(this.dataset.code);closeDetail()">Wake</button>`
+        : `<button class="nav-snooze" type="button" aria-label="Snooze" data-code="${esc(item.code)}" onclick="openSnooze(this.dataset.code)">${CLOCK_ICON}<span class="snooze-lbl"> Snooze</span></button>`)}</div>`;
   const thread = Array.isArray(item.thread) ? item.thread.filter(entry => CARD_CODE_RE.test(entry.code)) : [];
   const revisionsHtml = isAlertItem(item) ? "" : renderDetailRevisionsHtml(item);
   const threadHtml = thread.length > 1 ? `
@@ -286,15 +287,18 @@ function openDetail(code, fetchedItem = null, opts = null) {
   // The note goes to both legs, so name both recipients before typing (local tools alone for its own cards).
   const fixResendTo = item.owner === LOCAL_OWNER && item.target_agent === TOOLS_ROLE
     ? "Tools" : `${ownerName(item.owner)} + Tools`;
-  const fixResendHtml = isDump ? "" : `
+  const fixResendShort = fixResendTo === "Tools" ? "Tools" : ownerName(item.owner);
+  // One verb ("Flag a problem"), one recipient on the send button; an FYI has nothing to fix, so no flag.
+  const isFyi = item.kind === "notice" && !isAlertItem(item);
+  const fixResendHtml = isDump || isFyi ? "" : `
         <div class="fix-resend" id="fixResend">
           <button class="btn-fix-resend" id="fixResendBtn" type="button" aria-expanded="false" aria-controls="fixResendConfirm">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.5 15a9 9 0 1 0 2.1-9.4L1 10"/></svg>
-            Fix &amp; resend
+            Flag a problem
           </button>
           <form class="fix-resend-confirm" id="fixResendConfirm" hidden>
-            <input id="fixResendNote" type="text" maxlength="500" autocomplete="off" enterkeyhint="send" placeholder="Optional note for ${esc(fixResendTo)}…" aria-label="Optional note, sent to ${esc(fixResendTo)}" />
-            <button class="btn-fix-send" id="fixResendSend" type="submit">Send flag</button>
+            <input id="fixResendNote" type="text" maxlength="500" autocomplete="off" enterkeyhint="send" placeholder="What went wrong?" aria-label="What went wrong (optional), sent to ${esc(fixResendTo)}" />
+            <button class="btn-fix-send" id="fixResendSend" type="submit" aria-label="Send to ${esc(fixResendTo)}">Send to ${esc(fixResendShort)}</button>
           </form>
         </div>`;
   const isAlert = isAlertItem(item);
@@ -319,12 +323,15 @@ function openDetail(code, fetchedItem = null, opts = null) {
       ${extraLinksHtml}
       ${renderAlertTimelineHtml(alertMeta)}`;
   })() : "";
-  const bodyBlock = (isAlert || isAction) ? { html: "", folded: false } : renderBodyBlockHtml(item.body, item);
+  // A body that only repeats the title (an in-flight request) says nothing new: the heading already shows it.
+  const _norm = t => String(t || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const bodyRepeatsTitle = Boolean(item.subject) && _norm(item.body) === _norm(item.subject);
+  const bodyBlock = (isAlert || isAction || bodyRepeatsTitle) ? { html: "", folded: false } : renderBodyBlockHtml(item.body, item);
   const actionDetailHtml = isAction && typeof renderActionBodyHtml === "function"
     ? renderActionBodyHtml(item, true) : "";
-  const detailCtxHtml = isAlert
-    ? ((item.context && String(item.context).trim()) ? renderContextBlockHtml(item.context, item, false) : "")
-    : ((!isDump || item.context) ? renderContextBlockHtml(item.context, item, bodyBlock.folded) : "");
+  // No context, no box: an empty "Context" card only adds a line to scroll past.
+  const hasCtx = Boolean(item.context && String(item.context).trim());
+  const detailCtxHtml = !hasCtx ? "" : renderContextBlockHtml(item.context, item, isAlert ? false : bodyBlock.folded);
   const navBadgesHtml = isAlert
     ? alertTagHtml(alertSev)
     : (isAction
@@ -373,9 +380,9 @@ function openDetail(code, fetchedItem = null, opts = null) {
         ${revisionsHtml}
         ${threadHtml}
         ${skillRefFooterHtml(item)}
-        <button class="detail-hide-waiting" id="detailHideWaiting" type="button" ${canHideWaiting(code) ? '' : 'hidden'} onclick="dismissWaiting(this, '${esc(code)}')">Hide from Working</button>
+        <button class="detail-hide-waiting" id="detailHideWaiting" type="button" ${canHideWaiting(code) ? '' : 'hidden'} data-code="${esc(code)}" onclick="dismissWaiting(this, this.dataset.code)">Hide from Working</button>
         ${fixResendHtml}
-        <div class="ctx-meta-line">${esc(item.target_agent || ownerName(item.owner))} · ${esc(item.code)} · ${esc(created)}</div>
+        <div class="ctx-meta-line">${esc(item.target_agent ? humanRole(item.target_agent) : ownerName(item.owner))} · ${esc(item.code)} · ${esc(created)}</div>
         ${followUpHtml}
       </div>
     </div>`;
@@ -392,6 +399,7 @@ function openDetail(code, fetchedItem = null, opts = null) {
     }
   }
   if (fixResendHtml) bindFixResend(item);
+  dedupeDetailLinks(page);
   page.setAttribute("aria-hidden", "false");
   page.classList.add("open");
   _ensureDetailImagesPainted(page);
@@ -510,6 +518,42 @@ function bindEdgeSwipeBack(page, onClose) {
   }
 }
 
+// One URL, one chip per page: a link chip whose URL already appeared above (inline in the body, a breakdown
+// row, an earlier chip) is dropped; prose links stay. Empty chip rows go, and "+N more" recounts.
+function _linkKey(href) {
+  try {
+    const u = new URL(href, location.href);
+    return `${u.protocol}//${u.host.toLowerCase()}${u.pathname.replace(/\/+$/, "")}${u.search}`;
+  } catch (_) { return String(href || ""); }
+}
+function dedupeDetailLinks(page) {
+  const scroll = page && page.querySelector ? page.querySelector("#detailScroll") : null;
+  if (!scroll) return;
+  const seen = new Set();
+  for (const a of scroll.querySelectorAll("a[href]")) {
+    const key = _linkKey(a.getAttribute("href"));
+    if (!key) continue;
+    if (seen.has(key) && a.classList.contains("link-chip")) a.remove();
+    else seen.add(key);
+  }
+  const extra = scroll.querySelector("#detailExtraLinks");
+  const more = extra ? extra.parentElement.querySelector(".links-more-btn") : null;
+  if (extra && more) {
+    const n = extra.querySelectorAll(".link-chip").length;
+    if (!n) { extra.remove(); more.remove(); }
+    else {
+      more.textContent = `+${n} more ${n === 1 ? "link" : "links"} ▾`;
+      more.setAttribute("onclick", `toggleDetailLinks(this, ${n})`);
+    }
+  }
+  for (const row of scroll.querySelectorAll(".sheet-links, .alert-breakdown-links")) {
+    if (!row.querySelector("a, button")) row.remove();
+  }
+  for (const group of scroll.querySelectorAll(".sheet-links-group")) {
+    if (!group.querySelector("a")) group.remove();
+  }
+}
+
 function toggleDetailLinks(btn, extraCount) {
   const box = document.getElementById("detailExtraLinks");
   if (!box) return;
@@ -545,25 +589,35 @@ function openSnooze(code) {
   snoozeTargetCode = code;
   const grid = document.getElementById("snoozeGrid");
   grid.innerHTML = computeSnoozePreviews().map(p => `
-    <button class="snooze-opt" type="button" onclick="confirmSnooze(event, '${p.key}', '${esc(p.label)}')">
+    <button class="snooze-opt" type="button" data-snooze-key="${esc(p.key)}" data-snooze-label="${esc(p.label)}" onclick="confirmSnooze(event, this.dataset.snoozeKey, this.dataset.snoozeLabel)">
       <span>${esc(p.label)}</span>
       <span class="snooze-sub">${esc(p.sub)}</span>
     </button>`).join("");
-  document.getElementById("snoozeBackdrop").classList.add("open");
+  const backdrop = document.getElementById("snoozeBackdrop");
+  backdrop.classList.add("open");
+  backdrop.setAttribute("aria-hidden", "false");
   if (typeof _syncBodyOverflow === "function") _syncBodyOverflow();
+  // A real dialog: focus lands on the first option and returns to the Snooze button on close.
+  if (typeof openDialogFocus === "function") openDialogFocus(document.getElementById("snoozeDialog") || backdrop, grid.querySelector(".snooze-opt"));
 }
 
-function closeSnooze() {
+function closeSnooze({ restoreFocus = true } = {}) {
   snoozeTargetCode = null;
-  document.getElementById("snoozeBackdrop").classList.remove("open");
+  const backdrop = document.getElementById("snoozeBackdrop");
+  const wasOpen = backdrop.classList.contains("open");
+  backdrop.classList.remove("open");
+  backdrop.setAttribute("aria-hidden", "true");
   if (typeof _syncBodyOverflow === "function") _syncBodyOverflow();
+  const sheet = document.getElementById("snoozeDialog") || backdrop;
+  if (wasOpen && restoreFocus && typeof restoreDialogFocus === "function") restoreDialogFocus(sheet);
+  else if (sheet) sheet._returnFocus = null;
 }
 
 async function confirmSnooze(ev, preset, label) {
   if (steerReadOnly()) return;
   const code = snoozeTargetCode;
   captureTap(ev);
-  closeSnooze();
+  closeSnooze({ restoreFocus: false });
   closeDetail();
   if (!code) return;
   const savedItem = allItems.find(i => i.code === code) || null;
@@ -673,9 +727,29 @@ async function unsnoozeCard(code, expectedSnoozedUntil = null, expectedSnoozeTok
       return;
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    toast("Back on deck");
+    toast("Moved back to deck");
     await loadState(true);
   } catch (e) {
     toast("Error: " + e.message);
   }
+}
+
+// ---- Escape closes the topmost open layer (primitives.js router): sheets first, then pages ----
+// Ranks: sheets >= 100 (Snooze over everything), then the Routine Inspector, Reader, Detail, and the two doors.
+if (typeof registerEscapeLayer === "function") {
+  const _byId = id => (typeof document !== "undefined" ? document.getElementById(id) : null);
+  const _isOpenCls = id => Boolean(_byId(id) && _byId(id).classList.contains("open"));
+  const _isShown = id => Boolean(_byId(id) && !_byId(id).hidden);
+  const _call = name => () => { if (typeof globalThis[name] === "function") globalThis[name](); };
+  [
+    { name: "snooze", rank: 120, isOpen: () => _isOpenCls("snoozeBackdrop"), close: () => closeSnooze() },
+    { name: "settings", rank: 110, isOpen: () => _isShown("settingsSheet"), close: _call("closeSettingsSheet") },
+    { name: "balance", rank: 110, isOpen: () => _isShown("balanceSheet"), close: _call("closeBalanceSheet") },
+    { name: "mix", rank: 110, isOpen: () => _isShown("mixSheet"), close: _call("closeMixSheet") },
+    { name: "routine", rank: 60, isOpen: () => _isOpenCls("routinePage"), close: _call("closeRoutineInspector") },
+    { name: "reader", rank: 55, isOpen: () => _isOpenCls("readerPage"), close: _call("closeReaderSheet") },
+    { name: "detail", rank: 50, isOpen: () => _isOpenCls("detailPage"), close: () => closeDetail() },
+    { name: "you", rank: 40, isOpen: () => _isOpenCls("youPage"), close: _call("youBack") },
+    { name: "fleet", rank: 40, isOpen: () => _isOpenCls("sysPage"), close: _call("closeSystemPage") },
+  ].forEach(registerEscapeLayer);
 }

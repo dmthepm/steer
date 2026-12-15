@@ -143,6 +143,30 @@ UI_PAIRS = [
     ("--muted", ["--card"]),
 ]
 
+# HS825: component inks the in-page probe caught below AA. Each row: (selector, CSS property that must hold
+# the fg token, fg token, ground stack top -> opaque bottom, needed ratio). The CSS rule is read too, so a
+# later edit that swaps the token (or fades it with opacity) fails here, not on the operator's phone.
+COMPONENT_INKS = [
+    (".door-count", "color", "--ink", ["--accent-tint", "--pill", "--bg"], 4.5),          # #youCount, 11px
+    (".alert-metrics", "color", "--alert-pill-ink", ["--alert-pill-bg", "--card"], 4.5),  # "14 events · 3 users"
+    (".btn-alert-closeout", "color", "--ink", ["--accent-tint", "--card"], 4.5),          # 12px pill label
+    (".hap-chev", "color", "--muted", ["--accent-wash", "--bg"], 3.0),                     # non-text mark
+]
+
+
+def _css_rule(selector: str) -> dict:
+    """Declarations of the first top-level rule whose selector is exactly `selector` in components.css."""
+    text = _strip_comments((CSS_DIR / "components.css").read_text(encoding="utf-8"))
+    m = re.search(r"(?:^|\})\s*" + re.escape(selector) + r"\s*\{([^{}]*)\}", text)
+    if not m:
+        raise AssertionError(f"components.css has no rule for {selector}")
+    decls = {}
+    for decl in m.group(1).split(";"):
+        if ":" in decl:
+            prop, val = decl.split(":", 1)
+            decls[prop.strip()] = " ".join(val.split())
+    return decls
+
 
 class PaletteParityTests(unittest.TestCase):
     def test_json_builtin_and_loaded_palettes_are_one_source(self) -> None:
@@ -194,6 +218,22 @@ class ContrastTests(unittest.TestCase):
         kyoto = css_tokens("kyoto", True)
         self._check(kyoto, [("--fuji-ink", ["--card", "--surface"]), ("--fuji-ink-strong", ["--card", "--surface"])],
                     4.5, "kyoto", failures)
+        self.assertEqual(failures, [], "\n".join(failures))
+
+    def test_component_inks_meet_aa_in_all_five_schemes(self) -> None:
+        failures: list = []
+        for selector, prop, fg, stack, need in COMPONENT_INKS:
+            rule = _css_rule(selector)
+            self.assertEqual(rule.get(prop), f"var({fg})", f"{selector} paints {prop} with {fg}")
+            self.assertNotIn("opacity", rule, f"{selector} must not fade its ink with opacity")
+            for key, (theme, dark) in RESOLVED.items():
+                tokens = css_tokens(theme, dark)
+                under = _rgb(tokens[stack[-1]], tokens)
+                for ground in reversed(stack[:-1]):
+                    under = _rgb(tokens[ground], tokens, under)
+                ratio = contrast(_rgb(tokens[fg], tokens, under), under)
+                if ratio < need:
+                    failures.append(f"{key}: {selector} {fg} on {'/'.join(stack)} = {ratio:.2f}:1 (needs {need}:1)")
         self.assertEqual(failures, [], "\n".join(failures))
 
     def test_server_palettes_meet_wcag_aa_for_agent_visuals(self) -> None:

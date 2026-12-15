@@ -196,10 +196,14 @@ function formatDecisionUndoSummary(decision, note = "", opts = {}) {
   if (dec === "approve") return "Approved";
   if (dec === "hold") return "Held";
 
+  // History's own words: "Chose B · Hold until Friday", so the toast says what B was.
   if (dec === "option") {
-    const keyPart = trimmed.split(":")[0].trim();
-    if (keyPart && keyPart.length <= 18) return `Replied ${keyPart}`;
-    return "Reply sent";
+    const cut = trimmed.indexOf(":");
+    const keyPart = (cut >= 0 ? trimmed.slice(0, cut) : trimmed).trim();
+    const label = cut >= 0 ? trimmed.slice(cut + 1).replace(/\s+/g, " ").replace(/\s*\((?:rec|recommended)\)\s*$/i, "").trim() : "";
+    if (!keyPart || keyPart.length > 18) return "Choice sent";
+    const short = label.length > 48 ? `${label.slice(0, 47).trimEnd()}…` : label;
+    return short ? `Chose ${keyPart} · ${short}` : `Chose ${keyPart}`;
   }
 
   if (dec === "steer" || dec === "note") {

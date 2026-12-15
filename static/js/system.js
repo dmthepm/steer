@@ -531,7 +531,8 @@ function tileGroupHtml(g, domId = "") {
 }
 
 // Machine, part 4: Watchers · Steer service · Other boxes as one quiet line. Calm stays folded; a warn /
-// crit tile opens it (its own key, so "fold it anyway" sticks until the next calm).
+// crit tile opens it (its own key, so "fold it anyway" sticks until the next calm). The fold button always
+// names the section; a loud tile rides below it as its own button that jumps to (and pulses) that tile.
 function infraFooterHtml(data, groups) {
   const sum = window.SteerCore.liveInfraSummary(groups);
   if (!sum || !sum.groups.length) return "";
@@ -539,14 +540,40 @@ function infraFooterHtml(data, groups) {
   const key = loud ? "band:infra-fold" : "band:infra";
   const open = loud ? !openSystemTiles.has(key) : openSystemTiles.has(key);
   const lvl = loud ? sum.level : "ok";
+  const label = sum.label || "Watchers · Service · Boxes";
+  const status = loud || !sum.status ? "" : `<span class="infra-status">${esc(sum.status)}</span>`;
+  const alert = loud && sum.alert
+    ? `<button class="infra-alert" type="button" data-infra-jump="${esc(sum.alertKey || "")}" aria-controls="sysInfraBody"
+        aria-label="${esc(`${sum.alert}. Show tile`)}" onclick="jumpToInfraTile(this)"><span class="infra-alert-text">${esc(sum.alert)}</span><span class="infra-alert-go" aria-hidden="true">›</span></button>`
+    : "";
   return `<section class="infra-foot is-${lvl}${open ? " is-open" : ""}" id="sysInfra" data-tile-group="infra">
     <button class="infra-line" type="button" data-tile-key="${key}" aria-expanded="${open ? "true" : "false"}"${open ? ` aria-controls="sysInfraBody"` : ""} onclick="toggleSystemTile(this)">
       <span class="tile-dot" aria-hidden="true"></span>
-      <span class="infra-text">${esc(sum.text)}</span>
+      <span class="infra-text">${esc(label)}</span>${status}
       <svg class="infra-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
     </button>
+    ${alert}
     ${open ? `<div class="infra-body" id="sysInfraBody">${machineHostStripHtml(data)}${sum.groups.map(g => tileGroupHtml(g)).join("")}${sum.groups.some(g => g.id === "watchers") ? "" : tileGroupHtml({ id: "watchers", label: "Watchers", tiles: [] })}</div>` : ""}
   </section>`;
+}
+
+// The loud alert never folds the section: it opens it if folded, then scrolls to and pulses the tile it names.
+function jumpToInfraTile(btn) {
+  const key = btn && btn.dataset ? String(btn.dataset.infraJump || "") : "";
+  if (openSystemTiles.has("band:infra-fold")) {
+    openSystemTiles.delete("band:infra-fold");
+    if (lastSystemData) renderSystemPage(lastSystemData);
+  }
+  triggerHaptic();
+  const tile = key ? document.querySelector(`#sysInfraBody .tile[data-tile-key="${CSS.escape(key)}"]`) : null;
+  if (!tile) return;
+  const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  try { tile.scrollIntoView({ block: "center", behavior: still ? "auto" : "smooth" }); } catch (_) {}
+  try { tile.focus({ preventScroll: true }); } catch (_) {}
+  tile.classList.remove("is-pulse");
+  void tile.offsetWidth;
+  tile.classList.add("is-pulse");
+  setTimeout(() => tile.classList.remove("is-pulse"), 1600);
 }
 
 // Machine: the band (Quota · Host), its expanded tiles, Needs you (every alert), the infra footer, then Playbooks.

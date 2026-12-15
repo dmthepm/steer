@@ -731,9 +731,10 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
               if (!busy) v.handleDecide(item, "option", `${opt.key}: ${opt.raw}`, cx, { intent: "decision" });
             })
             .child(
-              h_flex()
-                .id(`${idPrefix}-opt-key-${code}-${idx}`)
-                .size(24)
+              // One-letter keys keep the 24px square; multi-letter keys (EDIT, HOLD) grow into a pill.
+              (String(opt.key || "").length > 1
+                ? h_flex().id(`${idPrefix}-opt-key-${code}-${idx}`).h(24).min_w(24).px(5)
+                : h_flex().id(`${idPrefix}-opt-key-${code}-${idx}`).size(24))
                 .flex_none()
                 .items_center()
                 .justify_center()

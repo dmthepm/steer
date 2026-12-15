@@ -11,6 +11,9 @@ const TEAM_CHEV = `<svg class="team-chev" width="15" height="15" viewBox="0 0 24
 // The one priority being edited or saved: { owner, editing, text, saving, failed }. `failed` is the request body
 // that did not land (Retry sends it again); the typed words stay in `text` until a save succeeds or Cancel.
 let teamPriorityEdit = null;
+// Owners whose priority Clear waits in the 6s Undo window: the line is hidden here until it commits or is undone.
+const _priorityClearPending = new Set();
+const _shownPriority = team => (_priorityClearPending.has(team.owner) ? null : team.priority);
 
 // The list both clients draw. A snapshot that is stale or failed to load reads as a dash with its age on every
 // row: nothing is inferred from silence.
@@ -49,7 +52,7 @@ function _teamRoleHtml(r) {
 
 function _teamPriorityHtml(team) {
   const own = esc(team.owner);
-  const p = team.priority;
+  const p = _shownPriority(team);
   const edit = teamPriorityEdit && teamPriorityEdit.owner === team.owner ? teamPriorityEdit : null;
   const failed = edit && edit.failed
     ? `<div class="team-pri-err" role="alert">Couldn’t save. <button class="team-link" type="button" data-team-act="retry" data-owner="${own}">Retry</button></div>`
@@ -94,7 +97,7 @@ function _teamBodyHtml(team) {
 function teamRowHtml(team) {
   const own = esc(team.owner);
   const open = openSystemTiles.has(`team:${team.owner}`);
-  const p = team.priority;
+  const p = _shownPriority(team);
   const name = team.isSystem && typeof ownerChipHtml === "function"
     ? ownerChipHtml(team.owner, "team-name", team.teamName)
     : `<span class="team-name">${esc(team.teamName)}</span>`;
@@ -137,14 +140,15 @@ function agentsCardHtml(card) {
   return `<section class="team-list agents-card${card.working.length ? " has-flight" : ""}" data-owner="${own}">${head}${_agentsFlightHtml(card, name)}</section>`;
 }
 
-// Paused waits (`steer ack --until`) gather in one Waiting card under the workspaces until they are due.
+// Paused waits (`steer ack --until`) gather in one Paused card under the workspaces until they are due
+// ("waiting" is reserved for "waiting on you").
 function _agentsWaitsHtml(waits) {
   if (!waits.length || typeof renderWaitingRow !== "function") return "";
   const shut = typeof collapsedWaitOwners === "function" && collapsedWaitOwners().has(WAITS_GROUP);
   return `<section class="wait-group is-waits${shut ? " is-collapsed" : ""}" data-owner="${WAITS_GROUP}">
       <div class="wait-group-h">
-        <button class="wait-group-toggle" type="button" aria-expanded="${!shut}" aria-controls="agentsWaitRows" data-owner="${WAITS_GROUP}" aria-label="Waiting, ${waits.length} waiting" onclick="toggleWaitGroup(this.dataset.owner)">
-          ${WAIT_GROUP_CHEV}<span class="wait-group-name">Waiting</span><span class="wait-group-count">${waits.length}</span>
+        <button class="wait-group-toggle" type="button" aria-expanded="${!shut}" aria-controls="agentsWaitRows" data-owner="${WAITS_GROUP}" aria-label="Paused, ${waits.length} paused" onclick="toggleWaitGroup(this.dataset.owner)">
+          ${WAIT_GROUP_CHEV}<span class="wait-group-name">Paused</span><span class="wait-group-count">${waits.length}</span>
         </button>
       </div>
       <div class="wait-group-rows" id="agentsWaitRows"${shut ? " hidden" : ""}>${waits.map(w => renderWaitingRow(w, true)).join("")}</div>
@@ -265,12 +269,39 @@ async function sendTeamPriority(owner, body) {
   }
 }
 
+// Clear is like every other action: it leaves at once, says so, and waits out the shared Undo window (undo.js).
+function clearTeamPriority(owner) {
+  if (!TEAM_OWNER_RE.test(owner) || _priorityClearPending.has(owner)) return;
+  if (teamPriorityEdit && teamPriorityEdit.owner === owner && teamPriorityEdit.saving) return;
+  if (typeof scheduleUndoable !== "function") { sendTeamPriority(owner, { text: "" }); return; }
+  const kept = teamPriorityEdit && teamPriorityEdit.owner === owner ? teamPriorityEdit : null;
+  const name = typeof ownerName === "function" ? ownerName(owner) : owner;
+  _priorityClearPending.add(owner);
+  teamPriorityEdit = null;
+  _teamRepaint();
+  const putBack = () => { _priorityClearPending.delete(owner); _teamRepaint(); };
+  scheduleUndoable(`${name} priority cleared`, {
+    onUndo: () => {
+      _priorityClearPending.delete(owner);
+      teamPriorityEdit = kept ? { ...kept, saving: false, failed: null } : null;
+      _teamRepaint();
+    },
+    onDrop: putBack,
+    onCommit: async live => {
+      if (!live()) { putBack(); return; }
+      // Hidden until the server answers, so the old line never flashes back while the PUT is in flight.
+      try { await sendTeamPriority(owner, { text: "" }); } finally { putBack(); }
+    },
+  });
+}
+
 function saveTeamPriority(owner) {
   const edit = teamPriorityEdit && teamPriorityEdit.owner === owner ? teamPriorityEdit : null;
   if (!edit) return;
   const text = String(edit.text || "").replace(/\s+/g, " ").trim().slice(0, window.SteerCore.PRIORITY_MAX_CHARS);
   // Saving an empty field clears a line that exists, and is a plain Cancel when there is none.
   if (!text && !window.SteerCore.teamPriority(_teamPulseRow(owner))) { cancelTeamPriority(); return; }
+  if (!text) { clearTeamPriority(owner); return; }
   sendTeamPriority(owner, { text });
 }
 
@@ -283,7 +314,7 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
     const act = btn.dataset.teamAct;
     if (act === "edit") editTeamPriority(owner);
     else if (act === "cancel") cancelTeamPriority();
-    else if (act === "clear") sendTeamPriority(owner, { text: "" });
+    else if (act === "clear") clearTeamPriority(owner);
     else if (act === "renew") sendTeamPriority(owner, { renew: true });
     else if (act === "retry" && teamPriorityEdit && teamPriorityEdit.owner === owner && teamPriorityEdit.failed) {
       sendTeamPriority(owner, teamPriorityEdit.failed);

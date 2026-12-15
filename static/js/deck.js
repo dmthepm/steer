@@ -21,6 +21,18 @@ function reconcileActiveOwner() {
   return false;
 }
 
+// Filtering the deck to one workspace aims an empty composer at it too (never over a draft or a chosen tag's text).
+function syncComposerToFilter(owner) {
+  if (!owner || owner === "all" || typeof selectedDumpOwner === "undefined") return;
+  if (!WORKSPACE_LIST.some(w => w && w.id === owner)) return;
+  const inp = document.getElementById("dumpInput");
+  const busy = (inp && inp.value.trim()) || (typeof dumpAttachments !== "undefined" && dumpAttachments.length)
+    || (typeof dumpLinks !== "undefined" && dumpLinks.length);
+  if (busy || selectedDumpOwner === owner) return;
+  selectedDumpOwner = owner;
+  if (typeof syncComposer === "function") syncComposer({ saveDraft: false });
+}
+
 function renderFilters() {
   reconcileActiveOwner();
   const owners = [...new Set(allItems.map(i => i.owner))];
@@ -35,7 +47,8 @@ function renderFilters() {
     const base = o === "all" ? `All · ${count}` : `${ownerName(o)} · ${count}`;
     const label = isActive ? `${base} ${arrow}` : base;
     const sys = o !== "all" && isSystemOwnerPwa(o);
-    const chip = `<button class="chip${sys ? " is-system" : ""}${isActive ? " active" : ""}" data-owner="${esc(o)}">${sys ? ownerMarkHtml(o, label) : esc(label)}</button>`;
+    const sortHint = isActive ? `, ${sortDir === "newest" ? "newest" : "oldest"} first. Tap again to reverse` : "";
+    const chip = `<button class="chip${sys ? " is-system" : ""}${isActive ? " active" : ""}" type="button" aria-pressed="${isActive ? "true" : "false"}" aria-label="${esc(base + sortHint)}" data-owner="${esc(o)}">${sys ? ownerMarkHtml(o, label) : esc(label)}</button>`;
     return sys && keys.length > 2 ? chip + WS_DIVIDER_HTML : chip;
   });
   el.innerHTML = chips.join("");
@@ -46,6 +59,7 @@ function renderFilters() {
         toast(sortDir === "newest" ? "Newest first ↓" : "Oldest first ↑");
       } else {
         activeOwner = btn.dataset.owner;
+        syncComposerToFilter(activeOwner);
       }
       renderFilters();
       renderDeck();
@@ -147,6 +161,19 @@ function replyBtnHtml(item, cls, word, label = word) {
   return `<button class="${cls}" type="button" data-reply-code="${esc(item.code)}" data-reply-mode="${word === "Reply" ? "reply" : "steer"}" aria-expanded="false">${label}</button>`;
 }
 
+// The Rec pill rides with the label's last word (nowrap) so it never wraps onto an orphan line.
+function optLabelHtml(label, isRec) {
+  const text = String(label || "");
+  const recTag = '<span class="opt-rec-tag">Rec</span>';
+  if (!isRec) return esc(text);
+  const cut = text.trimEnd().lastIndexOf(" ");
+  const head = cut >= 0 ? text.slice(0, cut + 1) : "";
+  const tail = cut >= 0 ? text.trimEnd().slice(cut + 1) : text.trimEnd();
+  // A very long last word (a URL) may still wrap; only short words are glued to the pill.
+  if (tail.length > 24) return `${esc(text)}${recTag}`;
+  return `${esc(head)}<span class="opt-rec-tail">${esc(tail)}${recTag}</span>`;
+}
+
 function renderActionControls(item, inDetail) {
   const opts = sortOptions(item.options);
   const isStale = (Date.now() - Date.parse(item.created_at)) / 3600000 >= 48;
@@ -158,14 +185,14 @@ function renderActionControls(item, inDetail) {
       const d = parseOptionDisplay(o);
       return `<button class="opt-btn ${d.isRec ? 'is-rec' : ''}" type="button" onclick="chooseOption(event, '${esc(item.code)}', ${idx})">
         <span class="opt-key">${esc(o.key)}</span>
-        <span class="opt-lbl">${esc(d.cleanLabel)}${d.isRec ? '<span class="opt-rec-tag">Rec</span>' : ''}${d.detail ? `<span class="opt-detail-sub">${esc(d.detail)}</span>` : ''}</span>
+        <span class="opt-lbl"><span class="opt-lbl-text">${optLabelHtml(d.cleanLabel, d.isRec)}</span>${d.detail ? `<span class="opt-detail-sub">${esc(d.detail)}</span>` : ''}</span>
       </button>`;
     }).join("");
     return `<div class="option-stack">${rows}</div>
       <div class="secondary-bar">
         ${replyBtnHtml(item, "btn-steer-full", "Steer", "Steer…")}
         ${staleRefreshBtn}
-        ${inDetail ? '' : `<button class="btn-snooze" type="button" aria-label="Snooze" onclick="openSnooze('${esc(item.code)}')">${CLOCK_ICON} Snooze</button>`}
+        ${inDetail ? '' : `<button class="btn-snooze" type="button" aria-label="Snooze" data-code="${esc(item.code)}" onclick="openSnooze(this.dataset.code)">${CLOCK_ICON} Snooze</button>`}
       </div>`;
   }
   if (item.kind === "action") {
@@ -194,7 +221,7 @@ function renderActionControls(item, inDetail) {
     </button>
     <button class="btn btn-no" type="button" onclick="captureTap(event);decide('${esc(item.code)}','no')">No</button>
     ${replyBtnHtml(item, "btn btn-steer", "Steer")}
-    ${inDetail ? '' : `<button class="btn-snooze" type="button" aria-label="Snooze" onclick="openSnooze('${esc(item.code)}')">${CLOCK_ICON}</button>`}
+    ${inDetail ? '' : `<button class="btn-snooze" type="button" aria-label="Snooze" data-code="${esc(item.code)}" onclick="openSnooze(this.dataset.code)">${CLOCK_ICON}</button>`}
   </div>`;
 }
 
@@ -455,7 +482,7 @@ function renderAlertCard(item, isNew) {
       <div class="alert-action-row">
         <button class="btn btn-approve btn-notice-ack" type="button" onclick="captureTap(event);ackCard('${code}')">✓ Got it</button>
         ${replyBtnHtml(item, "btn btn-reply", "Reply")}
-        <button class="btn btn-reply-icon" type="button" aria-label="Snooze" onclick="openSnooze('${code}')">${CLOCK_ICON}</button>
+        <button class="btn btn-reply-icon" type="button" aria-label="Snooze" data-code="${code}" onclick="openSnooze(this.dataset.code)">${CLOCK_ICON}</button>
       </div>
       ${sev.key !== "resolved" && isSentryAlert(meta) && canAskAlertCloseout(item) ? `<div class="alert-closeout-bar"><button class="btn-alert-closeout" type="button" data-code="${code}" data-owner="${esc(item.owner || "")}" onclick="event.stopPropagation();requestSentryCloseout(this.dataset.code, this, this.dataset.owner)">Ask agent to close in Sentry</button></div>` : ""}
     </article>`;
@@ -934,7 +961,7 @@ function toggleDetailBody(btn) {
 
 function renderContextHtml(raw, item = null) {
   const text = (raw || "").trim();
-  if (!text) return '<p class="ctx-p">No extra background attached to this item.</p>';
+  if (!text) return "";
   const lines = text.split(/\r?\n/);
   let out = [], bullets = [], quoteLines = [], inCode = false, codeBuf = [], codeLang = "";
   const flushBullets = () => {
@@ -1077,9 +1104,8 @@ function _buildContextPreview(text) {
 
 function renderContextBlockHtml(raw, item = null, compactCollapse = false) {
   const text = (raw || "").trim();
-  if (!text) {
-    return `<div class="ctx-block"><div class="ctx-label">Context</div><p class="ctx-p">No extra background attached to this item.</p></div>`;
-  }
+  // No context, no box (HS825): an empty "Context" card is only a line to scroll past.
+  if (!text) return "";
   const totalChars = Math.max(text.length, Number((item && item.context_total_chars) || 0));
   const isDisplayTrunc = text.length > CTX_DISPLAY_MAX_CHARS || !!(item && item.context_truncated);
   const displayText = text.length > CTX_DISPLAY_MAX_CHARS ? text.slice(0, CTX_DISPLAY_MAX_CHARS) : text;

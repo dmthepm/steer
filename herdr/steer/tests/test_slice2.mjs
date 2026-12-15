@@ -1776,10 +1776,10 @@ test("S2-17. summarizeQuietPulseStrip: one calm line, tone, segments; prototype-
   });
   assert.equal(s.tone, "urgent");
   // "spinning" is the old word for stalled: it is named, and never counted as an active team.
-  assert.equal(s.text, "1 alert · 1 stalled · 1 team active · 2 parked · 3 done");
+  assert.equal(s.text, "1 alert · 1 stalled · 1 team active · 2 parked · 3 done today");
   assert.deepEqual(s.teams.map((t) => t.owner), ["product", "ops"]);
   assert.equal(core.summarizeQuietPulseStrip({ alerts: [{}] }).text, "1 alert · All else calm");
-  assert.equal(core.summarizeQuietPulseStrip({ parkedCount: 2 }).text, "All calm · 2 parked");
+  assert.equal(core.summarizeQuietPulseStrip({ parkedCount: 2 }).text, "2 parked");
   assert.equal(core.summarizeQuietPulseStrip({ pulse: [{ owner: "ops", state: "down" }] }).tone, "urgent");
   assert.equal(core.completedTodayFromStats(JSON.parse('{"__proto__":{"cleared_today":9}}')), 0);
 });
@@ -2732,7 +2732,8 @@ test("I4-5. Machine: vitals band (quota + Mem / Disk / Swap / Load) expands the 
   // Collapsed: no full tiles; teams live on Agents.
   for (const id of ["sys-pools", "sys-vitals", "sys-tiles-watchers", "sys-teams"]) assert.equal(byId(tree, id), null, `#${id} hidden`);
   // Calm infra footer: one line.
-  assert.match(texts(byId(tree, "sys-infra")), /Watchers · service ok/);
+  assert.match(texts(byId(tree, "sys-infra")), /Watchers · Service · Boxes.*All ok/s);
+  assert.equal(byId(tree, "sys-infra-alert"), null, "calm: no alert row");
   click(tree, "sys-band-quota", cx);
   click(tree, "sys-band-host", cx);
   tree = mod.render(cx);
@@ -2773,11 +2774,19 @@ test("I4-5. Machine: vitals band (quota + Mem / Disk / Swap / Load) expands the 
   l.mod.setMissionView("machine", l.cx);
   await l.cx.flush();
   let lt = l.mod.render(l.cx);
-  assert.match(texts(byId(lt, "sys-infra")), /Deliveries 2 held/);
+  assert.match(texts(byId(lt, "sys-infra")), /Watchers · Service · Boxes/, "the fold row keeps its section name");
+  assert.doesNotMatch(texts(byId(lt, "sys-infra")), /held/);
+  assert.match(texts(byId(lt, "sys-infra-alert")), /Deliveries: 2 held/);
   assert.ok(byId(lt, "sys-tile-local-deliveries"), "auto-expanded while warning");
   click(lt, "sys-infra", l.cx);
   lt = l.mod.render(l.cx);
   assert.equal(byId(lt, "sys-tile-local-deliveries"), null, "the operator can still fold it");
+  click(lt, "sys-infra-alert", l.cx);
+  lt = l.mod.render(l.cx);
+  assert.ok(byId(lt, "sys-tile-local-deliveries"), "the alert reopens the section instead of folding it");
+  click(lt, "sys-infra-alert", l.cx);
+  lt = l.mod.render(l.cx);
+  assert.ok(byId(lt, "sys-tile-local-deliveries"), "tapping the alert again never folds");
   await l.mod.close(l.cx);
 
   // All-stale capacity pools fail closed to Stale / unknown with no meter bar, and click still expands individual pools.

@@ -382,7 +382,9 @@ test("PWA Live: vitals band (quota + Mem / Disk / Swap / Load) expands full tile
   assert.match(html, /<button class="vitals-host-face" type="button" data-tile-key="band:host" aria-expanded="false"/, "the host head still expands its tiles");
   assert.doesNotMatch(html, /<button class="vitals-col vitals-host"/, "no button nested in a button");
   assert.doesNotMatch(html, /sysPoolsCard|sysVitalsCard|Pressure/, "full tiles stay folded until a column is tapped");
-  assert.match(html, /<section class="infra-foot is-ok" id="sysInfra"[\s\S]*infra-text">Watchers · service ok</);
+  // The fold button always names its section; calm adds a short status, never the alert text.
+  assert.match(html, /<section class="infra-foot is-ok" id="sysInfra"[\s\S]*infra-text">Watchers · Service · Boxes<\/span><span class="infra-status">All ok</);
+  assert.doesNotMatch(html, /infra-alert/, "calm has no alert line");
   assert.match(html, /data-tile-key="band:infra" aria-expanded="false"/);
   vm.runInContext('openSystemTiles.add("band:host"); openSystemTiles.add("band:capacity")', ctx);
   html = fleetHtml(ctx, data, scopes);
@@ -391,8 +393,16 @@ test("PWA Live: vitals band (quota + Mem / Disk / Swap / Load) expands full tile
   // A loud infra tile opens the footer by itself and names itself; folding it uses its own key.
   const loud = { ...data, tiles: [...tiles.slice(0, 6), { id: "push", group: "service", label: "Push", value: "2 uncertain", detail: "2 uncertain", level: "warn" }] };
   html = fleetHtml(ctx, loud, scopes);
-  assert.match(html, /class="infra-foot is-warn is-open"[\s\S]*data-tile-key="band:infra-fold" aria-expanded="true"[\s\S]*infra-text">Push 2 uncertain</);
+  assert.match(html, /class="infra-foot is-warn is-open"[\s\S]*data-tile-key="band:infra-fold" aria-expanded="true"[\s\S]*infra-text">Watchers · Service · Boxes</);
+  // P1-3: the loud tile is a sub-line button that jumps to its tile (scroll + pulse), not the fold toggle.
+  assert.match(html, /<button class="infra-alert" type="button" data-infra-jump="local:push"[\s\S]*?onclick="jumpToInfraTile\(this\)"><span class="infra-alert-text">Push: 2 uncertain</);
   assert.match(html, /id="sysInfraBody"/);
+  // Folded anyway: the alert stays visible and tapping it reopens the section instead of folding it further.
+  vm.runInContext('openSystemTiles.add("band:infra-fold")', ctx);
+  html = fleetHtml(ctx, loud, scopes);
+  assert.match(html, /class="infra-foot is-warn"[\s\S]*class="infra-alert"/);
+  assert.doesNotMatch(html, /id="sysInfraBody"/);
+  vm.runInContext('openSystemTiles.delete("band:infra-fold")', ctx);
 });
 
 test("PWA Live: multi-pool Fleet Quota rollup shows combined bar + peak subline and expands every individual pool", () => {

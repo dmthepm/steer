@@ -485,7 +485,7 @@ function renderAgentsFeed(v, t, sc) {
     list.child(card);
   }
   if (waits.length) {
-    list.child(agentsCard(t, "activity-working-waits").child(renderFlight(v, t, sc, "waits", waits, { label: "Waiting" })));
+    list.child(agentsCard(t, "activity-working-waits").child(renderFlight(v, t, sc, "waits", waits, { label: "Paused" })));
   }
   if (teams.reported || cards.length || waits.length) box.child(list);
   if (!cards.length && !waits.length) {

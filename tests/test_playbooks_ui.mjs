@@ -157,7 +157,13 @@ test("core: liveVitals picks the primary pool + Mem / Disk / Swap / CPU; liveInf
     { id: "attachments", group: "service", label: "Attachments", level: "warn", detail: "1 failed" },
   ] }));
   assert.equal(loud.level, "crit");
-  assert.equal(loud.text, "Push 2 uncertain · Deliveries 3 failed · +1 more");
+  assert.equal(loud.label, "Watchers · Service · Boxes", "the section label never turns into the alert");
+  assert.equal(loud.alert, "Deliveries: 3 failed · Push: 2 uncertain · +1 more", "crit first; each alert carries its noun");
+  assert.equal(loud.text, loud.alert);
+  assert.equal(loud.alertKey, "local:deliveries", "the alert jumps to the worst tile");
+  assert.equal(loud.status, "");
+  assert.equal(calm.status, "All ok");
+  assert.equal(calm.alert, "");
 });
 
 test("core: liveVitals Fleet Quota rollup averages fresh pools, propagates worst level, names peak, and fails closed when all stale", () => {
@@ -367,7 +373,7 @@ test("on-demand Inspector: On demand pill, TRIGGER step, no schedule facts, no C
   ctx.openRoutineInspector("product", "catch-up");
   await flush();
   const html = els.get("routinePage").innerHTML;
-  assert.match(html, /routine-head-meta">[\s\S]*<span class="routine-kind is-ondemand">On demand<\/span><span class="routine-kind is-skill">Skill<\/span>/);
+  assert.match(html, /routine-head-meta">[\s\S]*<span class="routine-kind is-ondemand">On demand<\/span><span class="routine-kind is-skill">Agent<\/span>/);
   const steps = JSON.parse(JSON.stringify(ctx.routinePipelineSteps(ROUTINES[1]).map((s) => `${s.k}:${s.v}`)));
   assert.deepEqual(steps, ["Trigger:Catch me up button", "SKILL.md:catch-up", "Steer card:Product"]);
   assert.match(html, /routine-step-k">Trigger<\/span><span class="routine-step-v">Catch me up button</);

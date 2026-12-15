@@ -58,7 +58,7 @@ function renderDumpQuickTags() {
   const tag = ws => {
     const sel = typeof selectedDumpOwner !== "undefined" && selectedDumpOwner === ws.id ? " selected" : "";
     const sys = ws === system ? " is-system" : "";
-    return `<button class="qtag${sys}${sel}" type="button" data-owner="${chipEsc(ws.id)}">${ownerMarkHtml(ws.id, ws.label || ws.id)}</button>`;
+    return `<button class="qtag${sys}${sel}" type="button" aria-pressed="${sel ? "true" : "false"}" data-owner="${chipEsc(ws.id)}">${ownerMarkHtml(ws.id, ws.label || ws.id)}</button>`;
   };
   const html = (system ? tag(system) + (rest.length ? WS_DIVIDER_HTML : "") : "") + rest.map(tag).join("");
   const key = `${system ? system.id : ""}|${WORKSPACE_LIST.map(w => `${w.id}:${w.label || ""}`).join(",")}`;

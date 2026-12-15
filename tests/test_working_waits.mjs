@@ -36,8 +36,8 @@ test("due state, split and soonest-first order come from waiting_until", () => {
 test("the pill reads N working · M waiting, and the counts keep the pane total", () => {
   const c = core.activityCounts({ waiting: rows(), parkedActions: [], snoozed: [] });
   assert.deepEqual([c.working, c.active, c.waiting], [4, 2, 2]);
-  assert.equal(core.workingPillLabel(c), "2 working · 2 waiting");
-  assert.equal(core.workingPillLabel({ working: 2, waiting: 2 }), "2 waiting");
+  assert.equal(core.workingPillLabel(c), "2 working · 2 paused");
+  assert.equal(core.workingPillLabel({ working: 2, waiting: 2 }), "2 paused");
   assert.equal(core.workingPillLabel({ working: 3 }), "3 working");
   assert.equal(core.workingPillLabel({ working: 3, waiting: 0 }), "3 working", "no waits: the pill is unchanged");
 });
@@ -55,7 +55,7 @@ test("an agent working right now stays in Working whatever its --until; only a p
   const s = core.splitWorkingRows(all);
   assert.deepEqual([c.working, c.active, c.waiting, c.live], [5, 3, 2, 1]);
   assert.deepEqual([c.active, c.waiting], [s.active.length, s.waiting.length], "the pill counts what the pane shows");
-  assert.equal(core.workingPillLabel(c), "3 working · 2 waiting");
+  assert.equal(core.workingPillLabel(c), "3 working · 2 paused");
   const { ctx, list } = loadActivity();
   ctx.waitingItems = all;
   ctx.renderWaitingList();
@@ -65,7 +65,7 @@ test("an agent working right now stays in Working whatever its --until; only a p
   assert.match(ops, /<span class="wait-active">Working<\/span>/);
   assert.match(ops, /<span>until [^<]+<\/span>/, "the due time shows quietly on the Working row");
   assert.doesNotMatch(html.slice(at), /OP5/);
-  assert.match(html.slice(at), /aria-label="Waiting, 2 waiting"/);
+  assert.match(html.slice(at), /aria-label="Paused, 2 paused"/);
 });
 
 test("the Herdr mirror of steer_core.js is byte-identical", () => {
@@ -113,8 +113,8 @@ test("Agents renders the workspaces' cards, then one Waiting card with owner chi
   assert.ok(at > html.indexOf('data-owner="ops"') && at > html.indexOf('data-owner="product"'), "Waiting comes last");
   const waits = html.slice(html.lastIndexOf("<section", at));
   assert.match(waits, /<section class="wait-group is-waits" data-owner=":waiting">/);
-  assert.match(waits, /aria-label="Waiting, 2 waiting"/);
-  assert.match(waits, /<span class="wait-group-name">Waiting<\/span><span class="wait-group-count">2<\/span>/);
+  assert.match(waits, /aria-label="Paused, 2 paused"/);
+  assert.match(waits, /<span class="wait-group-name">Paused<\/span><span class="wait-group-count">2<\/span>/);
   assert.doesNotMatch(waits, /btn-catchup/, "Catch me up belongs to a workspace, not to Waiting");
   assert.ok(waits.indexOf('data-card-code="PR4"') < waits.indexOf('data-card-code="OP2"'));
   assert.match(waits, /until /);

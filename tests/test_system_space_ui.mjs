@@ -69,7 +69,7 @@ test("composer: pinned System tag · hairline · businesses; 'Tell <label>…' f
   const html = els.get("dumpQuickTags").innerHTML;
   const order = [...html.matchAll(/data-owner="([a-z]+)"|class="(ws-divider)"/g)].map((m) => m[1] || m[2]);
   assert.deepEqual(order, ["ops", "ws-divider", "product", "personal"]);
-  assert.match(html, /<button class="qtag is-system" type="button" data-owner="ops"><svg class="team-mark"/);
+  assert.match(html, /<button class="qtag is-system" type="button" aria-pressed="(?:true|false)" data-owner="ops"><svg class="team-mark"/);
   vm.runInContext("WORKSPACE_LIST = [{ id: 'ops', label: 'Ops', kind: 'workspace' }]; renderDumpQuickTags()", ctx);
   assert.doesNotMatch(els.get("dumpQuickTags").innerHTML, /is-system|ws-divider/, "one workspace: no chip, no divider");
   assert.match(read("static/js/ui_helpers.js"), /inp\.placeholder = selectedDumpOwner \? `Tell \$\{ownerName\(selectedDumpOwner\)\}…`/);
@@ -86,7 +86,7 @@ test("Deck: filters are count-gated with System pinned after All; all four card 
   const html = els.get("filters").innerHTML;
   const order = [...html.matchAll(/data-owner="([a-z]+)"|class="(ws-divider)"/g)].map((m) => m[1] || m[2]);
   assert.deepEqual(order, ["all", "ops", "ws-divider", "product", "personal"]);
-  assert.match(html, /class="chip is-system" data-owner="ops"><svg class="team-mark"[\s\S]*?Ops · 1<\/button>/);
+  assert.match(html, /class="chip is-system" type="button" aria-pressed="false" aria-label="Ops · 1" data-owner="ops"><svg class="team-mark"[\s\S]*?Ops · 1<\/button>/);
   ctx.allItems = items.filter((i) => i.owner !== "ops");
   ctx.renderFilters();
   assert.doesNotMatch(els.get("filters").innerHTML, /is-system|ws-divider/, "filters show only owners with cards");

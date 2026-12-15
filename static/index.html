@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-title" content="Steer" />
   <meta name="theme-color" content="#F4F1EA" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#0B0B0C" media="(prefers-color-scheme: dark)" />
@@ -118,7 +119,7 @@
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
         </button>
         <div class="composer-input-wrap">
-          <textarea id="dumpInput" rows="1" placeholder="Waiting for Steer…"></textarea>
+          <textarea id="dumpInput" rows="1" placeholder="Waiting for Steer…" aria-label="Message"></textarea>
         </div>
         <button class="send-circle" id="dumpBtn" type="button" aria-label="Send">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
@@ -208,9 +209,9 @@
   <div class="detail-page routine-page" id="routinePage" role="dialog" aria-modal="true" aria-labelledby="routineInspectorTitle" aria-hidden="true"></div>
 
   <!-- Snooze Picker Modal -->
-  <div class="snooze-backdrop" id="snoozeBackdrop" onclick="if(event.target===this)closeSnooze()">
-    <div class="snooze-sheet">
-      <div class="snooze-title">Snooze until</div>
+  <div class="snooze-backdrop" id="snoozeBackdrop" aria-hidden="true" onclick="if(event.target===this)closeSnooze()">
+    <div class="snooze-sheet" id="snoozeDialog" role="dialog" aria-modal="true" aria-labelledby="snoozeTitle">
+      <div class="snooze-title" id="snoozeTitle">Snooze until</div>
       <div class="snooze-grid" id="snoozeGrid"></div>
       <button class="snooze-cancel" type="button" onclick="closeSnooze()">Cancel</button>
     </div>
@@ -230,9 +231,9 @@
       </button>
     </div>
     <div class="lightbox-stage" id="lightboxStage">
-      <img id="lightboxImg" src="" alt="Visual preview" />
+      <img id="lightboxImg" alt="Visual preview" />
       <div class="lightbox-diagram-scroll" id="lightboxDiagramWrap">
-        <iframe class="lightbox-diagram" id="lightboxDiagram" sandbox="" src="about:blank" title="Full-screen visual"></iframe>
+        <iframe class="lightbox-diagram" id="lightboxDiagram" sandbox="" title="Full-screen visual"></iframe>
       </div>
     </div>
     <div class="lightbox-nav" id="lightboxNav" style="display:none">

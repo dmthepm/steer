@@ -920,8 +920,12 @@ function syncComposer({ saveDraft = true } = {}) {
   // D441: a read-only open says why instead (state.js).
   const readOnly = typeof steerReadOnlyLabel === "function" && steerReadOnlyLabel();
   if (readOnly) inp.placeholder = readOnly;
+  // The placeholder is not a label: the name follows the target.
+  inp.setAttribute?.("aria-label", selectedDumpOwner ? `Message to ${ownerName(selectedDumpOwner)}` : "Brain dump or quick note");
   document.querySelectorAll(".qtag").forEach(b => {
-    b.classList.toggle("selected", b.dataset.owner === selectedDumpOwner);
+    const on = b.dataset.owner === selectedDumpOwner;
+    b.classList.toggle("selected", on);
+    b.setAttribute?.("aria-pressed", on ? "true" : "false");
   });
   // A state refresh can arrive while another tab owns the latest draft.
   if (!saveDraft) return;

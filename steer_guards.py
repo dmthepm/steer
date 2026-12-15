@@ -41,6 +41,18 @@ def watchdog_view(now=None):
     return {"configured": configured, "heartbeat_age_seconds": age}
 
 
+def _plain_duration(seconds):
+    """Whole seconds for people: 45 -> "45s", 300 -> "5 min", 5400 -> "1 h 30 min", 90000 -> "25 h"."""
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s}s"
+    minutes = s // 60
+    if minutes < 60:
+        return f"{minutes} min"
+    hours, rest = divmod(minutes, 60)
+    return f"{hours} h {rest} min" if rest and hours < 24 else f"{hours} h"
+
+
 def rows(stored, config, now, *, demo=False):
     profile = "workstation" if demo else host_pressure.active_profile(config)
     thresholds = host_pressure.PROFILES[profile]
@@ -49,19 +61,23 @@ def rows(stored, config, now, *, demo=False):
     for spec in GUARD_SPECS:
         pid = spec["id"]
         enabled = watchdog["configured"] if spec.get("read_only") else stored[pid]["enabled"]
-        status = "Healthy runs use zero tokens"
+        # Plain words: the profile already rides on the schedule line, "free" means no model tokens.
+        status = "Healthy runs are free"
         if pid == "host-pressure":
-            status = f"{profile} · 2 consecutive samples · 30m cooldown · wakes System"
+            status = "2 samples in a row · 30 min cooldown · wakes System"
         elif pid == "agent-blocked":
-            status = f"Sustained {blocked_threshold(config):g}s · living alerts · zero tokens"
+            status = f"Alerts after {_plain_duration(blocked_threshold(config))} blocked · free"
         elif pid == "release-updates":
             status = "One release approval card · does not wake System"
         elif pid == "agent-currency":
-            status = "Read-only · one Action card for root steps · otherwise a note agents read · zero tokens"
+            status = "Read-only · one Action card for root steps · otherwise a note agents read · free"
         else:
-            status = "Configured" if enabled else "Off · not configured"
-            if watchdog["heartbeat_age_seconds"] is not None:
-                status += f" · last accepted heartbeat {watchdog['heartbeat_age_seconds']}s ago"
+            # The schedule line already says "Managed outside Steer"; this line says what Steer can see.
+            age = watchdog["heartbeat_age_seconds"]
+            if age is not None:
+                status = f"Last heartbeat {_plain_duration(age)} ago"
+            else:
+                status = "No heartbeat yet" if enabled else "Not set up on this host"
         row = {**spec, "owner": "steer", "mode": "watch", "kind": "watch", "preset": True,
                "enabled": enabled, "status": "scheduled" if enabled else "disabled", "timezone": "UTC",
                "slot_label": spec["cadence"], "skill": "", "script_name": {"agent-blocked": "steer presets tick --only agent-blocked", "host-pressure": "steer host-pressure --wake", "release-updates": "steer update-check --send", "agent-currency": "steer doctor --phase agents", "off-host-watchdog": "watchdog_heartbeat.py"}[pid],

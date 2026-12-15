@@ -571,7 +571,7 @@ test("the read-only rule is the first thing every deck control asks, and the she
   // The shell: inert before any script has run, and it already says why.
   const html = read("static/index.html");
   assert.match(html, /<div class="composer" id="composer" inert>/);
-  assert.match(html, /<textarea id="dumpInput" rows="1" placeholder="Waiting for Steer…"><\/textarea>/);
+  assert.match(html, /<textarea id="dumpInput" rows="1" placeholder="Waiting for Steer…" aria-label="Message"><\/textarea>/);
   assert.match(read("static/css/components.css"), /html\[data-read-only\] :is\([^)]*\.actions[^)]*\) \{\n  opacity: 0\.45;\n\}/);
   // The stored draft wins at confirmation; nothing else calls the restore.
   assert.match(APP_JS, /if \(saved\) dumpInput\.value = saved;/);

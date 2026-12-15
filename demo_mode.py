@@ -280,9 +280,11 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
             body="Merged 4 fixes since yesterday's tag with zero breaking changes. Draft changelog is ready for sign-off.",
             context="- Included PRs: #410, #411, #412, #415\n- Verification: all CI suites green, docs updated",
             kind="question",
+            # Multi-letter keys (up to 8 chars are valid) so the 390 gate and catalog catch keycap regressions.
             options=[
-                {"key": "A", "label": "Publish draft release notes", "recommended": True},
-                {"key": "B", "label": "Hold until Friday's cut"},
+                {"key": "SHIP", "label": "Publish draft release notes", "recommended": True},
+                {"key": "EDIT", "label": "Tighten the wording first", "detail": "Agent redrafts, then asks again"},
+                {"key": "HOLD", "label": "Hold until Friday's cut"},
             ],
             topic_key="ops:release-notes-draft",
             target_agent="ops-orchestrator",

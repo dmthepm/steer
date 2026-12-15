@@ -487,8 +487,8 @@ test("RP-2. Playbooks: Steer presets pinned on top + workspace groups as hairlin
   assert.equal(product.props.border_1, true);
   assert.equal(borderDepth(product), 1);
   assert.deepEqual(product.items.map((n) => n.nodeId), ["sys-routine-product-nightly-review", "sys-routine-product-weekly-digest"]);
-  assert.match(texts(product.items[0]), /Nightly Review CLI → Skill Daily · 12:00 AM( UTC)? · in 1h/);
-  assert.match(texts(product.items[1]), /Weekly Digest Skill Off · Disabled/);
+  assert.match(texts(product.items[0]), /Nightly Review Script \+ agent Daily · 12:00 AM( UTC)? · in 1h/);
+  assert.match(texts(product.items[1]), /Weekly Digest Agent Off/);
   assert.match(texts(byId(tree, "sys-routine-data_eng-ingest-check")), /⚠ timeout/);
   assert.match(texts(byId(tree, "sys-routine-ops-release-watch")), /Every 30 min .*✓ quiet/);
   assertScaleSizes(tree, "playbook rows");
@@ -661,7 +661,7 @@ test("RP-6. Routine Inspector: fetch on click only, unboxed INSTRUCTIONS prose, 
   assert.equal(byId(tree, "sys-presets"), null, "the inspector replaces the Playbooks view");
   assert.match(texts(byId(tree, "sys-routine-insp-back")), /← Back/);
   assert.equal(texts(byId(tree, "sys-routine-insp-title")), "Nightly Review");
-  assert.match(texts(byId(tree, "sys-routine-insp-meta")), /Product .*Active .*CLI → Skill/);
+  assert.match(texts(byId(tree, "sys-routine-insp-meta")), /Product .*Active .*Script \+ agent/);
   assert.ok(byId(tree, "sys-routine-insp-status").items.some((x) => x.props?.size === 7 && x.props.bg), "status dot (ok = filled)");
   assert.equal(byId(tree, "sys-routine-insp-toggle"), null, "workspace routines have no preset switch");
 
@@ -682,7 +682,7 @@ test("RP-6. Routine Inspector: fetch on click only, unboxed INSTRUCTIONS prose, 
     assert.equal(f.props.border_1, undefined);
   }
   assert.match(texts(byId(tree, "sys-routine-fact-schedule")), /Next in 1h .*0 0 \* \* \* · UTC/);
-  assert.match(texts(byId(tree, "sys-routine-fact-runner")), /CLI → Skill · claude · max 20 min/);
+  assert.match(texts(byId(tree, "sys-routine-fact-runner")), /Script \+ agent · claude · max 20 min/);
   assert.match(texts(byId(tree, "sys-routine-fact-last")), /22h ago/);
   assert.match(texts(byId(tree, "sys-routine-fact-delivery")), /Steer card to Product/);
 
@@ -782,7 +782,7 @@ test("RP-7. Inspector states: missing skill, no skill, fetch error + Retry, watc
   assert.equal(routeCalls(watch.calls, /^\/api\/routine\//).length, 0, "watches carry no SKILL.md: no fetch");
   tree = watch.mod.render(watch.cx);
   assert.match(texts(byId(tree, "sys-routine-insp-instr")), /WHAT IT CHECKS .*release_watch\.py .*0 tokens/);
-  assert.match(texts(byId(tree, "sys-routine-insp-pipe")), /0-TOK CLI release_watch\.py .*EVENT on change/);
+  assert.match(texts(byId(tree, "sys-routine-insp-pipe")), /SCRIPT release_watch\.py .*EVENT on change/);
 
   // Opening B before A answers: A's late response is ignored.
   click(tree, "sys-routine-insp-back", watch.cx);
@@ -1074,13 +1074,13 @@ test("Host pressure and watchdog render in native Playbooks with thresholds and 
   const guard = { id: "host-pressure", owner: "steer", preset: true, kind: "watch", mode: "watch",
     title: "Host pressure watch", subtitle: "Wakes System only after sustained pressure", profile: "server", enabled: true, cadence: "Every minute", schedule: "* * * * *",
     status: "scheduled", slot_label: "Every minute", skill: "", script_name: "steer host-pressure", on_change: true,
-    status_line: "server · 2 consecutive samples · 30m cooldown · wakes System", guard_details: "RAM available < 8% · memory full PSI > 30%" };
+    status_line: "2 samples in a row · 30 min cooldown · wakes System", guard_details: "RAM available < 8% · memory full PSI > 30%" };
   payload.routine_presets.push(guard, { ...guard, id: "off-host-watchdog", title: "Off-host outage watchdog", read_only: true,
-    profile: undefined, status_line: "Configured · last accepted heartbeat 60s ago", guard_details: "Managed externally" });
+    profile: undefined, status_line: "Last heartbeat 1 min ago", guard_details: "Managed externally" });
   const { mod, cx, calls } = await bootPlaybooks({ payload });
   let tree = mod.render(cx);
   assert.match(texts(byId(tree, "sys-preset-host-pressure")), /server/);
-  assert.match(texts(byId(tree, "sys-preset-off-host-watchdog")), /last accepted heartbeat 60s ago/);
+  assert.match(texts(byId(tree, "sys-preset-off-host-watchdog")), /Last heartbeat 1 min ago/);
   const before = calls.length;
   assert.equal(byId(tree, "sys-preset-toggle-off-host-watchdog").handlers.click, undefined);
   assert.equal(calls.length, before);

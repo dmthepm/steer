@@ -58,7 +58,7 @@ test("a parked action is the deck meta row, History's title and Working's foot",
   const [row] = rows(paint([action({ subject: long })], []).actions);
   assert.match(row, /^ tappable wait-row" id="parked-action-PS5" data-card-code="PS5" onclick="openDetail\(this\.dataset\.cardCode\)">/);
   assert.match(row, /<div class="action-meta">\s*<div class="card-tags"><span class="owner-label">Product<\/span><span class="tag-pair"><span class="action-kind-pill">Action<\/span><span class="action-hint-pill">~60s<\/span><\/span><\/div>\s*<span class="age">2h ago<\/span>/);
-  assert.ok(row.includes(`<div class="wait-head"><div class="hist-title">${long}</div><svg class="row-chev"`), "the whole title, never cut for the button");
+  assert.ok(/<div class="wait-head"><button class="row-open" type="button" data-card-code="[A-Z0-9]+" onclick="event\.stopPropagation\(\);openDetail\(this\.dataset\.cardCode\)"><span class="hist-title">/.test(row) && row.includes(`<span class="hist-title">${long}</span></button><svg class="row-chev"`), "the whole title, never cut for the button");
   assert.match(row, /<div class="wait-you"><span class="wait-you-k">3 steps<\/span><\/div>/);
   assert.match(row, /<button class="btn-wait-nudge" type="button" data-card-code="PS5" onclick="event\.stopPropagation\(\);parkActionCard\(this\.dataset\.cardCode, false\)">Move to deck<\/button>/);
   assert.equal(els.get("actionsSection").hidden, false);
@@ -100,7 +100,7 @@ test("rows degrade cleanly: no steps, no hint, no subject, no date, hostile text
   const bare = rows(paint([action({ code: "PS6", subject: "", body: "Body stands in", created_at: null, action_meta: null })], []).actions)[0];
   assert.match(bare, /<span class="tag-pair"><span class="action-kind-pill">Action<\/span><\/span><\/div>\s*<\/div>/, "no hint pill and no age");
   assert.doesNotMatch(bare, /class="age"|action-hint-pill|wait-you-k/);
-  assert.match(bare, /<div class="hist-title">Body stands in<\/div>/);
+  assert.match(bare, /<button class="row-open" type="button"[^>]*><span class="hist-title">Body stands in<\/span><\/button>/, "the title is the keyboard-reachable drill-in");
   assert.match(bare, /<div class="wait-you"><\/div>\s*<button class="btn-wait-nudge"/, "the pill keeps its place on the right");
   const evil = rows(paint([action({ subject: '<img src=x onerror="1">', action_meta: { hint: "<b>now</b>", steps: [] } })], []).actions)[0];
   assert.doesNotMatch(evil, /<img|<b>/);

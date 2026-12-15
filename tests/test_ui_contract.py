@@ -338,14 +338,14 @@ JS_SIZE_BASELINE_BYTES = {
     "detail.js": 34_000,
     "lightbox.js": 46_000,
     "offline.js": 23_000,
-    "primitives.js": 12_000,  # D511: watchImageLoad (skeleton, quiet retries, Tap to retry, teardown with its view)
+    "primitives.js": 15_000,  # moved on review for HS825: the one shared Escape router and dialog focus hand-off
     "routines.js": 26_000,  # D279: Steer presets (switch rows, Undo, inspector slot select) joined the routine rows
     "settings.js": 14_500,  # moved on review for the editable Quiet FYIs hours
     "state.js": 17_000,
     "system.js": 49_000,
     "theme_boot.js": 3_000,
     "ui_helpers.js": 42_000,
-    "undo.js": 8_000,  # moved on review for D496: the one deferred-Undo helper, fenced to the sign-in, with held notes
+    "undo.js": 8_400,  # moved on review for HS825: the option toast names the choice ("Chose B · Hold until Friday")
 }
 JS_SIZE_HEADROOM = 1.25
 JS_NEW_FILE_CAP_BYTES = 24_000

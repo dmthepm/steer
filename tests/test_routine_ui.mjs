@@ -114,9 +114,9 @@ test("rows render grouped by workspace with kind badges, counts and full titles 
   assert.ok(opsAt > -1 && productAt > opsAt, "groups follow WORKSPACE_LIST order");
   assert.match(routinesSec, /routine-group-name">Ops<\/span><span class="routine-group-meta">2 playbooks<\/span>/);
   assert.match(routinesSec, /routine-group-name">Product<\/span><span class="routine-group-meta">2 playbooks<\/span>/);
-  assert.match(routinesSec, /routine-kind is-cli_skill">CLI → Skill</);
-  assert.match(routinesSec, /routine-kind is-skill">Skill</);
-  assert.match(routinesSec, /routine-kind is-watch">0-tok CLI</);
+  assert.match(routinesSec, /routine-kind is-cli_skill">Script \+ agent</);
+  assert.match(routinesSec, /routine-kind is-skill">Agent</);
+  assert.match(routinesSec, /routine-kind is-watch">Script</);
   assert.match(routinesSec, /routine-title">Weekly Digest For The Whole Product Team<\/span>/, "the full title is rendered");
   assert.equal((routinesSec.match(/<button class="routine-row /g) || []).length, 4);
   assert.match(routinesSec, /data-routine-owner="ops" data-routine-id="release-notes"/);
@@ -135,7 +135,7 @@ test("row second line: human schedule + countdown on the left, last-run outcome 
   assert.equal(ctx.routineLastLabel(watch, NOW), "✓ quiet");
   assert.equal(ctx.routineWhenLine(nightly, NOW), "Daily · 12:00 AM UTC · in 12h");
   assert.equal(ctx.routineLastLabel(nightly, NOW), "ran 12h ago");
-  assert.equal(ctx.routineWhenLine(off, NOW), "Off · Disabled");
+  assert.equal(ctx.routineWhenLine(off, NOW), "Off");
   assert.equal(ctx.routineWhenLine({ ...notes, status: "expired", expires: "2026-12-01" }, NOW), "Expired · 2026-12-01");
   assert.equal(ctx.routineLastLabel({ ...notes, status: "timeout" }, NOW), "⚠ timeout");
   assert.equal(ctx.routineScheduleHuman("0 17 * * 1-5", "America/Los_Angeles", NOW), "Weekdays 5:00 PM PT");
@@ -150,7 +150,7 @@ test("pipeline strip matches each kind", () => {
   const steps = (r) => JSON.parse(JSON.stringify(ctx.routinePipelineSteps(r, NOW).map((s) => `${s.k}:${s.v}`)));
   assert.deepEqual(steps(ROUTINES[1]), ["Schedule:Daily · 3:00 AM PT", "CLI preflight:collect_merged_prs.py", "SKILL.md:release-notes-draft", "Steer card:Ops"]);
   assert.deepEqual(steps(ROUTINES[0]), ["Schedule:Daily · 12:00 AM UTC", "SKILL.md:daily-architect-review", "Steer card:Product"]);
-  assert.deepEqual(steps(ROUTINES[2]), ["Schedule:Every 30 min", "0-tok CLI:release_watch.sh", "Event:on change"]);
+  assert.deepEqual(steps(ROUTINES[2]), ["Schedule:Every 30 min", "Script:release_watch.sh", "Event:on change"]);
   const html = ctx.routinePipelineHtml(ROUTINES[1], NOW);
   assert.doesNotMatch(html, /style=/, "a vertical rail, never an inline grid of narrow boxes");
   assert.equal((html.match(/class="routine-step"/g) || []).length, 4);

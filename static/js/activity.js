@@ -109,7 +109,7 @@ function renderWaitingRow(w, inWaits = false) {
   return `
       <div class="drawer-item tappable wait-row${ackStatus || liveLabel ? " has-reply" : ""}" data-card-code="${esc(w.code)}" onclick="openArchivedCard(this.dataset.cardCode)">
         <div class="wait-head">
-          ${inWaits ? ownerChipHtml(w.owner) : ""}<div class="act-row-title">${esc(title)}</div>
+          ${inWaits ? ownerChipHtml(w.owner) : ""}<button class="row-open" type="button" data-card-code="${esc(w.code)}" onclick="event.stopPropagation();openArchivedCard(this.dataset.cardCode)"><span class="act-row-title">${esc(title)}</span></button>
           ${statusLbl ? `<span class="drawer-status">${esc(statusLbl)}</span>` : due === "late" ? `<span class="drawer-status is-late">Late</span>` : ""}
           ${ACT_ROW_CHEV}
         </div>
@@ -228,7 +228,7 @@ function _laterRowHtml(item, wake, fact) {
   return `
       <div class="drawer-item tappable wait-row" id="${wake ? "snoozed" : "parked-action"}-${code}" data-card-code="${code}" onclick="openDetail(this.dataset.cardCode)">
         <div class="action-meta"><div class="card-tags">${ownerChipHtml(item.owner)}${tags}</div>${item.created_at ? `<span class="age">${esc(relAge(item.created_at))}</span>` : ""}</div>
-        <div class="wait-head"><div class="hist-title">${esc(String(item.subject || item.body || item.code).slice(0, 140))}</div>${ACT_ROW_CHEV}</div>
+        <div class="wait-head"><button class="row-open" type="button" data-card-code="${code}" onclick="event.stopPropagation();openDetail(this.dataset.cardCode)"><span class="hist-title">${esc(String(item.subject || item.body || item.code).slice(0, 140))}</span></button>${ACT_ROW_CHEV}</div>
         <div class="wait-foot"><div class="wait-you">${fact ? `<span class="wait-you-k">${esc(fact)}</span>` : ""}</div>${button}</div>
       </div>`;
 }

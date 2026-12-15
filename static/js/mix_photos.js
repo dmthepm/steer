@@ -441,7 +441,6 @@ function buildMixSheetBodyHtml(draft, hasNews, saving) {
       + `<span class="mix-row-pct ${cls}">${val}%</span>`
       + `<button class="mix-step" type="button" aria-label="Increase ${lbl}" onclick="stepMixWeight('${k}',5)"${val >= 100 ? " disabled" : ""}>+</button></div></div>`
       + `<div class="mix-row-desc">${esc(mixRowDescription(k))}</div>`
-      + `<div class="mix-row-bar" aria-hidden="true"><span class="mix-row-fill ${cls}" style="width:${val}%"></span></div>`
       + `<input class="mix-slider ${cls}" type="range" min="0" max="100" step="5" value="${val}" aria-label="${lbl} percentage" oninput="onMixSliderInput('${k}',this.value)"></div>`;
   }).join("");
   const hint = (draft.news > 0 && !hasNews)

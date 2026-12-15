@@ -1459,8 +1459,9 @@ export function quietTeamTone(row) {
  * Returns { tone, text, segments: [{ key, label, tone }], teams: [{ owner, tone }] }.
  * Tones: "urgent" | "watch" | "active" | "calm".
  * Status primitives: the strip owns the fleet (alerts, down / stalled teams, "N teams active") and
- * today ("N parked", "N done"). In-flight requests ("N working") belong to Activity, so the strip
- * never counts them and never says "working" or "waiting".
+ * today ("N parked", "N done today"). In-flight requests ("N working") belong to Activity, so the strip
+ * never counts them and never says "working" or "waiting". With nothing loud, the line reads today only
+ * ("1 parked · 47 done today", else "All calm"); "N teams active" stays a segment behind the chevron.
  */
 export function summarizeQuietPulseStrip({ pulse = [], alerts = [], parkedCount = 0, completedToday = 0 } = {}) {
   const rows = (Array.isArray(pulse) ? pulse : []).filter((r) => r && typeof r === "object");
@@ -1491,7 +1492,7 @@ export function summarizeQuietPulseStrip({ pulse = [], alerts = [], parkedCount 
   if (stalled) segments.push({ key: "stalled", label: `${stalled} stalled`, tone: "watch" });
   if (active) segments.push({ key: "active", label: `${quietPlural(active, "team", "teams")} active`, tone: "active" });
   if (parked) segments.push({ key: "parked", label: `${parked} parked`, tone: "action" });
-  if (done) segments.push({ key: "done", label: `${done} done`, tone: "calm" });
+  if (done) segments.push({ key: "done", label: `${done} done today`, tone: "calm" });
 
   const tone = (urgentAlerts || down) ? "urgent"
     : (alertsN || stalled) ? "watch"
@@ -1499,9 +1500,13 @@ export function summarizeQuietPulseStrip({ pulse = [], alerts = [], parkedCount 
         : "calm";
   const loud = segments.filter((s) => s.key === "alerts" || s.key === "down" || s.key === "stalled");
   const quiet = segments.filter((s) => !loud.includes(s));
+  // Caught up (nothing loud): one quiet line about today ("1 parked · 17 done today"). "N teams active" folds
+  // behind the chevron (the dots and Live Teams show it), so it never sits beside the "N working" pill
+  // counting a different thing.
+  const today = quiet.filter((s) => s.key !== "active").map((s) => s.label);
   let parts;
-  if (tone === "calm") parts = ["All calm", ...quiet.map((s) => s.label)];
-  else if (loud.length && !active) parts = [...loud.map((s) => s.label), quiet.length ? quiet.map((s) => s.label).join(" · ") : "All else calm"];
+  if (!loud.length) parts = today.length ? today : ["All calm"];
+  else if (!active) parts = [...loud.map((s) => s.label), quiet.length ? quiet.map((s) => s.label).join(" · ") : "All else calm"];
   else parts = segments.map((s) => s.label);
   return { tone, text: parts.filter(Boolean).join(" · "), segments, teams };
 }
@@ -2509,6 +2514,12 @@ export function teamStatus(row, { stale = false } = {}) {
 }
 
 /** One role's state in the same words (never "waiting on you": only cards wait on the operator). */
+/** A raw role id for people: "personal-orchestrator" -> "Personal orchestrator", "ops_tools" -> "Ops tools". */
+export function humanRoleLabel(id) {
+  const words = String(id ?? "").trim().replace(/[-_]+/g, " ").replace(/\s+/g, " ").trim();
+  return words ? words[0].toUpperCase() + words.slice(1) : "";
+}
+
 export function roleStatus(a) {
   const st = fleetState(a);
   const key = ownValue(ROLE_STATUS, st) || "";
@@ -3382,25 +3393,39 @@ export function liveVitals(groups, { hostStale = false } = {}) {
   return { quota, host, capacityCount: cap.length, hostCount: hostTiles.length };
 }
 
+/** The infra footer's stable section name: the button always says what it folds, never the alert. */
+export const INFRA_SECTION_LABEL = "Watchers · Service · Boxes";
+
 /**
- * Live's quiet infra footer (Watchers · Steer service · Other boxes): { level, text, groups, loud }.
- * Calm reads one line ("Watchers · service ok"); a warn / crit tile names itself and opens the footer.
- * Hollow "unknown" tiles (not cached yet, never polled) stay calm.
+ * Live's quiet infra footer (Watchers · Steer service · Other boxes):
+ * { level, label, status, text, alert, alertKey, groups, loud }.
+ * `label` is the stable section name. Calm `text` reads one line ("Watchers · service ok"); a warn / crit
+ * tile fills `alert` ("edge-relay: 2 security updates"); calm `status` is a short "All ok" / "None reporting") and `alertKey` (its `source:id` tile key) so the
+ * alert can jump to the tile it names, and opens the footer. Hollow "unknown" tiles stay calm.
  */
 export function liveInfraSummary(groups) {
   const list = (Array.isArray(groups) ? groups : []).filter((g) => g && INFRA_GROUP_IDS.includes(g.id));
   const tiles = list.flatMap((g) => (Array.isArray(g.tiles) ? g.tiles : []));
   const loud = tiles.filter((t) => t && (t.level === "warn" || t.level === "crit"));
   const level = loud.some((t) => t.level === "crit") ? "crit" : (loud.length ? "warn" : "ok");
+  // Worst first, so the alert (and its jump) names the crit tile before a warn.
+  const ranked = [...loud].sort((a, b) => (b.level === "crit") - (a.level === "crit"));
   let text;
-  if (loud.length) {
-    text = loud.slice(0, 2).map((t) => `${t.label} ${t.detail || t.value}`.trim()).join(" · ")
-      + (loud.length > 2 ? ` · +${loud.length - 2} more` : "");
+  let alert = "";
+  let alertKey = "";
+  if (ranked.length) {
+    alert = ranked.slice(0, 2).map((t) => {
+      const what = String(t.detail || t.value || "").trim();
+      return what ? `${t.label}: ${what}` : String(t.label || "");
+    }).join(" · ") + (ranked.length > 2 ? ` · +${ranked.length - 2} more` : "");
+    alertKey = `${ranked[0].source || "local"}:${ranked[0].id}`;
+    text = alert;
   } else {
     const names = list.filter((g) => g.tiles && g.tiles.length).map((g) => INFRA_OK_NAMES[g.id]);
     text = names.length ? `${names.join(" · ")} ok` : "No watchers reporting";
   }
-  return { level, text, groups: list, loud: loud.length };
+  const status = ranked.length ? "" : (text === "No watchers reporting" ? "None reporting" : "All ok");
+  return { level, label: INFRA_SECTION_LABEL, status, text, alert, alertKey, groups: list, loud: loud.length };
 }
 
 /** Filter pills: "scheduled" / "on-demand" pressed state → { scheduled, onDemand }; none or both = all. */
@@ -3803,11 +3828,12 @@ export function waitUntilLabel(iso, nowMs = Date.now()) {
   return `until ${at.getDate()} ${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][at.getMonth()]}`;
 }
 
-/** The Working pill: "3 working · 2 waiting", "3 working", "2 waiting" (waits are owed, not in motion). */
+/** The Working pill: "3 working · 2 paused", "3 working", "2 paused". A paused wait (`steer ack --until`) is
+ * owed, not in motion; "waiting" is kept for "waiting on you" alone, so it never means two things on one screen. */
 export function workingPillLabel(c) {
   const n = (k) => (Number.isFinite(Number(c?.[k])) && Number(c[k]) > 0 ? Math.floor(Number(c[k])) : 0);
-  const waiting = Math.min(n("waiting"), n("working")), active = n("working") - waiting;
-  return [active ? `${active} working` : "", waiting ? `${waiting} waiting` : ""].filter(Boolean).join(" · ");
+  const paused = Math.min(n("waiting"), n("working")), active = n("working") - paused;
+  return [active ? `${active} working` : "", paused ? `${paused} paused` : ""].filter(Boolean).join(" · ");
 }
 
 export function activityCounts(v) {
@@ -3830,7 +3856,8 @@ export function activityCounts(v) {
 
 // ---- Playbook (routine) view-models: one wording for both renderers --------------------------------
 
-export const ROUTINE_KIND_LABELS = Object.freeze({ cli_skill: "CLI → Skill", skill: "Skill", watch: "0-tok CLI" });
+// Plain-English kinds: a watch is a free script, a routine with a preflight is a script then an agent.
+export const ROUTINE_KIND_LABELS = Object.freeze({ cli_skill: "Script + agent", skill: "Agent", watch: "Script" });
 export const CATCHUP_PLAYBOOK_ID = "catch-up";
 export const CATCHUP_TRIGGER_LABEL = "Catch me up button";
 const ROUTINE_DOW = Object.freeze(["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"]);
@@ -3940,11 +3967,11 @@ export function routineTriggerLabel(r) {
   return raw || CATCHUP_TRIGGER_LABEL;
 }
 
-/** Row line: "Daily · 3:00 AM PT · in 5h 25m", "Catch me up button", "Off · Disabled", "Expired · 2026-01-01". */
+/** Row line: "Daily · 3:00 AM PT · in 5h 25m", "Catch me up button", "Off", "Expired · 2026-01-01". */
 export function routineWhenLine(r, nowMs = Date.now()) {
   const state = routineState(r);
   if (state === "expired") return r.expires ? `Expired · ${r.expires}` : "Expired";
-  if (state === "off") return "Off · Disabled";
+  if (state === "off") return "Off";
   if (isOnDemandRoutine(r)) return state === "running" ? `${routineTriggerLabel(r)} · running now` : routineTriggerLabel(r);
   const sched = routineScheduleHuman(r.schedule, r.timezone, nowMs);
   if (state === "running") return `${sched} · running now`;
@@ -3972,9 +3999,10 @@ export function presetSlots(data) {
   return raw.filter((s) => s && typeof s.id === "string" && PRESET_SLOT_ID_RE.test(s.id) && s.cron && s.label);
 }
 
-/** "Weekly · Sun 6:00 PM PT" or "Off · would run Mon 8:00 AM PT". */
+/** "Weekly · Sun 6:00 PM PT", "Off · would run Mon 8:00 AM PT", "Every minute · workstation", "Managed outside Steer". */
 export function presetWhenLine(p, nowMs = Date.now()) {
-  if (p?.kind === "watch") return `${p.enabled ? p.cadence : "Off"}${p.profile ? ` · ${p.profile}` : ""}${p.read_only ? " · managed externally" : ""}`;
+  if (p?.kind === "watch" && p.read_only) return "Managed outside Steer";
+  if (p?.kind === "watch") return `${p.enabled ? p.cadence : "Off"}${p.profile ? ` · ${p.profile}` : ""}`;
   const zone = routineTzShort(p?.timezone, nowMs);
   const at = `${p?.slot_label || "—"}${zone ? ` ${zone}` : ""}`;
   return p?.enabled === true ? `${p.cadence || "Weekly"} · ${at}` : `Off · would run ${at}`;
@@ -3982,7 +4010,7 @@ export function presetWhenLine(p, nowMs = Date.now()) {
 
 /**
  * Pipeline steps [{ k, v, code? }]: trigger or schedule -> preflight -> SKILL.md -> Steer card (watches:
- * schedule -> 0-tok CLI -> event). `ownerLabel` names the workspace the card lands in.
+ * schedule -> Script -> event). `ownerLabel` names the workspace the card lands in.
  */
 export function routinePipelineSteps(r, nowMs = Date.now(), ownerLabel = "") {
   const kind = routineKind(r);
@@ -3990,7 +4018,7 @@ export function routinePipelineSteps(r, nowMs = Date.now(), ownerLabel = "") {
     ? { k: "Trigger", v: routineTriggerLabel(r) }
     : { k: "Schedule", v: r.preset ? presetWhenLine(r, nowMs) : routineScheduleHuman(r.schedule, r.timezone, nowMs) };
   if (kind === "watch") {
-    return [when, { k: "0-tok CLI", v: r.script_name || "watch script", code: true }, { k: "Event", v: r.id === "host-pressure" && r.preset ? "Sustained pressure · wake System · 30m cooldown" : (r.on_change ? "on change" : "every run") }];
+    return [when, { k: "Script", v: r.script_name || "watch script", code: true }, { k: "Event", v: r.id === "host-pressure" && r.preset ? "Sustained pressure · wake System · 30 min cooldown" : (r.on_change ? "on change" : "every run") }];
   }
   const skill = { k: "SKILL.md", v: r.skill || "skill", code: true };
   const card = { k: "Steer card", v: r.preset ? "1 at most" : (ownerLabel || String(r.owner || "")) };

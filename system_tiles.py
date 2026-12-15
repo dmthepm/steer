@@ -924,7 +924,8 @@ def box_tiles(snap: Dict[str, Any], now: float) -> List[Dict[str, Any]]:
                 "warn" if box.get("needs_attention") or reboot or security or failed or
                 (disk is not None and disk >= 85) else "ok")
             value = "Needs attention" if level in ("warn", "crit") else "Online"
-            summary = ([f"{security} security"] if security else []) + (["reboot pending"] if reboot else [])
+            # The detail carries its noun: the infra alert reads "edge-relay: 2 security updates".
+            summary = ([f"{security} security updates"] if security else []) + (["reboot pending"] if reboot else [])
             if failed:
                 summary.append(f"{failed} failed units")
             detail = " · ".join(summary) or " · ".join(resources) or box.get("role", "")

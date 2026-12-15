@@ -115,7 +115,7 @@ test("Steer presets section renders title, subtitle, schedule lines, live status
   const data = vm.runInContext("lastSystemData", ctx);
   const sec = ctx.renderPlaybooksSection({ ...data, tiles: [] });
   assert.ok(sec.indexOf("preset-sec") > sec.indexOf("pb-filters"), "presets pin right under the filter toggles, even with no runner routines");
-  assert.match(sec, /routine-group-name">Built-in playbooks<\/span><span class="routine-group-meta">· 2 on · 1 off</);
+  assert.match(sec, /routine-group-name">Built-in playbooks<\/span><span class="routine-group-meta">2 on · 1 off</);
   assert.match(sec, /Built into Steer\. Silent unless something changed\./);
   const rows = sec.match(/<div class="preset-row[^"]*"/g) || [];
   assert.deepEqual(rows, ['<div class="preset-row"', '<div class="preset-row"', '<div class="preset-row is-off"']);
@@ -247,17 +247,19 @@ test("Host pressure Inspector discloses its duty profile and watchdog remains re
   const { ctx } = loadPwa();
   const guard = { id: "host-pressure", owner: "steer", preset: true, kind: "watch", mode: "watch",
     title: "Host pressure watch", profile: "workstation", enabled: true, cadence: "Every minute", schedule: "* * * * *",
-    status_line: "workstation · 2 consecutive samples · 30m cooldown · wakes System",
+    status_line: "2 samples in a row · 30 min cooldown · wakes System",
     guard_details: "RAM available < 12% · memory full PSI > 20%", script_name: "steer host-pressure", on_change: true };
   const inspector = ctx.presetInspectorBodyHtml(guard);
   assert.match(inspector, /workstation/);
   assert.match(inspector, /12%/);
-  assert.match(inspector, /2 consecutive samples/);
+  assert.match(inspector, /2 samples in a row/);
   assert.match(inspector, /wake System/);
   assert.doesNotMatch(inspector, /<select/);
   assert.match(core.presetWhenLine(guard), /Every minute · workstation/);
   const watchdog = { ...guard, id: "off-host-watchdog", title: "Off-host outage watchdog", read_only: true,
-    profile: undefined, status_line: "Configured · last accepted heartbeat 60s ago" };
+    profile: undefined, status_line: "Last heartbeat 1 min ago" };
   assert.match(ctx.presetRowHtml(watchdog), /disabled aria-disabled="true"/);
-  assert.match(ctx.presetRowHtml(watchdog), /last accepted heartbeat 60s ago/);
+  assert.match(ctx.presetRowHtml(watchdog), /Last heartbeat 1 min ago/);
+  assert.match(ctx.presetRowHtml(watchdog), /Managed outside Steer/, "one honest when-line, never Off · managed externally");
+  assert.doesNotMatch(ctx.presetRowHtml(watchdog), /managed externally|not configured/);
 });

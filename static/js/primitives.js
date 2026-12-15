@@ -9,6 +9,8 @@
  *   toggleReceiptCard(el)             expand / collapse a clamped receipt
  *   watchImageLoad(img, host)         calm skeleton, quiet retries, then "Tap to retry"
  *   unwatchImageLoad / releaseImageWatches(root)  end one watch / every watch inside a closing view
+ *   registerEscapeLayer(layer)        one shared Escape router: closes the topmost open layer (sheet, then page)
+ *   openDialogFocus(el, first) / restoreDialogFocus(el)  move focus into a dialog and hand it back on close
  */
 
 /**
@@ -372,5 +374,77 @@ function unwatchImageLoad(img) {
 function releaseImageWatches(root) {
   for (const w of [..._imgWatches]) {
     if (!w.img.isConnected || (root && root.contains(w.img))) unwatchImageLoad(w.img);
+  }
+}
+
+/* ---- Shared Escape router ----
+ * One document keydown listener closes the topmost open layer: sheets (rank >= 100) before pages.
+ *   layer = { name, rank, isOpen() -> boolean, close() }
+ * Owners that already claim Escape (lightbox, docks, the composer, the routine inspector, the reader / mix
+ * capture handler) preventDefault or stopPropagation first, and the router then stays out of the way.
+ * Escape typed into a text field belongs to that field; the router ignores it.
+ */
+const _escapeLayers = [];
+let _escapeBound = false;
+
+function _escapeTargetIsField(t) {
+  if (!t || t.nodeType !== 1) return false;
+  if (t.isContentEditable) return true;
+  const tag = String(t.tagName || "").toUpperCase();
+  if (tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (tag !== "INPUT") return false;
+  const type = String(t.type || "text").toLowerCase();
+  return !["button", "checkbox", "radio", "range", "submit", "reset", "color", "file"].includes(type);
+}
+
+function topEscapeLayer() {
+  let top = null;
+  for (const l of _escapeLayers) {
+    let open = false;
+    try { open = Boolean(l.isOpen()); } catch (_) { open = false; }
+    if (open && (!top || l.rank > top.rank)) top = l;
+  }
+  return top;
+}
+
+function handleEscapeKey(ev) {
+  if (!ev || ev.key !== "Escape" || ev.defaultPrevented) return false;
+  if (typeof document !== "undefined" && document.querySelector && document.querySelector("#lightbox.open")) return false;
+  if (_escapeTargetIsField(ev.target)) return false;
+  const top = topEscapeLayer();
+  if (!top) return false;
+  ev.preventDefault();
+  try { top.close(); } catch (_) {}
+  return true;
+}
+
+function registerEscapeLayer(layer) {
+  if (!layer || typeof layer.isOpen !== "function" || typeof layer.close !== "function") return;
+  const i = _escapeLayers.findIndex(l => l.name === layer.name);
+  const entry = { name: String(layer.name || ""), rank: Number(layer.rank) || 0, isOpen: layer.isOpen, close: layer.close };
+  if (i >= 0) _escapeLayers[i] = entry;
+  else _escapeLayers.push(entry);
+  if (!_escapeBound && typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    _escapeBound = true;
+    document.addEventListener("keydown", handleEscapeKey);
+  }
+}
+
+/* Dialog focus: remember the opener, focus the first control inside, give focus back on close. */
+function openDialogFocus(dialog, first) {
+  if (!dialog) return;
+  const active = typeof document !== "undefined" ? document.activeElement : null;
+  if (active && active !== document.body && !dialog.contains(active)) dialog._returnFocus = active;
+  const target = first || (dialog.querySelector && dialog.querySelector("button:not([disabled]), [href], input, select, textarea, [tabindex]:not([tabindex='-1'])"));
+  if (target && typeof target.focus === "function") {
+    try { target.focus({ preventScroll: true }); } catch (_) {}
+  }
+}
+
+function restoreDialogFocus(dialog) {
+  const back = dialog && dialog._returnFocus;
+  if (dialog) dialog._returnFocus = null;
+  if (back && back.isConnected && typeof back.focus === "function") {
+    try { back.focus({ preventScroll: true }); } catch (_) {}
   }
 }
