@@ -971,23 +971,42 @@ function renderContextHtml(raw, item = null) {
   };
   const flushQuotes = () => {
     if (!quoteLines.length) return;
-    const paras = [];
-    let cur = [];
+    const blocks = [];
+    let cur = [], qBullets = [];
+    const flushQPara = () => {
+      if (!cur.length) return;
+      blocks.push(`<p class="ctx-quote-p">${cur.map((l) => formatInline(l, item)).join("<br>")}</p>`);
+      cur = [];
+    };
+    const flushQBullets = () => {
+      if (!qBullets.length) return;
+      blocks.push(`<ul class="ctx-quote-list">${qBullets.join("")}</ul>`);
+      qBullets = [];
+    };
     for (const qLine of quoteLines) {
       if (!qLine) {
-        if (cur.length) {
-          paras.push(`<p class="ctx-quote-p">${cur.map((l) => formatInline(l, item)).join("<br>")}</p>`);
-          cur = [];
-        }
+        flushQPara();
+        flushQBullets();
+      } else if (/^#{1,3}\s+/.test(qLine)) {
+        flushQPara();
+        flushQBullets();
+        blocks.push(`<div class="ctx-quote-h">${formatInline(qLine.replace(/^#{1,3}\s+/, ""), item)}</div>`);
+      } else if (/^[•\-*]\s+/.test(qLine)) {
+        flushQPara();
+        const clean = qLine.replace(/^[•\-*]\s+/, "");
+        const kv = !clean.startsWith("**") && clean.match(/^([^:]{2,42}):\s+(.+)$/);
+        qBullets.push(kv
+          ? `<li class="ctx-quote-item"><strong class="ctx-quote-lead">${esc(kv[1])}:</strong> ${formatInline(kv[2], item)}</li>`
+          : `<li class="ctx-quote-item">${formatInline(clean, item)}</li>`);
       } else {
+        flushQBullets();
         cur.push(qLine);
       }
     }
-    if (cur.length) {
-      paras.push(`<p class="ctx-quote-p">${cur.map((l) => formatInline(l, item)).join("<br>")}</p>`);
-    }
-    if (paras.length) {
-      out.push(`<blockquote class="ctx-quote">${paras.join("")}</blockquote>`);
+    flushQPara();
+    flushQBullets();
+    if (blocks.length) {
+      out.push(`<blockquote class="ctx-quote">${blocks.join("")}</blockquote>`);
     }
     quoteLines = [];
   };

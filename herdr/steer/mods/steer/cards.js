@@ -252,6 +252,26 @@ function renderQuoteCallout(v, t, idPrefix, code, keySuffix, quoteText) {
   const copied = v.copiedKey === copyKey;
   const text = String(quoteText || "").trim();
   if (!text) return null;
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const hasBullets = lines.some((l) => /^[•\-*]\s+/.test(l));
+  const bodyEl = hasBullets
+    ? v_flex()
+        .gap(6)
+        .children(
+          lines.map((line) => {
+            if (/^[•\-*]\s+/.test(line)) {
+              const clean = line.replace(/^[•\-*]\s+/, "").replace(/\*\*([^*]+)\*\*/g, "$1");
+              return h_flex()
+                .items_start()
+                .gap(8)
+                .child(div().text_size(ts.body).font_semibold().text_color(t.muted).flex_none().child("•"))
+                .child(div().flex_1().min_w(0).text_size(ts.body).text_color(t.foreground).child(clean));
+            }
+            const clean = line.replace(/^#{1,3}\s+/, "").replace(/\*\*([^*]+)\*\*/g, "$1");
+            return div().text_size(ts.body).font_semibold().text_color(t.foreground).child(clean);
+          }),
+        )
+    : div().text_size(ts.body).text_color(t.foreground).child(text);
   return h_flex()
     .rounded(6)
     .bg(t.raised)
@@ -262,7 +282,7 @@ function renderQuoteCallout(v, t, idPrefix, code, keySuffix, quoteText) {
         .flex_1()
         .min_w(0)
         .p(8)
-        .gap(4)
+        .gap(6)
         .child(
           h_flex()
             .items_center()
@@ -288,7 +308,7 @@ function renderQuoteCallout(v, t, idPrefix, code, keySuffix, quoteText) {
                 .child(div().text_size(ts.pill).font_semibold().text_color(copied ? (t.done || t.foreground) : t.foreground).child(copied ? "Copied" : "Copy")),
             ),
         )
-        .child(div().text_size(ts.body).text_color(t.foreground).child(text)),
+        .child(bodyEl),
     );
 }
 

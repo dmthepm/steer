@@ -116,8 +116,8 @@ class ReleaseFlowTests(unittest.TestCase):
         self.seed('v0.12.0')
         flow.welcome_after_update(self.d, 'v0.13.0')
         row = self.cards()[0]
-        self.assertIn('Trimmed Live Teams', row['context'])
-        self.assertIn('> - ', row['context'])
+        self.assertIn('> **Trimmed Live Teams', row['context'])
+        self.assertIn('\n> \n> - ', row['context'])
         self.assertNotIn('See release notes', row['context'])
 
     def test_welcome_falls_back_to_placeholder_when_version_unknown(self):

@@ -245,6 +245,7 @@ class ValidatePayloadTests(unittest.TestCase):
             ("Pricing copy ready", "The Linear doc has both drafts.", True),
             ("Runbook synced", "Docs updated and Docker images rebuilt.", False),
             ("Deploy finished", "We will document the change tomorrow.", False),
+            ("Guard shipped", "Roll out the doc-link guard to all accounts.", False),
         ):
             with self.subTest(body=body):
                 plain = {"kind": "notice", "subject": subject, "body": body, "links": []}

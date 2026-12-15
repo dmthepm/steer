@@ -55,11 +55,16 @@ def _bundled_release_notes(current, notes_path=None):
     lines = []
     title = " ".join(str(entry.get("title") or "").split())
     if title:
-        lines.append(title)
+        lines.append(f"**{title}**" if not (title.startswith("**") and title.endswith("**")) else title)
+    bullets = []
     for item in entry.get("highlights") or ():
         clean = " ".join(str(item or "").split())
         if clean:
-            lines.append(f"- {clean}")
+            bullets.append(f"- {clean}")
+    if bullets:
+        if lines:
+            lines.append("")
+        lines.extend(bullets)
     text = "\n".join(lines).strip()
     if len(text) > 1800:
         text = text[:1797].rstrip() + "..."

@@ -1007,9 +1007,9 @@ def link_path_kind(url: Any) -> Optional[str]:
 # (for example, a review card naming a "Design Doc" carrying only a project and PR link). "Doc" capitalised, or
 # "the/this/our doc" and "Linear/Google doc" in any case; plain lowercase "docs" (documentation) is left alone.
 DOC_REF_RE = re.compile(
-    r"\bDoc\b"
-    r"|(?i:\b(?:the|this|that|our|her|his|their|your)\s+(?:doc|document)\b)"
-    r"|(?i:\b(?:linear|google|notion|claude|shared)\s+(?:docs?|documents?)\b)"
+    r"\bDoc\b(?!-)"
+    r"|(?i:\b(?:the|this|that|our|her|his|their|your)\s+(?:doc|document)\b(?!-))"
+    r"|(?i:\b(?:linear|google|notion|claude|shared)\s+(?:docs?|documents?)\b(?!-))"
 )
 DOC_LINK_HOSTS = frozenset({"docs.google.com", "drive.google.com", "notion.so", "www.notion.so", "claude.ai"})
 DOC_LABEL_RE = re.compile(r"(?i)\b(?:docs?|documents?)\b")

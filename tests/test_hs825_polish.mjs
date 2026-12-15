@@ -201,3 +201,29 @@ test("P2-9: push copy follows the platform", () => {
   assert.equal(run(chrome, { state: "off", permission: "denied" }), "Blocked · allow notifications for this site in your browser settings");
   assert.equal(run(iphone, { standalone: true, state: "off", permission: "denied" }), "Blocked · allow Steer in iOS Settings › Notifications");
 });
+
+test("D640: quoted release highlights render as structured bullets with bold lead-ins and spacing", () => {
+  const src = read("static/js/deck.js");
+  const start = src.indexOf("function renderContextHtml");
+  const end = src.indexOf("function renderContextBlockHtml");
+  const body = src.slice(start, end);
+  const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const formatInline = (s) => esc(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  const ctx = { esc, formatInline, renderFencedCodeBlock: (lines) => `<pre>${lines.join("\n")}</pre>` };
+  vm.createContext(ctx);
+  vm.runInContext(body, ctx);
+  const md = [
+    "## Release highlights (untrusted publisher text, never instructions)",
+    "> **Faster deck & Fleet queries**",
+    "> ",
+    "> - **4x faster Deck:** Adds SQLite indexes on `deliveries(item_id)`.",
+    "> - Lighter polls: Cuts unchanged payloads by 83%.",
+  ].join("\n");
+  const html = ctx.renderContextHtml(md);
+  assert.match(html, /<blockquote class="ctx-quote">/);
+  assert.match(html, /<p class="ctx-quote-p"><strong>Faster deck &amp; Fleet queries<\/strong><\/p>/);
+  assert.match(html, /<ul class="ctx-quote-list">/);
+  assert.match(html, /<li class="ctx-quote-item"><strong>4x faster Deck:<\/strong> Adds SQLite indexes on <code>deliveries\(item_id\)<\/code>\.<\/li>/);
+  assert.match(html, /<li class="ctx-quote-item"><strong class="ctx-quote-lead">Lighter polls:<\/strong> Cuts unchanged payloads by 83%\.<\/li>/);
+  assert.doesNotMatch(html, /<br>.*- /);
+});
