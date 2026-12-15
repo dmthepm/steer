@@ -209,6 +209,50 @@ class ValidatePayloadTests(unittest.TestCase):
         _, warnings = steer_cli.validate_card_payload(self._card(body=card["body"], links=with_project))
         self.assertFalse(any(w.startswith("missing-project-link") for w in warnings))
 
+    def test_a_card_about_a_doc_must_link_the_doc_itself(self) -> None:
+        project = {"label": "Q2 Launch", "url": "https://linear.app/example/project/q2-launch-001122334455", "kind": "project"}
+        pr = {"label": "Doc PR #42", "url": "https://github.com/example/app/pull/42", "kind": "pr"}
+        card = {
+            "kind": "question",
+            "subject": "Launch brief v2: 15 notes ready — share full Doc or outline first?",
+            "body": "Review these notes and pick whether the reviewer sees the full Doc in one pass.",
+            "context": "## Notes\n- One\n- Two",
+            "options": [{"key": "A", "label": "Full Doc"}, {"key": "B", "label": "Outline first"}],
+            "links": [project, pr],
+        }
+        opts, _ = steer_validate.parse_card_options(card["options"])
+        # The flagged shape: a project and a pull request (even one labelled "Doc"), but not the document.
+        self.assertEqual(steer_validate.preflight_card_problem(card, card["subject"], opts, False), "missing-doc-link")
+        errors, _ = steer_cli.validate_card_payload(dict(card))
+        self.assertTrue(any(e.startswith("missing-doc-link: ") for e in errors), errors)
+        for url, label in (
+            ("https://linear.app/example/document/launch-brief-review-aabbccddeeff", "Launch brief review"),
+            ("https://github.com/example/app/blob/main/notes/launch-brief.md", "Write-up"),
+            ("https://docs.google.com/document/d/abc/edit", "Brief"),
+            ("https://example.com/share/abc", "Launch Doc"),
+        ):
+            with self.subTest(url=url):
+                linked = dict(card, links=[project, {"label": label, "url": url, "kind": "link"}])
+                self.assertIsNone(steer_validate.preflight_card_problem(linked, card["subject"], opts, False))
+        for url in ("https://linear.app/example/issue/ENG-1", "https://github.com/example/app/blob/main/app.py",
+                    "https://linear.app/example/project/doc-review"):
+            with self.subTest(not_a_doc=url):
+                linked = dict(card, links=[{"label": "Launch Doc", "url": url, "kind": "link"}])
+                self.assertEqual(steer_validate.preflight_card_problem(linked, card["subject"], opts, False), "missing-doc-link")
+        # Lower-case phrasing that names a document counts; documentation, Docker and the context alone do not.
+        for subject, body, flagged in (
+            ("Pricing copy ready", "Read the doc before you pick.", True),
+            ("Pricing copy ready", "The Linear doc has both drafts.", True),
+            ("Runbook synced", "Docs updated and Docker images rebuilt.", False),
+            ("Deploy finished", "We will document the change tomorrow.", False),
+        ):
+            with self.subTest(body=body):
+                plain = {"kind": "notice", "subject": subject, "body": body, "links": []}
+                self.assertEqual(steer_validate.preflight_card_problem(plain, subject, [], False),
+                                 "missing-doc-link" if flagged else None)
+        dump = {"kind": "dump", "subject": "Thought", "body": "Put the notes in the Doc", "links": []}
+        self.assertIsNone(steer_validate.preflight_card_problem(dump, dump["subject"], [], False))
+
     def test_topic_tip_only_on_root_cards(self) -> None:
         tip = "tip: pass --topic <slug> so living updates fold cleanly into one card"
         root = {"kind": "notice", "subject": "Deploy finished", "body": "All checks are green."}

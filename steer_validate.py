@@ -203,6 +203,9 @@ PREFLIGHT_FIXES = {
     "(steer visual check + render, then --attach), keeping the text in body and context",
     "missing-project-link": "card references Linear milestones/issues without a Linear project link: "
     "attach the Linear project URL via --link '<Project Name>=https://linear.app/<org>/project/<slug>'",
+    "missing-doc-link": "the card is about a document (a Doc, the doc, a Linear doc) but links no document: --link the "
+    "document itself, as the operator will read it (--link '<Doc title>=https://linear.app/<org>/document/<slug>'); "
+    "a project, issue or pull request link is not the document",
     "missing-context": "questions and decisions need real 'context' (the facts needed to decide, <800 chars)",
     "action-no-options": "action cards use native Done / Save for later / Reply controls — omit 'options'",
     "invalid-action-meta": "action_meta fields must be plain text with no local paths or credentials "
@@ -1000,6 +1003,49 @@ def link_path_kind(url: Any) -> Optional[str]:
     return None
 
 
+# A card about a document links the document itself, so the operator reads it where and as it will be presented
+# (for example, a review card naming a "Design Doc" carrying only a project and PR link). "Doc" capitalised, or
+# "the/this/our doc" and "Linear/Google doc" in any case; plain lowercase "docs" (documentation) is left alone.
+DOC_REF_RE = re.compile(
+    r"\bDoc\b"
+    r"|(?i:\b(?:the|this|that|our|her|his|their|your)\s+(?:doc|document)\b)"
+    r"|(?i:\b(?:linear|google|notion|claude|shared)\s+(?:docs?|documents?)\b)"
+)
+DOC_LINK_HOSTS = frozenset({"docs.google.com", "drive.google.com", "notion.so", "www.notion.so", "claude.ai"})
+DOC_LABEL_RE = re.compile(r"(?i)\b(?:docs?|documents?)\b")
+
+
+def is_doc_link(lk: Any) -> bool:
+    """A link to a document: a Linear /<workspace>/document/<slug> page, a Markdown or PDF file on GitHub, a Google,
+    Notion or Claude document, or a link on any other host whose label names a doc. Linear projects and issues,
+    GitHub pull requests and every other tracker page are not documents, whatever their label says."""
+    if not isinstance(lk, dict):
+        return False
+    try:
+        parts = urlsplit(str(lk.get("url") or "").strip())
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return False
+    segs = [seg for seg in parts.path.split("/") if seg]
+    if host in LINEAR_LINK_HOSTS:
+        return len(segs) >= 3 and segs[1].lower() == "document"
+    if host in GITHUB_LINK_HOSTS:
+        return len(segs) >= 5 and segs[2].lower() == "blob" and segs[-1].lower().endswith((".md", ".pdf"))
+    if host in DOC_LINK_HOSTS or host.endswith(".notion.site"):
+        return True
+    return bool(host) and bool(DOC_LABEL_RE.search(str(lk.get("label") or "")))
+
+
+def missing_doc_link(card: Dict[str, Any], subject: str) -> bool:
+    """True when a card's subject or body names a document but none of its links is one (is_doc_link)."""
+    if card_kind(card.get("kind")) == "dump":
+        return False
+    if not DOC_REF_RE.search(f"{subject}\n{card.get('body') or ''}"):
+        return False
+    links = card.get("links") if isinstance(card.get("links"), list) else []
+    return not any(is_doc_link(lk) for lk in links)
+
+
 def is_project_link(lk: Any) -> bool:
     """A tracker project link. A known tracker route (link_path_kind) wins over a stored kind, so an older row that
     labelled an issue or pull request as a project is read by its route; an opaque URL keeps its sender's kind."""
@@ -1096,6 +1142,8 @@ def preflight_card_problem(card: Dict[str, Any], subject: str, options: List[Dic
         return "unrendered-media"
     if _catchup_needs_visual(card, subject, has_media):
         return "catchup-needs-visual"
+    if missing_doc_link(card, subject):
+        return "missing-doc-link"
     return None
 
 

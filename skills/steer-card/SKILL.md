@@ -69,7 +69,7 @@ At kickoff, ack the card so Working shows progress.
 2. **Body:** two or three crisp sentences. Lists and sections belong in context; no internal pane ids, no backticks on normal words and numbers.
 3. **Options:** the 2–4 things you will actually execute next, each with a unique key and a plain label. Omit options only for a genuine Yes/No. When you need open direction, ask one sharp question the operator can answer in a sentence.
 4. **Context:** `## Headings` for sections, `- Key: Value` bullets for facts, `> quote` blocks for ready-to-approve drafts, and fenced `copy` blocks for text the operator will copy in one tap. Pass real line breaks (a context file or bash `$'...'`). Long detail belongs in `--link` or `--attach`.
-5. **Tracker links:** `--link` the project and each issue a card is about, follow-ups too, so the operator can tap through. Persistent Project PMs pass `--target-agent` with their own terminal name so the reply routes straight back.
+5. **Tracker links:** `--link` the project and each issue a card is about, follow-ups too, so the operator can tap through. A card about a Doc links the doc itself, its content in place as it will be presented; a project link is not the doc (`missing-doc-link`). Persistent Project PMs pass `--target-agent` with their own terminal name so the reply routes straight back.
 6. **Visuals:** when a visual communicates faster than text, or the operator tapped `Show visual`, follow the `steer-visual` skill: check, render and look at the PNG, then `--attach`.
 
 When pre-flight bounces a card, the message names the rule. The limits are listed in `steer --skill`; fix the card and rerun, never work around the check.
