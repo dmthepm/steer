@@ -257,7 +257,7 @@ export function focusFleetAgent(v, agent) {
     v.workspaces,
   );
   if (!target || target.kind !== "pane") return false;
-  run("agent.focus", { terminal: target.terminal });
+  run("pane.focus", { terminal: target.terminal });
   return true;
 }
 

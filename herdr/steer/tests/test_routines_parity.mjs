@@ -226,7 +226,8 @@ function assertScaleSizes(tree, label) {
 function setStage(child) {
   const walk = (n) => {
     if (!n || typeof n !== "object") return;
-    if (n.id === "stage") n.active = child;
+    // Deck shows the Mission block beside the always-mounted terminals; Terminals hides it.
+    if (n.id === "triage-steer") n.hidden = child !== "triage";
     for (const c of n.children || []) walk(c);
   };
   walk(h.layoutTree);

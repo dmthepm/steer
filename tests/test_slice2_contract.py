@@ -84,7 +84,8 @@ class Slice2MirrorAndLayoutTests(unittest.TestCase):
         self.assertTrue((HERDR / "layouts" / "steer.svg").is_file())
         for opt in ("pane_gaps", "sidebar_button", "space_marks", "helpers", "triage_terminal_peek", "steer_text_size"):
             self.assertIn(opt, tree["options"])
-        self.assertEqual(tree["options"]["triage_terminal_peek"]["set"], {"off": {"triage-agent": {"hidden": True}}})
+        # Option A (HS812): peek is applied by the stage planner, never a static set (it would hide Terminals too).
+        self.assertNotIn("set", tree["options"]["triage_terminal_peek"])
         nodes = {n["id"]: n for n in _walk(tree)}
         self.assertEqual(len(nodes), sum(1 for _ in _walk(tree)), "ids must be unique")
         self.assertEqual(nodes["sidebar"]["size"], {"px": 268})
@@ -92,7 +93,15 @@ class Slice2MirrorAndLayoutTests(unittest.TestCase):
         self.assertEqual(nodes["tabs"]["content"], {"mod": "steer-tabs"})
         self.assertTrue(nodes["tabs"]["window_drag"])
         self.assertEqual(nodes["sheet"]["corners"], {"radii": [11, 11, 11, 11], "outside": "chrome"})
-        self.assertEqual([c["id"] for c in nodes["stage"]["children"]], ["terminals", "triage"])
+        # No stage stack: Mission (hidden = Terminals) sits beside the always-mounted terminals row,
+        # which holds the layout's only { "tab": "active" } block, so tabs stay live in Deck.
+        self.assertNotIn("stage", nodes)
+        self.assertNotIn("triage", nodes)
+        self.assertNotIn("triage-agent", nodes)
+        self.assertEqual([c["id"] for c in nodes["sheet"]["children"]], ["triage-steer", "terminals"])
+        self.assertEqual([c["id"] for c in nodes["terminals"]["children"]], ["main", "panel"])
+        self.assertEqual([n["id"] for n in nodes.values() if n.get("content", {}).get("tab") == "active"], ["main"])
+        self.assertNotIn("hidden", nodes["terminals"])
         self.assertEqual(nodes["main"]["content"]["tab"], "active")
         self.assertIn("pane", nodes["main"]["content"])
         self.assertEqual(nodes["main"]["content"]["pane"]["header"]["content"], {"mod": "sheet-pane"})
@@ -100,13 +109,13 @@ class Slice2MirrorAndLayoutTests(unittest.TestCase):
         self.assertTrue(nodes["panel"]["hidden"])
         self.assertEqual([c["id"] for c in nodes["panel-body"]["children"]], ["files", "changes", "steer-drawer"])
         self.assertEqual(nodes["steer-drawer"]["content"], {"mod": "steer", "props": {"role": "drawer", "bare": True}})
-        self.assertTrue(nodes["triage"]["resizable"])
+        self.assertNotEqual(nodes["sheet"].get("resizable"), False)
         self.assertEqual(nodes["triage-steer"]["size"], {"weight": 3})
         self.assertEqual(nodes["triage-steer"]["min"], 320)
+        self.assertIs(nodes["triage-steer"]["hidden"], True)
         self.assertEqual(nodes["triage-steer"]["content"], {"mod": "steer", "props": {"role": "mission"}})
-        self.assertEqual(nodes["triage-agent"]["size"], {"weight": 2})
-        self.assertEqual(nodes["triage-agent"]["min"], 340)
-        self.assertEqual(nodes["triage-agent"]["content"], {"agent": "focused"})
+        self.assertEqual(nodes["terminals"]["size"], {"weight": 2})
+        self.assertEqual(nodes["terminals"]["min"], 340)
         for part in ("top", "spaces", "agents", "foot"):
             self.assertTrue(any(n.get("content", {}).get("mod") == "sheet-side" and n["content"]["props"]["part"] == part
                                 for n in nodes.values()), f"missing native sheet-side part={part}")

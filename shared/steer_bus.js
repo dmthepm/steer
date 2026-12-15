@@ -28,7 +28,12 @@ export const STEER_JOBS = Object.freeze(["deck", "activity", "live", "playbooks"
 export const JOB_SEGMENTS = Object.freeze(["terminals", ...STEER_JOBS]);
 // The view a Steer surface shows, as published in the badge (`view` + `viewRole`): a job or Settings.
 export const BADGE_VIEWS = new Set([...STEER_JOBS, "settings"]);
+// The two stages of the Steer layout. They are not a stack: Terminals is the always-mounted
+// `terminals` row (`main` = { "tab": "active" } + the drawer panel); Mission Control ("triage")
+// is the `triage-steer` block shown beside it, so the live active tab stays on screen in Deck.
 export const STAGE_CHILDREN = Object.freeze(["terminals", "triage"]);
+export const MISSION_BLOCK_ID = "triage-steer";
+export const TERMINALS_BLOCK_ID = "terminals";
 export const COLLAPSED_SIDEBAR_PX = 160;
 export const NAV_MAX_AGE_MS = 60000;
 // Steer dialogs that take the keyboard: while one is open, Drawer / Mission ignore `steer.*` keys.
@@ -278,9 +283,28 @@ export function nodeHidden(tree, id) {
   return Boolean(node && own(node, "hidden") === true);
 }
 
-/** The Steer layout is the one with the stage stack (terminals | triage). */
+/** The Steer layout: the Mission block beside the always-mounted active-tab block `main`. */
 export function isSteerLayout(tree) {
-  return Boolean(findLayoutNode(tree, "stage") && findLayoutNode(tree, "triage-steer"));
+  return Boolean(findLayoutNode(tree, MISSION_BLOCK_ID) && findLayoutNode(tree, "main"));
+}
+
+/**
+ * The shown stage: "triage" while the Mission block is shown, else "terminals"; "" outside the
+ * Steer layout. The active tab (`main`) is mounted in both stages.
+ */
+export function stageOf(tree) {
+  if (!isSteerLayout(tree)) return "";
+  return nodeHidden(tree, MISSION_BLOCK_ID) ? "terminals" : "triage";
+}
+
+/** The stage a planned command list switches to ("triage" | "terminals"), or "" when it switches none. */
+export function stageTargetOf(cmds) {
+  for (const c of Array.isArray(cmds) ? cmds : []) {
+    if (!Array.isArray(c) || own(c[1], "id") !== MISSION_BLOCK_ID) continue;
+    if (c[0] === "layout.show") return "triage";
+    if (c[0] === "layout.hide") return "terminals";
+  }
+  return "";
 }
 
 /**
@@ -291,8 +315,8 @@ export function isSteerLayout(tree) {
 export function roleVisible(tree, role) {
   if (!STEER_ROLES.has(role)) return false;
   if (!isSteerLayout(tree)) return true;
-  const stage = stackActive(tree, "stage");
-  if (role === "mission") return stage === "triage" && !nodeHidden(tree, "triage-steer");
+  const stage = stageOf(tree);
+  if (role === "mission") return stage === "triage";
   if (role === "drawer") return stage === "terminals" && !nodeHidden(tree, "panel") && stackActive(tree, "panel-body") === "steer-drawer";
   return false;
 }
@@ -599,20 +623,37 @@ export function terminalFocusCommand(focus, { fallbackTerminal = "", live = null
   return null;
 }
 
-/** Switch the stage stack between Coding Mode ("terminals") and Mission Control ("triage"). */
-export function stageSelectCommands(tree, child, { focus = null, fallbackTerminal = "", live = null } = {}) {
-  if (!findLayoutNode(tree, "stage") || !STAGE_CHILDREN.includes(child)) return [];
-  const cmds = [["layout.select", { stack: "stage", child }]];
-  if (child === "terminals") {
-    const refoc = terminalFocusCommand(focus, { fallbackTerminal, live });
-    if (refoc) cmds.push(refoc);
+/** Leave Mission Control: the terminals come back if Deck hid them (peek off / `t`), Mission hides. */
+function leaveMissionCommands(tree) {
+  const cmds = [];
+  if (nodeHidden(tree, TERMINALS_BLOCK_ID)) cmds.push(["layout.show", { id: TERMINALS_BLOCK_ID }]);
+  cmds.push(["layout.hide", { id: MISSION_BLOCK_ID }]);
+  return cmds;
+}
+
+/**
+ * Switch between Coding Mode ("terminals") and Mission Control ("triage") by showing or hiding
+ * the Mission block beside the always-mounted terminals, so tab clicks and tab keys stay live in
+ * Deck. Entering Deck hides a docked drawer (one Deck on screen; steer-tabs restores it on the way
+ * back) and, with Settings › Look › Terminal peek `off` (`peek`), the terminals beside Mission.
+ */
+export function stageSelectCommands(tree, child, { focus = null, fallbackTerminal = "", live = null, peek = "on" } = {}) {
+  if (!isSteerLayout(tree) || !STAGE_CHILDREN.includes(child)) return [];
+  if (child === "triage") {
+    const cmds = [];
+    if (panelSelection(tree)) cmds.push(["layout.hide", { id: "panel" }]);
+    cmds.push(["layout.show", { id: MISSION_BLOCK_ID }]);
+    if (peek === "off" && !nodeHidden(tree, TERMINALS_BLOCK_ID)) cmds.push(["layout.hide", { id: TERMINALS_BLOCK_ID }]);
+    return cmds;
   }
+  const cmds = leaveMissionCommands(tree);
+  const refoc = terminalFocusCommand(focus, { fallbackTerminal, live });
+  if (refoc) cmds.push(refoc);
   return cmds;
 }
 
 export function stageToggleCommands(tree, opts = {}) {
-  const cur = stackActive(tree, "stage");
-  return stageSelectCommands(tree, cur === "triage" ? "terminals" : "triage", opts);
+  return stageSelectCommands(tree, stageOf(tree) === "triage" ? "terminals" : "triage", opts);
 }
 
 /**
@@ -622,7 +663,7 @@ export function stageToggleCommands(tree, opts = {}) {
  */
 export function panelToggleCommands(tree, child, { focus = null, fallbackTerminal = "", live = null } = {}) {
   if (!findLayoutNode(tree, "panel") || !PANEL_CHILDREN.includes(child)) return [];
-  const inTerminals = stackActive(tree, "stage") !== "triage";
+  const inTerminals = stageOf(tree) !== "triage";
   if (inTerminals && panelSelection(tree) === child) {
     const cmds = [["layout.hide", { id: "panel" }]];
     const refoc = terminalFocusCommand(focus, { fallbackTerminal, live });
@@ -630,7 +671,7 @@ export function panelToggleCommands(tree, child, { focus = null, fallbackTermina
     return cmds;
   }
   const cmds = [];
-  if (!inTerminals) cmds.push(["layout.select", { stack: "stage", child: "terminals" }]);
+  if (!inTerminals) cmds.push(...leaveMissionCommands(tree));
   cmds.push(["layout.show", { id: "panel" }]);
   cmds.push(["layout.select", { stack: "panel-body", child }]);
   return cmds;
@@ -644,6 +685,14 @@ export function panelRestoreCommands(tree, choice) {
   if (want === cur) return [];
   if (!want) return [["layout.hide", { id: "panel" }]];
   return [["layout.show", { id: "panel" }], ["layout.select", { stack: "panel-body", child: want }]];
+}
+
+/**
+ * Leaving Deck: bring back the drawer the space remembers docked (entering Deck hid it). Only ever
+ * shows it; a space that remembers nothing keeps whatever panel state it has.
+ */
+export function drawerReturnCommands(tree, choice) {
+  return sanitizePanelChoice(choice) ? panelRestoreCommands(tree, choice) : [];
 }
 
 /** Sidebar fold button: "rail" folds to the 44px icon rail and back; "hide" hides it. */

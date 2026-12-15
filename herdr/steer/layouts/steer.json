@@ -59,15 +59,12 @@
     "triage_terminal_peek": {
       "kind": "choice",
       "label": "Terminal peek",
-      "description": "Show the selected card's live agent terminal beside Mission Control (t toggles it).",
+      "description": "Keep your live terminals beside Mission Control in Deck (t toggles them).",
       "default": "on",
       "choices": [
         { "value": "on", "label": "On" },
         { "value": "off", "label": "Off" }
-      ],
-      "set": {
-        "off": { "triage-agent": { "hidden": true } }
-      }
+      ]
     },
     "steer_text_size": {
       "kind": "choice",
@@ -110,62 +107,49 @@
               "type": "row",
               "background": "background",
               "corners": { "radii": [11, 11, 11, 11], "outside": "chrome" },
+              "divider": { "width": 1, "color": "border", "hover": "accent" },
               "children": [
+                { "id": "triage-steer", "type": "block", "size": { "weight": 3 }, "min": 320, "hidden": true, "content": { "mod": "steer", "props": { "role": "mission" } } },
                 {
-                  "id": "stage",
-                  "type": "stack",
-                  "active": "terminals",
+                  "id": "terminals",
+                  "type": "row",
+                  "size": { "weight": 2 },
+                  "min": 340,
+                  "divider": { "width": 1, "color": "border" },
                   "children": [
                     {
-                      "id": "terminals",
-                      "type": "row",
-                      "divider": { "width": 1, "color": "border" },
-                      "children": [
-                        {
-                          "id": "main",
-                          "type": "block",
-                          "background": "background",
-                          "padding": 8,
-                          "content": {
-                            "tab": "active",
-                            "pane": {
-                              "gap": 8,
-                              "veil": 0.25,
-                              "lone": false,
-                              "header": { "content": { "mod": "sheet-pane" }, "height": 30, "position": "top", "reveal": "always", "program_background": true }
-                            }
-                          }
-                        },
-                        {
-                          "id": "panel",
-                          "type": "column",
-                          "size": { "px": 380 },
-                          "min": 280,
-                          "max": 640,
-                          "hidden": true,
-                          "children": [
-                            {
-                              "id": "panel-body",
-                              "type": "stack",
-                              "active": "files",
-                              "children": [
-                                { "id": "files", "type": "block", "content": { "mod": "files", "props": { "bare": true } } },
-                                { "id": "changes", "type": "block", "content": { "mod": "changes", "props": { "bare": true } } },
-                                { "id": "steer-drawer", "type": "block", "content": { "mod": "steer", "props": { "role": "drawer", "bare": true } } }
-                              ]
-                            }
-                          ]
+                      "id": "main",
+                      "type": "block",
+                      "background": "background",
+                      "padding": 8,
+                      "content": {
+                        "tab": "active",
+                        "pane": {
+                          "gap": 8,
+                          "veil": 0.25,
+                          "lone": false,
+                          "header": { "content": { "mod": "sheet-pane" }, "height": 30, "position": "top", "reveal": "always", "program_background": true }
                         }
-                      ]
+                      }
                     },
                     {
-                      "id": "triage",
-                      "type": "row",
-                      "resizable": true,
-                      "divider": { "width": 1, "color": "border", "hover": "accent" },
+                      "id": "panel",
+                      "type": "column",
+                      "size": { "px": 380 },
+                      "min": 280,
+                      "max": 640,
+                      "hidden": true,
                       "children": [
-                        { "id": "triage-steer", "type": "block", "size": { "weight": 3 }, "min": 320, "content": { "mod": "steer", "props": { "role": "mission" } } },
-                        { "id": "triage-agent", "type": "block", "size": { "weight": 2 }, "min": 340, "content": { "agent": "focused" } }
+                        {
+                          "id": "panel-body",
+                          "type": "stack",
+                          "active": "files",
+                          "children": [
+                            { "id": "files", "type": "block", "content": { "mod": "files", "props": { "bare": true } } },
+                            { "id": "changes", "type": "block", "content": { "mod": "changes", "props": { "bare": true } } },
+                            { "id": "steer-drawer", "type": "block", "content": { "mod": "steer", "props": { "role": "drawer", "bare": true } } }
+                          ]
+                        }
                       ]
                     }
                   ]

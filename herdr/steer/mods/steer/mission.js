@@ -1,4 +1,5 @@
-// Mission Control (role: "mission"): the full-screen `triage-steer` block of the Steer layout.
+// Mission Control (role: "mission"): the `triage-steer` block of the Steer layout, shown beside the
+// always-mounted `terminals` row (the live active tab), so tab clicks and tab keys stay live in Deck.
 //
 //   No nav row of its own: steer-tabs' one job bar (Terminals | Deck | Activity | Live | Playbooks,
 //   plus the gear and + Dump) picks the view. Deck view: a proportional compact master list
@@ -7,13 +8,13 @@
 //   laid out by a measured budget (planRailHeader), beside a flex_1 Card Detail canvas (content
 //   measure <= 760px) that follows the selection immediately; single-column drill-in below 560px.
 //
-// Live terminal peek: always "pinned" (steer:peek-mode) so browsing or clicking cards never yanks
-// the right-hand { "agent": "focused" } terminal or active Herdr Space away from your pinned
-// terminal (steer:pinned-terminal). There is no auto-follow mode: a saved "follow" value from older
-// releases reads as "pinned". Explicit <agent> ↗ chips and Live team rows still peek/focus on demand without
-// overwriting the pinned terminal, lighting up a 1-click `↩ <label>` snap-back button in the
-// queue header. `t` toggles the peek column; Shift+Enter jumps to Coding Mode focused on the card's
-// agent pane. None of this ever writes storage or runs commands inside render().
+// Terminals beside Mission: the right side is Herdr's own active tab, so browsing or clicking cards
+// never moves it or the active Herdr Space. The pinned terminal (steer:pinned-terminal, peek mode
+// always "pinned"; a saved "follow" from older releases reads as "pinned") is the card handoff target.
+// Explicit <agent> ↗ chips and Live team rows `pane.focus` that agent on demand (its tab shows on the
+// right) without overwriting the pin, lighting up a 1-click `↩ <label>` snap-back button in the
+// queue header. `t` toggles the terminals column; Shift+Enter jumps to Coding Mode focused on the
+// card's agent pane. None of this ever writes storage or runs commands inside render().
 
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
@@ -29,7 +30,7 @@ import {
   renderShelves,
 } from "./cards.js";
 import { buildFeedSummary, isAlertItem, systemOwnerId, releaseStripModel } from "./steer_core.js";
-import { findLayoutNode, stageSelectCommands } from "./steer_bus.js";
+import { TERMINALS_BLOCK_ID, findLayoutNode, stageOf, stageSelectCommands } from "./steer_bus.js";
 import { renderSystemSegment } from "./system.js";
 import {
   actionButton,
@@ -84,7 +85,7 @@ export const HANDOFF_TERMINAL_RE = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9_-]+$|^[a-zA-Z0-
 export const HANDOFF_CODE_RE = /^[A-Z]{1,3}[1-9][0-9]{0,4}$/;
 const PIN_LABEL_MAX = 24;
 export const ROW_MIN_PX = 68;
-export const PEEK_BLOCK_ID = "triage-agent";
+export const PEEK_BLOCK_ID = TERMINALS_BLOCK_ID;
 const SPLITTER_DBLCLICK_MS = 350;
 
 /** Collapse Mission Control 2-pane (Queue | Detail) into single-column drill-in below 560px. */
@@ -333,7 +334,7 @@ export function snapBackToPinned(v, cx) {
   const pin = sanitizePinnedTerminal(v?.pinnedTerminal);
   if (!pin || !isLiveAddress(pin.terminal)) return false;
   v.peekTerminal = pin.terminal;
-  run("agent.focus", { terminal: pin.terminal });
+  run("pane.focus", { terminal: pin.terminal });
   cx?.notify?.();
   return true;
 }
@@ -605,7 +606,7 @@ export function compactRowModel(item, sc, workspaces = [], { isParked = false } 
   };
 }
 
-/** The live agent terminal for a card, or null (space-only matches can't drive agent.focus). */
+/** The live agent terminal for a card, or null (space-only matches can't drive pane.focus). */
 export function peekTargetFor(item, workspaces = []) {
   if (!item) return null;
   let spaceList = [];
@@ -619,7 +620,7 @@ export function peekTargetFor(item, workspaces = []) {
 }
 
 /**
- * Point the { agent: "focused" } peek at the card's agent.
+ * Show the card's agent on the right: `pane.focus` selects its space and tab in the terminals.
  * A no-op unless force=true (an explicit user action), so selecting or clicking Steer cards
  * never yanks the right-hand terminal or active Herdr Space.
  */
@@ -628,11 +629,11 @@ export function syncAgentPeek(v, item, { force = false } = {}) {
   const target = peekTargetFor(item, v.workspaces);
   if (!target || target.terminal === v.peekTerminal) return false;
   v.peekTerminal = target.terminal;
-  run("agent.focus", { terminal: target.terminal });
+  run("pane.focus", { terminal: target.terminal });
   return true;
 }
 
-/** `t`: show/hide the live terminal column (unless Settings > Look turned peek off). */
+/** `t`: show/hide the terminals beside Mission, in Deck only (unless Settings > Look turned peek off). */
 export function toggleTerminalPeek() {
   let opts = null;
   try {
@@ -650,7 +651,8 @@ export function toggleTerminalPeek() {
   } catch {
     tree = null;
   }
-  if (!findLayoutNode(tree, PEEK_BLOCK_ID)) return false;
+  // Outside Deck the terminals are the whole stage: hiding them would blank the sheet.
+  if (!findLayoutNode(tree, PEEK_BLOCK_ID) || stageOf(tree) !== "triage") return false;
   run("layout.toggle", { id: PEEK_BLOCK_ID });
   return true;
 }

@@ -6,7 +6,7 @@
 // (^[A-Z]{1,4}[0-9]{1,6}$); anything else passes to the next handler untouched. Only the code
 // and an allowlisted action cross shared("steer.nav"); the URL itself is never stored.
 
-import { layout, run, setShared, shared } from "herdr";
+import { layout, layoutOptions, run, setShared, shared } from "herdr";
 import { parseSteerCardLink } from "./steer_core.js";
 import { NAV_KEY, isSteerLayout, makeNav, stageSelectCommands } from "./steer_bus.js";
 
@@ -15,6 +15,14 @@ function readTree() {
     return layout();
   } catch {
     return null;
+  }
+}
+
+function readPeekOption() {
+  try {
+    return (layoutOptions() || {}).triage_terminal_peek === "off" ? "off" : "on";
+  } catch {
+    return "on";
   }
 }
 
@@ -33,15 +41,15 @@ export function layoutHasSteer(tree) {
   return false;
 }
 
-/** Pure planner: what a click on `raw` should do in this layout. */
-export function planCardLink(raw, tree, prevNav, now) {
+/** Pure planner: what a click on `raw` should do in this layout (`peek`: the Terminal peek option). */
+export function planCardLink(raw, tree, prevNav, now, { peek = "on" } = {}) {
   const code = parseSteerCardLink(raw);
   if (!code) return { result: "pass" };
   const steer = isSteerLayout(tree);
   if (!steer && !layoutHasSteer(tree)) return { result: "pass" };
   const nav = makeNav(prevNav, { action: "open_card", code, target: steer ? "mission" : "drawer" }, now);
   if (!nav) return { result: "pass" };
-  const commands = steer ? stageSelectCommands(tree, "triage") : [];
+  const commands = steer ? stageSelectCommands(tree, "triage", { peek }) : [];
   return { result: "handled", code, nav, commands };
 }
 
@@ -72,7 +80,7 @@ export async function handleLink(click) {
   } catch {
     prev = null;
   }
-  const plan = planCardLink(raw, readTree(), prev, Date.now());
+  const plan = planCardLink(raw, readTree(), prev, Date.now(), { peek: readPeekOption() });
   if (plan.result !== "handled") return "pass";
   try {
     setShared(NAV_KEY, plan.nav);

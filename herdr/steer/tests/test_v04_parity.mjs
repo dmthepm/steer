@@ -235,7 +235,8 @@ const BASE = "http://127.0.0.1:8765";
 function setStage(child) {
   const walk = (n) => {
     if (!n || typeof n !== "object") return;
-    if (n.id === "stage") n.active = child;
+    // Deck shows the Mission block beside the always-mounted terminals; Terminals hides it.
+    if (n.id === "triage-steer") n.hidden = child !== "triage";
     for (const c of n.children || []) walk(c);
   };
   walk(h.layoutTree);
@@ -704,7 +705,7 @@ test("V04-6. Sticky Pin terminal peek: always pinned, auto-capture, snap-back, s
   assert.deepEqual(mod.pinnedTerminal, { terminal: "t2", label: "Orchestrator" });
   assert.deepEqual(JSON.parse(h.ls.get(mission.PINNED_TERMINAL_KEY)), { terminal: "t2", label: "Orchestrator" });
 
-  // 2. Browsing cards (click, j/k, openDetail, t) MUST NOT call agent.focus in pinned mode.
+  // 2. Browsing cards (click, j/k, openDetail, t) MUST NOT focus any terminal in pinned mode.
   h.runCalls = [];
   let tree = mod.render(cx);
   assert.ok(byId(tree, "mission-peek-mode"), "header shows Pin pill");
@@ -718,7 +719,7 @@ test("V04-6. Sticky Pin terminal peek: always pinned, auto-capture, snap-back, s
   mod.openDetail("A20", cx);
   await cx.flush();
   assert.equal(mission.syncAgentPeek(mod, state.items[0]), false, "syncAgentPeek is a strict no-op while pinned");
-  assert.deepEqual(h.runCalls.filter(([c]) => c === "agent.focus"), [], "zero agent.focus calls while browsing in pinned mode");
+  assert.deepEqual(h.runCalls.filter(([c]) => c === "pane.focus" || c === "agent.focus"), [], "zero focus calls while browsing in pinned mode");
 
   // 3. Explicit <agent> ↗ jump chip & Live team-row focus STILL work on demand WITHOUT overwriting pinnedTerminal.
   tree = mod.render(cx);
@@ -730,7 +731,7 @@ test("V04-6. Sticky Pin terminal peek: always pinned, auto-capture, snap-back, s
 
   h.runCalls = [];
   assert.equal(system.focusFleetAgent(mod, { name: "product-orchestrator", owner: "product" }), true);
-  assert.deepEqual(h.runCalls, [["agent.focus", { terminal: "t10" }]]);
+  assert.deepEqual(h.runCalls, [["pane.focus", { terminal: "t10" }]]);
   assert.deepEqual(mod.pinnedTerminal, { terminal: "t2", label: "Orchestrator" }, "Live team-row click never overwrites pinnedTerminal");
 
   // 4. Drift detection: focused terminal differs from pinnedTerminal -> ↩ snap-back + Set pin!
@@ -748,7 +749,7 @@ test("V04-6. Sticky Pin terminal peek: always pinned, auto-capture, snap-back, s
 
   // Clicking snap-back focuses the pinned terminal without altering the pin.
   snapBtn.handlers.click({}, cx);
-  assert.deepEqual(h.runCalls, [["agent.focus", { terminal: "t2" }]]);
+  assert.deepEqual(h.runCalls, [["pane.focus", { terminal: "t2" }]]);
   assert.deepEqual(mod.pinnedTerminal, { terminal: "t2", label: "Orchestrator" });
 
   // Clicking Set pin updates pinnedTerminal to the newly focused terminal (t10).
@@ -773,13 +774,13 @@ test("V04-6. Sticky Pin terminal peek: always pinned, auto-capture, snap-back, s
   assert.doesNotMatch(texts(byId(tree, "mission-peek-control")), /Follow/);
   byId(tree, "mission-peek-mode").handlers.click({}, cx);
   assert.equal(mod.peekMode, "pinned");
-  assert.deepEqual(h.runCalls, [["agent.focus", { terminal: "t2" }]], "Pin click snaps back to the pinned terminal");
+  assert.deepEqual(h.runCalls, [["pane.focus", { terminal: "t2" }]], "Pin click snaps back to the pinned terminal");
 
   h.runCalls = [];
   tree = mod.render(cx);
   click(tree, "mission-row-D10", cx);
   await cx.flush();
-  assert.deepEqual(h.runCalls.filter(([c]) => c === "agent.focus"), [], "card clicks never switch terminals");
+  assert.deepEqual(h.runCalls.filter(([c]) => c === "pane.focus" || c === "agent.focus"), [], "card clicks never switch terminals");
 
   // A "follow" value saved by an older release reads back as pinned.
   h.ls.set(mission.PEEK_MODE_KEY, "follow");
@@ -834,7 +835,7 @@ test("V04-8b. A pin remembered from before a reboot is gone: focus hand-back ski
   bar.init({ role: "bar" }, barCx);
   h.runCalls = [];
   bar.setMode("terminals");
-  assert.deepEqual(h.runCalls, [["layout.select", { stack: "stage", child: "terminals" }]]);
+  assert.deepEqual(h.runCalls, [["layout.hide", { id: "triage-steer" }]]);
 
   // A terminal list that throws is unknown: the stage still switches, and the live pin is not focused blind.
   h.ls.set(mission.PINNED_TERMINAL_KEY, JSON.stringify({ terminal: "t2", label: "Orchestrator" }));
@@ -843,7 +844,7 @@ test("V04-8b. A pin remembered from before a reboot is gone: focus hand-back ski
   setStage("triage");
   h.runCalls = [];
   bar.setMode("terminals");
-  assert.deepEqual(h.runCalls, [["layout.select", { stack: "stage", child: "terminals" }]]);
+  assert.deepEqual(h.runCalls, [["layout.hide", { id: "triage-steer" }]]);
   h.runCalls = [];
   mod.pinnedTerminal = { terminal: "t2", label: "Orchestrator" };
   assert.equal(mod.focusTerminal(), false);
@@ -856,7 +857,7 @@ test("V04-8b. A pin remembered from before a reboot is gone: focus hand-back ski
   bar.setMode("terminals");
   assert.equal(mod.focusTerminal(), false);
   assert.equal(ui.jumpToAgentTarget({ kind: "pane", terminal: "t2", label: "Orchestrator" }), false);
-  assert.deepEqual(h.runCalls, [["layout.select", { stack: "stage", child: "terminals" }]], "a throwing lookup sends no focus");
+  assert.deepEqual(h.runCalls, [["layout.hide", { id: "triage-steer" }]], "a throwing lookup sends no focus");
   Object.defineProperty(h, "terminalsList", { configurable: true, writable: true, enumerable: true, value: listed });
 
   // Once the pinned terminal is live again, focus goes back to it.
@@ -1004,7 +1005,7 @@ test("V04-7. Actions Focus Mode: unified open + parked Action queue, workspace f
   click(tree, "mission-row-A55", cx);
   await cx.flush();
   assert.equal(mod.detailCode, "A55");
-  assert.deepEqual(h.runCalls.filter(([c]) => c === "agent.focus"), [], "pinned terminal stays untouched");
+  assert.deepEqual(h.runCalls.filter(([c]) => c === "pane.focus" || c === "agent.focus"), [], "pinned terminal stays untouched");
   tree = mod.render(cx);
   const detailTxt = texts(byId(tree, "mission-detail"));
   assert.match(detailTxt, /Unblocks nightly sync job/);
@@ -1087,14 +1088,14 @@ test("V04-8. Herdr focus restoration: Terminals/drawer-hide/Esc/window-reactivat
   h.runCalls = [];
   bar.setMode("terminals");
   assert.deepEqual(h.runCalls, [
-    ["layout.select", { stack: "stage", child: "terminals" }],
+    ["layout.hide", { id: "triage-steer" }],
     ["pane.focus", { terminal: "t2" }],
   ], "Terminals button restores terminal focus");
 
   h.runCalls = [];
   bar.handleCommand("toggle_mode"); // stage is currently triage in layoutTree -> switches to terminals
   assert.deepEqual(h.runCalls, [
-    ["layout.select", { stack: "stage", child: "terminals" }],
+    ["layout.hide", { id: "triage-steer" }],
     ["pane.focus", { terminal: "t2" }],
   ], "ctrl-shift-s back to terminals restores terminal focus");
 
@@ -1186,9 +1187,9 @@ test("V04-9. Progressive single-column collapse below 560px (Deck, Actions, Acti
     return null;
   };
   const triageSteer = findNode(LAYOUT, "triage-steer");
-  const triageAgent = findNode(LAYOUT, "triage-agent");
+  const terminalsRow = findNode(LAYOUT, "terminals");
   assert.ok(triageSteer && triageSteer.min <= 340, `triage-steer.min (${triageSteer?.min}) must be <= 340`);
-  assert.ok(triageAgent && triageAgent.min >= 340, `triage-agent.min (${triageAgent?.min}) must be >= 340`);
+  assert.ok(terminalsRow && terminalsRow.min >= 340, `terminals.min (${terminalsRow?.min}) must be >= 340`);
 
   // 2. Threshold helper.
   assert.equal(mission.isCompactMissionWidth(0), false, "unmeasured width defaults to wide");
@@ -1914,8 +1915,8 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
   assert.equal(mod.undoEntry?.label, "Asked System");
   assert.deepEqual(mod.undoEntry?.codes, ["OS1"]);
   assert.deepEqual(mod.pinnedTerminal, pinnedBefore, "the pin is untouched");
-  assert.ok(h.runCalls.some((c) => c[0] === "agent.focus" && c[1].terminal === "t9"), "the peek shows the System orchestrator");
-  assert.ok(!h.runCalls.some((c) => c[0] === "pane.focus"), "no pane focus jump");
+  // HS812 Option A: the terminals beside Mission show the System orchestrator's tab (one explicit pane.focus).
+  assert.deepEqual(h.runCalls.filter((c) => c[0] === "pane.focus" || c[0] === "agent.focus"), [["pane.focus", { terminal: "t9" }]], "the terminals show the System orchestrator");
   assert.match(texts(byId(mod.render(cx), sysTileAuditId(mod))), /Sent ✓/);
   const dumpCount = dumps().length;
   needs.handlers.click({}, cx);

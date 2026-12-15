@@ -217,7 +217,8 @@ function node(tree, id) {
   return bus.findLayoutNode(tree, id);
 }
 function setStage(child) {
-  node(h.layoutTree, "stage").active = child;
+  // Deck shows the Mission block beside the always-mounted terminals; Terminals hides it.
+  node(h.layoutTree, "triage-steer").hidden = child !== "triage";
 }
 function showPanel(child) {
   node(h.layoutTree, "panel").hidden = false;
@@ -316,8 +317,20 @@ test("S2-1. Layout tree, preview, options and keys follow the brief; manifests r
   assert.equal(node(t, "tabs").content.mod, "steer-tabs");
   assert.deepEqual(node(t, "steer-drawer").content, { mod: "steer", props: { role: "drawer", bare: true } });
   assert.deepEqual(node(t, "triage-steer").content, { mod: "steer", props: { role: "mission" } });
-  assert.deepEqual(node(t, "triage-agent").content, { agent: "focused" });
+  // Option A (HS812): no stage stack and no agent block. Mission starts hidden beside the
+  // always-mounted terminals row, which holds the layout's one { "tab": "active" } block.
+  assert.equal(node(t, "stage"), null, "no stage stack: Deck never hides the active tab");
+  assert.equal(node(t, "triage-agent"), null, "no { agent: focused } block");
+  assert.deepEqual(node(t, "sheet").children.map((c) => c.id), ["triage-steer", "terminals"]);
+  assert.equal(node(t, "triage-steer").hidden, true, "Terminals is the first stage");
+  assert.equal(node(t, "terminals").hidden, undefined, "the terminals are always mounted");
+  assert.deepEqual(node(t, "terminals").children.map((c) => c.id), ["main", "panel"]);
+  const tabBlocks = [];
+  (function walkTree(n) { if (n?.content?.tab === "active") tabBlocks.push(n.id); for (const c of n?.children || []) walkTree(c); })(t);
+  assert.deepEqual(tabBlocks, ["main"], "exactly one { tab: active } block");
+  assert.equal(t.options.triage_terminal_peek.set, undefined, "peek is applied by the stage planner, not a static set");
   assert.equal(bus.isSteerLayout(t), true);
+  assert.equal(bus.stageOf(t), "terminals");
   assert.equal(fs.existsSync(path.join(MODS, "steer-side")), false, "mods/steer-side retired in favor of native sheet-side");
   // Every option that sets a node points at an id that exists.
   for (const [name, opt] of Object.entries(t.options)) {
@@ -377,7 +390,7 @@ test("S2-2. steer_bus readers reject prototype keys and keep shared() payloads a
 
 test("S2-3. Layout planners: stage toggle, panel strip toggle/restore, sidebar rail/hide, role visibility", () => {
   const t = structuredClone(LAYOUT);
-  assert.deepEqual(bus.stageToggleCommands(t), [["layout.select", { stack: "stage", child: "triage" }]]);
+  assert.deepEqual(bus.stageToggleCommands(t), [["layout.show", { id: "triage-steer" }]]);
   assert.equal(bus.roleVisible(t, "drawer"), false, "panel starts hidden");
   assert.equal(bus.roleVisible(t, "mission"), false);
   assert.deepEqual(bus.panelToggleCommands(t, "steer-drawer"), [
@@ -387,10 +400,10 @@ test("S2-3. Layout planners: stage toggle, panel strip toggle/restore, sidebar r
   node(t, "panel-body").active = "steer-drawer";
   assert.equal(bus.roleVisible(t, "drawer"), true);
   assert.deepEqual(bus.panelToggleCommands(t, "steer-drawer"), [["layout.hide", { id: "panel" }]]);
-  node(t, "stage").active = "triage";
+  node(t, "triage-steer").hidden = false;
   assert.equal(bus.roleVisible(t, "mission"), true);
   assert.equal(bus.roleVisible(t, "drawer"), false);
-  assert.deepEqual(bus.panelToggleCommands(t, "files")[0], ["layout.select", { stack: "stage", child: "terminals" }]);
+  assert.deepEqual(bus.panelToggleCommands(t, "files")[0], ["layout.hide", { id: "triage-steer" }]);
   assert.deepEqual(bus.panelRestoreCommands(t, "steer-drawer"), []);
   assert.deepEqual(bus.panelRestoreCommands(t, ""), [["layout.hide", { id: "panel" }]]);
   assert.deepEqual(bus.panelRestoreCommands(t, "<script>"), [["layout.hide", { id: "panel" }]]);
@@ -403,6 +416,71 @@ test("S2-3. Layout planners: stage toggle, panel strip toggle/restore, sidebar r
   assert.deepEqual(bus.stageSelectCommands({ id: "root" }, "triage"), []);
   assert.equal(bus.panelMemoryKey("../x y"), "");
   assert.equal(bus.panelMemoryKey("s1"), "steer-tabs:panel:s1");
+});
+
+test("S2-3b. HS812 Option A: stageOf round-trips; Deck parks the docked drawer and peek-off terminals, leaving restores both", () => {
+  const t = structuredClone(LAYOUT);
+  const apply = (cmds) => {
+    for (const [cmd, args] of cmds) {
+      if (cmd === "layout.show") node(t, args.id).hidden = false;
+      else if (cmd === "layout.hide") node(t, args.id).hidden = true;
+      else if (cmd === "layout.select") node(t, args.stack).active = args.child;
+    }
+  };
+  // stageOf round-trip through the planners (and "" outside the Steer layout).
+  assert.equal(bus.stageOf(t), "terminals");
+  assert.equal(bus.stageOf({ id: "root", children: [] }), "");
+  apply(bus.stageSelectCommands(t, "triage"));
+  assert.equal(bus.stageOf(t), "triage");
+  assert.equal(node(t, "main").hidden, undefined, "the active tab stays on screen in Deck");
+  assert.equal(node(t, "terminals").hidden, undefined);
+  assert.deepEqual(bus.stageSelectCommands(t, "triage"), [["layout.show", { id: "triage-steer" }]], "re-entering is idempotent");
+  apply(bus.stageToggleCommands(t));
+  assert.equal(bus.stageOf(t), "terminals");
+  assert.equal(bus.stageTargetOf([["layout.show", { id: "triage-steer" }]]), "triage");
+  assert.equal(bus.stageTargetOf([["layout.show", { id: "panel" }], ["layout.hide", { id: "triage-steer" }]]), "terminals");
+  assert.equal(bus.stageTargetOf([["layout.show", { id: "panel" }]]), "");
+
+  // Docked drawer: entering Deck hides it (one Deck on screen); leaving brings it back.
+  apply(bus.panelToggleCommands(t, "steer-drawer"));
+  assert.equal(bus.panelSelection(t), "steer-drawer");
+  const enter = bus.stageSelectCommands(t, "triage");
+  assert.deepEqual(enter, [["layout.hide", { id: "panel" }], ["layout.show", { id: "triage-steer" }]]);
+  apply(enter);
+  assert.equal(bus.panelSelection(t), "");
+  assert.equal(bus.roleVisible(t, "drawer"), false);
+  apply(bus.stageSelectCommands(t, "terminals"));
+  const back = bus.drawerReturnCommands(t, "steer-drawer");
+  assert.deepEqual(back, [["layout.show", { id: "panel" }], ["layout.select", { stack: "panel-body", child: "steer-drawer" }]]);
+  apply(back);
+  assert.equal(bus.roleVisible(t, "drawer"), true);
+  assert.deepEqual(bus.drawerReturnCommands(t, "steer-drawer"), [], "already back");
+  assert.deepEqual(bus.drawerReturnCommands(t, ""), [], "a space that remembers nothing is never hidden");
+  assert.deepEqual(bus.drawerReturnCommands(t, "files"), []);
+
+  // Terminal peek off: Deck is Mission alone; leaving shows the terminals again.
+  apply(bus.panelToggleCommands(t, "steer-drawer"));
+  apply(bus.stageSelectCommands(t, "triage", { peek: "off" }));
+  assert.equal(node(t, "terminals").hidden, true);
+  assert.equal(bus.stageOf(t), "triage");
+  const leave = bus.stageSelectCommands(t, "terminals");
+  assert.deepEqual(leave.slice(0, 2), [["layout.show", { id: "terminals" }], ["layout.hide", { id: "triage-steer" }]]);
+  apply(leave);
+  assert.equal(node(t, "terminals").hidden, false);
+  assert.equal(bus.stageOf(t), "terminals");
+  // The drawer strip leaves Deck the same way (terminals first).
+  apply(bus.stageSelectCommands(t, "triage", { peek: "off" }));
+  assert.deepEqual(bus.panelToggleCommands(t, "steer-drawer").slice(0, 2), [["layout.show", { id: "terminals" }], ["layout.hide", { id: "triage-steer" }]]);
+});
+
+test("S2-3c. HS812 Option A: no Steer mod drives agent.focus or an agent block any more", () => {
+  for (const dir of [MOD_DIR, path.join(MODS, "steer-tabs")]) {
+    for (const f of fs.readdirSync(dir).filter((n) => n.endsWith(".js"))) {
+      const src = fs.readFileSync(path.join(dir, f), "utf8");
+      assert.equal(/["']agent\.focus["']/.test(src), false, `${path.basename(dir)}/${f} runs agent.focus`);
+      assert.equal(/triage-agent/.test(src), false, `${path.basename(dir)}/${f} names the retired triage-agent block`);
+    }
+  }
 });
 
 // ---- B. Native sidebar + pane durability contract --------------------------------------------
@@ -481,7 +559,7 @@ test("S2-7. steer-tabs: one job bar Terminals | Deck · N | Activity · N | Live
 
   // A job click opens Mission Control on that job; Mission and a docked drawer both follow.
   click(tree, "steer-job-live", cx);
-  assert.deepEqual(h.runCalls.at(-1), { cmd: "layout.select", args: { stack: "stage", child: "triage" } });
+  assert.deepEqual(h.runCalls.at(-1), { cmd: "layout.show", args: { id: "triage-steer" } });
   assert.equal(h.sharedStore[bus.NAV_KEY].action, "open_view");
   assert.equal(h.sharedStore[bus.NAV_KEY].view, "live");
   assert.equal(h.sharedStore[bus.NAV_KEY].target, "");
@@ -494,8 +572,18 @@ test("S2-7. steer-tabs: one job bar Terminals | Deck · N | Activity · N | Live
   tree = bar.render(cx);
   assert.equal(byId(tree, "steer-job-activity").props.bg, THEME.background, "Activity filled from the badge view");
   assert.match(texts(byId(tree, "steer-job-activity")), /Activity · 3/, "working count on Activity");
+  // HS812 Option A: in Deck a top-tab click selects that tab in the always-mounted terminals
+  // beside Mission (it stays live on screen) and never leaves Deck.
+  const beforeTab = h.runCalls.length;
+  click(tree, "steer-tab-tb2", cx);
+  assert.deepEqual(h.runCalls.slice(beforeTab), [{ cmd: "tab.select", args: { id: "tb2" } }], "only tab.select: Deck stays open");
+  assert.equal(bus.stageOf(h.layoutTree), "triage");
+  assert.equal(node(h.layoutTree, "triage-steer").hidden, false, "Mission still shown");
+  assert.notEqual(node(h.layoutTree, "terminals").hidden, true, "the active tab's terminals still shown beside it");
+  assert.notEqual(node(h.layoutTree, "main").hidden, true);
+  assert.equal(node(h.layoutTree, "main").content.tab, "active");
   click(tree, "steer-job-terminals", cx);
-  assert.deepEqual(h.runCalls.find((c) => c.cmd === "layout.select" && c.args.child === "terminals"), { cmd: "layout.select", args: { stack: "stage", child: "terminals" } });
+  assert.deepEqual(h.runCalls.find((c) => c.cmd === "layout.hide" && c.args.id === "triage-steer"), { cmd: "layout.hide", args: { id: "triage-steer" } });
   setStage("terminals");
 
   click(tree, "steer-tab-tb2", cx);
@@ -579,6 +667,51 @@ test("S2-7b. Docked drawer: Terminals stays filled, the drawer's job gets a 2px 
   assert.equal(bar.job, "deck");
 });
 
+test("S2-8b. HS812 Option A: Deck parks the docked drawer; leaving brings it back on the bar's job; a space switch inside Deck never re-docks it", () => {
+  const { bar, cx } = tabsSetup();
+  bar.render(cx);
+  // Docked drawer in s1, then Deck: the drawer hides with the same switch that shows Mission.
+  bar.handleCommand("toggle_drawer");
+  showPanel("steer-drawer");
+  assert.equal(h.ls.get("steer-tabs:panel:s1"), "steer-drawer");
+  h.runCalls = [];
+  bar.pickJob("live");
+  assert.deepEqual(h.runCalls.map((c) => [c.cmd, c.args]), [["layout.hide", { id: "panel" }], ["layout.show", { id: "triage-steer" }]]);
+  node(h.layoutTree, "panel").hidden = true;
+  setStage("triage");
+  bar.render(cx);
+  cx.after.length = 0;
+
+  // Alt+Right / a jump chip lands on another space while in Deck: its remembered drawer waits.
+  h.ls.set("steer-tabs:panel:s2", "steer-drawer");
+  h.focusedState = { space: "s2", tab: "tb3" };
+  h.runCalls = [];
+  bar.render(cx);
+  assert.equal(cx.after.length, 1);
+  cx.after.shift().fn(cx);
+  assert.deepEqual(h.runCalls, [], "no drawer beside Mission");
+
+  // Terminals: Mission hides, then the remembered drawer returns and follows the bar's job.
+  h.runCalls = [];
+  const navSeq = h.sharedStore[bus.NAV_KEY]?.seq || 0;
+  bar.pickJob("terminals");
+  assert.deepEqual(h.runCalls.map((c) => [c.cmd, c.args]), [
+    ["layout.hide", { id: "triage-steer" }],
+    ["layout.show", { id: "panel" }],
+    ["layout.select", { stack: "panel-body", child: "steer-drawer" }],
+  ]);
+  assert.equal(h.sharedStore[bus.NAV_KEY].seq, navSeq + 1);
+  assert.deepEqual([h.sharedStore[bus.NAV_KEY].view, h.sharedStore[bus.NAV_KEY].target], ["live", "drawer"]);
+
+  // A space that never docked the drawer is left alone on the way back.
+  setStage("triage");
+  bar.lastStage = "triage";
+  h.ls.delete("steer-tabs:panel:s2");
+  h.runCalls = [];
+  bar.pickJob("terminals");
+  assert.deepEqual(h.runCalls.map((c) => [c.cmd, c.args]), [["layout.hide", { id: "triage-steer" }]]);
+});
+
 test("S2-8. steer-tabs: no Files | Changes on the bar; only the docked drawer is remembered per space; a stray Files panel hides", () => {
   const { bar, cx } = tabsSetup();
   h.spacesList.push({ id: "s3", name: "Docs", tabs: [] }, { id: "s4", name: "Site", tabs: [] });
@@ -638,7 +771,7 @@ test("S2-8. steer-tabs: no Files | Changes on the bar; only the docked drawer is
 test("S2-9. Global keys route through steer-tabs: toggle_mode, open_dump, toggle_drawer, open_system (nav)", () => {
   const { bar } = tabsSetup();
   assert.equal(bar.handleCommand("toggle_mode"), true);
-  assert.deepEqual(h.runCalls.at(-1).args, { stack: "stage", child: "triage" });
+  assert.deepEqual(h.runCalls.at(-1), { cmd: "layout.show", args: { id: "triage-steer" } });
   bar.handleCommand("open_dump");
   assert.equal(h.overlayCalls.at(-1)[1].props.role, "dump");
   h.runCalls = [];
@@ -679,11 +812,11 @@ test("S2-10. Mission Control: 40px sub-header, 340px rail beside Detail; selecti
   assert.ok(byId(tree, "mission-row-D10") && byId(tree, "mission-row-A20"));
   assert.equal(/Back to deck/.test(texts(byId(tree, "mission-detail"))), false, "embedded Detail has no back button");
 
-  // Default peek mode is "pinned" so browsing cards never yanks agent.focus.
+  // Default peek mode is "pinned" so browsing cards never moves the terminals (no pane.focus).
   assert.equal(mod.peekMode, "pinned");
   click(tree, "mission-row-A20", cx);
   await cx.flush();
-  assert.deepEqual(h.runCalls.filter((c) => c.cmd === "agent.focus"), [], "pinned mode never auto-focuses");
+  assert.deepEqual(h.runCalls.filter((c) => c.cmd === "pane.focus" || c.cmd === "agent.focus"), [], "pinned mode never auto-focuses");
 
   // Follow mode was removed: asking for it stays pinned and still never auto-focuses on click.
   assert.equal(mod.setPeekMode("follow", cx), "pinned");
@@ -691,7 +824,7 @@ test("S2-10. Mission Control: 40px sub-header, 340px rail beside Detail; selecti
   tree = mod.render(cx);
   click(tree, "mission-row-A20", cx);
   await cx.flush();
-  assert.deepEqual(h.runCalls.filter((c) => c.cmd === "agent.focus"), [], "card clicks never switch terminals");
+  assert.deepEqual(h.runCalls.filter((c) => c.cmd === "pane.focus" || c.cmd === "agent.focus"), [], "card clicks never switch terminals");
 
   // Newest/Oldest toggle and workspace pills.
   const before = mod.visibleItems().map((i) => i.code);
@@ -708,12 +841,12 @@ test("S2-11. `t` toggles the terminal peek (blocked when the option is off); Shi
   const { mod, cx } = await bootSteer("mission");
   mod.render(cx);
   assert.equal(triage.triageTarget(mod).code, "A20", "newest first in Mission Control");
-  // Default "pinned" mode: `t` toggles the peek pane without yanking agent.focus.
+  // Default "pinned" mode: `t` toggles the terminals beside Mission without focusing any terminal.
   mod.peekTerminal = null;
   h.runCalls = [];
   assert.equal(triage.handleTriageKey(mod, { key: "t" }, cx), true);
   assert.deepEqual(h.runCalls.map((c) => c.cmd), ["layout.toggle"]);
-  assert.deepEqual(h.runCalls[0].args, { id: "triage-agent" });
+  assert.deepEqual(h.runCalls[0].args, { id: "terminals" });
   assert.equal(mod.peekTerminal, null);
 
   // Follow mode was removed: even a stale "follow" request leaves `t` as a pure peek toggle.
@@ -729,13 +862,13 @@ test("S2-11. `t` toggles the terminal peek (blocked when the option is off); Shi
   h.runCalls = [];
   mod.lastTriage = null;
   triage.handleTriageKey(mod, { key: "t" }, cx);
-  assert.equal(h.runCalls.some((c) => c.cmd === "layout.toggle"), false, "option sets hidden: no toggle");
+  assert.equal(h.runCalls.some((c) => c.cmd === "layout.toggle"), false, "peek off: no toggle");
   assert.match(h.notifyCalls.at(-1).body, /Terminal peek is off/);
 
   h.runCalls = [];
   mod.lastTriage = null;
   assert.equal(triage.handleTriageKey(mod, { key: "Enter", modifiers: { shift: true } }, cx), true);
-  assert.deepEqual(h.runCalls.map((c) => [c.cmd, c.args]), [["layout.select", { stack: "stage", child: "terminals" }], ["pane.focus", { terminal: "t-2" }]]);
+  assert.deepEqual(h.runCalls.map((c) => [c.cmd, c.args]), [["layout.hide", { id: "triage-steer" }], ["pane.focus", { terminal: "t-2" }]]);
   // keys.json route delivers the same commands by name; a quick repeat from the other source runs once.
   h.runCalls = [];
   mod.lastTriage = null;
@@ -1206,7 +1339,7 @@ test("S2-14. System view parity: Live (Needs you, one Teams list, no Catch me up
   tree = mod.render(cx);
   h.runCalls = [];
   click(tree, "sys-product-agent-product-orchestrator", cx);
-  assert.deepEqual(h.runCalls.at(-1), { cmd: "agent.focus", args: { terminal: "t-1" } });
+  assert.deepEqual(h.runCalls.at(-1), { cmd: "pane.focus", args: { terminal: "t-1" } });
 
   // The top bar's Playbooks job (nav open_view) switches Mission; Mission has no tab of its own.
   assert.equal(byId(tree, "mission-view-playbooks"), null);
@@ -1591,7 +1724,7 @@ test("S2-16. Terminal link handler: valid card URLs open Mission Control; malici
   assert.equal(ok.result, "handled");
   assert.equal(ok.code, "PS12");
   assert.equal(ok.nav.target, "mission");
-  assert.deepEqual(ok.commands, [["layout.select", { stack: "stage", child: "triage" }]]);
+  assert.deepEqual(ok.commands, [["layout.show", { id: "triage-steer" }]]);
   const evil = [
     "javascript:alert(1)//?card=PS12",
     "https://user:pw@steer.example/?card=PS12",
@@ -1856,7 +1989,7 @@ test("S2-24. [t14] open_card nav clears a hiding workspace filter; openDetail sy
   assert.equal(mod.visibleItems()[mod.selectedIdx].code, "A20");
   assert.equal(mod.detailCode, "A20");
   assert.equal(mod.peekTerminal, null);
-  assert.deepEqual(h.runCalls.filter((c) => c.cmd === "agent.focus"), [], "open_card never switches terminals");
+  assert.deepEqual(h.runCalls.filter((c) => c.cmd === "pane.focus" || c.cmd === "agent.focus"), [], "open_card never switches terminals");
 
   // openDetail directly (System "Open card", Activity): never switches terminals, before or after fetch.
   h.runCalls = [];
@@ -1865,7 +1998,7 @@ test("S2-24. [t14] open_card nav clears a hiding workspace filter; openDetail sy
   mod.openDetail("Z9", cx);
   await cx.flush();
   assert.equal(mod.detailCode, "Z9");
-  assert.deepEqual(h.runCalls.filter((c) => c.cmd === "agent.focus"), [], "openDetail never switches terminals");
+  assert.deepEqual(h.runCalls.filter((c) => c.cmd === "pane.focus" || c.cmd === "agent.focus"), [], "openDetail never switches terminals");
   await mod.close(cx);
 
   // The drawer never drives the peek.
@@ -1876,7 +2009,7 @@ test("S2-24. [t14] open_card nav clears a hiding workspace filter; openDetail sy
   h.runCalls = [];
   d.mod.openDetail("D10", d.cx);
   await d.cx.flush();
-  assert.equal(h.runCalls.some((c) => c.cmd === "agent.focus"), false);
+  assert.equal(h.runCalls.some((c) => c.cmd === "pane.focus" || c.cmd === "agent.focus"), false);
   await d.mod.close(d.cx);
 });
 
@@ -1981,7 +2114,7 @@ test("S2-28. [D184] Herdr N quiet fold: quiet roles sit behind one toggle; down,
   h.spacesList = [{ id: "s1", name: "Product" }];
   h.runCalls = [];
   click(tree, "sys-product-idle-agent-product-proj-a", cx);
-  assert.deepEqual(h.runCalls.at(-1), { cmd: "agent.focus", args: { terminal: "t-9" } });
+  assert.deepEqual(h.runCalls.at(-1), { cmd: "pane.focus", args: { terminal: "t-9" } });
   await mod.close(cx);
 });
 

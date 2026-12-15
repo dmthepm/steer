@@ -47,6 +47,8 @@ import {
   BAR_SEG_H,
   NAV_KEY,
   STEER_JOBS,
+  TERMINALS_BLOCK_ID,
+  drawerReturnCommands,
   findLayoutNode,
   isCollapsedWidth,
   jobBarView,
@@ -64,8 +66,9 @@ import {
   sanitizePanelChoice,
   sidebarToggleCommands,
   sidebarWidth,
-  stackActive,
+  stageOf,
   stageSelectCommands,
+  stageTargetOf,
   stageToggleCommands,
   strayPanelCommands,
   tabsBlockWidth,
@@ -185,7 +188,7 @@ export function missionSidebarFold(tree, { windowPx = 0, peekOption = "on" } = {
   const fromPx = sidebarWidth(tree);
   if (!fromPx || isCollapsedWidth(fromPx)) return none;
   if (!(windowPx > 0 && windowPx < MISSION_FOLD_BELOW_PX)) return none;
-  if (peekOption === "off" || !findLayoutNode(tree, "triage-agent") || nodeHidden(tree, "triage-agent")) return none;
+  if (peekOption === "off" || !findLayoutNode(tree, TERMINALS_BLOCK_ID) || nodeHidden(tree, TERMINALS_BLOCK_ID)) return none;
   return { cmds: [["layout.resize", { id: "sidebar", px: SIDEBAR_RAIL_PX }]], fromPx };
 }
 
@@ -229,6 +232,7 @@ export default class SteerTabs extends View {
     this.lastStage = null;
     this.stageSyncScheduled = false;
     this.foldedFromPx = 0;
+    this.drawerReturning = false;
     this.knownAgents = [];
     // The job Mission shows (last pick, or the view Mission last published) and the drawer's job.
     this.job = "deck";
@@ -284,11 +288,21 @@ export default class SteerTabs extends View {
     return { focus, fallbackTerminal, live: liveTerminalAddresses(safe(() => agents(), null), safe(() => terminals(), null)) };
   }
 
+  /** Settings › Look › Terminal peek ("on" | "off"): off keeps Deck to Mission alone. */
+  peekOption() {
+    return (safe(() => layoutOptions(), {}) || {}).triage_terminal_peek === "off" ? "off" : "on";
+  }
+
+  /** Options for a stage switch: refocus target plus the peek option. */
+  stageOpts() {
+    return { ...this.terminalFocusOpts(), peek: this.peekOption() };
+  }
+
   handleCommand(name) {
     const tree = this.tree();
     if (name === "toggle_mode") {
-      const leaving = stackActive(tree, "stage") === "triage";
-      runAll(this.withSidebarFit(tree, stageToggleCommands(tree, this.terminalFocusOpts())));
+      const leaving = stageOf(tree) === "triage";
+      runAll(this.withSidebarFit(tree, stageToggleCommands(tree, this.stageOpts())));
       if (leaving) this.syncDockedJob(tree);
     } else if (name === "open_dump") this.openDump();
     else if (name === "toggle_drawer") this.togglePanel("steer-drawer");
@@ -296,11 +310,11 @@ export default class SteerTabs extends View {
       // Actions is a Deck filter now: Mission lands on Deck with the Actions chip pressed.
       this.job = "deck";
       publishNav({ action: "open_view", view: "actions", target: "mission" });
-      runAll(this.withSidebarFit(tree, stageSelectCommands(tree, "triage")));
+      runAll(this.withSidebarFit(tree, stageSelectCommands(tree, "triage", this.stageOpts())));
     } else if (name === "open_system") {
       // "system" is the smart-segment alias: Mission lands on whichever of Live | Playbooks is alerting.
       publishNav({ action: "open_view", view: "system", target: "mission" });
-      runAll(this.withSidebarFit(tree, stageSelectCommands(tree, "triage")));
+      runAll(this.withSidebarFit(tree, stageSelectCommands(tree, "triage", this.stageOpts())));
     } else if (name === "open_settings") this.openSettings();
     else if (Object.prototype.hasOwnProperty.call(JOB_COMMANDS, name)) this.pickJob(JOB_COMMANDS[name]);
     else if (name === "toggle_sidebar") this.toggleSidebar();
@@ -324,7 +338,7 @@ export default class SteerTabs extends View {
     this.job = job;
     // No target: Mission and a docked drawer both follow the pick.
     publishNav({ action: "open_view", view: job });
-    runAll(this.withSidebarFit(tree, stageSelectCommands(tree, "triage")));
+    runAll(this.withSidebarFit(tree, stageSelectCommands(tree, "triage", this.stageOpts())));
   }
 
   /** The gear: Mission Control's Settings view. */
@@ -332,12 +346,14 @@ export default class SteerTabs extends View {
     const tree = this.tree();
     this.job = "settings";
     publishNav({ action: "open_view", view: "settings", target: "mission" });
-    runAll(this.withSidebarFit(tree, stageSelectCommands(tree, "triage")));
+    runAll(this.withSidebarFit(tree, stageSelectCommands(tree, "triage", this.stageOpts())));
   }
 
   /** The drawer shows whichever job the bar last picked (handler only). */
   syncDockedJob(tree) {
-    if (panelSelection(tree) !== "steer-drawer" && !this.drawerOpening) return;
+    const returning = this.drawerReturning;
+    this.drawerReturning = false;
+    if (panelSelection(tree) !== "steer-drawer" && !this.drawerOpening && !returning) return;
     const job = STEER_JOBS.includes(this.job) ? this.job : "";
     if (job) publishNav({ action: "open_view", view: job, target: "drawer" });
   }
@@ -352,36 +368,45 @@ export default class SteerTabs extends View {
 
   setMode(child) {
     const tree = this.tree();
-    runAll(this.withSidebarFit(tree, stageSelectCommands(tree, child, this.terminalFocusOpts())));
+    runAll(this.withSidebarFit(tree, stageSelectCommands(tree, child, this.stageOpts())));
   }
 
-  /** Sidebar fold (entering Mission) or restore (leaving it) for a stage switch to `stage`. */
+  /**
+   * Sidebar fold (entering Mission) or restore (leaving it) for a stage switch to `stage`. Leaving
+   * also brings back the drawer this space remembers docked: entering Deck hid it.
+   */
   sidebarFitCommands(tree, stage) {
     if (stage === "triage") {
       const plan = missionSidebarFold(tree, {
         windowPx: logicalWindowWidth(safe(() => appWindow(), null), safe(() => settings(), null)),
-        peekOption: (safe(() => layoutOptions(), {}) || {}).triage_terminal_peek,
+        peekOption: this.peekOption(),
       });
       if (plan.cmds.length) this.foldedFromPx = plan.fromPx;
       return plan.cmds;
     }
     const cmds = missionSidebarRestore(tree, this.foldedFromPx);
     this.foldedFromPx = 0;
-    return cmds;
+    const space = currentSpace(safe(() => spaces(), []), safe(() => focused(), null));
+    const back = space ? drawerReturnCommands(tree, readPanelMemory(space.id)) : [];
+    if (back.length) this.drawerReturning = true;
+    return [...cmds, ...back];
   }
 
-  /** Prefix a stage switch with its sidebar fit, so Mission lays out once at its final width. */
+  /** Wrap a stage switch in its sidebar fit (first, so Mission lays out once at its final width). */
   withSidebarFit(tree, cmds) {
-    const sel = cmds.find((c) => c[0] === "layout.select" && c[1]?.stack === "stage");
-    const target = sel ? sel[1].child : null;
-    if (!target || target === stackActive(tree, "stage")) return cmds;
+    const target = stageTargetOf(cmds);
+    if (!target || target === stageOf(tree)) return cmds;
     this.lastStage = target;
-    return [...this.sidebarFitCommands(tree, target), ...cmds];
+    const fit = this.sidebarFitCommands(tree, target);
+    // The drawer comes back after Mission hides; the sidebar fold still leads.
+    const lead = fit.filter((c) => c[0] === "layout.resize");
+    const tail = fit.filter((c) => c[0] !== "layout.resize");
+    return [...lead, ...cmds, ...tail];
   }
 
   /** Render-time: a stage switch from elsewhere (a card link, Coding Mode) schedules the same fit. */
   noteStage(tree, cx) {
-    const stage = stackActive(tree, "stage");
+    const stage = stageOf(tree);
     if (stage === this.lastStage) return;
     const first = this.lastStage === null;
     this.lastStage = stage;
@@ -391,7 +416,9 @@ export default class SteerTabs extends View {
       this.stageSyncScheduled = false;
       if (this.closed) return;
       const now = this.tree();
-      runAll(this.sidebarFitCommands(now, stackActive(now, "stage")));
+      const stageNow = stageOf(now);
+      runAll(this.sidebarFitCommands(now, stageNow));
+      if (stageNow === "terminals") this.syncDockedJob(now);
     });
   }
 
@@ -440,8 +467,10 @@ export default class SteerTabs extends View {
     cx.timer.after(1, () => {
       this.panelSyncScheduled = false;
       if (this.closed) return;
-      const choice = readPanelMemory(id);
-      runAll(choice !== null ? panelRestoreCommands(this.tree(), choice) : strayPanelCommands(this.tree()));
+      const now = this.tree();
+      // In Deck the drawer stays put away: leaving Deck brings back the space's remembered drawer.
+      const choice = stageOf(now) === "triage" ? null : readPanelMemory(id);
+      runAll(choice !== null ? panelRestoreCommands(now, choice) : strayPanelCommands(now));
     });
   }
 
@@ -499,7 +528,7 @@ export default class SteerTabs extends View {
 
   /** Job bar model for this render: segments plus the density that fits the bar. */
   jobBarPlan(badge, tree, ts, { windowButtons = false, leftPad = 0, sidebarButton = false } = {}) {
-    const stage = stackActive(tree, "stage");
+    const stage = stageOf(tree);
     const docked = stage !== "triage" && panelSelection(tree) === "steer-drawer";
     const segs = jobBarView(badge, { stage, job: this.job, docked, dockJob: this.dockJob || this.job });
     const winPx = logicalWindowWidth(safe(() => appWindow(), null), safe(() => settings(), null));
@@ -586,7 +615,7 @@ export default class SteerTabs extends View {
 
   renderGear(t) {
     const tree = this.tree();
-    const active = stackActive(tree, "stage") === "triage" && this.job === "settings";
+    const active = stageOf(tree) === "triage" && this.job === "settings";
     return h_flex()
       .id("steer-settings-btn")
       .size(BAR_ICON_PX)

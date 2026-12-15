@@ -11,7 +11,7 @@
 
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, ScrollHandle } from "gpui-base";
-import { checking, closeOverlay, exec, focused, layout, nextCommand, notify, openOverlay, props as herdrProps, run, setBadge, settings, shared, theme, window as appWindow } from "herdr";
+import { checking, closeOverlay, exec, focused, layout, layoutOptions, nextCommand, notify, openOverlay, props as herdrProps, run, setBadge, settings, shared, theme, window as appWindow } from "herdr";
 import {
   DEFAULT_DEMO_URL,
   DEFAULT_POLL_MS,
@@ -118,6 +118,15 @@ function readLayout() {
     return layout();
   } catch {
     return null;
+  }
+}
+
+/** Settings › Look › Terminal peek: "off" keeps Deck to Mission alone (see steer_bus stageSelectCommands). */
+function peekOption() {
+  try {
+    return (layoutOptions() || {}).triage_terminal_peek === "off" ? "off" : "on";
+  } catch {
+    return "on";
   }
 }
 
@@ -460,7 +469,7 @@ export default class SteerMod extends View {
     } else if (name === "open_dump") {
       this.openDumpDialog();
     } else if (name === "toggle_mode") {
-      runCommands(stageToggleCommands(tree, this.terminalFocusOpts()));
+      runCommands(stageToggleCommands(tree, { ...this.terminalFocusOpts(), peek: peekOption() }));
     } else if (name === "toggle_drawer") {
       runCommands(panelToggleCommands(tree, "steer-drawer", this.terminalFocusOpts()));
     } else if (name === "open_actions") {
@@ -468,14 +477,14 @@ export default class SteerMod extends View {
         this.setMissionView("actions", cx);
       } else {
         publishNav({ action: "open_view", view: "actions", target: "mission" });
-        runCommands(stageSelectCommands(tree, "triage"));
+        runCommands(stageSelectCommands(tree, "triage", { peek: peekOption() }));
       }
     } else if (name === "open_system") {
       if (this.role === "mission" || !isSteerLayout(tree)) {
         this.setMissionView("system", cx);
       } else {
         publishNav({ action: "open_view", view: "system", target: "mission" });
-        runCommands(stageSelectCommands(tree, "triage"));
+        runCommands(stageSelectCommands(tree, "triage", { peek: peekOption() }));
       }
     }
     cx.notify();

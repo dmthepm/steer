@@ -302,7 +302,8 @@ function assertScaleSizes(tree, label) {
 function setStage(child) {
   const walk = (n) => {
     if (!n || typeof n !== "object") return;
-    if (n.id === "stage") n.active = child;
+    // Deck shows the Mission block beside the always-mounted terminals; Terminals hides it.
+    if (n.id === "triage-steer") n.hidden = child !== "triage";
     for (const c of n.children || []) walk(c);
   };
   walk(h.layoutTree);
@@ -754,17 +755,18 @@ test("WM-4. Drawer widths: Live band + tiles, Playbooks tiles and deck cards at 
   await mod.close(cx);
 });
 
-/** Window → Steer block width, from layouts/steer.json (sidebar, work-body padding, triage weights). */
+/** Window → Steer block width, from layouts/steer.json (sidebar, work-body padding, Mission | terminals weights). */
 function missionWidthFor(win, { sidebarPx, peek }) {
   const sidebar = layoutNode(LAYOUT, "sidebar");
   const pad = layoutNode(LAYOUT, "work-body").padding[1] * 2;
   const steerNode = layoutNode(LAYOUT, "triage-steer");
-  const agentNode = layoutNode(LAYOUT, "triage-agent");
+  const termNode = layoutNode(LAYOUT, "terminals");
   const divider = sidebar.divider.width;
+  assert.equal(layoutNode(LAYOUT, "sheet").divider.width, divider, "one hairline between Mission and the terminals");
   const stage = win - sidebarPx - divider - pad;
   if (!peek) return stage;
   const ws = steerNode.size.weight;
-  const wa = agentNode.size.weight;
+  const wa = termNode.size.weight;
   return Math.max(steerNode.min, Math.floor(((stage - divider) * ws) / (ws + wa)));
 }
 
@@ -796,7 +798,7 @@ test("WM-5. Geometry: a 1280px laptop with sidebar + terminal peek stays 2-pane;
   bar.setMode("triage");
   assert.deepEqual(h.runCalls, [
     ["layout.resize", { id: "sidebar", px: 44 }],
-    ["layout.select", { stack: "stage", child: "triage" }],
+    ["layout.show", { id: "triage-steer" }],
   ]);
   layoutNode(h.layoutTree, "sidebar").size = { px: 44 };
   setStage("triage");
@@ -805,7 +807,7 @@ test("WM-5. Geometry: a 1280px laptop with sidebar + terminal peek stays 2-pane;
   h.runCalls = [];
   bar.setMode("terminals");
   assert.deepEqual(h.runCalls[0], ["layout.resize", { id: "sidebar", px: 268 }], "leaving Mission re-expands the sidebar");
-  assert.equal(h.runCalls[1][0], "layout.select");
+  assert.deepEqual(h.runCalls[1], ["layout.hide", { id: "triage-steer" }]);
 
   // A switch from elsewhere (a card link) is noticed at render and fitted from a timer, never in render().
   layoutNode(h.layoutTree, "sidebar").size = { px: 268 };
