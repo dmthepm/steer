@@ -295,7 +295,8 @@ class PriorityHttpTests(unittest.TestCase):
 
     def test_only_the_two_exact_bodies_are_accepted(self) -> None:
         self.put(self.owner, {"text": "Keep me"})
-        for bad in ({}, {"text": "a", "renew": True}, {"renew": False}, {"renew": "yes"}, {"text": None}, {"text": 5},
+        for bad in ({}, {"text": "a", "renew": True}, {"renew": False}, {"renew": None}, {"renew": 1},
+                    {"renew": "yes"}, {"text": None}, {"text": 5},
                     {"text": "x" * 81}, {"text": "two\nlines"}, {"text": "a", "set_at": "2020-01-01T00:00:00Z"},
                     {"text": "a", "owner": "other"}, ["text"], "text", b"not json"):
             status, _ = self.put(self.owner, bad)

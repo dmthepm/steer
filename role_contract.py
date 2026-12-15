@@ -182,15 +182,21 @@ def parse_wake(value: Any) -> Optional[Dict[str, int]]:
 
 
 def _private_group(gid: int, uid: int) -> bool:
-    """Is this the account's own primary group with nobody else in it? Group-writable is then no wider than the
-    owner (the usual result of umask 002 with per-user groups)."""
+    """Is this the account's own exclusive primary group (neither shared as another account's primary GID nor
+    listing any other supplementary member)? Group-writable is then no wider than the owner (umask 002 UPG)."""
     try:
         import grp
         import pwd
 
         user = pwd.getpwuid(uid)
-        return user.pw_gid == gid and set(grp.getgrgid(gid).gr_mem) <= {user.pw_name}
-    except (ImportError, KeyError):
+        if user.pw_gid != gid:
+            return False
+        if not (set(grp.getgrgid(gid).gr_mem) <= {user.pw_name}):
+            return False
+        all_users = pwd.getpwall()
+        primary_holders = {entry.pw_uid for entry in all_users if entry.pw_gid == gid}
+        return primary_holders == {uid}
+    except (ImportError, KeyError, OSError):
         return False
 
 

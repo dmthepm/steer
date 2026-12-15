@@ -476,7 +476,8 @@ class DeckApp:
     def set_team_priority(self, owner: str, payload: Any) -> Dict[str, Any]:
         """The operator's one-line priority for a team: {"text": "<= 80 chars"} saves ("" clears) and
         {"renew": true} keeps the words and moves the stamp. Returns the stored line as /api/system shows it."""
-        if not isinstance(payload, dict) or set(payload) not in ({"text"}, {"renew"}) or payload.get("renew") not in (None, True):
+        if (not isinstance(payload, dict) or set(payload) not in ({"text"}, {"renew"})
+                or ("renew" in payload and payload["renew"] is not True)):
             raise ValueError("expected {text} or {renew: true}")
         if not self.lock.acquire(timeout=PRESET_WRITE_WAIT_SEC):
             raise PresetWriteBusy()

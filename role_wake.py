@@ -171,13 +171,14 @@ def _card_state(conn: sqlite3.Connection, code: str, owner: str) -> Tuple[bool, 
 
 
 def _plain(value: Any, limit: int = 160) -> str:
-    """One checkpoint line, safe to show on a card: single line, clipped, never a credential or a local path."""
+    """One checkpoint line, safe to show on a card: normalized and screened in full before clipping, never a
+    credential fragment or a local path."""
     import steer_validate
 
-    text = " ".join(str(value or "").split())[:limit]
-    if not text or steer_validate.credential_like_with_urls(text) or steer_validate.LOCAL_PATH_RE.search(text):
+    full = " ".join(str(value or "").split())
+    if not full or steer_validate.credential_like_with_urls(full) or steer_validate.LOCAL_PATH_RE.search(full):
         return "(see checkpoint.md)"
-    return text
+    return full[:limit]
 
 
 def _age(seconds: float) -> str:

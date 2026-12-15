@@ -587,6 +587,36 @@ class ProductCouncilTests(unittest.TestCase):
         view = {v["id"]: v for v in steer_presets.build_preset_views(self.daemon.conn, now_ts=now)}["product-council"]
         self.assertEqual((view["status_line"], view["would_skip"]), ("1 dump and 2 wake failures in 7d to review", False))
 
+    def test_private_group_rejects_shared_primary_gid(self) -> None:
+        import grp
+        import pwd
+        from types import SimpleNamespace
+        from unittest import mock
+
+        owner = SimpleNamespace(pw_name="alice", pw_uid=1001, pw_gid=100)
+        other = SimpleNamespace(pw_name="bob", pw_uid=1002, pw_gid=100)
+        group = SimpleNamespace(gr_mem=[])
+        with mock.patch.object(pwd, "getpwuid", return_value=owner), \
+                mock.patch.object(grp, "getgrgid", return_value=group), \
+                mock.patch.object(pwd, "getpwall", return_value=[owner, other]):
+            self.assertFalse(role_contract._private_group(100, 1001))
+        with mock.patch.object(pwd, "getpwuid", return_value=owner), \
+                mock.patch.object(grp, "getgrgid", return_value=group), \
+                mock.patch.object(pwd, "getpwall", return_value=[owner]):
+            self.assertTrue(role_contract._private_group(100, 1001))
+
+    def test_plain_screens_full_line_before_clipping_at_80_and_160(self) -> None:
+        token = "gh" + "p_" + ("A" * 36)
+        local_path = "/Us" + "ers/alice/private/state.json"
+        for limit in (80, 160):
+            pad = "x" * (limit - 10)
+            crossing_cred = f"{pad} {token}"
+            crossing_path = f"{pad} {local_path}"
+            self.assertEqual(role_wake._plain(crossing_cred, limit), "(see checkpoint.md)")
+            self.assertEqual(role_wake._plain(crossing_path, limit), "(see checkpoint.md)")
+            clean = "a" * (limit + 25)
+            self.assertEqual(len(role_wake._plain(clean, limit)), limit)
+
 
 if __name__ == "__main__":
     unittest.main()
