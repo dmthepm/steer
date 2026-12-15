@@ -508,7 +508,8 @@ class FakeLibproc:
                 end = rec.prp_prinfo.pri_address + rec.prp_prinfo.pri_size
                 if end > arg or (rec.prp_prinfo.pri_size == 0 and rec.prp_prinfo.pri_address >= arg):
                     claimed = getattr(rec, "_size", hc_transport.PROC_REGIONWITHPATHINFO_SIZE)
-                    ctypes.memmove(buf, ctypes.addressof(rec), min(claimed, size))
+                    if claimed > 0:
+                        ctypes.memmove(buf, ctypes.addressof(rec), min(claimed, size))
                     return claimed
             return 0
         assert (flavor, arg, size) == (hc_transport.PROC_PIDTBSDINFO, 0, hc_transport.PROC_BSDINFO_SIZE)
@@ -518,7 +519,8 @@ class FakeLibproc:
         rec = dict(recs.pop(0) if len(recs) > 1 else recs[0])
         claimed = rec.pop("_size", hc_transport.PROC_BSDINFO_SIZE)
         info = hc_transport.ProcBsdInfo(**rec)
-        ctypes.memmove(buf, ctypes.addressof(info), min(claimed, size))
+        if claimed > 0:
+            ctypes.memmove(buf, ctypes.addressof(info), min(claimed, size))
         return claimed
 
     def _pidpath(self, pid, buf, size):
