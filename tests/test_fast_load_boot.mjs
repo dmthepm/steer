@@ -854,7 +854,7 @@ test("A reviewed context persists the key before dispatch and reuses it after a 
   await b.cdp("Page.reload");
   await b.until(`Number(sessionStorage.getItem("d441_doc")) > ${doc} && steerOpenConfirmed && document.querySelector(".offline-conflict-btn.is-inspect")`, "review row on reopen");
   assert.equal(b.posts().filter(([p])=>p==="/api/dump").length, 1);
-  await b.tap(".offline-conflict-btn.is-inspect");
+  await restoreReview(b);
   const retry = await b.evaluate(`(async () => {
     const send = fetch;
     let receipt, attempt, key;

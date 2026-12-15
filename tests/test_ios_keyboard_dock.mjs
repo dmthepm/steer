@@ -215,6 +215,46 @@ test("dock focus schedules multi-step keyboard sync (rAF + 80/220/420ms) and exp
   assert.equal(homeDock.style.props["--vv-top"], "100px", "expanded Home dock keeps vvTop");
   assert.equal(homeDock.style.props["--kb-offset"], "282px");
   assert.equal(sheet.style.props["--kb-offset"], "314px");
+  assert.equal(env.root.style.props["--vv-bottom"], "530px", "root publishes exact visBottom for Home dock top-pinning");
+});
+
+test("Home and reply docks pin to visualViewport bottom/box while kb-open and re-sync on long input", () => {
+  const css = fs.readFileSync(path.join(ROOT, "static/css/components.css"), "utf8");
+  assert.match(
+    css,
+    /html\.kb-open\s+#composerDock:not\(\.is-expanded\),\s*html\.kb-open\s+\.reply-dock\.is-home:not\(\.is-expanded\)\s*\{[^}]*top:\s*var\(--vv-bottom,\s*auto\);[^}]*bottom:\s*auto;[^}]*transform:\s*translateY\(-100%\);/,
+    "collapsed Home/reply docks pin bottom edge to --vv-bottom instead of standalone 100vh bottom chin",
+  );
+  assert.match(
+    css,
+    /html\.kb-open\s+#composerDock\.is-expanded,\s*html\.kb-open\s+\.reply-dock\.is-home\.is-expanded\s*\{[^}]*top:\s*var\(--vv-top,\s*0px\);[^}]*height:\s*var\(--vv-height,\s*100%\);[^}]*bottom:\s*auto;[^}]*padding-top:\s*calc\(env\(safe-area-inset-top\)\s*\+\s*8px\);[^}]*padding-bottom:\s*8px;/,
+    "expanded Home/reply docks pin to visualViewport box while preserving safe-area-inset-top",
+  );
+
+  // Short visualViewport (tall 3rd-party keyboard + accessory bar or landscape) caps textarea below chrome.
+  const { dock, ta } = makeSheetDock({ sheetRect: { top: 100, bottom: 360, width: 390, height: 260 } });
+  ta.scrollHeight = 400;
+  const env = loadUiHelpers({
+    docks: [dock],
+    innerHeight: 840,
+    clientHeight: 840,
+    vv: { height: 260, offsetTop: 0, width: 390 },
+  });
+  const { ctx, root, timers, rafs } = env;
+  ctx.initComposerDock(dock, { submit() {} });
+  ctx.updateDockKeyboardOffset();
+  assert.equal(root.classList.contains("kb-open"), true);
+  assert.equal(root.style.props["--vv-bottom"], "260px");
+  assert.equal(ta.style.height, "90px", "collapsed textarea stays clear of top status bar in short viewports");
+
+  // Long voice dump / paste while kb-open re-syncs keyboard tracking (debounced, clearing prior timers).
+  const beforeTimers = timers.length;
+  const beforeRafs = rafs.length;
+  ta.value = "A long dictated thought that expands the box all at once.";
+  ta.dispatch("input");
+  for (const fn of env.docListeners.get("input") || []) fn({ target: ta });
+  assert.equal(rafs.length, beforeRafs + 1);
+  assert.deepEqual(timers.slice(beforeTimers).map((t) => t.ms), [80, 220, 420]);
 });
 
 test("single-image Detail gallery omits horizontal scroll-snap and uses eager/sync decoding", () => {

@@ -269,6 +269,24 @@ header {
   transition: none;
 }
 .composer-dock.is-expanded.kb-open { padding-bottom: calc(var(--kb-offset, 0px) + 8px); }
+/* Pin fixed Home docks to the measured visual viewport (from y=0) while the virtual keyboard is open,
+   matching the detail-sheet Layer B pattern so iOS standalone 100vh bottom-chin deltas, long voice dumps,
+   and expand/collapse transitions never tuck the pill behind the keyboard accessory bar. */
+html.kb-open #composerDock:not(.is-expanded),
+html.kb-open .reply-dock.is-home:not(.is-expanded) {
+  top: var(--vv-bottom, auto);
+  bottom: auto;
+  transform: translateY(-100%);
+  transition: none;
+}
+html.kb-open #composerDock.is-expanded,
+html.kb-open .reply-dock.is-home.is-expanded {
+  top: var(--vv-top, 0px);
+  height: var(--vv-height, 100%);
+  bottom: auto;
+  padding-top: calc(env(safe-area-inset-top) + 8px);
+  padding-bottom: 8px;
+}
 html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .composer {
   width: 100%; max-width: 540px; margin: 0 auto; pointer-events: auto;

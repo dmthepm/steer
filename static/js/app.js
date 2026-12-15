@@ -288,7 +288,6 @@ dumpInput.addEventListener("input", e => {
 });
 dumpInput.addEventListener("focus", () => {
   composerEl.classList.add("is-active");
-  setTimeout(updateDockKeyboardOffset, 80);
 });
 dumpInput.addEventListener("blur", () => {
   setTimeout(() => {

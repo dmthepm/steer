@@ -344,7 +344,7 @@ JS_SIZE_BASELINE_BYTES = {
     "state.js": 17_000,
     "system.js": 49_000,
     "theme_boot.js": 3_000,
-    "ui_helpers.js": 42_000,
+    "ui_helpers.js": 43_500,  # moved on review for v0.14.2: visual-viewport keyboard pinning and long-input re-sync
     "undo.js": 8_400,  # moved on review for HS825: the option toast names the choice ("Chose B · Hold until Friday")
 }
 JS_SIZE_HEADROOM = 1.25

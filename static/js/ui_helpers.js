@@ -788,12 +788,12 @@ function composerPillHtml({ id, sendId, placeholder, label, sendLabel, targets =
     </div>`;
 }
 
-// Grow from one 34px row, capped to ~42% of the visual viewport so the pill never crowds the keyboard.
+// Grow from one 34px row, capped to ~42% of the visual viewport (and below its chrome) so the pill never crowds the keyboard or status bar.
 function growComposerInput(ta, expanded) {
   if (!ta || !ta.style) return;
   if (expanded) { ta.style.height = ""; return; }
   const vh = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 700;
-  const maxH = Math.min(340, Math.max(120, Math.round(vh * 0.42)));
+  const maxH = Math.min(340, Math.max(84, Math.min(Math.round(vh * 0.42), vh - 170)));
   ta.style.height = "auto";
   ta.style.height = Math.min(maxH, Math.max(34, ta.scrollHeight || 0)) + "px";
 }
@@ -829,10 +829,10 @@ function toggleComposerDock(dock, forceVal = null) {
   const ta = dock.querySelector("textarea");
   setComposerDockExpanded(dock, next);
   triggerHaptic();
+  syncComposerDock(dock);
   updateDockKeyboardOffset();
   if (next && ta) try { ta.focus({ preventScroll: true }); } catch (_) { ta.focus(); }
-  requestAnimationFrame(() => updateDockKeyboardOffset());
-  setTimeout(updateDockKeyboardOffset, 220);
+  scheduleDockKeyboardSync();
 }
 
 // Programmatic fill (a quick chip) or clear (after send); a clear also folds an expanded dock.
@@ -893,15 +893,13 @@ function toggleComposerExpand(forceVal = null) {
   if (inp && inp.value !== prevDraft) inp.value = prevDraft;
   if (!composerExpanded) window.scrollTo(0, savedComposerScrollY);
   triggerHaptic();
-  updateDockKeyboardOffset();
   syncComposer();
+  updateDockKeyboardOffset();
   if (composerExpanded && inp) {
     try { inp.focus({ preventScroll: true }); } catch (_) { inp.focus(); }
   }
   // Re-sync after iOS Safari finishes keyboard / visualViewport animation frames
-  requestAnimationFrame(() => updateDockKeyboardOffset());
-  setTimeout(updateDockKeyboardOffset, 60);
-  setTimeout(updateDockKeyboardOffset, 220);
+  scheduleDockKeyboardSync();
 }
 
 function syncComposer({ saveDraft = true } = {}) {
@@ -937,15 +935,20 @@ function syncComposer({ saveDraft = true } = {}) {
 
 let _kbScrollTimers = [];
 let _dockKbTimers = [];
+let _dockKbRaf = 0;
 
 function clearDockKeyboardTimers() {
+  if (_dockKbRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(_dockKbRaf);
+  _dockKbRaf = 0;
   for (const t of _dockKbTimers) clearTimeout(t);
   _dockKbTimers = [];
 }
 
 function scheduleDockKeyboardSync() {
   clearDockKeyboardTimers();
-  if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => updateDockKeyboardOffset());
+  if (typeof requestAnimationFrame === "function") {
+    _dockKbRaf = requestAnimationFrame(() => { _dockKbRaf = 0; updateDockKeyboardOffset(); });
+  }
   for (const ms of [80, 220, 420]) _dockKbTimers.push(setTimeout(() => updateDockKeyboardOffset(), ms));
 }
 
@@ -1032,6 +1035,7 @@ function updateDockKeyboardOffset(opts) {
     root.style.setProperty("--kb-offset", rootKb + "px");
     root.style.setProperty("--vv-top", vvTop + "px");
     root.style.setProperty("--vv-height", vvHeight + "px");
+    root.style.setProperty("--vv-bottom", visBottom + "px");
     root.classList.toggle("kb-open", kbOpen);
   }
   for (const dock of document.querySelectorAll(".composer-dock")) {
@@ -1065,6 +1069,17 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
   document.addEventListener("focusin", ev => {
     const t = ev && ev.target;
     if (t && typeof t.closest === "function" && t.closest(".composer-dock")) scheduleDockKeyboardSync();
+  });
+  document.addEventListener("focusout", ev => {
+    const t = ev && ev.target;
+    if (t && typeof t.closest === "function" && t.closest(".composer-dock")) clearDockKeyboardTimers();
+  });
+  document.addEventListener("input", ev => {
+    const t = ev && ev.target;
+    const r = document.documentElement;
+    if (r && r.classList && r.classList.contains("kb-open") && t && typeof t.closest === "function" && t.closest(".composer-dock")) {
+      scheduleDockKeyboardSync();
+    }
   });
 }
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
