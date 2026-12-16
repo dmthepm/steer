@@ -2026,7 +2026,7 @@ def collect_business_pulse(
     pulse = []
     for owner in _FLEET_TEAMS:
         agents = [agent for agent in fleet if agent.get("owner") == owner]
-        working = [agent for agent in agents if agent.get("state") == "working"]
+        working = [agent for agent in agents if agent.get("state") in ("working", "running")]
         starts = [
             ts for agent in working
             if (ts := _pulse_timestamp(agent.get("state_since_ts"))
@@ -3382,7 +3382,7 @@ def load_held_deliveries(
 
 
 def working_fleet(fleet: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    return [agent for agent in fleet if normalize_role_state(agent.get("state"), agent.get("app")) == "working"]
+    return [agent for agent in fleet if normalize_role_state(agent.get("state"), agent.get("app")) in ("working", "running")]
 
 
 # One age rule for a hand-set line, in whole days: it dims after a week and leaves the closed row after two.

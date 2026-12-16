@@ -436,6 +436,24 @@ class DownGuardTests(unittest.TestCase):
         self.sample([ORCH_FINISHED], 600)
         self.assertIsNone(self.card())
 
+    def test_non_shell_running_task_lanes_count_as_working_in_pulse_and_working_fleet(self):
+        quiet_orch = role("harbor-orchestrator", "done", kind="orchestrator", app="claude")
+        running_lane = {"name": "harbor-site-build", "display_label": "Site Build", "role_kind": "task",
+                        "owner": "harbor", "team_label": "Harbor", "state": "running", "app": ""}
+        bare_shell = {"name": "harbor-shell", "display_label": "Shell", "role_kind": "task",
+                      "owner": "harbor", "team_label": "Harbor", "state": "running", "app": "bash"}
+        fleet = [quiet_orch, running_lane, bare_shell]
+        self.assertEqual([a["name"] for a in system_status.working_fleet(fleet)], ["harbor-site-build"])
+        with mock.patch.object(system_status, "_FLEET_TEAMS", ("harbor",)), \
+             mock.patch.object(system_status, "_WORKSPACES_BY_ID",
+                               {"harbor": {"id": "harbor", "orchestrator": "harbor-orchestrator"}}), \
+             mock.patch.object(system_status, "LOCAL_OWNER", "ops"):
+            pulse = system_status.collect_business_pulse(fleet, [], None, now_ts=1_765_000_000.0)
+        self.assertEqual(len(pulse), 1)
+        self.assertEqual(pulse[0]["status"], "working")
+        self.assertEqual(pulse[0]["active_count"], 1)
+        self.assertEqual(pulse[0]["roster_count"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2445,7 +2445,7 @@ function fleetHasTicket(a) {
 /** A fleet agent counts as live when working/blocked/error/shell or holding a ticket. */
 export function isFleetAgentActive(a) {
   const st = fleetState(a);
-  return st === "working" || st === "blocked" || st === "error" || st === "shell" || fleetHasTicket(a);
+  return st === "working" || st === "running" || st === "blocked" || st === "error" || st === "shell" || fleetHasTicket(a);
 }
 
 /** Bare-shell, offline and unverified standing roles are never "idle / ready". */
@@ -2495,7 +2495,7 @@ const LEGACY_PULSE_STATUS = lookupTable({
   quota: "stalled", moving: "working", working: "working", caught_up: "quiet", quiet: "quiet",
 });
 const ROLE_STATUS = lookupTable({
-  working: "working", blocked: "stalled", error: "stalled", shell: "down", offline: "down", finished: "down",
+  working: "working", running: "working", blocked: "stalled", error: "stalled", shell: "down", offline: "down", finished: "down",
   exited: "down", dead: "down", stopped: "down", idle: "quiet", done: "quiet", waiting: "quiet",
 });
 const VENDOR_LABELS = lookupTable({ claude: "claude", codex: "codex", agy: "antigravity", gemini: "gemini", jev: "jev", shell: "shell" });
@@ -2700,7 +2700,7 @@ export function fleetByTeam(fleet, pulse = [], { teamOrder = [], workspaces = []
       const n = p ? ownValue(p, key) : undefined;
       return typeof n === "number" && Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
     };
-    const working = counted("active_count", list.filter((a) => fleetState(a) === "working").length);
+    const working = counted("active_count", list.filter((a) => fleetState(a) === "working" || fleetState(a) === "running").length);
     const roster = Math.max(working, counted("roster_count", list.length));
     const seen = p ? ownValue(p, "seen_ts") : null;
     const seenAge = stale ? staleAgeSec : (typeof seen === "number" && Number.isFinite(seen) && seen > 0 ? Math.max(0, nowSec - seen) : NaN);
@@ -2742,7 +2742,7 @@ export function fleetProviderKey(a) {
   return (typeof model === "string" ? modelProviderKey(model) : "") || ownValue(PROVIDER_APP_KEYS, app) || "";
 }
 
-const LIVE_ROLE_RANK = lookupTable({ error: 0, shell: 0, offline: 0, blocked: 1, working: 2 });
+const LIVE_ROLE_RANK = lookupTable({ error: 0, shell: 0, offline: 0, blocked: 1, working: 2, running: 2 });
 
 /**
  * Live Roles at a glance across the fleet: every working / blocked / error / bare-shell / ticketed role
@@ -2779,7 +2779,7 @@ export function fleetLiveRoles(fleet, { teamOrder = [], workspaces = [], pulse =
       name: String(ownValue(a, "name") ?? ""),
       label: String(ownValue(a, "display_label") || ownValue(a, "name") || "Role"),
       state: st,
-      tone: st === "working" ? "ok" : (st === "blocked" ? "warn" : (st === "shell" || st === "error" || st === "offline" ? "crit" : "unknown")),
+      tone: (st === "working" || st === "running") ? "ok" : (st === "blocked" ? "warn" : (st === "shell" || st === "error" || st === "offline" ? "crit" : "unknown")),
       provider: fleetProviderKey(a),
       ticket,
       ticketUrl: ticket && tm ? String(ownValue(tm, "ticket_url") ?? "") : "",
@@ -3015,7 +3015,7 @@ export function fleetStripParts(data) {
     if (!a || typeof a !== "object") continue;
     teams.add(teamOwner(ownValue(a, "owner")) || "other");
     const st = String(ownValue(a, "state") ?? "").toLowerCase();
-    if (st === "working") working += 1;
+    if (st === "working" || st === "running") working += 1;
     else if (st === "blocked" || st === "error") blocked += 1;
     else if (st === "shell" || (st === "offline" && ownValue(a, "role_kind") === "orchestrator")) down += 1;
   }

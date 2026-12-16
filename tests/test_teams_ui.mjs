@@ -746,3 +746,23 @@ test("Clear waits out the shared Undo window: the line leaves at once, Undo puts
   assert.equal(row("north").priority, undefined);
   assert.doesNotMatch(rowOf(page.scroll.innerHTML, "north"), /Get artists through first payout/);
 });
+
+test("non-interactive running lanes count and render as working rather than quiet dashes", () => {
+  const fleet = [
+    role("north", "north-orchestrator", "done", { role_kind: "orchestrator", app: "claude", state_since_ts: NOW - 300 }),
+    role("north", "north-site-build", "running", { role_kind: "task", app: "" }),
+  ];
+  const model = core.fleetByTeam(fleet, [], { workspaces: [{ id: "north", label: "North" }], nowSec: NOW, staleAgeSec: null });
+  const north = model.teams.find((t) => t.owner === "north");
+  assert.equal(north.status.key, "working");
+  assert.equal(north.working, 1);
+  assert.equal(north.line, "1 of 2 agents · working");
+  assert.deepEqual(north.active.map((r) => `${r.name}:${r.status.key}`), ["north-site-build:working"]);
+  assert.deepEqual(north.quiet.map((r) => r.name), ["north-orchestrator"]);
+  assert.equal(core.isFleetAgentActive(fleet[1]), true);
+  assert.equal(core.fleetStripParts({ fleet, pulse: [] }).working, 1);
+  const live = core.fleetLiveRoles(fleet, { workspaces: [{ id: "north", label: "North" }] });
+  assert.equal(live.show, true);
+  assert.equal(live.rows[0].name, "north-site-build");
+  assert.equal(live.rows[0].tone, "ok");
+});
