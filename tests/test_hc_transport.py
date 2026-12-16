@@ -30,6 +30,11 @@ requires_proc = unittest.skipUnless(
     hc_transport._proc_uid_and_start(os.getpid()) is not None,
     "the local verifier reads process identity from Linux /proc or macOS libproc",
 )
+# The multi-user executable check (installer layouts) runs only where multi-user installs do: Linux.
+requires_procfs_exe = unittest.skipUnless(
+    hc_transport.PROC_BACKEND == "procfs" and hc_transport._proc_uid_and_start(os.getpid()) is not None,
+    "the multi-user executable check reads Linux /proc only",
+)
 
 
 def other_uid_pid():
@@ -67,8 +72,10 @@ class FakeHC:
         raise AssertionError(f"unexpected command {argv!r}")
 
 
-@requires_proc
+@requires_procfs_exe
 class LocalRouteTests(unittest.TestCase):
+    """A multi-user Linux install: the same checks plus the foreground's executable inside an install folder."""
+
     @classmethod
     def setUpClass(cls):
         compiler = shutil.which("cc")
@@ -206,6 +213,151 @@ class LocalRouteTests(unittest.TestCase):
                 fake = FakeHC([self.term()], connect=connect)
                 self.assertEqual(self.deliver(fake).status, "uncertain")
                 self.assertEqual(len(fake.sends), 1)
+
+
+@requires_proc
+class SingleUserRouteTests(unittest.TestCase):
+    """A single-user install (every Mac, a one-login Linux box): hc's report, never a shell, and the foreground
+    process's owner and start time. No installer layout is read, so any build of the agent is reachable."""
+
+    def setUp(self):
+        self.proc = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: (self.proc.terminate(), self.proc.wait(timeout=5)))
+        self.transport = hc_transport.HCTransport(single_user=True)
+
+    def term(self, *, state="idle", pid=None, fg="claude", **fields):
+        term = copy.deepcopy(FIXTURE)
+        term["foreground"].update(name=fg, pid=self.proc.pid if pid is None else pid)
+        term["status"]["state"] = state
+        term.update(fields)
+        return term
+
+    def deliver(self, fake, *, oldest_age_sec=0.0):
+        with mock.patch.object(hc_transport.subprocess, "run", fake):
+            return self.transport.deliver(LOCAL, "ops-orchestrator", "Check the queue", oldest_age_sec=oldest_age_sec)
+
+    def test_no_executable_or_install_folder_is_read(self):
+        self.assertFalse(self.transport.verify_local_exe)
+        with mock.patch.object(hc_transport, "_proc_exe", side_effect=AssertionError("read an executable")):
+            # A version-named native build, a renamed image, a wrapper: hc's agent report plus a non-shell foreground.
+            for fg in ("claude", "2.1.347", "agy.1.old", "node", "claude-wrapper"):
+                with self.subTest(foreground=fg):
+                    fake = FakeHC([self.term(fg=fg)])
+                    self.assertEqual(self.deliver(fake), ("delivered", "t1"))
+                    self.assertEqual(len(fake.sends), 1)
+            result = self.probe_with(self.term(fg="2.1.347"))
+        self.assertEqual((result.reachable, result.ready), (True, True))
+        ident = result.identity
+        self.assertEqual((ident.pid, ident.exe_path, ident.exe_id), (self.proc.pid, None, None))
+        self.assertEqual(ident.process_start, hc_transport._proc_uid_and_start(self.proc.pid)[1])
+
+    def probe_with(self, *terms):
+        fake = FakeHC(terms)
+        with mock.patch.object(hc_transport.subprocess, "run", fake):
+            result = self.transport.probe(LOCAL, "ops-orchestrator")
+        self.assertEqual(fake.sends, [])
+        return result
+
+    def test_a_shell_is_never_the_agent(self):
+        for fg in ("bash", "zsh", "sh", "-zsh", "fish", "dash", "ksh", "tcsh", "nu", ""):
+            with self.subTest(foreground=fg):
+                fake = FakeHC([self.term(fg=fg)])
+                status, detail = self.deliver(fake)
+                self.assertEqual(status, "error")
+                self.assertIn("unverified foreground=", detail)
+                self.assertEqual(fake.sends, [])
+                self.assertFalse(self.probe_with(self.term(fg=fg)).reachable)
+
+    def test_hc_report_must_name_a_live_allowed_agent(self):
+        finished = self.term()
+        finished["state"] = "finished"
+        cases = {
+            "terminal not live": finished,
+            "hc name mismatch": self.term(name="ops-impostor"),
+            "unverified agent app=bash": self.term(status={"app": "bash", "state": "idle"}),
+            "unverified agent app=unknown": self.term(status={"app": None, "state": "idle"}),
+        }
+        for reason, term in cases.items():
+            with self.subTest(reason=reason):
+                fake = FakeHC([term])
+                self.assertEqual(self.deliver(fake), ("error", reason))
+                self.assertEqual(fake.sends, [])
+
+    def test_foreign_uid_and_a_missing_pid_are_refused(self):
+        cases = {"missing foreground pid": self.term(pid=1),
+                 f"foreground pid {self.proc.pid} uid check failed": self.term()}
+        with mock.patch.object(hc_transport, "_proc_uid_and_start", return_value=(os.getuid() + 1, "1")):
+            for reason, term in cases.items():
+                with self.subTest(reason=reason):
+                    fake = FakeHC([term])
+                    self.assertEqual(self.deliver(fake), ("error", reason))
+                    self.assertEqual(fake.sends, [])
+        other_uid = other_uid_pid()
+        if other_uid is not None:  # a real process of another account, through this OS's own reader
+            fake = FakeHC([self.term(pid=other_uid)])
+            self.assertEqual(self.deliver(fake), ("error", f"foreground pid {other_uid} uid check failed"))
+
+    def test_a_restarted_or_swapped_process_is_refused(self):
+        me = os.getuid()
+        # The start time moves while one check runs (PID reuse).
+        with mock.patch.object(hc_transport, "_proc_uid_and_start", side_effect=[(me, "100"), (me, "200")]):
+            fake = FakeHC([self.term()])
+            self.assertEqual(self.deliver(fake), ("error", f"foreground pid {self.proc.pid} changed during verification"))
+        # Or between the first check and the re-check just before the send: same pid, new process.
+        with mock.patch.object(hc_transport, "_proc_uid_and_start",
+                               side_effect=[(me, "100"), (me, "100"), (me, "200"), (me, "200")]):
+            fake = FakeHC([self.term()])
+            self.assertEqual(self.deliver(fake), ("busy", "agent foreground binding changed before send"))
+            self.assertEqual(fake.sends, [])
+        swapped = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: (swapped.terminate(), swapped.wait(timeout=5)))
+        fake = FakeHC([self.term(), self.term(pid=swapped.pid)])
+        self.assertEqual(self.deliver(fake), ("busy", "agent foreground binding changed before send"))
+        self.assertEqual(fake.sends, [])
+
+    def test_every_idle_or_working_send_carries_hcs_own_state_guard(self):
+        for state, age, want in (("idle", 0.0, "idle"), ("working", hc_transport.WORKING_MAX_DEFER_SECONDS, "working"),
+                                 ("done", 0.0, None)):
+            with self.subTest(state=state):
+                fake = FakeHC([self.term(state=state)])
+                self.assertEqual(self.deliver(fake, oldest_age_sec=age), ("delivered", "t1"))
+                (_, request), = fake.sends
+                self.assertEqual(request["params"].get("if"), want)
+        # hc refuses the send when the agent left that state in the gap: a retry later, never a guess.
+        mismatch = lambda req: SimpleNamespace(returncode=10, stderr="", stdout=json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "error": {"message": "status mismatch", "data": {"kind": "status_mismatch"}}}))
+        fake = FakeHC([self.term(state="working")], connect=mismatch)
+        self.assertEqual(self.deliver(fake, oldest_age_sec=hc_transport.WORKING_MAX_DEFER_SECONDS).status, "busy")
+
+    def test_a_reply_to_another_request_is_never_a_delivery(self):
+        for label, rid in (("other id", 2), ("string id", "1"), ("no id", None), ("bool id", True),
+                           ("float id", 1.0)):
+            with self.subTest(reply=label):
+                body = {"jsonrpc": "2.0", "result": {}} if rid is None else {"jsonrpc": "2.0", "id": rid, "result": {}}
+                self.assertEqual(self.reply(body), "uncertain")
+
+    def reply(self, body):
+        fake = FakeHC([self.term()], connect=lambda req: SimpleNamespace(
+            returncode=0, stdout=json.dumps(body) + "\n", stderr=""))
+        status = self.deliver(fake).status
+        self.assertEqual(len(fake.sends), 1)
+        return status
+
+    def test_a_malformed_or_foreign_envelope_is_held_never_retried(self):
+        mismatch = {"message": "status mismatch", "data": {"kind": "status_mismatch"}}
+        # The same status_mismatch is a retry only when it answers this request.
+        self.assertEqual(self.reply({"jsonrpc": "2.0", "id": 1, "error": mismatch}), "busy")
+        for label, body in (
+            ("error for another id", {"jsonrpc": "2.0", "id": 2, "error": mismatch}),
+            ("error with a float id", {"jsonrpc": "2.0", "id": 1.0, "error": mismatch}),
+            ("error with no id", {"jsonrpc": "2.0", "error": mismatch}),
+            ("both result and error", {"jsonrpc": "2.0", "id": 1, "result": {}, "error": mismatch}),
+            ("neither result nor error", {"jsonrpc": "2.0", "id": 1}),
+            ("error is not an object", {"jsonrpc": "2.0", "id": 1, "error": "status_mismatch"}),
+            ("not an object", [1]),
+        ):
+            with self.subTest(reply=label):
+                self.assertEqual(self.reply(body), "uncertain")
 
 
 class GateRouteTests(unittest.TestCase):
@@ -453,65 +605,15 @@ class FakeFn:
         return self.fn(*args)
 
 
-def region_vnode(path_or_stat, *, address=0x1_0000_0000, size=0x4000, prot=hc_transport.VM_PROT_EXECUTE | 1,
-                 vtype=hc_transport.VREG, **stat_overrides):
-    st = path_or_stat if isinstance(path_or_stat, os.stat_result) else os.stat(path_or_stat)
-    rec = hc_transport.ProcRegionWithPathInfo()
-    rec.prp_prinfo.pri_protection = prot
-    rec.prp_prinfo.pri_address = address
-    rec.prp_prinfo.pri_size = size
-    vst = rec.prp_vip.vip_vi.vi_stat
-    vst.vst_dev = stat_overrides.get("vst_dev", st.st_dev & 0xFFFFFFFF)
-    vst.vst_mode = stat_overrides.get("vst_mode", st.st_mode & 0xFFFF)
-    vst.vst_nlink = stat_overrides.get("vst_nlink", st.st_nlink)
-    vst.vst_ino = stat_overrides.get("vst_ino", st.st_ino)
-    vst.vst_uid = stat_overrides.get("vst_uid", st.st_uid)
-    vst.vst_gid = stat_overrides.get("vst_gid", st.st_gid)
-    rec.prp_vip.vip_vi.vi_type = vtype
-    if isinstance(path_or_stat, (str, Path)):
-        rec.prp_vip.vip_path = os.fsencode(os.path.realpath(path_or_stat))[: hc_transport.MAXPATHLEN - 1]
-    return rec
-
-
 class FakeLibproc:
-    """proc_pidinfo/proc_pidpath answering from tables. procs[pid] is a list of proc_bsdinfo field dicts, one per
-    call (the last repeats), each optionally with "_size" for the byte count the kernel claims; paths[pid] is the
-    executable path bytes; regions[pid] is an optional list of ProcRegionWithPathInfo (defaults to a PAGEZERO +
-    live __TEXT region from stat(paths[pid]))."""
+    """proc_pidinfo answering PROC_PIDTBSDINFO from a table. procs[pid] is a list of proc_bsdinfo field dicts, one
+    per call (the last repeats), each optionally with "_size" for the byte count the kernel claims."""
 
-    def __init__(self, procs, paths=None, regions=None):
+    def __init__(self, procs):
         self.procs = {pid: list(recs) for pid, recs in procs.items()}
-        self.paths = dict(paths or {})
-        self.regions = None if regions is None else {pid: list(recs) for pid, recs in regions.items()}
         self.proc_pidinfo = FakeFn(self._pidinfo)
-        self.proc_pidpath = FakeFn(self._pidpath)
-
-    def _default_regions(self, pid):
-        raw = self.paths.get(pid)
-        if not raw or b"\0" in raw or not raw.startswith(b"/"):
-            return []
-        try:
-            resolved = Path(os.fsdecode(raw)).resolve(strict=True)
-            st = os.stat(resolved)
-        except (OSError, RuntimeError, ValueError):
-            return []
-        pagezero = hc_transport.ProcRegionWithPathInfo()
-        pagezero.prp_prinfo.pri_address = 0
-        pagezero.prp_prinfo.pri_size = 0x1_0000_0000
-        return [pagezero, region_vnode(st)]
 
     def _pidinfo(self, pid, flavor, arg, buf, size):
-        if flavor == hc_transport.PROC_PIDREGIONPATHINFO:
-            assert size == hc_transport.PROC_REGIONWITHPATHINFO_SIZE
-            recs = self._default_regions(pid) if self.regions is None else self.regions.get(pid, [])
-            for rec in recs:
-                end = rec.prp_prinfo.pri_address + rec.prp_prinfo.pri_size
-                if end > arg or (rec.prp_prinfo.pri_size == 0 and rec.prp_prinfo.pri_address >= arg):
-                    claimed = getattr(rec, "_size", hc_transport.PROC_REGIONWITHPATHINFO_SIZE)
-                    if claimed > 0:
-                        ctypes.memmove(buf, ctypes.addressof(rec), min(claimed, size))
-                    return claimed
-            return 0
         assert (flavor, arg, size) == (hc_transport.PROC_PIDTBSDINFO, 0, hc_transport.PROC_BSDINFO_SIZE)
         recs = self.procs.get(pid)
         if not recs:
@@ -523,14 +625,6 @@ class FakeLibproc:
             ctypes.memmove(buf, ctypes.addressof(info), min(claimed, size))
         return claimed
 
-    def _pidpath(self, pid, buf, size):
-        assert size == hc_transport.PROC_PIDPATHINFO_MAXSIZE
-        raw = self.paths.get(pid)
-        if raw is None:
-            return 0
-        ctypes.memmove(buf, raw, len(raw))
-        return len(raw)
-
 
 def bsd(pid, *, uid=None, start=(1_765_000_000, 123_456), **fields):
     uid = os.getuid() if uid is None else uid
@@ -541,27 +635,9 @@ def bsd(pid, *, uid=None, start=(1_765_000_000, 123_456), **fields):
 
 
 class DarwinLibprocTests(unittest.TestCase):
-    """The macOS process checks, run on every OS against a fake libproc: same answers, same refusals as procfs."""
+    """The macOS process check (owner and start time), run on every OS against a fake libproc."""
 
     PID = 4242
-
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(os.path.realpath(tmp.name))
-        self.root.chmod(0o755)
-        self.install = self.root / "install"
-        self.exe = self.make_exe(self.install / "bin/claude")
-
-    def make_exe(self, path, mode=0o755):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        for folder in (path.parent, *path.parent.parents):
-            if folder == self.root:
-                break
-            folder.chmod(0o755)
-        path.write_bytes(b"\xcf\xfa\xed\xfe")
-        path.chmod(mode)
-        return path
 
     def use(self, lib):
         for name, value in (("PROC_BACKEND", "libproc"), ("_LIBPROC", lib), ("_LIBPROC_LOADED", True)):
@@ -569,11 +645,6 @@ class DarwinLibprocTests(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         return lib
-
-    def check(self, *, roots=None, strict=()):
-        return hc_transport._check_local_agent_exe(self.PID, "claude", {"claude": roots or (self.install,)},
-                                                   trusted_root_prefix="", versioned_roots={},
-                                                   strict_roots=strict)
 
     def test_proc_bsdinfo_layout_matches_the_darwin_header(self):
         # <sys/proc_info.h> on LP64: 12 u32, comm[16], name[32], 5 u32, i32 nice, two u64 start fields.
@@ -607,28 +678,16 @@ class DarwinLibprocTests(unittest.TestCase):
                 self.use(FakeLibproc({self.PID: [rec]}))
                 self.assertIsNone(hc_transport._proc_uid_and_start(self.PID))
 
-    def test_proc_regionwithpathinfo_layout_matches_the_darwin_header(self):
-        # <sys/proc_info.h> on LP64: proc_regioninfo (96) + vnode_info (152) + vip_path[1024] = 1272.
-        self.assertEqual(struct.calcsize("=4IQ14I2Q"), hc_transport.PROC_REGIONINFO_SIZE)
-        self.assertEqual(struct.calcsize("=IHHQII10qiIII2q"), hc_transport.VINFO_STAT_SIZE)
-        self.assertEqual(ctypes.sizeof(hc_transport.ProcRegionWithPathInfo), 1272)
-        self.assertEqual(hc_transport.ProcRegionWithPathInfo.prp_vip.offset, 96)
-        self.assertEqual(hc_transport.VnodeInfo.vi_type.offset, 136)
-        self.assertEqual(hc_transport.VnodeInfoPath.vip_path.offset, 152)
-
     def test_self_test_refuses_a_libproc_that_misreads_this_process(self):
         me = os.getpid()
-        me_exe = os.fsencode(self.exe)
-        wrong_vnode = region_vnode(self.exe, vst_ino=self.exe.stat().st_ino + 1)
-        for label, rec, paths, regions, ok in (
-            ("matches", bsd(me), {me: me_exe}, None, True),
-            ("wrong pid", bsd(me + 1), {me: me_exe}, None, False),
-            ("wrong uid", bsd(me, uid=os.getuid() + 1), {me: me_exe}, None, False),
-            ("missing pidpath", bsd(me), {}, None, False),
-            ("mismatched vnode", bsd(me), {me: me_exe}, {me: [wrong_vnode]}, False),
+        for label, rec, ok in (
+            ("matches", bsd(me), True),
+            ("wrong pid", bsd(me + 1), False),
+            ("wrong uid", bsd(me, uid=os.getuid() + 1), False),
+            ("short record", {**bsd(me), "_size": 120}, False),
         ):
             with self.subTest(case=label):
-                lib = FakeLibproc({me: [rec]}, paths, regions)
+                lib = FakeLibproc({me: [rec]})
                 with mock.patch.object(hc_transport, "_LIBPROC_LOADED", False), \
                         mock.patch.object(hc_transport, "_LIBPROC", None), \
                         mock.patch.object(hc_transport.ctypes, "CDLL", return_value=lib) as cdll, \
@@ -641,116 +700,28 @@ class DarwinLibprocTests(unittest.TestCase):
                 mock.patch.object(hc_transport.ctypes, "CDLL", side_effect=OSError("no libSystem")):
             self.assertIsNone(hc_transport._load_libproc())
 
-    def test_executable_in_an_allowed_folder_is_accepted(self):
-        lib = self.use(FakeLibproc({self.PID: [bsd(self.PID)]}, {self.PID: os.fsencode(self.exe)}))
-        st = self.exe.stat()
-        self.assertEqual(self.check(), ((str(self.exe), (st.st_dev, st.st_ino)), ""))
-        self.assertEqual(lib.proc_pidpath.calls, 1)
-        self.assertGreaterEqual(lib.proc_pidinfo.calls, 2, "pid identity is read before and after the path")
+    def test_macos_never_reads_an_executable_or_an_install_folder(self):
+        self.use(FakeLibproc({self.PID: [bsd(self.PID)]}))
+        self.assertEqual(hc_transport._proc_exe(self.PID), (None, hc_transport.EXE_PROOF_NEEDS_PROCFS))
+        self.assertFalse(hc_transport.checks_local_exe(False), "no executable proof off Linux")
+        self.assertFalse(hc_transport.HCTransport(single_user=False).verify_local_exe)
+        self.assertFalse(hc_transport.HCTransport(single_user=True).verify_local_exe)
 
-    def test_unreadable_or_malformed_path_is_refused(self):
-        for label, raw in (("proc_pidpath fails", None), ("relative", b"bin/claude"),
-                           ("embedded nul", os.fsencode(self.exe) + b"\0x"),
-                           ("missing file", os.fsencode(self.install / "bin/gone/claude"))):
-            with self.subTest(case=label):
-                paths = {} if raw is None else {self.PID: raw}
-                self.use(FakeLibproc({self.PID: [bsd(self.PID)]}, paths))
-                self.assertEqual(self.check(), (None, "executable unreadable"))
-
-    def test_recycled_pid_between_reads_is_refused(self):
-        later = bsd(self.PID, start=(1_765_000_999, 0))
-        self.use(FakeLibproc({self.PID: [bsd(self.PID), later]}, {self.PID: os.fsencode(self.exe)}))
-        self.assertEqual(self.check(), (None, "process changed while its executable was read"))
-        self.use(FakeLibproc({}, {self.PID: os.fsencode(self.exe)}))  # gone before its identity could be read
-        self.assertEqual(self.check(), (None, "executable unreadable"))
-
-    def test_replaced_or_unlinked_executable_while_process_is_alive_is_refused(self):
-        old_vnode = region_vnode(self.exe)
-        replacement = self.make_exe(self.install / "bin/claude.new")
-        os.replace(replacement, self.exe)  # new inode at the same pathname while the live process maps the old vnode
-        self.use(FakeLibproc({self.PID: [bsd(self.PID)]}, {self.PID: os.fsencode(self.exe)},
-                             {self.PID: [old_vnode]}))
-        self.assertEqual(self.check(), (None, "live executable vnode does not match file on disk"))
-
-        for label, bad_region, expected in (
-            ("unlinked live vnode", region_vnode(self.exe, vst_nlink=0),
-             "live executable vnode does not match file on disk"),
-            ("vnode mode drift", region_vnode(self.exe, vst_mode=0o100777),
-             "live executable vnode does not match file on disk"),
-            ("vnode uid drift", region_vnode(self.exe, vst_uid=os.getuid() + 1),
-             "live executable vnode does not match file on disk"),
-            ("no executable region", [region_vnode(self.exe, prot=0)], "live executable vnode unreadable"),
-            ("zero-size stalled region", [region_vnode(self.exe, prot=0, size=0)], "live executable vnode unreadable"),
-        ):
-            with self.subTest(case=label):
-                regs = bad_region if isinstance(bad_region, list) else [bad_region]
-                self.use(FakeLibproc({self.PID: [bsd(self.PID)]}, {self.PID: os.fsencode(self.exe)},
-                                     {self.PID: regs}))
-                self.assertEqual(self.check(), (None, expected))
-
-    def test_same_executable_checks_as_linux(self):
-        cases = {
-            "executable is world-writable": self.make_exe(self.install / "ww/claude", 0o757),
-            "executable name is not claude": self.make_exe(self.install / "bin/claude-helper"),
-            hc_transport.EXE_OUTSIDE_ROOTS: self.make_exe(self.root / "elsewhere/claude"),
-        }
-        for why, exe in cases.items():
-            with self.subTest(why=why):
-                self.use(FakeLibproc({self.PID: [bsd(self.PID)]}, {self.PID: os.fsencode(exe)}))
-                self.assertEqual(self.check(), (None, why))
-
-    def test_symlink_out_of_the_allowed_folder_is_refused(self):
-        outside = self.make_exe(self.root / "outside/claude")
-        link = self.install / "bin/link/claude"
-        link.parent.mkdir()
-        link.symlink_to(outside)
-        self.use(FakeLibproc({self.PID: [bsd(self.PID)]}, {self.PID: os.fsencode(link)}))
-        self.assertEqual(self.check(), (None, hc_transport.EXE_OUTSIDE_ROOTS))
-
-    def test_shared_install_folders_need_a_closed_folder_chain(self):
-        exe = self.make_exe(self.install / "Cellar/claude/2.0/bin/claude")
-        self.use(FakeLibproc({self.PID: [bsd(self.PID)]}, {self.PID: os.fsencode(exe)}))
-        self.assertEqual(self.check(strict={self.install})[1], "")
-        self.addCleanup(lambda: [f.chmod(0o755) for f in (self.install, exe.parent, exe.parents[2])])
-        for folder, mode in ((exe.parent, 0o775), (exe.parents[2], 0o757), (self.install, 0o775)):
-            with self.subTest(folder=str(folder.relative_to(self.root)), mode=oct(mode)):
-                folder.chmod(mode)
-                self.assertEqual(self.check(strict={self.install}),
-                                 (None, f"install folder {folder} is group- or world-writable"))
-                self.assertEqual(self.check()[1], "", "an operator-configured folder keeps the Linux rule")
-                folder.chmod(0o755)
-        exe.chmod(0o775)
-        self.assertEqual(self.check(strict={self.install}),
-                         (None, "executable under a shared install folder is group- or world-writable"))
-        exe.chmod(0o755)
-        if os.getuid() != 0:
-            with mock.patch.object(hc_transport.os, "getuid", return_value=os.getuid() + 1), \
-                    mock.patch.object(hc_transport, "_libproc_uid_and_start",
-                                      return_value=(os.getuid() + 1, "1.000000")):
-                why = self.check(strict={self.install})[1]
-            self.assertEqual(why, "executable is owned by another user")
-
-    def test_macos_default_folders_are_strict_and_linux_has_none(self):
-        home = Path.home()
-        roots = hc_transport.platform_exe_roots(home, "darwin")
-        for root in (home / ".local", home / ".npm-global", home / ".nvm", Path("/opt/homebrew"),
-                     Path("/usr/local")):
-            self.assertIn(root, roots)
-        self.assertNotIn(Path("/Applications"), roots, "root:admin 0775 could never pass the strict check")
-        self.assertEqual(hc_transport.platform_exe_roots(home, "linux"), ())
-        self.assertEqual(hc_transport.STRICT_LOCAL_AGENT_EXE_ROOTS,
-                         frozenset(hc_transport.PLATFORM_LOCAL_AGENT_EXE_ROOTS))
-        for app, prefixes in hc_transport.DEFAULT_LOCAL_AGENT_EXE_PREFIXES.items():
-            self.assertEqual(prefixes[:len(hc_transport.BUILTIN_LOCAL_AGENT_EXE_PREFIXES[app])],
-                             hc_transport.BUILTIN_LOCAL_AGENT_EXE_PREFIXES[app], "narrow folders match first")
-
-    def test_doctor_judges_macos_folders_with_the_same_strict_rule(self):
-        env = SimpleNamespace(system="Darwin", paths=SimpleNamespace(home=self.root))
-        transport = steer_setup._doctor_transport(env, {"runtime": {}})
-        self.assertIn(self.root / ".local", transport.local_exe_prefixes["claude"])
-        self.assertIn(self.root / ".local", transport.strict_exe_roots)
-        env.system = "Linux"
-        self.assertEqual(steer_setup._doctor_transport(env, {"runtime": {}}).strict_exe_roots, frozenset())
+    def test_doctor_checks_installer_layouts_only_for_a_multi_user_linux_config(self):
+        home = Path(tempfile.gettempdir()) / "doctor-home"
+        for system, single_user, want in (("Darwin", True, False), ("Darwin", False, False),
+                                          ("Linux", True, False), ("Linux", False, True)):
+            with self.subTest(system=system, single_user=single_user):
+                env = SimpleNamespace(system=system, paths=SimpleNamespace(home=home))
+                cfg = {"runtime": {"single_user": single_user, "local_app_roots": {"codex": ["/opt/codex"]}}}
+                transport = steer_setup._doctor_transport(env, cfg)
+                self.assertEqual(transport.verify_local_exe, want)
+                # One table of install folders, shared with delivery and rescues.
+                self.assertEqual((transport.local_exe_prefixes, transport.versioned_exe_roots),
+                                 hc_transport.local_exe_roots(home, {"codex": ["/opt/codex"]}))
+        self.assertIn(Path("/opt/codex"), transport.local_exe_prefixes["codex"])
+        self.assertEqual(hc_transport.local_exe_roots(home)[1],
+                         {"claude": (home / ".local/share/claude/versions",)})
 
 
 class DarwinPeerCredentialTests(unittest.TestCase):
@@ -785,40 +756,9 @@ class DarwinPeerCredentialTests(unittest.TestCase):
         sock_cls.return_value.sendall.assert_not_called()
 
 
-@requires_proc
-class StrictRootRealProcessTests(unittest.TestCase):
-    """The strict folder chain on a real running process, through this OS's own process reader."""
-
-    def test_group_writable_folder_under_a_strict_root_is_refused(self):
-        compiler = shutil.which("cc")
-        if not compiler:
-            self.skipTest("the agent executable fixture needs a C compiler")
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(os.path.realpath(tmp.name)) / "brew"
-        exe = root / "bin/claude"
-        exe.parent.mkdir(parents=True)
-        for folder in (root, exe.parent):
-            folder.chmod(0o755)  # whatever the umask
-        subprocess.run([compiler, "-x", "c", "-o", str(exe), "-"], check=True, capture_output=True, text=True,
-                       input="#include <unistd.h>\nint main(void) { for (;;) pause(); }\n")
-        exe.chmod(0o755)
-        proc = subprocess.Popen([str(exe)])
-        self.addCleanup(lambda: (proc.terminate(), proc.wait(timeout=5)))
-        for _ in range(200):  # until the kernel shows the new image
-            found, _ = hc_transport._proc_exe(proc.pid)
-            if found and os.path.realpath(found[0]) == str(exe):
-                break
-            threading.Event().wait(0.01)
-
-        def check():
-            return hc_transport._check_local_agent_exe(proc.pid, "claude", {"claude": (root,)},
-                                                       trusted_root_prefix="", versioned_roots={},
-                                                       strict_roots={root})
-        self.assertEqual(check()[0][0], str(exe))
-        exe.parent.chmod(0o775)
-        self.addCleanup(exe.parent.chmod, 0o755)
-        self.assertEqual(check(), (None, f"install folder {exe.parent} is group- or world-writable"))
+@requires_procfs_exe
+class ReplacedExecutableTests(unittest.TestCase):
+    """The multi-user executable check on a real running process, through Linux /proc."""
 
     def test_replaced_executable_while_process_is_alive_is_never_verified_as_replacement(self):
         compiler = shutil.which("cc")
@@ -826,12 +766,10 @@ class StrictRootRealProcessTests(unittest.TestCase):
             self.skipTest("the agent executable fixture needs a C compiler")
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        root = Path(os.path.realpath(tmp.name)) / "brew"
+        root = Path(os.path.realpath(tmp.name)) / "install"
         exe = root / "bin/claude"
         replacement = root / "bin/claude.new"
         exe.parent.mkdir(parents=True)
-        for folder in (root, exe.parent):
-            folder.chmod(0o755)
         src = "#include <unistd.h>\nint main(void) { for (;;) pause(); }\n"
         for target in (exe, replacement):
             subprocess.run([compiler, "-x", "c", "-o", str(target), "-"], check=True, capture_output=True,
@@ -850,19 +788,15 @@ class StrictRootRealProcessTests(unittest.TestCase):
 
         def check():
             return hc_transport._check_local_agent_exe(proc.pid, "claude", {"claude": (root,)},
-                                                       trusted_root_prefix="", versioned_roots={},
-                                                       strict_roots={root})
+                                                       trusted_root_prefix="", versioned_roots={})
 
         self.assertEqual(check(), ((str(exe), (st_old.st_dev, st_old.st_ino)), ""))
         os.replace(replacement, exe)
         res, why = check()
-        if hc_transport.PROC_BACKEND == "libproc":
-            self.assertIsNone(res)
-            self.assertEqual(why, "live executable vnode does not match file on disk")
-        else:
-            self.assertIsNotNone(res)
-            self.assertEqual(res[1], (st_old.st_dev, st_old.st_ino))
-            self.assertNotEqual(res[1], (st_new.st_dev, st_new.st_ino))
+        # /proc/<pid>/exe stats the running image itself, never the file now at its path.
+        self.assertIsNotNone(res, why)
+        self.assertEqual(res[1], (st_old.st_dev, st_old.st_ino))
+        self.assertNotEqual(res[1], (st_new.st_dev, st_new.st_ino))
 
 
 class DaemonHandoffTests(unittest.TestCase):

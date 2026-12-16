@@ -6,7 +6,7 @@ Use the 5-question interview in `SKILL.md` to choose **one** situation below, th
 
 | Situation | Offer and limit |
 | --- | --- |
-| Solo Mac | The full loop to try today: the deck, push, and phone replies to local agents (delivery checks the process through macOS `libproc`). Explain the sleep limit, and that host pressure reads only load and disk on macOS. Recommend it as a try-it-now setup; once it clicks, a Linux agent host with the Mac as a thin client. Never waive the process check that delivery makes. |
+| Solo Mac | The full loop to try today: the deck, push, and phone replies to local agents (delivery refuses shells and checks the foreground process's owner and start time through macOS `libproc`). Explain the sleep limit, that host pressure reads only load and disk on macOS, and that the reboot-recovery hook is Linux-only. Recommend it as a try-it-now setup; once it clicks, a Linux agent host with the Mac as a thin client. Never waive the process check that delivery makes. |
 | Solo Linux, even with many workspaces | Rootless `steer init --service`, private state and local `hc` under one login. Verify each workspace's route with a real reply the operator approves. Offer continuous monitoring only on a box with suitable uptime. |
 | Separate Linux accounts | Run the administrator recipe below **before** `steer init`. Missing infrastructure blocks isolated delivery: never silently collapse the accounts into one. |
 | Remote client | Pair to the one server and never start a second server. Run `steer doctor --phase remote` only on a client that uses the Herdr remote profile; a browser-only client just opens the server's HTTPS URL. Desktop is optional; delivery still goes through `hc` on the server. |

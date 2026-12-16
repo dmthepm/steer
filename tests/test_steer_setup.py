@@ -890,6 +890,36 @@ class DoctorExposePhoneHerdrTests(SetupTestBase):
         self.assertEqual(_by_id(checks, "hc.shop")["status"], "fail")
         self.assertIn("foreground agent", _by_id(checks, "hc.shop")["fix"])
 
+    def test_macos_herdr_doctor_judges_like_single_user_delivery(self) -> None:
+        # A native Claude build named by version (any installer layout), a shell, and no Linux-only advice.
+        self.init(workspace=["ops:Ops:ops-orchestrator", "shop:Shop:shop-orchestrator"])
+        fg = {"ops-orchestrator": "2.1.347", "shop-orchestrator": "zsh"}
+
+        def run(argv, **_k):
+            if len(argv) >= 3 and Path(argv[0]).name == "hc" and argv[1] == "get":
+                return _proc(0, json.dumps({"address": "t1", "name": argv[2], "state": "live",
+                                            "foreground": {"name": fg[argv[2]], "pid": os.getpid()},
+                                            "status": {"app": "claude", "state": "idle"}}))
+            return _proc(0)
+
+        checks = steer_setup.phase_herdr(self.make_env(run=run, system="Darwin"))
+        self.assertEqual(_by_id(checks, "hc.ops")["status"], "pass", _by_id(checks, "hc.ops"))
+        shop = _by_id(checks, "hc.shop")
+        self.assertEqual((shop["status"], shop["detail"]), ("fail", "unverified foreground=zsh for app=claude"))
+        recovery = _by_id(checks, "herdr.recovery")
+        self.assertEqual(recovery["status"], "pass")
+        self.assertIn("Linux-only", recovery["detail"])
+        self.assertFalse([c for c in checks if c["id"].startswith("hc.recovery")])
+        for row in checks:
+            self.assertNotIn("local_app_roots", row.get("fix", ""), row)
+            self.assertNotIn("--herdr-recovery", row.get("fix", ""), row)
+        # A multi-user Linux config keeps its install-folder advice.
+        cfg = json.loads(self.paths.config.read_text())
+        cfg["runtime"]["single_user"] = False
+        self.paths.config.write_text(json.dumps(cfg))
+        checks = steer_setup.phase_herdr(self.make_env(run=run))
+        self.assertIn("runtime.local_app_roots", _by_id(checks, "hc.ops")["fix"])
+
     def test_herdr_doctor_passes_verified_working_local_agent_and_fails_blocked(self) -> None:
         self.init(workspace=["ops:Ops:ops-orchestrator", "shop:Shop:shop-orchestrator"])
         terms = {

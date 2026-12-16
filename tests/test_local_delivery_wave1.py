@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import desk_d
+import hc_transport
 import steer_cli
 import steer_config
 import steer_setup
@@ -24,6 +25,10 @@ import webpush
 requires_proc = unittest.skipUnless(
     desk_d._proc_uid_and_start(os.getpid()) is not None,
     "the real local verifier reads process identity from Linux /proc or macOS libproc",
+)
+requires_procfs_exe = unittest.skipUnless(
+    hc_transport.PROC_BACKEND == "procfs" and desk_d._proc_uid_and_start(os.getpid()) is not None,
+    "the multi-user executable check reads Linux /proc only",
 )
 
 
@@ -47,7 +52,9 @@ class LocalDeliveryTests(unittest.TestCase):
         cfg = copy.deepcopy(steer_config.DEFAULT_STARTER_CONFIG)
         cfg['runtime']['local_app_roots'] = {'claude': [str(self.install)]}
         self.cfg = steer_config.validate_config(cfg)
-        self.transport = desk_d.HCTransport(single_user=True, local_exe_prefixes={
+        self.transport = desk_d.HCTransport(single_user=True)
+        # A multi-user install's executable check, as its scheduled wakes and rescues run it (local route).
+        self.strict = desk_d.HCTransport(single_user=True, verify_local_exe=True, local_exe_prefixes={
             app: tuple(Path(p) for p in paths) for app, paths in self.cfg['runtime']['local_app_roots'].items()
         })
 
@@ -55,33 +62,41 @@ class LocalDeliveryTests(unittest.TestCase):
         self.proc.terminate()
         self.proc.wait(timeout=5)
 
-    def verify(self, term=None, **kw):
-        return self.transport._verify_local_term('ops-orchestrator', self.term if term is None else term, oldest_age_sec=0, **kw)
+    def verify(self, term=None, transport=None, **kw):
+        return (transport or self.transport)._verify_local_term(
+            'ops-orchestrator', self.term if term is None else term, oldest_age_sec=0, **kw)
 
-    @requires_proc
+    @requires_procfs_exe
     def test_live_schema_aliases_with_real_executable_and_configured_root(self):
         for alias in ('claude-code', 'claude_code', 'claude'):
             with self.subTest(alias=alias):
                 self.term['status']['app'] = alias
-                binding, reason = self.verify()
+                binding, reason = self.verify(transport=self.strict)
                 self.assertIsNotNone(binding, reason)
                 self.assertEqual(binding[5], 'claude')
                 self.assertEqual(binding[3], str(self.install / 'claude'))
 
-    def test_shell_unknown_and_untrusted_executable_fail_closed(self):
-        for app, fg in [('bash', 'bash'), ('python3', 'python3'), ('unknown', 'claude'), ('claude-code', 'sh'), ('claude-code', 'zsh'), ('claude-code', 'python3')]:
-            with self.subTest(app=app, foreground=fg):
-                term = copy.deepcopy(self.term)
-                term['status']['app'], term['foreground']['name'] = app, fg
-                binding, reason = self.verify(term)
-                self.assertIsNone(binding)
-                self.assertEqual(reason[0], 'error')
-        self.transport.local_exe_prefixes = {'claude': (self.root / 'untrusted',)}
-        self.assertEqual(self.verify()[1][0], 'error')
-        self.transport.local_exe_prefixes = {'claude': (self.root,)}
+    def test_shell_and_unknown_app_fail_closed(self):
+        for app, fg in [('bash', 'bash'), ('python3', 'python3'), ('unknown', 'claude'), ('claude-code', 'sh'), ('claude-code', 'zsh'), ('claude-code', '-zsh'), ('claude-code', '')]:
+            for transport in (self.transport, self.strict):
+                with self.subTest(app=app, foreground=fg, checks_exe=transport.verify_local_exe):
+                    term = copy.deepcopy(self.term)
+                    term['status']['app'], term['foreground']['name'] = app, fg
+                    binding, reason = self.verify(term, transport)
+                    self.assertIsNone(binding)
+                    self.assertEqual(reason[0], 'error')
+
+    @requires_procfs_exe
+    def test_untrusted_executable_fails_closed_on_a_multi_user_install(self):
+        term = copy.deepcopy(self.term)
+        term['foreground']['name'] = 'python3'  # any non-shell name passes a single-user install
+        self.assertEqual(self.verify(term, self.strict)[1], ('error', 'unverified foreground=python3 for app=claude'))
+        self.strict.local_exe_prefixes = {'claude': (self.root / 'untrusted',)}
+        self.assertEqual(self.verify(transport=self.strict)[1][0], 'error')
+        self.strict.local_exe_prefixes = {'claude': (self.root,)}
         # A shell/Python process cannot pass by claiming a supported name in hc JSON.
         self.term['foreground']['pid'] = os.getpid()
-        self.assertIsNone(self.verify()[0])
+        self.assertIsNone(self.verify(transport=self.strict)[0])
 
     @requires_proc
     def test_busy_and_dry_verification_are_distinct(self):

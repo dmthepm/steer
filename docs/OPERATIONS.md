@@ -5,9 +5,13 @@ Reference notes for running Steer day to day. Setup itself is in the [README](..
 ## Local delivery and phone diagnostics
 
 Local agent app aliases share one allowlist. `runtime.local_apps` can restrict it to
-canonical names (`claude`, `codex`, `antigravity`); `runtime.local_app_roots` adds
-reviewed executable install directories. Shells remain refused. Doctor checks each
-local workspace with the same UID, process and executable verifier as delivery.
+canonical names (`claude`, `codex`, `antigravity`). Shells remain refused. Delivery
+checks Herdr's report (live terminal, exact name, allowed app, a foreground that is
+not a shell) and the foreground process's owner and start time, again just before
+the send. A multi-user Linux install also checks the agent's executable against
+reviewed install folders; `runtime.local_app_roots` adds folders to that check and
+does nothing on a single-user install. Doctor checks each local workspace with the
+same verifier as delivery.
 Unverifiable targets consume delivery retries and become held; queued deliveries
 older than ten minutes warn in System health.
 

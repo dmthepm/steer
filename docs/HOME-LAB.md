@@ -32,7 +32,7 @@ A USD 200 to 400 used mini PC (a Dell OptiPlex Micro, Beelink, Intel NUC, or sim
 On macOS, Steer runs the same core loop as Linux:
 
 - The mobile PWA deck, SQLite WAL ledger, offline outbox, and Web Push notifications.
-- Native reply delivery to local agents in Herdr (`hc`), verified through macOS `libproc` (`proc_pidinfo`, `proc_pidpath`, and live mapped executable vnode checks via `PROC_PIDREGIONPATHINFO`) plus `LOCAL_PEERCRED` on gate sockets.
+- Native reply delivery to local agents in Herdr (`hc`): Herdr must report the agent, the foreground must not be a shell, and macOS `libproc` (`proc_pidinfo`) proves the foreground process is yours and unchanged. No installer layout is read, so agent updates do not break delivery. Gate sockets check the peer with `LOCAL_PEERCRED`.
 - `steer init --service`, which writes rootless `launchd` LaunchAgents for the server and sync timer.
 - Optional Herdr Desktop Mission Control (`steer init --herdr-mods`).
 

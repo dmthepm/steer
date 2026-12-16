@@ -49,8 +49,11 @@ class PinAndReleaseTests(unittest.TestCase):
         self.assertIn("hc.recovery.<name>", ref)
 
     def test_fix_line_is_one_exact_line(self):
-        line = herdr_recovery.fix_line("ops-orchestrator")
+        line = herdr_recovery.fix_line("ops-orchestrator", "linux")
         self.assertTrue(line.startswith("steer init --herdr-recovery, then restart the agent in ops-orchestrator"))
+        # The hook reads Linux /proc: a Mac gets the restart alone, never a Linux-only setup step.
+        self.assertEqual(herdr_recovery.fix_line("ops-orchestrator", "darwin"),
+                         line.removeprefix("steer init --herdr-recovery, then "))
         self.assertIn("claude --continue", line)
         self.assertIn("codex resume --last", line)
         self.assertIn("agy --continue", line)

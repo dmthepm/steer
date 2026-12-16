@@ -1557,7 +1557,7 @@ RESCUER_FIXES = {
     "state": "let it finish or restart it so hc shows it idle, or steer recovery set <idle hc terminal>",
     "quota": "sign that app in or wait for its quota, or add a rescuer on another app",
     "root": ("only if this is your real install of that agent: add the narrow folder that holds it "
-             "(Linux: readlink -f /proc/<pid>/exe; macOS: ps -o comm= -p <pid>) to runtime.local_app_roots.<app>; "
+             "(readlink -f /proc/<pid>/exe) to runtime.local_app_roots.<app>; "
              "it must be root's or yours and not group- or world-writable"),
     "verify": ("fix what the reason names (the terminal's foreground agent, or its binary's name, owner or mode); "
                "do not widen runtime.local_app_roots for it"),
@@ -2235,6 +2235,9 @@ def phase_herdr(env: Env) -> List[Dict[str, str]]:
     else:
         import hc_transport
         transport = _doctor_transport(env, cfg, hc_bin=env.which("hc"))
+        local_fix = ("check runtime.local_apps, runtime.local_app_roots and the terminal foreground agent"
+                     if transport.verify_local_exe else
+                     "check runtime.local_apps and the terminal foreground agent (a shell is never one)")
         for ws in cfg["workspaces"]:
             name = ws["orchestrator"]
             if transport._routes_local(ws["id"]):
@@ -2252,11 +2255,9 @@ def phase_herdr(env: Env) -> List[Dict[str, str]]:
                         out.append(check(f"hc.{ws['id']}", "pass", "local agent verified (working)"))
                     else:
                         detail = f"agent is {agent_state}" if agent_state in ("blocked", "error", "offline") else f"agent state={agent_state}"
-                        out.append(check(f"hc.{ws['id']}", "fail", detail,
-                                         "check runtime.local_apps, runtime.local_app_roots and the terminal foreground agent"))
+                        out.append(check(f"hc.{ws['id']}", "fail", detail, local_fix))
                 else:
-                    out.append(check(f"hc.{ws['id']}", "fail", reason[1],
-                                     "check runtime.local_apps, runtime.local_app_roots and the terminal foreground agent"))
+                    out.append(check(f"hc.{ws['id']}", "fail", reason[1], local_fix))
             else:
                 # An isolated workspace is reached only through its business gate: a local terminal that merely
                 # shares the name proves nothing about it.
@@ -2273,8 +2274,13 @@ def phase_herdr(env: Env) -> List[Dict[str, str]]:
                     out.append(check(f"hc.{ws['id']}", "warn", f"{name} not verified through its business gate: {why}"[:300],
                                      f"start that workspace's orchestrator with exactly this hc name in its own account: {name}, and check its gate (replies queue until it exists)"))
     out.append(check_herdr_core_skill(env, cfg))
-    import herdr_recovery
-    out.extend(herdr_recovery.doctor_checks(env))
+    if env.system == "Linux":
+        import herdr_recovery
+        out.extend(herdr_recovery.doctor_checks(env))
+    else:
+        # The reboot-recovery hook finds the agent's terminal through Linux /proc: nothing to install or check here.
+        out.append(check("herdr.recovery", "pass", f"not used on {env.system}: Herdr's own hc keep brings kept "
+                                                   "terminals back; the reboot-recovery hook is Linux-only"))
     if env.which("herdr-app"):
         mods_dir = env.paths.home / ".config/herdr-app/mods"
         installed = [m for m in HERDR_MOD_NAMES if (mods_dir / m).is_dir() and not (mods_dir / m).is_symlink()]
@@ -3322,24 +3328,21 @@ ROUTE_LIVE_STATES = frozenset({"idle", "done", "working", "blocked", "error", "r
 
 
 def _doctor_transport(env, cfg, hc_bin=None):
-    """The delivery transport as the selected config sets it up: its local owner, user mode, apps, install roots
-    (the standard ones under env's home plus runtime.local_app_roots) and gate policy."""
+    """The delivery transport as the selected config sets it up: its local owner, user mode, apps and gate policy.
+    A multi-user Linux config also gets its install folders (hc_transport.local_exe_roots under env's home plus
+    runtime.local_app_roots); a single-user one checks no installer layout, exactly like delivery."""
     import hc_transport
     from steer_quota import discover_agy
 
     rt = cfg.get("runtime", {}) or {}
-    home = env.paths.home
-    versioned = {"claude": (home / ".local/share/claude/versions",)}
-    extra = rt.get("local_app_roots") or {}
-    platform_roots = hc_transport.platform_exe_roots(home, "darwin" if env.system == "Darwin" else "linux")
-    roots = {app: (home / ".local/share/mise/installs" / ("antigravity-cli" if app == "antigravity" else app),
-                   *versioned.get(app, ()), *(Path(p).expanduser() for p in extra.get(app, [])), *platform_roots)
-             for app in steer_config.ALLOWED_LOCAL_APPS}
+    single_user = bool(rt.get("single_user", False))
+    roots, versioned = hc_transport.local_exe_roots(env.paths.home, rt.get("local_app_roots"))
     policy = Path(rt.get("gate_policy_path") or hc_transport.GATE_POLICY_PATH).expanduser()
     return hc_transport.HCTransport(
         hc_bin=hc_bin or discover_agy(rt.get("hc_bin", ""), tool="hc") or None,
-        single_user=bool(rt.get("single_user", False)), local_apps=rt.get("local_apps"),
-        local_exe_prefixes=roots, versioned_exe_roots=versioned, strict_exe_roots=frozenset(platform_roots),
+        single_user=single_user, local_apps=rt.get("local_apps"),
+        verify_local_exe=not single_user and env.system == "Linux",
+        local_exe_prefixes=roots, versioned_exe_roots=versioned,
         trusted_root_prefix=rt.get("trusted_root_prefix") or "", local_owner=cfg.get("local_owner"),
         gate_policy_path=policy, use_gate_socket=policy.is_file())
 

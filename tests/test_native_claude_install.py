@@ -1,4 +1,7 @@
-"""Claude's native install: the executable is <versions root>/<version>, so hc names the foreground by version."""
+"""Claude's native install: the executable is <versions root>/<version>, so hc names the foreground by version.
+
+A single-user install (every Mac) reads no installer layout, so any native layout reaches the agent. A multi-user
+Linux install keeps the versioned-folder rule."""
 import copy
 import json
 import os
@@ -8,9 +11,12 @@ import subprocess
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import desk_d
 import hc_transport
+import steer_setup
 
 
 VERSION = "9.8.765"
@@ -18,16 +24,103 @@ requires_proc = unittest.skipUnless(
     desk_d._proc_uid_and_start(os.getpid()) is not None,
     "the real local verifier reads process identity from Linux /proc or macOS libproc",
 )
+requires_procfs_exe = unittest.skipUnless(
+    hc_transport.PROC_BACKEND == "procfs" and desk_d._proc_uid_and_start(os.getpid()) is not None,
+    "the multi-user executable check reads Linux /proc only",
+)
+FIXTURE = json.loads((Path(__file__).parent / "fixtures/hc_get_local_agent.json").read_text())
 
 
 def running_exe(pid):
-    """The kernel's path for PID's executable (/proc/<pid>/exe on Linux, proc_pidpath on macOS), or ""."""
+    """The kernel's path for PID's executable (/proc/<pid>/exe), or ""."""
     found, _ = hc_transport._proc_exe(pid)
     return os.path.realpath(found[0]) if found else ""
 
 
 @requires_proc
+class SingleUserNativeLayoutTests(unittest.TestCase):
+    """Claude 2.1.347's layout: ~/.local/bin/claude -> versions/2.1.347 -> bundles/<build>/claude, named "2.1.347"."""
+
+    NEW = "2.1.347"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(os.path.realpath(tmp.name))
+        share = self.home / ".local/share/claude"
+        self.build = share / "bundles/b0a1c2/claude"
+        self.build.parent.mkdir(parents=True)
+        compiler = shutil.which("cc")
+        if compiler:  # a real image, so the multi-user check below sees the bundled build itself
+            subprocess.run([compiler, "-x", "c", "-o", str(self.build), "-"], check=True, capture_output=True,
+                           text=True, input="#include <unistd.h>\nint main(void) { for (;;) pause(); }\n")
+        else:  # the single-user route never reads the image: any long-lived process stands in for it
+            self.build.write_text("#!/bin/sh\nwhile :; do sleep 1; done\n")
+        self.build.chmod(0o755)
+        (share / "versions").mkdir()
+        (share / "versions" / self.NEW).symlink_to(self.build)
+        (self.home / ".local/bin").mkdir()
+        (self.home / ".local/bin/claude").symlink_to(share / "versions" / self.NEW)
+        self.compiled = bool(compiler)
+        self.proc = subprocess.Popen([str(self.home / ".local/bin/claude")])
+        self.addCleanup(lambda: (self.proc.kill(), self.proc.wait(timeout=5)))
+        self.term = copy.deepcopy(FIXTURE)
+        self.term["foreground"].update(name=self.NEW, pid=self.proc.pid, argv=["claude"])
+
+    def fake_hc(self, sends, term=None):
+        def run(argv, **kwargs):
+            if argv[1] == "get":
+                return SimpleNamespace(returncode=0, stdout=json.dumps(term or self.term), stderr="")
+            sends.append(json.loads(kwargs["input"]))
+            return SimpleNamespace(returncode=0, stdout='{"jsonrpc": "2.0", "id": 1, "result": {}}\n', stderr="")
+        return run
+
+    def test_delivery_and_probe_reach_the_bundled_build(self):
+        transport = desk_d.HCTransport(single_user=True, verify_local_proc=True)
+        sends = []
+        with mock.patch.object(hc_transport.subprocess, "run", self.fake_hc(sends)):
+            probe = transport.probe(desk_d.LOCAL_OWNER, "ops-orchestrator")
+            self.assertEqual((probe.reachable, probe.ready, probe.identity.pid), (True, True, self.proc.pid))
+            self.assertEqual(transport.deliver(desk_d.LOCAL_OWNER, "ops-orchestrator", "Ship it"),
+                             ("delivered", "t1"))
+            # A bare shell in the same terminal is still refused.
+            shell = copy.deepcopy(self.term)
+            shell["foreground"]["name"] = "zsh"
+            with mock.patch.object(hc_transport.subprocess, "run", self.fake_hc(sends, shell)):
+                self.assertEqual(transport.deliver(desk_d.LOCAL_OWNER, "ops-orchestrator", "Ship it")[0], "error")
+        self.assertEqual([s["params"]["text"] for s in sends], ["Ship it"])
+
+    def test_doctor_passes_the_bundled_build_on_a_single_user_install(self):
+        cfg = {"local_owner": desk_d.LOCAL_OWNER, "runtime": {"single_user": True, "local_apps": ["claude"]},
+               "workspaces": [{"id": desk_d.LOCAL_OWNER, "orchestrator": "ops-orchestrator"}]}
+        for system in ("Darwin", "Linux"):
+            with self.subTest(system=system):
+                env = SimpleNamespace(system=system, paths=SimpleNamespace(home=self.home))
+                with mock.patch.object(hc_transport.subprocess, "run", self.fake_hc([])):
+                    row, = steer_setup.check_routes(env, cfg)
+                self.assertEqual(row["status"], "pass", row)
+
+    @requires_procfs_exe
+    def test_multi_user_linux_keeps_its_executable_rule(self):
+        if not self.compiled:
+            self.skipTest("the bundled build fixture needs a compiled image")
+        transport = desk_d.HCTransport(single_user=False, verify_local_proc=True,
+                                       local_exe_prefixes={"claude": (self.home / ".local/share/claude/versions",)},
+                                       versioned_exe_roots={"claude": (self.home / ".local/share/claude/versions",)})
+        for _ in range(100):
+            if running_exe(self.proc.pid) == str(self.build):
+                break
+            time.sleep(0.01)
+        binding, reason = transport._verify_local_term("ops-orchestrator", self.term, oldest_age_sec=0)
+        self.assertIsNone(binding)
+        self.assertEqual(reason[1], f"foreground pid {self.proc.pid} executable failed verification for claude: "
+                                    f"{desk_d.EXE_OUTSIDE_ROOTS} (argv[0] claude)")
+
+
+@requires_procfs_exe
 class NativeClaudeInstallTests(unittest.TestCase):
+    """The multi-user Linux executable check (runtime.single_user false)."""
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -49,7 +142,7 @@ class NativeClaudeInstallTests(unittest.TestCase):
 
     def transport(self, *, verify=True, roots=None, versioned=None):
         return desk_d.HCTransport(
-            single_user=True, verify_local_proc=verify, local_apps=["claude", "codex"],
+            single_user=False, verify_local_proc=verify, local_apps=["claude", "codex"],
             local_exe_prefixes={"claude": roots or (self.versions,), "codex": roots or (self.versions,)},
             versioned_exe_roots={"claude": versioned or (self.versions,)},
         )

@@ -1,9 +1,11 @@
 """Verified delivery to a workspace's agents: local hc (same OS account) or the workspace's business gate.
 
-One route rule (routes_to_local_hc) picks the path. The local path proves the target terminal's foreground process
-(owner UID, start time, executable inside an allowed install folder; Linux procfs or macOS libproc) and proves it
-again immediately before the send; the gate path talks JSON-RPC over a Unix socket whose peer UID must be the
-workspace's agent account. Prompt bytes never travel in argv on either path.
+One route rule (routes_to_local_hc) picks the path. The local path checks what hc reports for the target terminal
+(live, exact name, an allowed agent app, a foreground that is not a shell) and the foreground process's owner UID
+and start time (Linux procfs or macOS libproc), then checks it all again immediately before the send. A multi-user
+Linux install (runtime.single_user false) also proves the foreground's executable sits inside a reviewed install
+folder; a single-user install never reads installer layouts. The gate path talks JSON-RPC over a Unix socket whose
+peer UID must be the workspace's agent account. Prompt bytes never travel in argv on either path.
 
 HCTransport.probe() reports identity and readiness without sending; HCTransport.deliver() sends and returns a
 Delivery. Queue claims, retries and holds stay with the caller (desk_d.DeskDaemon). desk_d re-exports this
@@ -24,7 +26,7 @@ import struct
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Collection, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Collection, Dict, Iterable, List, Mapping, NamedTuple, Optional, Tuple
 
 import steer_config
 import steer_paths
@@ -56,53 +58,46 @@ def routes_to_local_hc(owner: str, single_user: bool) -> bool:
 WORKING_MAX_DEFER_SECONDS = 90
 MAX_GATE_PROMPT_CHARS = 3800
 
-# Claude's native installer keeps each build at ~/.local/share/claude/versions/<version>, symlinked from
-# ~/.local/bin/claude, so hc names that foreground by its version ("2.1.346"), not "claude".
-CLAUDE_NATIVE_VERSIONS_ROOT = Path.home() / ".local/share/claude/versions"
-# Install folders whose builds are named by version alone. A version-named executable is accepted only directly
-# inside one of these (see _versioned_exe_refusal), and only when the process check is on.
-VERSIONED_LOCAL_AGENT_EXE_ROOTS: Dict[str, Tuple[Path, ...]] = {"claude": (CLAUDE_NATIVE_VERSIONS_ROOT,)}
 VERSIONED_EXE_BASENAME_RE = re.compile(r"^\d+\.\d+\.\d+$")
-BUILTIN_LOCAL_AGENT_EXE_PREFIXES: Dict[str, Tuple[Path, ...]] = {
-    "claude": (Path.home() / ".local/share/mise/installs/claude", CLAUDE_NATIVE_VERSIONS_ROOT),
-    "codex": (Path.home() / ".local/share/mise/installs/codex",),
-    "antigravity": (Path.home() / ".local/share/mise/installs/antigravity-cli",),
-}
 
 
-def platform_exe_roots(home: Path, system: str = sys.platform) -> Tuple[Path, ...]:
-    """The common install folders of this OS that hold agent builds, tried after the builtin and configured ones.
+def local_exe_roots(
+    home: Path, extra: Optional[Mapping[str, Iterable[str]]] = None,
+) -> Tuple[Dict[str, Tuple[Path, ...]], Dict[str, Tuple[Path, ...]]]:
+    """(install folders per app, version-named install folders per app) under HOME, plus EXTRA
+    (runtime.local_app_roots). The one table of where agent builds live; only the multi-user executable check
+    (HCTransport.verify_local_exe) reads it.
 
-    Only macOS has any: Homebrew (/opt/homebrew, /usr/local), the per-user node managers and ~/.local. They are
-    broad, so a match under one of them is trusted only when every folder from that root down to the executable is
-    a real folder owned by root or the user and not group- or world-writable (_strict_root_refusal). Every other
-    executable check still applies. Linux keeps its narrow builtin list.
-    """
-    if system != "darwin":
-        return ()
-    return (
-        home / ".local", home / ".claude", home / ".npm-global", home / ".nvm", home / ".volta", home / ".fnm",
-        home / ".bun", Path("/opt/homebrew"), Path("/usr/local"), Path("/opt/agent-tools"),
-    )
+    Claude's native installer keeps each build at ~/.local/share/claude/versions/<version>, so hc names that
+    foreground by its version ("2.1.346"). A version-named executable passes only directly inside a versioned
+    folder (_versioned_exe_refusal)."""
+    versions = home / ".local/share/claude/versions"
+    mise = home / ".local/share/mise/installs"
+    builtin = {"claude": (mise / "claude", versions), "codex": (mise / "codex",),
+               "antigravity": (mise / "antigravity-cli",)}
+    added = extra or {}
+    return ({app: (*roots, *(Path(p).expanduser() for p in added.get(app, ()))) for app, roots in builtin.items()},
+            {"claude": (versions,)})
 
 
-PLATFORM_LOCAL_AGENT_EXE_ROOTS: Tuple[Path, ...] = platform_exe_roots(Path.home())
-# The roots whose whole folder chain must be the user's or root's and closed to group and world writes.
-STRICT_LOCAL_AGENT_EXE_ROOTS: frozenset = frozenset(PLATFORM_LOCAL_AGENT_EXE_ROOTS)
-DEFAULT_LOCAL_AGENT_EXE_PREFIXES: Dict[str, Tuple[Path, ...]] = {
-    app: (
-        *BUILTIN_LOCAL_AGENT_EXE_PREFIXES[app],
-        *(Path(p) for p in _EXTRA_APP_ROOTS.get(app, [])),
-        *PLATFORM_LOCAL_AGENT_EXE_ROOTS,
-    )
-    for app in ("claude", "codex", "antigravity")
-}
+BUILTIN_LOCAL_AGENT_EXE_PREFIXES, VERSIONED_LOCAL_AGENT_EXE_ROOTS = local_exe_roots(Path.home())
+CLAUDE_NATIVE_VERSIONS_ROOT = VERSIONED_LOCAL_AGENT_EXE_ROOTS["claude"][0]
+DEFAULT_LOCAL_AGENT_EXE_PREFIXES: Dict[str, Tuple[Path, ...]] = local_exe_roots(Path.home(), _EXTRA_APP_ROOTS)[0]
 LOCAL_AGENT_EXE_BASENAME_RE: Dict[str, re.Pattern[str]] = {
     "claude": re.compile(r"^claude$"),
     "codex": re.compile(r"^codex$"),
     "antigravity": re.compile(r"^(?:antigravity|agy)(?:\.[0-9]+\.old)?$"),
 }
-SHELL_COMMS = frozenset({"sh", "bash", "zsh", "dash", "fish"})
+# A foreground with one of these names is a shell, never an agent (a login shell's "-zsh" counts too).
+SHELL_COMMS = frozenset({"sh", "bash", "zsh", "dash", "fish", "ash", "ksh", "mksh", "csh", "tcsh", "nu", "pwsh",
+                         "xonsh", "elvish"})
+
+
+def is_shell_name(name: str) -> bool:
+    """True for an empty foreground name or a shell's, the one thing a reply must never be typed into."""
+    return not name or name.lstrip("-") in SHELL_COMMS
+
+
 GATE_POLICY_PATH = Path(
     os.environ.get("STEER_GATE_POLICY")
     or os.environ.get("AGENT_GATE_POLICY")
@@ -123,22 +118,14 @@ def _clean_hc_env() -> Dict[str, str]:
 
 
 # ---- process identity: Linux procfs, macOS libproc ----
-# Both answer the same two questions with the same fail-closed contract: who runs PID and when did it start
-# (_proc_uid_and_start), and which executable file it runs (_proc_exe). None means unproven, never "fine".
+# Both answer who runs PID and when it started (_proc_uid_and_start) with the same fail-closed contract: None means
+# unproven, never "fine". Only Linux reads which executable PID runs (_proc_exe), for the multi-user install check.
 PROC_BACKEND = "libproc" if sys.platform == "darwin" else "procfs"
 
 # <sys/proc_info.h>, identical on arm64 and x86_64 (LP64, all fixed-width fields): PROC_PIDTBSDINFO answers a
-# struct proc_bsdinfo of 136 bytes, and PROC_PIDREGIONPATHINFO answers a struct proc_regionwithpathinfo of
-# 1272 bytes carrying the live mapped vnode (dev, ino, uid, mode, nlink). Offsets are verified at import so a
-# wrong layout fails immediately, never silently.
+# struct proc_bsdinfo of 136 bytes. Offsets are verified at import so a wrong layout fails immediately.
 PROC_PIDTBSDINFO = 3
-PROC_PIDREGIONPATHINFO = 8
-PROC_PIDPATHINFO_MAXSIZE = 4096  # 4 * MAXPATHLEN
 MAXCOMLEN = 16
-MAXPATHLEN = 1024
-VM_PROT_EXECUTE = 0x4
-VREG = 1
-MAX_DARWIN_REGION_STEPS = 256
 
 
 class ProcBsdInfo(ctypes.Structure):
@@ -168,104 +155,13 @@ class ProcBsdInfo(ctypes.Structure):
     ]
 
 
-class ProcRegionInfo(ctypes.Structure):
-    _fields_ = [
-        ("pri_protection", ctypes.c_uint32),
-        ("pri_max_protection", ctypes.c_uint32),
-        ("pri_inheritance", ctypes.c_uint32),
-        ("pri_flags", ctypes.c_uint32),
-        ("pri_offset", ctypes.c_uint64),
-        ("pri_behavior", ctypes.c_uint32),
-        ("pri_user_wired_count", ctypes.c_uint32),
-        ("pri_user_tag", ctypes.c_uint32),
-        ("pri_pages_resident", ctypes.c_uint32),
-        ("pri_pages_shared_now_private", ctypes.c_uint32),
-        ("pri_pages_swapped_out", ctypes.c_uint32),
-        ("pri_pages_dirtied", ctypes.c_uint32),
-        ("pri_ref_count", ctypes.c_uint32),
-        ("pri_shadow_depth", ctypes.c_uint32),
-        ("pri_share_mode", ctypes.c_uint32),
-        ("pri_private_pages_resident", ctypes.c_uint32),
-        ("pri_shared_pages_resident", ctypes.c_uint32),
-        ("pri_obj_id", ctypes.c_uint32),
-        ("pri_depth", ctypes.c_uint32),
-        ("pri_address", ctypes.c_uint64),
-        ("pri_size", ctypes.c_uint64),
-    ]
-
-
-class VinfoStat(ctypes.Structure):
-    _fields_ = [
-        ("vst_dev", ctypes.c_uint32),
-        ("vst_mode", ctypes.c_uint16),
-        ("vst_nlink", ctypes.c_uint16),
-        ("vst_ino", ctypes.c_uint64),
-        ("vst_uid", ctypes.c_uint32),
-        ("vst_gid", ctypes.c_uint32),
-        ("vst_atime", ctypes.c_int64),
-        ("vst_atimensec", ctypes.c_int64),
-        ("vst_mtime", ctypes.c_int64),
-        ("vst_mtimensec", ctypes.c_int64),
-        ("vst_ctime", ctypes.c_int64),
-        ("vst_ctimensec", ctypes.c_int64),
-        ("vst_birthtime", ctypes.c_int64),
-        ("vst_birthtimensec", ctypes.c_int64),
-        ("vst_size", ctypes.c_int64),
-        ("vst_blocks", ctypes.c_int64),
-        ("vst_blksize", ctypes.c_int32),
-        ("vst_flags", ctypes.c_uint32),
-        ("vst_gen", ctypes.c_uint32),
-        ("vst_rdev", ctypes.c_uint32),
-        ("vst_qspare", ctypes.c_int64 * 2),
-    ]
-
-
-class VnodeInfo(ctypes.Structure):
-    _fields_ = [
-        ("vi_stat", VinfoStat),
-        ("vi_type", ctypes.c_int32),
-        ("vi_pad", ctypes.c_int32),
-        ("vi_fsid", ctypes.c_int32 * 2),
-    ]
-
-
-class VnodeInfoPath(ctypes.Structure):
-    _fields_ = [
-        ("vip_vi", VnodeInfo),
-        ("vip_path", ctypes.c_char * MAXPATHLEN),
-    ]
-
-
-class ProcRegionWithPathInfo(ctypes.Structure):
-    _fields_ = [
-        ("prp_prinfo", ProcRegionInfo),
-        ("prp_vip", VnodeInfoPath),
-    ]
-
-
 PROC_BSDINFO_SIZE = 136
-PROC_REGIONINFO_SIZE = 96
-VINFO_STAT_SIZE = 136
-VNODE_INFO_SIZE = 152
-PROC_REGIONWITHPATHINFO_SIZE = 1272
 if ctypes.sizeof(ProcBsdInfo) != PROC_BSDINFO_SIZE or (
         ProcBsdInfo.pbi_pid.offset, ProcBsdInfo.pbi_uid.offset, ProcBsdInfo.pbi_ruid.offset,
         ProcBsdInfo.pbi_svuid.offset, ProcBsdInfo.pbi_comm.offset, ProcBsdInfo.pbi_nfiles.offset,
         ProcBsdInfo.pbi_nice.offset, ProcBsdInfo.pbi_start_tvsec.offset,
         ProcBsdInfo.pbi_start_tvusec.offset) != (12, 20, 28, 36, 48, 96, 116, 120, 128):
     raise ImportError("struct proc_bsdinfo layout does not match <sys/proc_info.h>")  # never guess a layout
-if (ctypes.sizeof(ProcRegionInfo) != PROC_REGIONINFO_SIZE
-        or ctypes.sizeof(VinfoStat) != VINFO_STAT_SIZE
-        or ctypes.sizeof(VnodeInfo) != VNODE_INFO_SIZE
-        or ctypes.sizeof(ProcRegionWithPathInfo) != PROC_REGIONWITHPATHINFO_SIZE
-        or (ProcRegionInfo.pri_offset.offset, ProcRegionInfo.pri_depth.offset,
-            ProcRegionInfo.pri_address.offset, ProcRegionInfo.pri_size.offset) != (16, 76, 80, 88)
-        or (VinfoStat.vst_dev.offset, VinfoStat.vst_mode.offset, VinfoStat.vst_nlink.offset,
-            VinfoStat.vst_ino.offset, VinfoStat.vst_uid.offset, VinfoStat.vst_size.offset) != (0, 4, 6, 8, 16, 88)
-        or (VnodeInfo.vi_type.offset, VnodeInfo.vi_fsid.offset) != (136, 144)
-        or VnodeInfoPath.vip_path.offset != 152
-        or ProcRegionWithPathInfo.prp_vip.offset != 96):
-    raise ImportError("struct proc_regionwithpathinfo layout does not match <sys/proc_info.h>")
 
 _LIBPROC: Any = None
 _LIBPROC_LOADED = False
@@ -284,50 +180,9 @@ def _bsdinfo(lib: Any, pid: int) -> Optional[ProcBsdInfo]:
     return info if info.pbi_pid == pid else None
 
 
-def _darwin_pidpath(lib: Any, pid: int) -> Optional[str]:
-    buf = ctypes.create_string_buffer(PROC_PIDPATHINFO_MAXSIZE)
-    try:
-        got = int(lib.proc_pidpath(int(pid), buf, PROC_PIDPATHINFO_MAXSIZE))
-    except (OSError, ValueError, TypeError, ctypes.ArgumentError):
-        return None
-    raw = buf.raw[:got] if 0 < got < PROC_PIDPATHINFO_MAXSIZE else b""
-    if not raw or b"\0" in raw or not raw.startswith(b"/"):
-        return None
-    try:
-        return os.fsdecode(raw)
-    except ValueError:
-        return None
-
-
-def _darwin_exe_vnode(lib: Any, pid: int) -> Optional[Tuple[int, int, int, int, int]]:
-    """Return (dev, ino, uid, mode, nlink) of PID's first live mapped executable regular-file vnode (__TEXT).
-
-    Walking PROC_PIDREGIONPATHINFO from address 0 binds the running image's kernel vnode directly to the file
-    verified on disk, so replacing or unlinking the binary at proc_pidpath's pathname cannot fool the stat check."""
-    buf = ctypes.create_string_buffer(PROC_REGIONWITHPATHINFO_SIZE)
-    addr = 0
-    for _ in range(MAX_DARWIN_REGION_STEPS):
-        try:
-            got = int(lib.proc_pidinfo(int(pid), PROC_PIDREGIONPATHINFO, addr, buf, PROC_REGIONWITHPATHINFO_SIZE))
-        except (OSError, ValueError, TypeError, ctypes.ArgumentError):
-            return None
-        if got != PROC_REGIONWITHPATHINFO_SIZE:
-            return None
-        reg = ProcRegionWithPathInfo.from_buffer_copy(buf.raw)
-        if (reg.prp_prinfo.pri_protection & VM_PROT_EXECUTE) and reg.prp_vip.vip_vi.vi_type == VREG:
-            vst = reg.prp_vip.vip_vi.vi_stat
-            return int(vst.vst_dev), int(vst.vst_ino), int(vst.vst_uid), int(vst.vst_mode), int(vst.vst_nlink)
-        size = int(reg.prp_prinfo.pri_size)
-        next_addr = int(reg.prp_prinfo.pri_address) + size
-        if size <= 0 or next_addr <= addr:
-            return None
-        addr = next_addr
-    return None
-
-
 def _load_libproc() -> Any:
     """libSystem's libproc, typed, once per process; None (every check then fails closed) unless it reads this
-    very process back with matching pid, uids, and live executable vnode identity."""
+    very process back with matching pid and uids."""
     global _LIBPROC, _LIBPROC_LOADED
     if _LIBPROC_LOADED:
         return _LIBPROC
@@ -336,24 +191,10 @@ def _load_libproc() -> Any:
         lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
         lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
         lib.proc_pidinfo.restype = ctypes.c_int
-        lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
-        lib.proc_pidpath.restype = ctypes.c_int
     except (OSError, AttributeError):
         return None
-    me_pid = os.getpid()
-    me = _bsdinfo(lib, me_pid)
+    me = _bsdinfo(lib, os.getpid())
     if me is None or (me.pbi_ruid, me.pbi_uid) != (os.getuid(), os.geteuid()):
-        return None
-    my_path = _darwin_pidpath(lib, me_pid)
-    if not my_path:
-        return None
-    try:
-        my_stat = os.stat(Path(my_path).resolve(strict=True))
-    except (OSError, RuntimeError):
-        return None
-    my_vnode = _darwin_exe_vnode(lib, me_pid)
-    if my_vnode is None or my_vnode[4] <= 0 or my_vnode[:4] != (
-            my_stat.st_dev, my_stat.st_ino, my_stat.st_uid, my_stat.st_mode):
         return None
     _LIBPROC = lib
     return lib
@@ -404,44 +245,30 @@ def _proc_uid_and_start(pid: int) -> Optional[Tuple[int, str]]:
     return _procfs_uid_and_start(pid)
 
 
-def _proc_exe(pid: int) -> Tuple[Optional[Tuple[str, os.stat_result]], str]:
-    """The executable PID runs, as (kernel's path for it, its stat), or (None, reason).
+EXE_PROOF_NEEDS_PROCFS = "executable proof reads Linux /proc"
 
-    Linux reads /proc/<pid>/exe, whose stat is the running image itself, and may end in " (deleted)". macOS asks
-    proc_pidpath for the text vnode's path, resolves and stats it, then proves via PROC_PIDREGIONPATHINFO that
-    PID's live mapped executable vnode has the exact same (dev, ino, uid, mode) with nlink > 0 while PID keeps
-    the same owner and start time across the whole check."""
-    if PROC_BACKEND != "libproc":
-        exe_link = Path(f"/proc/{pid}/exe")
-        try:
-            return (os.readlink(exe_link), os.stat(exe_link)), ""
-        except OSError:
-            return None, "executable unreadable"
-    lib = _load_libproc()
-    before = _libproc_uid_and_start(pid)
-    if lib is None or before is None:
-        return None, "executable unreadable"
-    target = _darwin_pidpath(lib, pid)
-    if not target:
-        return None, "executable unreadable"
+
+def _proc_exe(pid: int) -> Tuple[Optional[Tuple[str, os.stat_result]], str]:
+    """The executable PID runs, as (kernel's path for it, its stat), or (None, reason): Linux /proc/<pid>/exe, whose
+    stat is the running image itself and whose path may end in " (deleted)". Other systems answer (None, reason):
+    the multi-user executable check that reads it is Linux-only."""
+    if PROC_BACKEND != "procfs":
+        return None, EXE_PROOF_NEEDS_PROCFS
+    exe_link = Path(f"/proc/{pid}/exe")
     try:
-        resolved = Path(target).resolve(strict=True)
-        st_exe = os.stat(resolved)
-    except (OSError, RuntimeError, ValueError):
+        return (os.readlink(exe_link), os.stat(exe_link)), ""
+    except OSError:
         return None, "executable unreadable"
-    vnode = _darwin_exe_vnode(lib, pid)
-    if vnode is None:
-        return None, "live executable vnode unreadable"
-    v_dev, v_ino, v_uid, v_mode, v_nlink = vnode
-    if v_nlink <= 0 or (v_dev, v_ino, v_uid, v_mode) != (
-            st_exe.st_dev, st_exe.st_ino, st_exe.st_uid, st_exe.st_mode):
-        return None, "live executable vnode does not match file on disk"
-    if _libproc_uid_and_start(pid) != before:
-        return None, "process changed while its executable was read"
-    return (str(resolved), st_exe), ""
 
 
 EXE_OUTSIDE_ROOTS = "executable is outside every allowed install folder"
+
+
+def checks_local_exe(single_user: bool) -> bool:
+    """Whether local delivery proves the foreground's executable for an install in this user mode: only a
+    multi-user install on Linux. One account has no install folder to defend from another, and the proof reads
+    Linux /proc."""
+    return not single_user and PROC_BACKEND == "procfs"
 
 
 def _verify_local_agent_exe(
@@ -523,13 +350,11 @@ def _check_local_agent_exe(
     *,
     trusted_root_prefix: Optional[str] = None,
     versioned_roots: Optional[Dict[str, Tuple[Path, ...]]] = None,
-    strict_roots: Optional[Collection[Path]] = None,
 ) -> Tuple[Optional[Tuple[str, Tuple[int, int]]], str]:
     """_verify_local_agent_exe's checks, in order, with the one that refused: (result, "") or (None, reason).
     Only EXE_OUTSIDE_ROOTS means every allowed folder was read and none holds it, every other check passed, and
     trusting the executable's own folder would let it through; an unreadable allowed folder is inconclusive.
-    A match under one of strict_roots (default STRICT_LOCAL_AGENT_EXE_ROOTS, the broad macOS install folders) also
-    needs _strict_root_refusal to pass."""
+    Linux only (_proc_exe): the multi-user install check."""
     if app not in ALLOWED_LOCAL_APPS:
         return None, "app not allowed"
     allowed_roots = (prefixes or DEFAULT_LOCAL_AGENT_EXE_PREFIXES).get(app) or ()
@@ -566,9 +391,7 @@ def _check_local_agent_exe(
                 return "executable under the trusted root must be root's and not group- or world-writable"
         return ""
 
-    strict = STRICT_LOCAL_AGENT_EXE_ROOTS if strict_roots is None else strict_roots
     matched_root: Optional[Path] = None
-    matched_strict = False
     inconclusive = False
     for root in allowed_roots:
         try:
@@ -580,41 +403,16 @@ def _check_local_agent_exe(
             continue
         if rr in exe_resolved.parents:
             matched_root = rr
-            matched_strict = root in strict
             break
     if matched_root is None:
         if inconclusive:
             return None, "an allowed install folder could not be read, so the executable's folder is unproven"
         # Name the root mismatch only if trusting the executable's own folder would then let it through.
         return None, shared_install_refusal(exe_resolved.parent) or EXE_OUTSIDE_ROOTS
-    refusal = shared_install_refusal(matched_root) or (
-        _strict_root_refusal(matched_root, exe_resolved, st_exe) if matched_strict else "")
+    refusal = shared_install_refusal(matched_root)
     if refusal:
         return None, refusal
     return (str(exe_resolved), (st_exe.st_dev, st_exe.st_ino)), ""
-
-
-def _strict_root_refusal(root: Path, exe_resolved: Path, st_exe: os.stat_result) -> str:
-    """'' when the executable and every folder from ROOT down to it are root's or the user's and none is group- or
-    world-writable, else the reason. Guards the broad macOS defaults, where the shared staff and admin groups
-    would otherwise let another account swap a build under a folder Steer trusts."""
-    if st_exe.st_mode & 0o022:
-        return "executable under a shared install folder is group- or world-writable"
-    folder = exe_resolved.parent
-    while True:
-        try:
-            st = os.lstat(folder)
-        except OSError:
-            return f"install folder {folder} could not be read"
-        if not stat.S_ISDIR(st.st_mode):
-            return f"install folder {folder} is not a real folder"
-        if st.st_uid not in (0, os.getuid()):
-            return f"install folder {folder} is owned by another user"
-        if st.st_mode & 0o022:
-            return f"install folder {folder} is group- or world-writable"
-        if folder == root or folder.parent == folder:
-            return ""
-        folder = folder.parent
 
 
 def _load_gate_business_cfg(owner: str, policy_path: Path = GATE_POLICY_PATH) -> Optional[Dict[str, Any]]:
@@ -742,7 +540,14 @@ def _foreground_name(term: Dict[str, Any]) -> str:
 
 
 class HCTransport:
-    """Default delivery transport using verified local hc and a peer-UID-checked Unix socket (or gate-prompt)."""
+    """Default delivery transport using verified local hc and a peer-UID-checked Unix socket (or gate-prompt).
+
+    Local checks, every install: hc reports the terminal live under the exact name with an allowed agent app and a
+    foreground that is not a shell; with verify_local_proc, the foreground process is this user's and keeps the same
+    start time through the pre-send re-check. verify_local_exe (default: a multi-user Linux install) adds the
+    executable check: the foreground's binary must sit inside a reviewed install folder under its app's name.
+    single_user only picks the route; a scheduled wake or rescue that copies this transport keeps its trust model.
+    """
 
     accepts_age = True
 
@@ -758,17 +563,20 @@ class HCTransport:
         local_apps: Optional[List[str]] = None,
         trusted_root_prefix: Optional[str] = None,
         versioned_exe_roots: Optional[Dict[str, Tuple[Path, ...]]] = None,
-        strict_exe_roots: Optional[Collection[Path]] = None,
         local_owner: Optional[str] = None,
         gate_policy_path: Optional[Path] = None,
+        verify_local_exe: Optional[bool] = None,
     ) -> None:
         """local_owner and gate_policy_path default to this process's Steer config; a caller judging another
-        config (steer doctor with --state-dir) passes that config's. strict_exe_roots defaults to
-        STRICT_LOCAL_AGENT_EXE_ROOTS; a caller that builds its own install folders passes its strict ones."""
+        config (steer doctor with --state-dir) passes that config's. verify_local_exe defaults to on only for a
+        multi-user install on Linux (single_user false): one account has no install folder to defend from another,
+        and the executable proof reads Linux /proc."""
         import shutil
         self.local_owner = LOCAL_OWNER if local_owner is None else str(local_owner)
         self.gate_policy_path = gate_policy_path
         self.single_user = SINGLE_USER_MODE if single_user is None else bool(single_user)
+        self.verify_local_exe = (checks_local_exe(self.single_user) if verify_local_exe is None
+                                 else bool(verify_local_exe))
         if steer_paths.ISOLATE_AGENTS:
             # No PATH search, fallback or explicit override can reach an executable.
             # Mock runners still exercise the lookup, verification and JSON-RPC code.
@@ -784,7 +592,6 @@ class HCTransport:
         self.local_exe_prefixes = local_exe_prefixes
         self.trusted_root_prefix = trusted_root_prefix
         self.versioned_exe_roots = versioned_exe_roots
-        self.strict_exe_roots = strict_exe_roots
         self.local_apps = frozenset(_RUNTIME_CFG.get("local_apps", ALLOWED_LOCAL_APPS) if local_apps is None else local_apps) & ALLOWED_LOCAL_APPS
 
     def deliver(
@@ -866,15 +673,17 @@ class HCTransport:
             return None, ("error", f"unverified agent app={app if re.fullmatch(r'[a-z][a-z0-9_-]{0,31}', app) else 'unknown'}")
         allowed_comms = ALLOWED_LOCAL_COMMS_BY_APP[app]
         versioned = (VERSIONED_LOCAL_AGENT_EXE_ROOTS if self.versioned_exe_roots is None
-                     else self.versioned_exe_roots).get(app)
-        # A version-shaped name ("2.1.346": Claude's native install) is never proof by itself. It passes only when
-        # the process check is on and the executable it names is proven below. hc's argv[0] is a hint for the log.
+                     else self.versioned_exe_roots).get(app) if self.verify_local_exe else None
+        # Multi-user executable check: a version-shaped name ("2.1.346": Claude's native install) is never proof by
+        # itself. It passes only when the process check is on and the executable it names is proven below.
         version_named = bool(versioned) and bool(VERSIONED_EXE_BASENAME_RE.fullmatch(fg_name))
         shown_fg = fg_name if (re.fullmatch(r'[a-z][a-z0-9_-]{0,31}', fg_name) or version_named) else 'unknown'
         fg_argv = fg.get("argv") if isinstance(fg.get("argv"), list) else []
         argv0 = str(fg_argv[0]).rsplit("/", 1)[-1] if fg_argv and isinstance(fg_argv[0], str) else ""
         hint = f" (argv[0] {argv0})" if version_named and argv0 in allowed_comms else ""
-        if not fg_name or fg_name in SHELL_COMMS or (fg_name not in allowed_comms and not version_named):
+        # Every install: a shell is never the agent. A single-user install takes hc's agent report for any other
+        # foreground (a version-named build, a renamed image, a wrapper); a multi-user one wants the app's own name.
+        if is_shell_name(fg_name) or (self.verify_local_exe and fg_name not in allowed_comms and not version_named):
             return None, ("error", f"unverified foreground={shown_fg} for app={app}")
         if version_named and not self.verify_local_proc:
             return None, ("error", f"unverified foreground={shown_fg} for app={app}{hint}: "
@@ -889,15 +698,16 @@ class HCTransport:
             if proc_info is None or proc_info[0] != os.getuid():
                 return None, ("error", f"foreground pid {fg_pid} uid check failed")
             fg_start = proc_info[1]
-            exe_res, exe_why = _check_local_agent_exe(fg_pid, app, self.local_exe_prefixes,
-                                                      trusted_root_prefix=self.trusted_root_prefix,
-                                                      versioned_roots=self.versioned_exe_roots,
-                                                      strict_roots=self.strict_exe_roots)
-            if exe_res is None:
-                return None, ("error", f"foreground pid {fg_pid} executable failed verification for {app}: {exe_why}{hint}")
-            exe_path, exe_id = exe_res
-            if version_named and Path(exe_path).name != fg_name:
-                return None, ("error", f"foreground pid {fg_pid} name {shown_fg} is not its executable's name{hint}")
+            if self.verify_local_exe:
+                exe_res, exe_why = _check_local_agent_exe(fg_pid, app, self.local_exe_prefixes,
+                                                          trusted_root_prefix=self.trusted_root_prefix,
+                                                          versioned_roots=self.versioned_exe_roots)
+                if exe_res is None:
+                    return None, ("error", f"foreground pid {fg_pid} executable failed verification for {app}: "
+                                           f"{exe_why}{hint}")
+                exe_path, exe_id = exe_res
+                if version_named and Path(exe_path).name != fg_name:
+                    return None, ("error", f"foreground pid {fg_pid} name {shown_fg} is not its executable's name{hint}")
             recheck = _proc_uid_and_start(fg_pid)
             if recheck is None or recheck != (os.getuid(), fg_start):
                 return None, ("error", f"foreground pid {fg_pid} changed during verification")
@@ -956,8 +766,16 @@ class HCTransport:
             resp = json.loads(first_line)
         except json.JSONDecodeError:
             return "uncertain", "non-json hc connect reply; hold for reconciliation"
-        if isinstance(resp, dict) and "error" in resp:
-            err = resp.get("error") or {}
+        # The envelope must answer this request (id exactly the integer 1) with exactly one of result or error;
+        # anything else may or may not have been sent, so it is held, never retried as busy.
+        if not isinstance(resp, dict) or type(resp.get("id")) is not int or resp.get("id") != 1:
+            return "uncertain", "hc connect reply does not answer this request; hold for reconciliation"
+        if ("result" in resp) == ("error" in resp):
+            return "uncertain", "hc connect reply has both or neither of result and error; hold for reconciliation"
+        if "error" in resp:
+            err = resp.get("error")
+            if not isinstance(err, dict):
+                return "uncertain", "malformed hc connect error; hold for reconciliation"
             data = err.get("data") if isinstance(err.get("data"), dict) else {}
             kind = str(data.get("kind") or "").lower()
             msg = str(err.get("message") or kind or "hc connect error")[:200]
@@ -966,7 +784,7 @@ class HCTransport:
             if kind in ("not_found", "finished", "invalid_params"):
                 return "error", msg
             return "uncertain", msg
-        if send_proc.returncode != 0 or not isinstance(resp, dict) or "result" not in resp:
+        if send_proc.returncode != 0:
             return "uncertain", f"ambiguous hc connect status rc={send_proc.returncode}"
         return "delivered", addr
 
@@ -1052,9 +870,12 @@ class HCTransport:
         if allowed_states is not None and fresh_binding[6] not in allowed_states:
             return "busy", "agent is unavailable"
 
-        if allowed_states is not None and fresh_binding[6] == "working":
-            return self._hc_connect_send(addr, prompt_text, if_idle=False, if_working=True, env=env)
-        return self._hc_connect_send(addr, prompt_text, if_idle=(fresh_binding[6] == "idle"), env=env)
+        # hc checks the status inside its send for idle and working, closing the gap after the re-check above.
+        # "done" (and a rescue's "ready") send without one: hc's `if` takes only idle|working, so a shell taking the
+        # foreground in that gap is a residual risk until hc can refuse a send to a terminal its agent has left.
+        state = fresh_binding[6]
+        return self._hc_connect_send(addr, prompt_text, if_idle=(state == "idle"), if_working=(state == "working"),
+                                     env=env)
 
     def _deliver_business_gate(
         self,

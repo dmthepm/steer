@@ -15,6 +15,7 @@ import re
 import tomllib
 import shlex
 import stat
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -43,11 +44,13 @@ _FILE = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0
 _DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
 
-def fix_line(name: str) -> str:
-    """The one fix for a kept terminal that is not provably ready (doctor names why), or one already at a bare shell."""
+def fix_line(name: str, system: str = sys.platform) -> str:
+    """The one fix for a kept terminal that is not provably ready (doctor names why), or one already at a bare shell.
+    Off Linux the recovery hook does not apply, so the fix is the restart alone."""
     shown = name if NAME_RE.fullmatch(name or "") else "that terminal"
-    return (f"steer init --herdr-recovery, then restart the agent in {shown} with its launch flags plus "
-            "claude --continue (codex resume --last, agy --continue)")
+    restart = (f"restart the agent in {shown} with its launch flags plus "
+               "claude --continue (codex resume --last, agy --continue)")
+    return f"steer init --herdr-recovery, then {restart}" if system.startswith("linux") else restart
 
 
 CLAUDE_TRUST_UNVERIFIED = "Claude has not trusted the resume folder"

@@ -330,12 +330,13 @@ def recovery_transport(config):
     if not binary:
         return None
     runtime = config.get("runtime", {})
-    extra = runtime.get("local_app_roots", {})
-    roots = {app: (*defaults, *(Path(root) for root in extra.get(app, [])), *hc_transport.PLATFORM_LOCAL_AGENT_EXE_ROOTS)
-             for app, defaults in hc_transport.BUILTIN_LOCAL_AGENT_EXE_PREFIXES.items()}
+    roots, versioned = hc_transport.local_exe_roots(Path.home(), runtime.get("local_app_roots"))
+    # Rescues reach local roles on every install; the executable check follows the install's own user mode.
     return hc_transport.HCTransport(hc_bin=binary, single_user=True, verify_local_proc=True,
-                              local_apps=runtime.get("local_apps"), local_exe_prefixes=roots,
-                              trusted_root_prefix=runtime.get("trusted_root_prefix"))
+                                    verify_local_exe=hc_transport.checks_local_exe(bool(runtime.get("single_user"))),
+                                    local_apps=runtime.get("local_apps"), local_exe_prefixes=roots,
+                                    versioned_exe_roots=versioned,
+                                    trusted_root_prefix=runtime.get("trusted_root_prefix"))
 
 
 def _verified_term(transport, lookup, name, app, states, why=None):

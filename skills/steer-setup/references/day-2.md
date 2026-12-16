@@ -32,8 +32,9 @@ running or waits for recovery; a refused command changes nothing.
 `steer recovery clear` empties the list for alerts only. Use a dedicated idle agent with an independent
 provider if available. Restart the Steer user service to load the config,
 turn on System → Playbooks → Blocked agents, and check the recovery-agent count
-with `steer doctor --phase core`, which warns while no rescuer is set. For tools installed
-outside the default roots, set the matching entry in `runtime.local_app_roots`.
+with `steer doctor --phase core`, which warns while no rescuer is set. On a multi-user
+Linux install, set `runtime.local_app_roots` for tools installed outside the default
+roots; a single-user install (every Mac) never checks install folders.
 
 After five sustained minutes in blocked or error, Steer prefers a healthy rescuer
 on a different provider in the same account. It requests one attempt with a
