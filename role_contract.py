@@ -19,6 +19,7 @@ import hashlib
 import os
 import re
 import stat
+import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -33,6 +34,7 @@ ROLE_LINE_BUDGET = 60
 LAUNCH_PROMPT = ("You are {role}. Read role.md, then checkpoint.md. Verify the last result before continuing the "
                  "next action. Respect recorded blockers and authority limits.")
 WAKE_PROMPT = "Resume from checkpoint.md. Verify the next action or record when to check again."
+MAX_SHOWN_DIR = 240  # a role directory longer than this is not put into a prompt
 ROLE_FIELDS = ("role", "workspace", "mandate", "authority limits", "definition of done", "idle check",
                "escalation owner")
 CHECKPOINT_FIELDS = ("role", "task", "last verified result", "evidence", "progress", "next action", "next check due")
@@ -61,11 +63,51 @@ def roles_root(home: Optional[Path] = None, environ: Optional[Dict[str, str]] = 
     return (Path.home() if home is None else Path(home)) / ".config/steer/roles"
 
 
-def launch_prompt(role_id: str) -> str:
-    """The one instruction every vendor's session starts from."""
+def _role_id(role_id: Any) -> str:
     if not isinstance(role_id, str) or not ROLE_ID_RE.fullmatch(role_id):
         raise RoleError("invalid role id")
-    return LAUNCH_PROMPT.format(role=role_id)
+    return role_id
+
+
+def shown_dir(role_dir: Any, home: Optional[Path] = None) -> Optional[str]:
+    """A role directory as a prompt may name it: `~/...` under the home, else the absolute path. None when it is not
+    absolute, is longer than MAX_SHOWN_DIR, or holds a control, format or line-break character or a backtick, so a
+    prompt never carries a line or a character the directory's name smuggled in."""
+    if not isinstance(role_dir, (str, Path)) or not str(role_dir):
+        return None
+    path = Path(role_dir)
+    if not path.is_absolute():
+        return None
+    try:
+        rel = path.relative_to(Path.home() if home is None else Path(home))
+        text = "~/" + rel.as_posix() if rel.parts else "~"
+    except ValueError:
+        text = path.as_posix()
+    if len(text) > MAX_SHOWN_DIR or "`" in text or any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in text):
+        return None
+    return text
+
+
+def launch_prompt(role_id: str, role_dir: Any = None, *, home: Optional[Path] = None) -> str:
+    """The one instruction every vendor's session starts from. With ROLE_DIR (and a safe shown_dir), it names the
+    directory both files are in; without, it is LAUNCH_PROMPT unchanged."""
+    role_id = _role_id(role_id)
+    shown = shown_dir(role_dir, home) if role_dir is not None else None
+    if shown is None:
+        return LAUNCH_PROMPT.format(role=role_id)
+    return (f"You are {role_id}. Read {ROLE_FILE}, then {CHECKPOINT_FILE}, in {shown}. Verify the last result before "
+            "continuing the next action. Respect recorded blockers and authority limits.")
+
+
+def wake_prompt(role_id: str, role_dir: Any = None, *, home: Optional[Path] = None) -> str:
+    """The silent wake. It always names the role, and with ROLE_DIR (and a safe shown_dir) the exact checkpoint, so a
+    session working in another folder cannot resume from the wrong one. Without a directory it says where to look
+    in words, never a guessed path."""
+    role_id = _role_id(role_id)
+    shown = shown_dir(role_dir, home) if role_dir is not None else None
+    where = (f"{shown}/{CHECKPOINT_FILE} ({ROLE_FILE} is beside it)" if shown is not None
+             else f"{CHECKPOINT_FILE} in your Steer role directory")
+    return f"You are {role_id}. Resume from {where}. Verify the next action or record when to check again."
 
 
 def parse_fields(text: str) -> Dict[str, str]:
@@ -357,7 +399,7 @@ def launch(root: Path, role_id: str, uid: Optional[int] = None) -> Dict[str, Any
     if role["problems"]:
         raise RoleError(f"Check {role_id} handoff")
     return {"role": role_id, "dir": str(role["dir"]), "files": [ROLE_FILE, CHECKPOINT_FILE],
-            "prompt": launch_prompt(role_id)}
+            "prompt": launch_prompt(role_id, role["dir"])}
 
 
 def render_checkpoint(role_id: str, *, task: str = "none", result: str, evidence: str, progress: str,
@@ -716,7 +758,7 @@ def doctor_checks(env: Any) -> List[Dict[str, Any]]:
             out.append(check(f"{cid}.wake", "pass", f"wake on: {window_label(role['window'])}, checked every "
                              f"{wake['check']}m, silent wake after {wake['stall']}m idle"))
         row = _launch_check(check, name, boot, agents, env.paths.home)
-        row["prompt"] = launch_prompt(name)
+        row["prompt"] = launch_prompt(name, root / name, home=env.paths.home)
         out.append(row)
     for name in standing_names(cfg, boot):
         if name not in names:

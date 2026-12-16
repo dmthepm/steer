@@ -909,6 +909,9 @@ class DoctorExposePhoneHerdrTests(SetupTestBase):
         recovery = _by_id(checks, "herdr.recovery")
         self.assertEqual(recovery["status"], "pass")
         self.assertIn("Linux-only", recovery["detail"])
+        # Keep restores the terminal; the agent comes back only if it recorded how (a kept terminal can be a shell).
+        self.assertIn("hc keep restores the terminal, and the agent resumes only if it recorded how", recovery["detail"])
+        self.assertNotIn("brings", recovery["detail"])
         self.assertFalse([c for c in checks if c["id"].startswith("hc.recovery")])
         for row in checks:
             self.assertNotIn("local_app_roots", row.get("fix", ""), row)

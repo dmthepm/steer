@@ -2282,8 +2282,9 @@ def phase_herdr(env: Env) -> List[Dict[str, str]]:
         out.extend(herdr_recovery.doctor_checks(env))
     else:
         # The reboot-recovery hook finds the agent's terminal through Linux /proc: nothing to install or check here.
-        out.append(check("herdr.recovery", "pass", f"not used on {env.system}: Herdr's own hc keep brings kept "
-                                                   "terminals back; the reboot-recovery hook is Linux-only"))
+        out.append(check("herdr.recovery", "pass", f"not used on {env.system}: the reboot-recovery hook is Linux-only; "
+                                                   "hc keep restores the terminal, and the agent resumes only if it "
+                                                   "recorded how"))
     if env.which("herdr-app"):
         mods_dir = env.paths.home / ".config/herdr-app/mods"
         installed = [m for m in HERDR_MOD_NAMES if (mods_dir / m).is_dir() and not (mods_dir / m).is_symlink()]

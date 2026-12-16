@@ -78,6 +78,8 @@ Every start, reboot, context reload or approved model swap injects the same sent
 
 > You are `<role>`. Read role.md, then checkpoint.md. Verify the last result before continuing the next action. Respect recorded blockers and authority limits.
 
+When Steer knows the role directory (`steer doctor --phase roles`, a recovery request), the sentence names it: `Read role.md, then checkpoint.md, in ~/.config/steer/roles/<role>.`
+
 A missing or mismatched handoff stops the launch with `Check <role> handoff`. Fix the files; do not launch around them.
 
 ## The doctor gate
@@ -103,7 +105,7 @@ The Blocked agents Playbook drives it, once a minute, for every role with a work
 | Step | When | What happens |
 | :--- | :--- | :--- |
 | Check | Every 15 minutes inside the work window | Liveness and the checkpoint are read. Nothing is sent |
-| Wake | 60 in-window minutes idle with no advance of Progress on unfinished work, or 60 past Next check due on an empty queue | One message to the live session: `Resume from checkpoint.md. Verify the next action or record when to check again.` No toast, no push, no card. It is stored, so a restart never repeats it |
+| Wake | 60 in-window minutes idle with no advance of Progress on unfinished work, or 60 past Next check due on an empty queue | One message to the live session: `You are <role>. Resume from ~/.config/steer/roles/<role>/checkpoint.md (role.md is beside it). Verify the next action or record when to check again.` It names the exact path (`$STEER_ROLES_DIR/<role>` when set) only to a session in this account; a wake through another account's gate says `checkpoint.md in your Steer role directory`. No toast, no push, no card. It is stored, so a restart never repeats it |
 | Recover | 15 minutes after the wake with `checkpoint.md` untouched, or 30 minutes after it was rewritten without progress | The configured recovery agent is asked once, under the same hourly and daily limits as a blocked agent |
 | Card | The recovery brought no progress within ten minutes and work is unfinished | One Decision card for the incident: Restart, or Pause until next shift. An open one is reused; progress closes it |
 
