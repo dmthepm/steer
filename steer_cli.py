@@ -33,6 +33,7 @@ import hashlib
 import json
 import os
 import platform
+import shlex
 import plistlib
 import pwd
 import re
@@ -2263,6 +2264,11 @@ def query_operator_db_cards(
                 rec["reply_text"] = row["reply_text"] if "reply_text" in cols else None
                 rec["reply_at"] = row["resolved_at"] if "resolved_at" in cols else None
                 rec["deliveries"] = query_delivery_rows(conn, code=code)
+                if rec["kind"] == "question":
+                    import role_contract
+                    promo = role_contract.parse_promotion_binding(rec["context"])
+                    if promo is not None and role_contract.is_promotion_card_shape(row["subject"], opts, promo["role"]):
+                        rec["promotion"] = promo
                 if has_links:
                     try:
                         lks = json.loads(row["links_json"] or "[]")
@@ -3389,6 +3395,139 @@ def _print_owed(res: Dict[str, Any]) -> None:
         print(f"Unrouted messages waiting for a workspace pick: {res['unrouted']}")
 
 
+def promotion_card(plan: Dict[str, Any]) -> Dict[str, Any]:
+    """The one Decision that asks the operator to make a correction a standing rule of a role."""
+    role, section = plan["role"], plan["section"]
+    return {
+        "subject": f"Promote rule to {role} role.md?",
+        "body": (f"You corrected {role} with a rule worth keeping. Adding it to role.md makes every fresh session, "
+                 "restart and post-compaction reload start from it, instead of relying on memory of this chat."),
+        "context": "\n".join([
+            "## Rule",
+            f"> {plan['rule']}",
+            "",
+            "## Change",
+            f"- Role: {role}",
+            f"- Section: {section}",
+            f"- role.md lines: {plan['before_lines']} -> {plan['after_lines']}",
+            f"- Apply: on A, {role} runs steer role promote with --apply, the same rule and section, "
+            f"--expected-sha {plan['base_sha256'][:12]} and --closes with this card's code",
+        ]),
+        "options": [
+            f"A:Add rule to {role} role.md|Every new session of this role reads it first|rec",
+            "B:Promote to workspace or shared skill instead|Every agent in the workspace, or every workspace, follows it",
+            "C:Keep as one-off only — leave role.md unchanged|Nothing is written",
+        ],
+    }
+
+
+def _verify_promotion_decision(
+    card: Dict[str, Any],
+    *,
+    role: str,
+    rule: str,
+    section: str,
+    expected_sha: Optional[str],
+) -> str:
+    """Confirm that `card` is an operator-approved A Decision bound to this exact role, rule, section and digest."""
+    import role_contract
+
+    code = str(card.get("code") or "card")
+    if card.get("kind") != "question":
+        raise SteerError(f"role promote refused: {code} is not a Decision card")
+    reply = str(card.get("reply_text") or "").strip()
+    if card.get("status") == "open" or not reply:
+        raise SteerError(f"role promote refused: {code} is still pending operator approval")
+    if not (reply == "A" or reply.startswith("A:") or reply.startswith("A ")):
+        raise SteerError(f"role promote refused: {code} was not approved with option A")
+    raw_promo = card.get("promotion")
+    if not isinstance(raw_promo, dict):
+        raise SteerError(f"role promote refused: {code} is not a verified promotion Decision card")
+    card_rule = str(raw_promo.get("rule") or "").strip()
+    card_role = str(raw_promo.get("role") or "").strip()
+    card_section = str(raw_promo.get("section") or "").strip()
+    card_sha = str(raw_promo.get("base_sha256") or "").strip().lower()
+    if not (card_rule and card_role and card_section and re.fullmatch(r"[0-9a-f]{12,64}", card_sha)):
+        raise SteerError(f"role promote refused: {code} does not carry a complete promotion binding")
+    if (card_role != role or card_section != section
+            or role_contract._norm_rule(card_rule) != role_contract._norm_rule(rule)):
+        raise SteerError(f"role promote refused: {code} is bound to a different role, section or rule")
+    if expected_sha is not None:
+        want = str(expected_sha).strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{12,64}", want):
+            raise SteerError("role promote refused: the expected digest must be 12-64 hex digits")
+        if not (want.startswith(card_sha) or card_sha.startswith(want)):
+            raise SteerError(f"role promote refused: --expected-sha does not match {code}'s bound digest")
+        return want if len(want) >= len(card_sha) else card_sha
+    return card_sha
+
+
+def handle_role_promote(
+    args: argparse.Namespace,
+    *,
+    caller_user: str,
+    caller_biz: Optional[str],
+    gate_cmd: Optional[str] = None,
+    runner: Callable[..., Any] = subprocess.run,
+    snapshot_base_dir: Path = DEFAULT_SNAPSHOT_BASE_DIR,
+    herdr_app_home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """`steer role promote`: propose one durable correction as a 1-tap Decision (through `steer ask`), or, once
+    the operator picked A, verify that approved Decision, write role.md (--apply) and close it with proof (--closes)."""
+    import role_contract
+
+    root = role_contract.roles_root()
+    owner_argv = [*(["--owner", args.owner] if args.owner else []), *(["--db", args.db] if args.db else [])]
+    if args.apply:
+        if not args.closes:
+            raise SteerError("role promote --apply requires --closes <CODE> naming the approved Decision card")
+        show_args = build_parser().parse_args(["show", args.closes, *owner_argv])
+        card = handle_open_or_show(
+            show_args, mode="show", caller_user=caller_user, caller_biz=caller_biz,
+            snapshot_base_dir=snapshot_base_dir, herdr_app_home=herdr_app_home, runner=runner,
+        )["card"]
+        bound_sha = _verify_promotion_decision(
+            card, role=args.role, rule=args.rule, section=args.section, expected_sha=args.expected_sha,
+        )
+        try:
+            promo = role_contract.apply_rule_promotion(
+                root, args.role, args.rule, section=args.section, expected_sha256=bound_sha,
+            )
+        except role_contract.RoleError as exc:
+            raise SteerError(f"role promote refused: {exc}") from None
+        except OSError as exc:
+            raise SteerError(f"role promote could not write role.md ({type(exc).__name__})") from None
+        proof = (f"Added the standing rule to {promo['role']} role.md under {promo['section']} "
+                 f"({promo['before_lines']} to {promo['after_lines']} lines); the role contract reads clean, "
+                 f"digest {promo['sha256'][:12]}.")
+        done = build_parser().parse_args(["done", args.closes, "--proof", proof, *owner_argv])
+        try:
+            closed = handle_done(done, caller_user=caller_user, caller_biz=caller_biz,
+                                 herdr_app_home=herdr_app_home, runner=runner, gate_cmd=gate_cmd)
+        except SteerError as exc:
+            return {"ok": False, "written": True, "promotion": promo,
+                    "code": args.closes, "proof": proof, "close_error": str(exc)}
+        return {"ok": True, "written": True, "promotion": promo, "closed": closed}
+    try:
+        if args.expected_sha or args.closes:
+            raise SteerError("--expected-sha and --closes apply a promotion; add --apply")
+        plan = role_contract.plan_rule_promotion(root, args.role, args.rule, section=args.section)
+    except role_contract.RoleError as exc:
+        raise SteerError(f"role promote refused: {exc}") from None
+    except OSError as exc:
+        raise SteerError(f"role promote could not read role.md ({type(exc).__name__})") from None
+    card = promotion_card(plan)
+    argv = ["ask", "--subject", card["subject"], "--body", card["body"], "--context", card["context"],
+            *(item for opt in card["options"] for item in ("--opt", opt)),
+            *(["--parent", args.parent] if args.parent else []), *(["--topic", args.topic] if args.topic else []),
+            *owner_argv, *(["--send"] if args.send else []), *(["--dry-run"] if args.dry_run else [])]
+    ask = build_parser().parse_args(argv)
+    res = handle_ask_or_notice(ask, kind="question", caller_user=caller_user, caller_biz=caller_biz,
+                               gate_cmd=gate_cmd, runner=runner, snapshot_base_dir=snapshot_base_dir)
+    res["promotion"] = {k: v for k, v in plan.items() if k != "updated_text"}
+    return res
+
+
 def handle_done_proof(
     args: argparse.Namespace,
     *,
@@ -4412,6 +4551,24 @@ def build_parser() -> argparse.ArgumentParser:
     for r_sp in (r_set, r_clr):
         r_sp.add_argument("--json", action="store_true")
 
+    p_role = sub.add_parser("role", help="Standing roles under the role contract")
+    rolesub = p_role.add_subparsers(dest="role_cmd", required=True)
+    r_pro = rolesub.add_parser("promote", help="Propose a durable correction as a 1-tap Decision, or --apply it to role.md")
+    r_pro.add_argument("role", help="Role ID (its exact hc terminal name)")
+    r_pro.add_argument("--rule", required=True, help="The standing rule: one plain-text line, at most 240 characters")
+    r_pro.add_argument("--section", default="Standing rules", help="role.md heading to add it under (created at the end if absent)")
+    r_pro.add_argument("--parent", default=None, help="Card code the correction came from (propose)")
+    r_pro.add_argument("--topic", default=None, help="Living topic_key for the Decision (propose)")
+    r_pro.add_argument("--expected-sha", default=None, help="Refuse unless role.md still has this digest, as proposed (apply)")
+    r_pro.add_argument("--closes", default=None, help="Close the approved promotion Decision with proof (apply)")
+    r_pro.add_argument("--owner", action=OwnerSelector, default=None, help="Owner (operator UID only)")
+    r_pro.add_argument("--db", default=None, help="SQLite DB path (operator UID only)")
+    r_mode = r_pro.add_mutually_exclusive_group()
+    r_mode.add_argument("--dry-run", action="store_true", help="Validate the Decision without sending")
+    r_mode.add_argument("--send", action="store_true", help="Send the Decision after local pre-flight passes")
+    r_mode.add_argument("--apply", action="store_true", help="Write the rule into role.md (after the operator chose A)")
+    r_pro.add_argument("--json", action="store_true")
+
     p_ver = sub.add_parser("version", help="Print this Steer release or git short SHA")
     p_ver.add_argument("--json", action="store_true")
     try:
@@ -4499,6 +4656,21 @@ def _print_human(cmd: str, res: Dict[str, Any]) -> None:
     if cmd == "owed":
         _print_owed(res)
         return
+    if cmd == "role" and res.get("promotion", {}).get("applied"):
+        promo = res["promotion"]
+        if res.get("close_error"):
+            print(f"PARTIAL: added rule to {promo['role']} role.md under {promo['section']} "
+                  f"({promo['before_lines']} -> {promo['after_lines']} lines, digest {promo['sha256'][:12]}), "
+                  f"but closing {res.get('code')} failed: {res['close_error']}. "
+                  f"Close it with: steer done {res.get('code')} --proof {shlex.quote(str(res.get('proof') or ''))}")
+            return
+        print(f"OK added rule to {promo['role']} role.md under {promo['section']} "
+              f"({promo['before_lines']} -> {promo['after_lines']} lines)")
+        if res.get("closed"):
+            _print_human("done", res["closed"])
+        return
+    if cmd == "role":
+        cmd = "ask"
     if cmd == "done" and res.get("decision") == "queued":
         print(f"OK queued (gate): {res.get('code')} is closed once the desk accepts it; check `steer owed`")
         return
@@ -4767,6 +4939,9 @@ def main(
                 args, kind=kind, caller_user=caller_user, caller_biz=caller_biz, gate_cmd=gate_cmd, runner=runner,
                 snapshot_base_dir=snapshot_base_dir,
             )
+        elif args.cmd == "role":
+            res = handle_role_promote(args, caller_user=caller_user, caller_biz=caller_biz, gate_cmd=gate_cmd,
+                                      runner=runner, snapshot_base_dir=snapshot_base_dir, herdr_app_home=herdr_app_home)
         elif args.cmd == "reply":
             res = handle_reply(args, caller_user=caller_user, caller_biz=caller_biz, gate_cmd=gate_cmd,
                                snapshot_base_dir=snapshot_base_dir, runner=runner)
@@ -4860,7 +5035,7 @@ def main(
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
         _print_human(args.cmd, res)
-    if args.cmd == "update-check" and res.get("ok") is False:
+    if args.cmd in ("update-check", "role") and res.get("ok") is False:
         return 1
     if args.cmd == "fold" and not res.get("dry_run"):
         result = res.get("delivery", {}).get("result")

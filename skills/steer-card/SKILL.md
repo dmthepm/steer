@@ -9,7 +9,7 @@ This skill is the judgment: which card to send and how to write it. The syntax l
 
 - `steer --skill` prints the full manual, with an example of every verb and every pre-flight limit.
 - `steer <verb> --help` lists one verb's flags; `steer schema --json` gives the command tree as data.
-- `steer changelog --since <version>` says what changed. On the first run after Steer changes, the CLI prints one line starting "steer note:" (a `notice` field in `--json` output); read the changelog when you see it.
+- `steer changelog --since <version>` says what changed; read it when a command prints a "steer note:" line (`notice` in `--json`).
 
 For inbound replies, catch-up, nudges, Fix & resend, batches or rejections, read [references/replies.md](references/replies.md).
 
@@ -26,15 +26,16 @@ For inbound replies, catch-up, nudges, Fix & resend, batches or rejections, read
 | `steer fold` | Older open, unanswered cards are superseded by one active card. |
 | `steer alert` | A monitor found a problem: one living Alert per `--key`; `steer breakdown` updates it in place. |
 | `steer focus` | The workspace's goal or queue changed: `steer focus set`, and `steer focus clear` when work ends. |
-| `steer priority --owner ops --json` | Read the operator’s priority for your workspace. Replace `ops` with its ID. Only the operator can edit it in Live → Teams. |
+| `steer priority --owner ops --json` | Read the operator’s priority for your workspace (`ops` is its ID). Only the operator edits it, in Live → Teams. |
 | `steer owed` | You need the owed list: what waits on the operator and what no agent has closed, with ages. |
 | `steer actions`, `steer open`, `steer show` | Read open cards, parked My Actions, or one card with its reply and delivery state. |
+| `steer role promote` | The operator gave a lasting correction: propose it for your role.md; `--apply` it on A. |
 
 - Nothing sends without `--send`; a bare run prints `NOT SENT` first. `steer reply` and `steer done` are the exceptions and send at once.
 - Never fake A/B/C choices with `steer ask`. Never bury a required hands-on step in an ask or notice body or context: send a `steer action` with `--unblocks` and numbered `--step` items. It appears on the deck; its Save for later parks it in My Actions.
 - Never send a status update as `steer ask` unless something in it needs the operator.
 - One topic shows one card: a follow-up `steer ask` or `steer action` with `--parent` (or the same `--topic`) takes the thread over. Fold what a new card supersedes.
-- Print `steer owed` at every checkpoint instead of hand-writing "Waiting on" lists.
+- Print `steer owed` at checkpoints instead of hand-writing "Waiting on" lists.
 - Use `steer deliveries --stuck --json` before claiming an agent received a reply.
 
 ## 2. Catch-up and status cards

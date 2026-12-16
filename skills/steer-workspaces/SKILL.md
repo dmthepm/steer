@@ -76,6 +76,8 @@ Every start, reboot, context reload or approved model swap gets one instruction,
 
 `steer doctor --phase roles` checks each role's files, identity, wake schedule and launch binding, and passes quietly when no role directory exists. With a work window and the Blocked agents Playbook on, a role that sits alive and idle for 60 in-window minutes without progress gets one silent wake, then one recovery request, then at most one Decision card (never for an empty queue). On that card, A means restart the session with the instruction above. Templates and timings: [references/role-contract.md](references/role-contract.md).
 
+When the operator gives a role a durable correction, propose it as a standing rule: `steer role promote <role> --rule "<rule>" --send` sends one 1-tap Decision and writes nothing. On A, run `steer role promote <role> --rule "<rule>" --apply --expected-sha <digest> --closes <CODE>` with the digest from the card, so every restart and reload starts from it.
+
 ## Evolve without losing replies
 
 1. Add a workspace with `steer init --workspace studio:Studio:studio-orchestrator`. Init adds entries without replacing existing settings. Start its matching terminal, then confirm config and `hc ls` agree.

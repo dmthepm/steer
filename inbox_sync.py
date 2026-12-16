@@ -1108,7 +1108,7 @@ def export_business_card_snapshots(
                     continue
                 rows = daemon.conn.execute(
                     """
-                    SELECT id, code, status, kind, urgency, subject, topic_key, parent_code,
+                    SELECT id, code, status, kind, urgency, subject, context, topic_key, parent_code,
                            target_agent, revision_count, folded_into, created_at, updated_at,
                            options_json, reply_text, resolved_at, decision_id
                     FROM items
@@ -1135,7 +1135,7 @@ def export_business_card_snapshots(
                             if isinstance(opt, dict) and isinstance(opt.get("key"), str) and opt["key"].strip():
                                 opt_keys.append(opt["key"].strip().upper()[:8])
                     reply_text, reply_at = _confirmed_snapshot_reply(daemon.conn, row, biz)
-                    cards.append({
+                    card_rec = {
                         "code": str(row["code"]),
                         "owner": biz,
                         "reply_text": reply_text,
@@ -1153,7 +1153,13 @@ def export_business_card_snapshots(
                         "created_at": str(row["created_at"]),
                         "updated_at": str(row["updated_at"] or row["created_at"]),
                         "options_keys": opt_keys,
-                    })
+                    }
+                    if row["kind"] == "question":
+                        import role_contract
+                        promo = role_contract.parse_promotion_binding(row["context"])
+                        if promo is not None and role_contract.is_promotion_card_shape(row["subject"], parsed_opts, promo["role"]):
+                            card_rec["promotion"] = promo
+                    cards.append(card_rec)
                 payload = _serialize_business_snapshot(
                     {
                         "schema": "steer-cards.v1",

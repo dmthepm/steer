@@ -147,6 +147,15 @@ Re-running `steer alert` with the same `--key source:id` updates the card in pla
 ### Team focus (`steer focus`)
 `steer focus set --headline "Release checkout" --queued "Review rollout" --send` replaces the workspace's recorded goal and queue. `steer focus show --json` reads it back with what the workspace still owes (`steer owed`) and what it closed today with `steer done <CODE> --proof "..."`. Add `--summary` or `--stalled` for context: a `--stalled` reason is dropped after 4 h unless you set it again. `steer focus clear --send` ends it. Workspace accounts omit `--owner`. Live > Teams does not draw this record: it shows each team's live status and the one priority line the operator types in Steer.
 
+### Standing rules (`steer role promote`)
+
+```bash
+steer role promote ops-builder --rule "Run the dry run before every deploy" --send
+steer role promote ops-builder --rule "Run the dry run before every deploy" --apply --expected-sha 0548050af574 --closes Q12
+```
+
+A durable correction becomes a standing rule of a role under the role contract. The first form checks the role reads clean and the rule is one new line (at most 240 characters) that keeps role.md within its line budget, then sends one Decision: A adds it, B promotes it to the workspace or a shared skill instead, C keeps it one-off. Nothing is written. On A, the second form writes it under `--section` (default "Standing rules"; created at the end if absent), refuses if role.md changed since the card (`--expected-sha` from its context), and closes the card with proof.
+
 ### Lookups (`steer priority`, `steer owed`, `steer actions`, `steer open`, `steer show`, `steer deliveries`)
 ```bash
 steer priority --owner ops --json

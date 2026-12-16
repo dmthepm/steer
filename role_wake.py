@@ -125,6 +125,7 @@ def _advanced(progress: Optional[float], seen: Any) -> bool:
 
 
 def _fresh(role: Dict[str, Any], now: float, **extra: Any) -> Dict[str, Any]:
+    """A new episode: nothing from the last one carries over, its rescue record included."""
     return {"seen_at": now, "idle_sec": 0.0, "progress": role["progress"], **extra}
 
 
@@ -277,7 +278,8 @@ def request_recovery(config: Dict[str, Any], path: Path, role: Dict[str, Any], a
         if len(attempts) >= guards.RESCUE_DAILY_LIMIT:
             return "unavailable", "the daily recovery budget is spent"
         transport = guards.recovery_transport(config)
-        if guards.verified_local(transport, slug, info) is None:
+        target = guards.verified_local(transport, slug, info)
+        if target is None:
             return "unavailable", "the role could not be verified as local to this account"
         excluded = {name for name in rescuers
                     if sum(a["rescuer"] == name and now - a["at"] < 3600 for a in attempts) >= guards.RESCUE_HOURLY_LIMIT}
@@ -286,6 +288,10 @@ def request_recovery(config: Dict[str, Any], path: Path, role: Dict[str, Any], a
         if not rescuer:
             return "unavailable", "no recovery agent was available"
         attempts.append({"at": now, "agent": slug, "rescuer": rescuer})
+        # The claim and the episode's rescue record commit together, before the send: the rescuer, when it was
+        # asked and the exact verified target, as the Blocked agents guard records them. No delivery millisecond
+        # yet, so the claim alone admits no successor.
+        _patch_rescue(conn, slug, rescuer=rescuer, rescue_sent_at=now, target=target)
         guards._meta_write(conn, "agent_blocked", {**state, "rescue_attempts": attempts})
     prompt = (
         f"Steer recovery request. Role {slug} has been idle for {int(idle_sec // 60)} minutes with unfinished work "
@@ -300,8 +306,47 @@ def request_recovery(config: Dict[str, Any], path: Path, role: Dict[str, Any], a
         rescuer, prompt, desk_d._clean_hc_env(), allowed_states=guards.RESCUE_HEALTHY,
         expected_agent=(agents[rescuer]["address"], agents[rescuer]["app"]),
     )
-    # An uncertain send may have arrived: it counts as sent and is never repeated.
+    if status == "delivered":
+        # Confirmed dispatch: a successor terminal must be created after this instant (steer_guards).
+        _settle_rescue(path, slug, now, rescue_sent_ms=guards.dispatch_boundary_ms(now))
+    elif status != "uncertain":
+        _settle_rescue(path, slug, now, rescue_sent_at=None, rescue_sent_ms=None, target=None)
+    # An uncertain send may have arrived: it counts as sent, keeps its claim without a delivery millisecond, and
+    # is never repeated.
     return ("sent" if status in ("delivered", "uncertain") else "failed"), rescuer
+
+
+RESCUE_FIELDS = ("rescuer", "rescue_sent_at", "rescue_sent_ms", "target")
+
+
+def _patch_rescue(conn: sqlite3.Connection, slug: str, **fields: Any) -> bool:
+    """Write rescue fields onto the role's stored episode (a None value removes the field; a stale delivery
+    millisecond never survives a new claim). Uncommitted; False when the role has no episode."""
+    runs = read_runs(conn)
+    episode = runs.get(slug)
+    if episode is None:
+        return False
+    if "rescue_sent_at" in fields:
+        episode.pop("rescue_sent_ms", None)
+    for name, value in fields.items():
+        if value is None:
+            episode.pop(name, None)
+        else:
+            episode[name] = value
+    save_runs(conn, runs)
+    return True
+
+
+def _settle_rescue(path: Path, slug: str, claimed_at: float, **fields: Any) -> None:
+    """Record a send's outcome on the episode that claimed it, and only that one. Best effort: the send already
+    happened, and a claim left without its delivery millisecond reads as an uncertain send (no successor)."""
+    import watchdog_heartbeat
+
+    with contextlib.suppress(OSError, ValueError, sqlite3.Error), \
+            watchdog_heartbeat.state_lock(path.parent / "agent-blocked.lock"), \
+            contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True)) as conn:
+        if read_runs(conn).get(slug, {}).get("rescue_sent_at") == claimed_at and _patch_rescue(conn, slug, **fields):
+            conn.commit()
 
 
 def _step(conn: sqlite3.Connection, config: Dict[str, Any], role: Dict[str, Any], episode: Dict[str, Any],
@@ -473,6 +518,7 @@ def check(config: Dict[str, Any], *, db_path: Any, now: Optional[float] = None, 
         # repeats nothing; its result is written back in a short transaction of its own.
         for action, key, arg in actions:
             patch: Dict[str, Any] = {}
+            drop: Tuple[str, ...] = ()
             if action == "close-card":
                 _close_card(config, path, key, arg)
                 continue
@@ -484,6 +530,8 @@ def check(config: Dict[str, Any], *, db_path: Any, now: Optional[float] = None, 
                 except (OSError, ValueError, KeyError, sqlite3.Error):
                     outcome, note = "unavailable", "the recovery request could not be made"
                 patch = {"recovery": outcome, "rescuer" if outcome != "unavailable" else "recovery_note": note}
+                if outcome == "failed":
+                    drop = RESCUE_FIELDS[1:]  # nothing was delivered: no rescue to verify
             elif action == "open-card":
                 code = _open_card(config, path, role, episode, now)
                 patch = {"card": code, "done": "carded"} if code else {"done": None}
@@ -491,7 +539,11 @@ def check(config: Dict[str, Any], *, db_path: Any, now: Optional[float] = None, 
             try:
                 current = read_runs(conn)
                 if key in current:
+                    # Merge onto the stored episode, never the in-memory copy from before the action: the recovery
+                    # request records its rescuer, target and delivery millisecond there itself.
                     current[key].update(patch)
+                    for name in drop:
+                        current[key].pop(name, None)
                     if action == "open-card" and patch.get("card"):
                         _log(conn, now, key, "card")
                     save_runs(conn, current)

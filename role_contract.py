@@ -387,6 +387,189 @@ def write_checkpoint(role_dir: Path, text: str) -> None:
             pass
 
 
+
+# ---- promoting a durable correction into role.md ----
+
+PROMOTE_SECTION = "Standing rules"
+RULE_MAX = 240
+SECTION_MAX = 60
+_RESERVED_SECTIONS = frozenset({*ROLE_FIELDS, "work window", "wake"})  # a new heading must never set a contract field
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f  ]")
+_BULLET_RE = re.compile(r"^\s*[-*]\s+(.*)$")
+_TOP_HEADING_RE = re.compile(r"^\s*#{1,2}\s")
+
+
+def _norm_rule(text: str) -> str:
+    return " ".join(text.split()).casefold().rstrip(".;: ")
+
+
+def _role_text(root: Path, role_id: str, uid: int) -> str:
+    """role.md under the same custody checks read_role applies."""
+    root_fd = _open_dir(Path(root), uid)
+    try:
+        role_fd = _open_dir(Path(role_id), uid, root_fd)
+        try:
+            return _read_file(role_fd, ROLE_FILE, uid)[0]
+        finally:
+            os.close(role_fd)
+    finally:
+        os.close(root_fd)
+
+
+def _role_view(text: str) -> Tuple[Dict[str, str], List[str]]:
+    """(fields, contract problems) of role.md text, as read_role judges the file."""
+    fields = parse_fields(text)
+    problems = [f"missing {f}" for f in ROLE_FIELDS if not fields.get(f, "").strip()]
+    if len(text.encode("utf-8")) > MAX_BYTES:
+        problems.append(f"larger than {MAX_BYTES} bytes")
+    if len(text.splitlines()) > ROLE_LINE_BUDGET:
+        problems.append(f"over the {ROLE_LINE_BUDGET}-line budget")
+    window = fields.get("work window", "").strip()
+    if window and window.lower() != "off" and parse_window(window) is None:
+        problems.append("unreadable work window")
+    if parse_wake(fields.get("wake", "")) is None:
+        problems.append("unreadable wake settings")
+    return fields, problems
+
+
+def plan_rule_promotion(root: Path, role_id: str, rule: str, *, section: str = PROMOTE_SECTION,
+                        uid: Optional[int] = None) -> Dict[str, Any]:
+    """Plan adding one standing rule to a role's role.md: `- <rule>` at the end of its `## <section>` block, or a
+    new section at the end of the file. Nothing is written. RoleError (a ValueError) when the role is not clean,
+    the rule or section is not one safe line, the rule is already there, or the result would break the contract."""
+    uid = os.getuid() if uid is None else uid
+    if not isinstance(role_id, str) or not ROLE_ID_RE.fullmatch(role_id):
+        raise RoleError("invalid role id")
+    role = read_role(root, role_id, uid)
+    if role["problems"]:
+        raise RoleError(f"Check {role_id} handoff: {role['problems'][0]}")
+    rule = _BULLET_RE.sub(r"\1", str(rule or "").strip()).strip()
+    if not rule or _CONTROL_RE.search(rule) or len(rule) > RULE_MAX:
+        raise RoleError(f"the rule must be one line of plain text, 1-{RULE_MAX} characters")
+    section = str(section or "").strip()
+    if not section or _CONTROL_RE.search(section) or len(section) > SECTION_MAX or section.startswith("#"):
+        raise RoleError(f"the section must be one heading line, 1-{SECTION_MAX} characters, without #")
+    key = " ".join(section.lower().split())
+    if key in _RESERVED_SECTIONS:
+        raise RoleError("the section must not be a role contract field")
+    before = _role_text(root, role_id, uid)
+    lines = before.splitlines()
+    if any(_norm_rule(m.group(1)) == _norm_rule(rule) for m in map(_BULLET_RE.match, lines) if m):
+        raise RoleError("role.md already has this rule")
+    start = next((i for i, line in enumerate(lines)
+                  if (h := _HEADING_RE.match(line)) and line.lstrip().startswith("## ")
+                  and " ".join(h.group(1).lower().split()) == key), None)
+    if start is None:
+        updated = before.rstrip("\n") + f"\n\n## {section}\n- {rule}\n"
+    else:
+        end = next((i for i in range(start + 1, len(lines)) if _TOP_HEADING_RE.match(lines[i])), len(lines))
+        while end - 1 > start and not lines[end - 1].strip():
+            end -= 1
+        updated = "\n".join([*lines[:end], f"- {rule}", *lines[end:]]) + "\n"
+    old_fields, _ = _role_view(before)
+    new_fields, problems = _role_view(updated)
+    if problems:
+        raise RoleError(f"role.md would break the role contract ({problems[0]})")
+    if any(new_fields.get(k) != old_fields.get(k) for k in _RESERVED_SECTIONS):
+        raise RoleError("role.md would change a role contract field")
+    return {"role": role_id, "path": str(Path(root) / role_id / ROLE_FILE), "section": section, "rule": rule,
+            "before_lines": len(lines), "after_lines": len(updated.splitlines()),
+            "before_bytes": len(before.encode("utf-8")), "after_bytes": len(updated.encode("utf-8")),
+            "base_sha256": hashlib.sha256(before.encode("utf-8")).hexdigest(), "updated_text": updated}
+
+
+def apply_rule_promotion(root: Path, role_id: str, rule: str, *, section: str = PROMOTE_SECTION,
+                         expected_sha256: Optional[str] = None, uid: Optional[int] = None) -> Dict[str, Any]:
+    """Write a planned promotion: refused when role.md no longer matches expected_sha256 (a full digest or a
+    prefix of at least 12 hex digits), replaced atomically as a 0600 file, then read back through read_role."""
+    uid = os.getuid() if uid is None else uid
+    plan = plan_rule_promotion(root, role_id, rule, section=section, uid=uid)
+    if expected_sha256 is not None:
+        want = str(expected_sha256).strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{12,64}", want):
+            raise RoleError("the expected digest must be 12-64 hex digits")
+        if not plan["base_sha256"].startswith(want):
+            raise RoleError("role.md changed since the promotion was proposed; propose it again")
+    root_fd = _open_dir(Path(root), uid)
+    try:
+        role_fd = _open_dir(Path(role_id), uid, root_fd)
+    finally:
+        os.close(root_fd)
+    tmp = f".{ROLE_FILE}.{os.getpid()}.{os.urandom(4).hex()}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=role_fd)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(plan["updated_text"])
+            stream.flush()
+            os.fsync(stream.fileno())
+        current = _read_file(role_fd, ROLE_FILE, uid)[0]
+        if hashlib.sha256(current.encode("utf-8")).hexdigest() != plan["base_sha256"]:
+            raise RoleError("role.md changed while the promotion was written; propose it again")
+        os.replace(tmp, ROLE_FILE, src_dir_fd=role_fd, dst_dir_fd=role_fd)
+    finally:
+        try:
+            os.unlink(tmp, dir_fd=role_fd)
+        except FileNotFoundError:
+            pass
+        os.close(role_fd)
+    after = read_role(root, role_id, uid)
+    if after["problems"]:
+        raise RoleError(f"Check {role_id} handoff: {after['problems'][0]}")
+    result = {k: v for k, v in plan.items() if k != "updated_text"}
+    result.update(applied=True, sha256=hashlib.sha256(plan["updated_text"].encode("utf-8")).hexdigest())
+    return result
+
+
+_PROMOTE_SHA_RE = re.compile(r"--expected-sha\s+([0-9a-f]{12,64})\b", re.IGNORECASE)
+
+
+def parse_promotion_binding(context: Any) -> Optional[Dict[str, str]]:
+    """Extract the exact (role, section, rule, base_sha256) binding from a promotion Decision's context, or None."""
+    if not isinstance(context, str) or "## Rule" not in context:
+        return None
+    card_rule: Optional[str] = None
+    card_role: Optional[str] = None
+    card_section: Optional[str] = None
+    card_sha: Optional[str] = None
+    in_rule = False
+    for line in context.splitlines():
+        s = line.strip()
+        if s == "## Rule":
+            in_rule = True
+            continue
+        if s.startswith("## "):
+            in_rule = False
+        if in_rule and s.startswith("> ") and card_rule is None:
+            card_rule = s[2:].strip()
+        elif s.startswith("- Role:") and card_role is None:
+            card_role = s.split(":", 1)[1].strip()
+        elif s.startswith("- Section:") and card_section is None:
+            card_section = s.split(":", 1)[1].strip()
+        elif card_sha is None:
+            m = _PROMOTE_SHA_RE.search(s)
+            if m:
+                card_sha = m.group(1).lower()
+    if not (card_rule and card_role and card_section and card_sha):
+        return None
+    if not ROLE_ID_RE.fullmatch(card_role) or not re.fullmatch(r"[0-9a-f]{12,64}", card_sha):
+        return None
+    return {"role": card_role, "section": card_section, "rule": card_rule, "base_sha256": card_sha}
+
+
+def is_promotion_card_shape(subject: Any, options: Any, role: str) -> bool:
+    """Confirm subject and option A literally offer adding a rule to `role`'s role.md."""
+    if str(subject or "").strip() != f"Promote rule to {role} role.md?":
+        return False
+    if not isinstance(options, list):
+        return False
+    want_label = f"Add rule to {role} role.md"
+    for opt in options:
+        if isinstance(opt, dict) and str(opt.get("key") or "").strip().upper() == "A":
+            return str(opt.get("label") or "").strip() == want_label
+    return False
+
+
 # ---- steer doctor --phase roles ----
 
 WAKE_GUARD = "agent-blocked"  # the Playbook whose every-minute tick drives the wake ladder
