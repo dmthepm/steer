@@ -50,6 +50,20 @@ def fix_line(name: str) -> str:
             "claude --continue (codex resume --last, agy --continue)")
 
 
+CLAUDE_TRUST_UNVERIFIED = "Claude has not trusted the resume folder"
+
+
+def _display_path(path: Path, home: Path) -> str:
+    """Shorten a path under home to ~/..., stripping control characters and bounding length."""
+    try:
+        rel = path.relative_to(home)
+        raw = "~" if str(rel) == "." else f"~/{rel}"
+    except ValueError:
+        raw = str(path)
+    clean = "".join(ch if 32 <= ord(ch) < 127 else "?" for ch in raw)
+    return clean if len(clean) <= 120 else "..." + clean[-117:]
+
+
 def doctor_fix_line(name: str, why: str, *, helper: str) -> str:
     """Targeted doctor hint for an unverified kept terminal — avoids suggesting steer init --herdr-recovery when it cannot help."""
     shown = name if NAME_RE.fullmatch(name or "") else "that terminal"
@@ -57,6 +71,9 @@ def doctor_fix_line(name: str, why: str, *, helper: str) -> str:
         return "no action needed: Steer does not model this CLI's resume readiness yet"
     if why == CODEX_UNVERIFIED:
         return "expected: Codex hook readiness cannot be proven read-only; keep a host boot fallback if unattended startup is required"
+    if why.startswith(CLAUDE_TRUST_UNVERIFIED):
+        return (f"once {shown} is idle, confirm its resume folder and Claude profile match your intent, then resume "
+                "that session in that folder and accept Claude's trust prompt (do not hand-edit .claude.json)")
     if helper == "yes" and why == "no resume record":
         return f"hook is installed; start a fresh session in {shown} (claude --continue / codex resume --last) so it emits a resume record"
     return fix_line(name)
@@ -804,14 +821,20 @@ def claude_ready(home: Path, account: Optional[str], cwd: str, argv: List[str], 
     if sources is None:
         raise Unverified("its settings flags cannot be read")
     state = Path(account) / ".claude.json" if account else home / ".claude.json"
+    state_label = _display_path(state, home)
+    cwd_label = _display_path(Path(cwd), home)
     try:
         data = read_settings(state, STATE_BYTES)
     except (ValueError, UnicodeDecodeError):
         raise Unverified("Claude's trust file is unreadable") from None
-    projects = (data or {}).get("projects")
+    if data is None:
+        raise Unverified(f"{CLAUDE_TRUST_UNVERIFIED} ({cwd_label}; {state_label} is absent)")
+    projects = data.get("projects")
     entry = projects.get(cwd) if isinstance(projects, dict) else None
-    if not isinstance(entry, dict) or entry.get("hasTrustDialogAccepted") is not True:
-        raise Unverified("Claude has not trusted the resume folder")
+    if not isinstance(entry, dict):
+        raise Unverified(f"{CLAUDE_TRUST_UNVERIFIED} ({cwd_label} not listed in {state_label})")
+    if entry.get("hasTrustDialogAccepted") is not True:
+        raise Unverified(f"{CLAUDE_TRUST_UNVERIFIED} ({cwd_label} not accepted in {state_label})")
     try:
         layers = claude_layers(home, Path(account) if account else home / ".claude", cwd)
     except ValueError:

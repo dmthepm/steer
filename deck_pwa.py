@@ -292,6 +292,7 @@ class DeckApp:
             transport=self.transport,
             brain_dump_router=self.brain_dump_router,
             now_fn=self.now_fn,
+            config=self.config,
         )
         try:
             webpush.ensure_push_table(d.conn)
@@ -659,6 +660,11 @@ class DeckApp:
             self._presence_pending.pop(endpoint, None)
         return {"ok": True}
 
+    def _routes_local(self, owner: str, *, transport: Optional[Any] = None) -> bool:
+        """True when owner runs under this OS user (local_owner or runtime.single_user)."""
+        eff_transport = self.transport if transport is None else transport
+        return desk_d.owner_routes_local(owner, transport=eff_transport, config=self.config)
+
     def _open(
         self, *, read_only: bool = False, synchronous: str = "FULL", busy_timeout_ms: Optional[int] = None
     ) -> desk_d.DeskDaemon:
@@ -674,6 +680,7 @@ class DeckApp:
             conn=desk_d.connect_db(
                 self.db_path, read_only=read_only, synchronous=synchronous, busy_timeout_ms=busy_timeout_ms
             ),
+            config=self.config,
         )
 
     def _kick_background(self, name: str, fn: Any) -> None:
@@ -1799,18 +1806,23 @@ class DeckApp:
                 finally:
                     d_chk.close()
         prefix_owner = self._resolve_explicit_attachment_owner(raw_text)
+        effective_transport: Optional[Any] = None
         if parent_code is not None:
             with self.lock:
                 d = self._open()
                 try:
                     parent = d.resolve_dump_parent(parent_code, owner, text=raw_text)
-                    transport = d.transport
+                    effective_transport = d.transport
                 finally:
                     d.close()
             explicit_owner = parent["owner"]
             parent_code = parent["code"].upper()
-            if decoded_files and explicit_owner == desk_d.LOCAL_OWNER and isinstance(transport, desk_d.HCTransport):
-                transport.validate_local_upload_target(parent["target_agent"])
+            if (
+                decoded_files
+                and self._routes_local(explicit_owner, transport=effective_transport)
+                and isinstance(effective_transport, desk_d.HCTransport)
+            ):
+                effective_transport.validate_local_upload_target(parent["target_agent"])
         elif owner is not None:
             explicit_owner = self._resolve_explicit_attachment_owner(raw_text, explicit_owner=owner)
             if explicit_owner is None:
@@ -1869,7 +1881,11 @@ class DeckApp:
             raise ValueError(f"attachments require a single explicit confirmed owner (e.g. '{desk_d._SAMPLE_OWNER}: ...' or owner selector)")
 
         # 4. The combined links + local-file suffix must fit one gate prompt; check before staging uploads
-        local_files_tail = explicit_owner == desk_d.LOCAL_OWNER and bool(decoded_files)
+        local_files_tail = (
+            bool(explicit_owner)
+            and self._routes_local(explicit_owner, transport=effective_transport)
+            and bool(decoded_files)
+        )
         if local_files_tail:
             desk_d.check_prompt_suffix_budget(link_urls, self._local_files_block_chars(decoded_files))
 

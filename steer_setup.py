@@ -2241,12 +2241,22 @@ def phase_herdr(env: Env) -> List[Dict[str, str]]:
                 try:
                     proc = env.run([transport.hc_bin, "get", name, "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, env=hc_transport._clean_hc_env())
                     term = json.loads(proc.stdout) if proc.returncode == 0 else None
-                    binding, reason = transport._verify_local_term(name, term, oldest_age_sec=0) if term is not None else (None, ("error", "hc get failed or terminal not found"))
+                    binding, reason = transport._verify_local_term(name, term, oldest_age_sec=0, require_ready=False) if term is not None else (None, ("error", "hc get failed or terminal not found"))
                 except (OSError, subprocess.SubprocessError, ValueError):
                     binding, reason = None, ("error", "hc get failed or invalid JSON")
-                out.append(check(f"hc.{ws['id']}", "pass" if binding is not None else "fail",
-                                 "local agent verified" if binding is not None else reason[1],
-                                 "check runtime.local_apps, runtime.local_app_roots and the terminal foreground agent"))
+                if binding is not None:
+                    agent_state = binding[6]
+                    if agent_state in ("idle", "done"):
+                        out.append(check(f"hc.{ws['id']}", "pass", "local agent verified"))
+                    elif agent_state == "working":
+                        out.append(check(f"hc.{ws['id']}", "pass", "local agent verified (working)"))
+                    else:
+                        detail = f"agent is {agent_state}" if agent_state in ("blocked", "error", "offline") else f"agent state={agent_state}"
+                        out.append(check(f"hc.{ws['id']}", "fail", detail,
+                                         "check runtime.local_apps, runtime.local_app_roots and the terminal foreground agent"))
+                else:
+                    out.append(check(f"hc.{ws['id']}", "fail", reason[1],
+                                     "check runtime.local_apps, runtime.local_app_roots and the terminal foreground agent"))
             else:
                 # An isolated workspace is reached only through its business gate: a local terminal that merely
                 # shares the name proves nothing about it.

@@ -890,6 +890,33 @@ class DoctorExposePhoneHerdrTests(SetupTestBase):
         self.assertEqual(_by_id(checks, "hc.shop")["status"], "fail")
         self.assertIn("foreground agent", _by_id(checks, "hc.shop")["fix"])
 
+    def test_herdr_doctor_passes_verified_working_local_agent_and_fails_blocked(self) -> None:
+        self.init(workspace=["ops:Ops:ops-orchestrator", "shop:Shop:shop-orchestrator"])
+        terms = {
+            "ops-orchestrator": {"address": "t1", "name": "ops-orchestrator", "state": "live", "agent": "claude-code", "agent_status": "working"},
+            "shop-orchestrator": {"address": "t2", "name": "shop-orchestrator", "state": "live", "agent": "claude-code", "agent_status": "blocked"},
+        }
+
+        def run(argv, **_k):
+            if len(argv) >= 3 and Path(argv[0]).name == "hc" and argv[1] == "get":
+                return _proc(0, json.dumps(terms[argv[2]]))
+            return _proc(0)
+
+        def fake_verify(self_tr, name, term, *, oldest_age_sec=0, require_ready=True):
+            self.assertFalse(require_ready)
+            st = term["agent_status"]
+            return ("t1", 100, 1, 200, 2, "claude-code", st, "claude"), ("ok", "")
+
+        import hc_transport
+        with mock.patch.object(hc_transport.HCTransport, "_verify_local_term", fake_verify):
+            checks = steer_setup.phase_herdr(self.make_env(run=run))
+        ops_row = _by_id(checks, "hc.ops")
+        shop_row = _by_id(checks, "hc.shop")
+        self.assertEqual(ops_row["status"], "pass")
+        self.assertEqual(ops_row["detail"], "local agent verified (working)")
+        self.assertEqual(shop_row["status"], "fail")
+        self.assertEqual(shop_row["detail"], "agent is blocked")
+
     def test_hc_server_reuses_herdr_keeps_running_after_logout_status(self) -> None:
         self.init(workspace=["ops:Ops:ops-orchestrator"])
         for payload, want_status, want_substr in (

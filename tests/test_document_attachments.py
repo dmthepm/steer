@@ -185,6 +185,97 @@ class DocumentApiTests(unittest.TestCase):
         finally:
             d.close()
 
+    def test_single_user_non_local_owner_sends_local_paths_and_skips_gate_copy(self):
+        owner = next(o for o in desk_d.OWNERS if o != desk_d.LOCAL_OWNER)
+        blob = office("word/")
+        cfg = json.loads(json.dumps(self.app.config))
+        cfg.setdefault("runtime", {})["single_user"] = True
+        self.app.config = cfg
+        self.app.dry_run_deliveries = False
+        called = []
+        self.app.file_sender = lambda *args: called.append(args) or []
+
+        with patch.object(desk_d.DeskDaemon, "drain_deliveries", return_value=[]):
+            dump_res = self.app.submit_dump("Check photo", [wire("photo.docx", blob)], owner=owner, delay_seconds=0)
+        self.assertEqual(called, [])
+        d = desk_d.DeskDaemon(self.db, config=cfg)
+        try:
+            self.assertEqual(d.list_attachment_deliveries(), [])
+            prompts = [
+                r["prompt_text"]
+                for r in d.conn.execute("SELECT prompt_text FROM deliveries WHERE owner = ?", (owner,)).fetchall()
+            ]
+            self.assertTrue(prompts, dump_res)
+            self.assertTrue(any("Local attached files:" in p and "photo.docx" in p for p in prompts), prompts)
+
+            # Decision steer reply with attachment to the same single-user non-local owner
+            card = d.create_item(owner=owner, subject="Need screenshot", body="Send screenshot", kind="question")
+            code = card["code"]
+        finally:
+            d.close()
+
+        with patch.object(desk_d.DeskDaemon, "drain_deliveries", return_value=[]):
+            self.app.decide(code, "steer", "Here it is", attachments=[wire("reply.docx", blob)], delay_seconds=0)
+        self.assertEqual(called, [])
+        d = desk_d.DeskDaemon(self.db, config=cfg)
+        try:
+            self.assertEqual(d.list_attachment_deliveries(), [])
+            prompts = [
+                r["prompt_text"]
+                for r in d.conn.execute("SELECT prompt_text FROM deliveries WHERE owner = ?", (owner,)).fetchall()
+            ]
+            self.assertTrue(any("Local attached files:" in p and "reply.docx" in p for p in prompts), prompts)
+        finally:
+            d.close()
+
+    def test_single_user_followup_unverifiable_target_rejects_before_staging_or_queueing(self):
+        owner = next(o for o in desk_d.OWNERS if o != desk_d.LOCAL_OWNER)
+        blob = office("word/")
+        cfg = json.loads(json.dumps(self.app.config))
+        cfg.setdefault("runtime", {})["single_user"] = True
+        self.app.config = cfg
+        self.app.dry_run_deliveries = False
+        self.app.transport = desk_d.HCTransport(single_user=True, local_owner=desk_d.LOCAL_OWNER)
+        self.app.file_sender = lambda *args: []
+
+        d = desk_d.DeskDaemon(self.db, transport=self.app.transport, config=cfg)
+        try:
+            card = d.create_item(
+                owner=owner,
+                subject="Follow-up target check",
+                body="Waiting on attachment",
+                kind="question",
+                target_agent=f"{owner}-missing-role",
+            )
+            parent_code = card["code"]
+            before_items = d.conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+            before_deliv = d.conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0]
+            before_att = d.conn.execute("SELECT COUNT(*) FROM attachment_deliveries").fetchone()[0]
+        finally:
+            d.close()
+
+        with patch.object(
+            desk_d.HCTransport,
+            "_lookup_local_term",
+            return_value=(None, ("error", "terminal not found")),
+        ):
+            with self.assertRaisesRegex(ValueError, "could not verify the follow-up's local role for attachments"):
+                self.app.submit_dump(
+                    "Adding doc",
+                    [wire("unverified.docx", blob)],
+                    parent_code=parent_code,
+                    delay_seconds=0,
+                )
+
+        self.assertFalse((self.db.parent / "uploads").exists())
+        d = desk_d.DeskDaemon(self.db, transport=self.app.transport, config=cfg)
+        try:
+            self.assertEqual(d.conn.execute("SELECT COUNT(*) FROM items").fetchone()[0], before_items)
+            self.assertEqual(d.conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0], before_deliv)
+            self.assertEqual(d.conn.execute("SELECT COUNT(*) FROM attachment_deliveries").fetchone()[0], before_att)
+        finally:
+            d.close()
+
     def test_document_serving_forces_download_even_when_registered_as_media(self):
         doc = self.db.parent / "report.pdf"
         doc.write_bytes(b"%PDF-1.7\n")

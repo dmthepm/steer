@@ -2443,6 +2443,24 @@ def closes_plan_in_tx(conn: sqlite3.Connection, owner: str, kind: str, closes_co
     return plan
 
 
+def owner_routes_local(
+    owner: str,
+    *,
+    transport: Optional[Any] = None,
+    config: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """True when `owner` runs under this OS user (local_owner or runtime.single_user), so local staged files
+    are readable directly via prompt paths and never copied through cross-UID gate-prompt."""
+    owner_s = str(owner or "")
+    if isinstance(transport, HCTransport):
+        return bool(transport._routes_local(owner_s))
+    if config is not None:
+        local_owner = str(config.get("local_owner") or LOCAL_OWNER)
+        single_user = bool((config.get("runtime") or {}).get("single_user", False))
+        return owner_s == local_owner or single_user
+    return owner_s == LOCAL_OWNER or bool(SINGLE_USER_MODE)
+
+
 class DeskDaemon:
     """Core state machine for Desk items, inbound routing, and reliable hc delivery."""
 
@@ -2453,18 +2471,33 @@ class DeskDaemon:
         brain_dump_router: Optional[Callable[[Dict[str, Any]], List[Dict[str, Any]]]] = None,
         now_fn: Callable[[], dt.datetime] = utc_now,
         conn: Optional[sqlite3.Connection] = None,
+        config: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.db_path = Path(db_path)
+        self.config = config
         # A caller-supplied connect_db() connection skips the per-open schema/migration pass.
         self.conn = conn if conn is not None else open_db(self.db_path)
         try:
             self.read_only = bool(self.conn.execute("PRAGMA query_only").fetchone()[0])
-            self.transport = transport or HCTransport()
+            if transport is not None:
+                self.transport = transport
+            elif config is not None:
+                rt = config.get("runtime") or {}
+                self.transport = HCTransport(
+                    single_user=bool(rt.get("single_user", False)),
+                    local_owner=str(config.get("local_owner") or LOCAL_OWNER),
+                )
+            else:
+                self.transport = HCTransport()
             self.brain_dump_router = brain_dump_router or default_cli_brain_dump_router
             self.now_fn = now_fn
         except BaseException:
             self.conn.close()
             raise
+
+    def _routes_local(self, owner: str) -> bool:
+        """True when owner runs under this OS user (local_owner or runtime.single_user)."""
+        return owner_routes_local(owner, transport=self.transport, config=self.config)
 
     def close(self) -> None:
         self.conn.close()
@@ -4624,7 +4657,7 @@ class DeskDaemon:
                 self.conn.execute("COMMIT")
                 return {**ack_out, "created_at": str(row["created_at"] or "")}
             if stage_attachments_fn is not None:
-                if row["owner"] == LOCAL_OWNER and local_files_block_chars > 0:
+                if self._routes_local(str(row["owner"])) and local_files_block_chars > 0:
                     check_prompt_suffix_budget(link_urls, local_files_block_chars)
                 staged_here = stage_attachments_fn()
                 effective_attachments = staged_here
@@ -4655,7 +4688,7 @@ class DeskDaemon:
                 from release_flow import WELCOME_PROMPT
                 base_prompt = WELCOME_PROMPT + self._priority_suffix(row["owner"])
             local_block = ""
-            if effective_attachments and row["owner"] == LOCAL_OWNER:
+            if effective_attachments and self._routes_local(str(row["owner"])):
                 paths_line = "\n".join(f"  - {f['path']}" for f in effective_attachments)
                 local_block = f"\nLocal attached files:\n{paths_line}"
             prompts = split_gate_prompts(base_prompt, link_urls, local_block, code=str(row["code"]))
@@ -4685,7 +4718,7 @@ class DeskDaemon:
                     (row["id"], row["owner"], row["target_agent"], prompt_part, next_at, now_str, decision_id, prev_deliv_id),
                 )
                 prev_deliv_id = int(cur_d.lastrowid)
-            if effective_attachments and row["owner"] != LOCAL_OWNER and enqueue_business_attachments:
+            if effective_attachments and not self._routes_local(str(row["owner"])) and enqueue_business_attachments:
                 tracked_attachments = self._enqueue_attachment_deliveries_in_tx(
                     int(row["id"]),
                     str(row["owner"]),
@@ -7495,7 +7528,7 @@ class DeskDaemon:
                             "UPDATE items SET media_path = ?, media_paths_json = ? WHERE id = ?",
                             (img_paths[0], json.dumps(img_paths), dr["id"]),
                         )
-                    if dr["owner"] != LOCAL_OWNER and enqueue_business_attachments:
+                    if not self._routes_local(str(dr["owner"])) and enqueue_business_attachments:
                         tracked_attachments = self._enqueue_attachment_deliveries_in_tx(
                             dr["id"], dr["owner"], dr["target_agent"], staged_here,
                             now_str=now_str, next_attempt_at=next_at,

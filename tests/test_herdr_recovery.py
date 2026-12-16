@@ -835,6 +835,37 @@ class DoctorTests(_Umask022, SetupTestBase):
             "steer init --herdr-recovery",
             herdr_recovery.doctor_fix_line("ops-recovery", "no resume record", helper="absent"),
         )
+        trust_fix = herdr_recovery.doctor_fix_line(
+            "ops",
+            "Claude has not trusted the resume folder (~/work not listed in ~/.claude.json)",
+            helper="yes",
+        )
+        self.assertNotIn("steer init --herdr-recovery", trust_fix)
+        self.assertIn("once ops is idle", trust_fix)
+        self.assertIn("trust prompt", trust_fix)
+
+    def test_claude_trust_warning_names_folder_and_profile_with_targeted_fix(self):
+        self.ready()
+        term = self.term("ops", ["claude", "--resume", SESSION])
+        self.registry(term)
+        trust_file = self.home / ".claude.json"
+
+        trust_file.unlink()
+        row = _by_id(herdr_recovery.doctor_checks(self.env), "hc.recovery.ops")
+        self.assertEqual(row["status"], "warn")
+        self.assertIn("Claude has not trusted the resume folder", row["detail"])
+        self.assertIn("~/work", row["detail"])
+        self.assertIn("~/.claude.json is absent", row["detail"])
+        self.assertNotIn("steer init --herdr-recovery", row["fix"])
+        self.assertIn("once ops is idle", row["fix"])
+
+        trust_file.write_text(json.dumps({"projects": {}}))
+        row = _by_id(herdr_recovery.doctor_checks(self.env), "hc.recovery.ops")
+        self.assertIn("~/work not listed in ~/.claude.json", row["detail"])
+
+        trust_file.write_text(json.dumps({"projects": {str(self.work): {"hasTrustDialogAccepted": False}}}))
+        row = _by_id(herdr_recovery.doctor_checks(self.env), "hc.recovery.ops")
+        self.assertIn("~/work not accepted in ~/.claude.json", row["detail"])
 
     def test_a_pass_requires_the_installed_helper(self):
         """Security HOLD r7 (HS625, aca2d5c7): with the installed helper removed, a trusted Claude role still passed
@@ -1025,7 +1056,8 @@ class DoctorTests(_Umask022, SetupTestBase):
                         row = _by_id(herdr_recovery.doctor_checks(self.env), f"hc.recovery.{name}")
                         self.assertEqual(row["status"], "warn")
                         self.assertTrue(row["detail"].startswith("unverified: "), row["detail"])
-                        self.assertEqual(row["fix"], herdr_recovery.fix_line(name))
+                        why = row["detail"][len("unverified: "):]
+                        self.assertEqual(row["fix"], herdr_recovery.doctor_fix_line(name, why, helper="yes"))
                     finally:
                         if undo:
                             undo()
