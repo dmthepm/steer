@@ -2477,6 +2477,62 @@ class InvariantTests(CurrencyBase):
         self.assertEqual((doc["verdict"], self.kinds(report)), ("pass", {}), "every case put back what it closed")
 
 
+class SoloInstallTests(CurrencyBase):
+    """A solo install (runtime.single_user, nothing configured under runtime.agent_currency) checks this Steer's own
+    tools and skills, and nothing that belongs to a multi-account fleet."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.settings = {}
+        self.workspaces = [{"id": "ops", "kind": "system"}, {"id": "shop", "kind": "workspace"},
+                           {"id": "studio", "kind": "workspace"}]
+        build = self.home / ".local/share/claude/versions/2.1.347"
+        build.parent.mkdir(parents=True)
+        build.write_text("#!/bin/sh\n")
+        os.chmod(build, 0o755)
+        (self.home / ".local/bin").mkdir(parents=True)
+        (self.home / ".local/bin/claude").symlink_to(build)
+        self.which = {"claude": str(self.home / ".local/bin/claude")}
+        # The skills CLI links the skill straight to this Steer's own copy.
+        (self.home / ".claude/skills").mkdir(parents=True)
+        (self.home / ".claude/skills/steer-card").symlink_to(self.repo / "skills/steer-card")
+
+    def cfg(self) -> dict:
+        return {"local_owner": "ops", "workspaces": self.workspaces, "runtime": {"single_user": True}}
+
+    def env(self) -> steer_setup.Env:
+        env = super().env()
+        env.system = "Darwin"
+        return env
+
+    def test_doctor_is_clean_with_no_pin_noise_and_no_account_walk(self) -> None:
+        for all_accounts in (False, True):
+            with self.subTest(all_accounts=all_accounts), \
+                    mock.patch.object(ac, "_username", return_value="operator"), \
+                    mock.patch.object(ac, "_account_home", side_effect=AssertionError("walked a fleet account")), \
+                    mock.patch.object(steer_config, "load_steer_config", return_value=self.cfg()):
+                res = ac.run_doctor(SimpleNamespace(all=all_accounts), self.env())
+            self.assertEqual((res["verdict"], res["ok"], res["complete"]), ("pass", True, True))
+            rows = {c["id"]: c["status"] for c in res["phases"]["agents"]}
+            self.assertEqual(rows, {"pins": "skip", "operator.tools": "pass", "operator.skills": "pass",
+                                    "operator.hygiene": "pass"})
+            self.assertEqual([a["account"] for a in res["agents"]["accounts"]], ["operator"])
+            self.assertEqual(steer_setup.doctor_exit_code(res), 0)
+
+    def test_a_configured_fleet_still_walks_its_accounts(self) -> None:
+        self.settings = {"skill_dirs": [".claude/skills"]}
+
+        def cfg() -> dict:
+            return {"local_owner": "ops", "workspaces": self.workspaces,
+                    "runtime": {"agent_currency": ac.validate_settings(self.settings)}}
+        self.cfg = cfg
+        homes = {"shop-agent": self.root / "shop-home"}
+        with mock.patch.object(ac, "_username", return_value="operator"), \
+                mock.patch.object(ac, "_account_home", side_effect=homes.get):
+            report = ac.collect(self.cfg(), self.env(), now=NOW, all_accounts=True)
+        self.assertEqual([a["account"] for a in report["accounts"]], ["operator", "shop-agent"])
+
+
 class RealEntryTests(unittest.TestCase):
     """The real `steer` entry point, with a scratch home and state: the agents phase changes neither and runs nothing."""
 

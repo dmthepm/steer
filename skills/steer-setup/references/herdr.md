@@ -29,7 +29,7 @@ It exits nonzero, and says why, on a failed download, a hash mismatch, an unsafe
 
 ## Reboot recovery for agent terminals
 
-Linux only: the hook finds the agent's terminal through `/proc`. On macOS skip this section; `steer doctor --phase herdr` shows `PASS herdr.recovery` as not used, and a kept terminal that comes back as a shell needs its agent restarted by hand (`claude --continue`, `codex resume --last`, `agy --continue`).
+Linux only: the hook finds the agent's terminal through `/proc`. On macOS skip this section (`steer init --herdr-recovery` refuses there and writes nothing); `steer doctor --phase herdr` shows `PASS herdr.recovery` as not used, and a kept terminal that comes back as a shell needs its agent restarted by hand (`claude --continue`, `codex resume --last`, `agy --continue`).
 
 `hc keep <name>` (or `hc run --keep`) brings a terminal back in place **once Herdr Core is running**, and restarts the agent only if the agent reported how to resume itself (Herdr's OSC 7577 record). Neither Herdr Core nor Herdr Desktop installs a persistent boot unit on Linux or macOS: for unattended cold-boot startup (without opening Herdr Desktop), add a small host boot unit alongside systemd linger as documented in [multi-user.md](multi-user.md#2-unattended-cold-boot-startup-without-opening-herdr-desktop). Claude Code, Codex and Antigravity do not emit OSC 7577 on their own, so without a hook a kept orchestrator comes back as a bare shell. Install the reviewed hook with:
 

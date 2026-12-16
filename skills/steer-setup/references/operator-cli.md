@@ -46,7 +46,7 @@ steer doctor --phase agents
 steer doctor --phase agents --all --json
 ```
 
-Without `--all` it covers the account that runs it. With `--all` it adds each workspace's agent account. Another account is read only where every local account could read anyway: every folder on the way and every link target must be open to all, or lie inside the shared release whose content hash just verified. A link that leads anywhere else is not followed. Run the phase as that account to check what is private to it.
+Without `--all` it covers the account that runs it. With `--all` it adds each workspace's agent account; a single-user install (`runtime.single_user`) has none, so `--all` checks this account only. Another account is read only where every local account could read anyway: every folder on the way and every link target must be open to all, or lie inside the shared release whose content hash just verified. A link that leads anywhere else is not followed. Run the phase as that account to check what is private to it.
 
 It runs no program. A tool's version comes from its install path (a `.../installs/<tool>/<version>/` or `.../versions/<version>` folder) or from the `package.json` that names the binary, and a Steer commit from the `VERSION` marker or git's own files. A pinned tool installed any other way has no version Steer can read, and is reported as not verified instead of being run. "Open to all" is judged by the file mode bits alone; access lists (ACLs) are not read, so a path that an ACL opens or closes is judged by its mode. The phase never reads or writes the `cli-seen.json` stamp, so it never uses up a pending "steer note:" line.
 

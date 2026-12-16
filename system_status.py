@@ -43,6 +43,7 @@ import workspace_retire
 from system_tiles import memory_pressure_signal, swap_is_cold
 from steer_quota import discover_agy, quota_window, remaining_fraction, reported_limit, write_cache
 from steer_config import ALLOWED_LOCAL_COMMS_BY_APP, LOCAL_APP_ALIASES, normalize_local_app
+from hc_transport import VERSIONED_EXE_BASENAME_RE, VERSIONED_LOCAL_AGENT_EXE_ROOTS, is_shell_name
 
 _STEER_CFG = steer_config.get_config()
 HOST_LABEL = str(_STEER_CFG["host_label"])
@@ -2440,6 +2441,17 @@ def _process_name(raw: Any) -> str:
 # Foreground process names that prove each runtime is really running:
 # codex -> codex, Antigravity -> its `agy` launcher or `antigravity` binary, Claude Code -> `claude`).
 HC_RUNTIME_FOREGROUNDS = ALLOWED_LOCAL_COMMS_BY_APP
+
+
+def _foreground_runs(app: str, fg_name: str) -> bool:
+    """Whether FG_NAME in the foreground proves APP is running, by the rule local delivery applies: a shell never;
+    the app's own name always; a version-named build ("2.1.347") for an app with a versioned install folder (Claude's
+    native installer); and on a single-user install any other foreground hc reports for a supported app."""
+    if is_shell_name(fg_name) or app not in HC_RUNTIME_FOREGROUNDS:
+        return False
+    if fg_name in HC_RUNTIME_FOREGROUNDS[app] or _RT_CFG.get("single_user"):
+        return True
+    return app in VERSIONED_LOCAL_AGENT_EXE_ROOTS and bool(VERSIONED_EXE_BASENAME_RE.fullmatch(fg_name))
 HC_AGENT_STATUSES = frozenset({"idle", "working", "done", "blocked", "error"})  # hc OSC 7501 statuses
 HC_FINISHED_STATES = frozenset({"finished", "exited", "dead", "stopped"})  # hc reports live | finished
 
@@ -2467,8 +2479,8 @@ def _hc_get_foreground(
 
     "shell" requires an idle shell foreground and a standing role or agent launch argv;
     "offline" only for an explicit finished terminal;
-    an agent state only when status.app names a supported runtime AND the foreground process is that
-    runtime; "unknown" for everything else (failure, mismatch, missing or unrecognized state/foreground).
+    an agent state only when status.app names a supported runtime AND the foreground proves it (_foreground_runs);
+    "unknown" for everything else (failure, mismatch, missing or unrecognized state/foreground).
     """
     unknown: tuple[str, str, Dict[str, Any]] = ("unknown", "", {})
     addr = str(address or "")
@@ -2508,7 +2520,7 @@ def _hc_get_foreground(
     st = detail.get("status") if isinstance(detail.get("status"), dict) else {}
     app = normalize_local_app(_process_name(st.get("app") or detail.get("agent")))
     status = str(st.get("state") or "").lower()
-    if fg_name in HC_RUNTIME_FOREGROUNDS.get(app, frozenset()) and status in HC_AGENT_STATUSES:
+    if _foreground_runs(app, fg_name) and status in HC_AGENT_STATUSES:
         return status, _process_name(st.get("app") or detail.get("agent")), detail
     return unknown
 

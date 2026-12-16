@@ -531,5 +531,39 @@ class FleetHealthPriorityTests(unittest.TestCase):
         self.assertIn(("warn", "Studio orchestrator offline"), alerts)
 
 
+class FleetForegroundParityTests(unittest.TestCase):
+    """Fleet proves a runtime from the foreground by the rule local delivery uses: a shell never counts, a
+    version-named native Claude build does."""
+
+    def probe(self, fg_name, *, app="claude", single_user=False, argv=None):
+        detail = {"address": "t7", "name": "ops-orchestrator", "state": "live",
+                  "argv": ["claude"], "status": {"app": app, "state": "working"},
+                  "foreground": {"name": fg_name, "argv": argv if argv is not None else [fg_name]}}
+        proc = subprocess.CompletedProcess(["hc"], 0, stdout=json.dumps(detail), stderr="")
+        with mock.patch.dict(system_status._RT_CFG, {"single_user": single_user}), \
+                mock.patch.object(system_status.subprocess, "run", return_value=proc):
+            return system_status._hc_get_foreground("hc", "t7", "ops-orchestrator", {}, standing=True)[:2]
+
+    def test_a_version_named_claude_build_is_the_running_agent_on_both_install_kinds(self):
+        for single_user in (False, True):
+            for build in ("2.1.346", "2.1.347"):
+                with self.subTest(single_user=single_user, build=build):
+                    self.assertEqual(self.probe(build, single_user=single_user), ("working", "claude"))
+
+    def test_bare_shells_are_never_the_agent(self):
+        for single_user in (False, True):
+            for shell in ("zsh", "-zsh", "bash", "sh", "fish"):
+                with self.subTest(single_user=single_user, shell=shell):
+                    self.assertEqual(self.probe(shell, single_user=single_user, argv=[shell])[0], "shell")
+                    # A shell running a command is still not the agent.
+                    self.assertEqual(self.probe(shell, single_user=single_user, argv=[shell, "-c", "x"])[0], "unknown")
+
+    def test_other_foregrounds_count_only_on_a_single_user_install(self):
+        self.assertEqual(self.probe("node")[0], "unknown")
+        self.assertEqual(self.probe("2.1.347", app="codex")[0], "unknown")
+        self.assertEqual(self.probe("node", single_user=True), ("working", "claude"))
+        self.assertEqual(self.probe("node", app="vim", single_user=True)[0], "unknown")
+
+
 if __name__ == "__main__":
     unittest.main()

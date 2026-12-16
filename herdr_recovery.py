@@ -44,6 +44,11 @@ _FILE = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0
 _DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
 
+LINUX_ONLY = ("--herdr-recovery installs a hook that finds the agent's terminal through Linux /proc, so it is Linux-only; "
+              "on {system} Steer installs no CLI hooks: Herdr's --keep restores the terminal, and the agent resumes only "
+              "if it recorded how. Nothing installed")
+
+
 def fix_line(name: str, system: str = sys.platform) -> str:
     """The one fix for a kept terminal that is not provably ready (doctor names why), or one already at a bare shell.
     Off Linux the recovery hook does not apply, so the fix is the restart alone."""
@@ -299,6 +304,8 @@ def install(env: Any) -> List[Dict[str, str]]:
     """Install the pinned hook into ~/.local/bin and merge its start hook into every config dir in use. Everything
     is read and checked before anything is written; unchanged files are left alone. Never restarts anything."""
     import steer_setup
+    if env.system != "Linux":
+        raise _error(LINUX_ONLY.format(system=env.system))
     body = hook_bytes(env.paths.repo_dir)
     home = env.paths.home
     uid = env.uid

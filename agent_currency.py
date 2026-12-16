@@ -1630,10 +1630,11 @@ def collect_skills(account: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, An
 
 
 def list_accounts(cfg: Dict[str, Any], env: Any, *, all_accounts: bool) -> List[Dict[str, Any]]:
-    """This user, plus (all_accounts) each non-system workspace's ``<id>-agent`` account that exists here."""
+    """This user, plus (all_accounts) each non-system workspace's ``<id>-agent`` account that exists here. A
+    single-user install runs every workspace in this account, so it has no other account to read."""
     me = _username(env.uid)
     out = [{"account": me, "self": True, "home": env.paths.home}]
-    if not all_accounts:
+    if not all_accounts or ((cfg or {}).get("runtime") or {}).get("single_user"):
         return out
     for ws in cfg.get("workspaces") or []:
         if ws.get("kind") == "system" or ws["id"] == cfg.get("local_owner"):

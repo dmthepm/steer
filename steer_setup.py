@@ -928,6 +928,9 @@ def run_init(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
         raise SetupError("--port must be between 1024 and 65535 (no root)")
     if env.uid == 0:
         raise SetupError("run steer init as your normal user, not root")
+    if getattr(args, "herdr_recovery", False) and env.system != "Linux":
+        import herdr_recovery  # refused before anything is written
+        raise SetupError("herdr recovery: " + herdr_recovery.LINUX_ONLY.format(system=env.system))
 
     wt = inside_git_worktree(paths.state_dir.parent if not paths.state_dir.exists() else paths.state_dir)
     if wt is not None:
@@ -3015,7 +3018,7 @@ def add_subparsers(sub: Any, *, owner_action: Any = "store") -> None:
     p_init.add_argument("--service", action="store_true", help="Write systemd --user units (Linux) or LaunchAgents (macOS); never enables them")
     p_init.add_argument("--herdr-mods", action="store_true", help="Install Steer mods, themes and layout into ~/.config/herdr-app/ (idempotent)")
     p_init.add_argument("--herdr-skill", action="store_true", help="Install Herdr's pinned herdr-core agent skill into every targeted skill dir (idempotent; refuses to overwrite)")
-    p_init.add_argument("--herdr-recovery", action="store_true", help="Install the pinned hc-osc7577 reboot-recovery hook for Claude (every config dir), Codex and Antigravity (idempotent; restarts nothing)")
+    p_init.add_argument("--herdr-recovery", action="store_true", help="Linux only: install the pinned hc-osc7577 reboot-recovery hook for Claude (every config dir), Codex and Antigravity (idempotent; restarts nothing)")
     p_init.add_argument("--copy-token", action="store_true", help="Copy the token to the clipboard for phone pairing (human-run; never printed)")
     p_init.add_argument("--vapid-contact", default=None, help="Public mailto: or https:// contact for Web Push; also repairs existing installs")
     p_init.add_argument("--state-dir", default=None, help="State dir (default ~/.local/state/desk)")

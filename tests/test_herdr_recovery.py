@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
+import io
 import json
 import os
 import pty
@@ -223,6 +225,26 @@ class InstallTests(_Umask022, SetupTestBase):
         os.mkfifo(repo / "hc-osc7577", 0o600)
         with self.assertRaisesRegex(steer_setup.SetupError, "missing"):
             herdr_recovery.hook_bytes(repo)
+
+    def test_off_linux_the_flag_is_refused_before_anything_is_written(self):
+        def tree():
+            return sorted((str(p), p.lstat().st_mtime_ns) for p in Path(self.tmp.name).rglob("*"))
+
+        before = tree()
+        for system in ("Darwin", "FreeBSD"):
+            env = self.make_env(system=system)
+            with self.subTest(system=system):
+                said = (r"Linux-only; on " + system + r" Steer installs no CLI hooks: Herdr's --keep restores the "
+                        r"terminal, and the agent resumes only if it recorded how")
+                with self.assertRaisesRegex(steer_setup.SetupError, said):
+                    steer_setup.run_init(_init_args(herdr_recovery=True), env)
+                with self.assertRaisesRegex(steer_setup.SetupError, "Linux-only.*Nothing installed"):
+                    herdr_recovery.install(env)
+                self.assertEqual(tree(), before)
+        shown = io.StringIO()
+        with contextlib.redirect_stdout(shown), self.assertRaises(SystemExit):
+            steer_cli.build_parser().parse_args(["init", "--help"])
+        self.assertIn("Linux only: install the pinned hc-osc7577", " ".join(shown.getvalue().split()))
 
     def test_run_init_flag_installs_and_points_at_doctor(self):
         res = steer_setup.run_init(_init_args(herdr_recovery=True), self.env)
