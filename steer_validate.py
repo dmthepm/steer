@@ -1114,13 +1114,13 @@ def parse_risk_flags(raw_list: Optional[List[str]]) -> Optional[Dict[str, str]]:
             key, sep, value = tok.partition("=")
             key, value = key.strip().lower(), value.strip().lower()
             if not sep or not value:
-                raise ValueError(f"--risk {tok!r} must be key=value ({RISK_HELP})")
+                raise ValueError(f"--risk entries must be key=value ({RISK_HELP})")
             if key not in allowed:
-                raise ValueError(f"--risk has unknown axis {key!r} ({RISK_HELP})")
+                raise ValueError(f"--risk has an unknown axis ({RISK_HELP})")
             if value not in allowed[key]:
-                raise ValueError(f"--risk {key}={value!r} is not one of {'|'.join(allowed[key])}")
+                raise ValueError(f"--risk {key} must be one of {'|'.join(allowed[key])}")
             if key in risk and risk[key] != value:
-                raise ValueError(f"--risk sets {key} twice ({risk[key]} and {value})")
+                raise ValueError(f"--risk sets {key} twice")
             risk[key] = value
     missing = [k for k, _l, _v in RISK_AXES if k not in risk]
     if missing:
@@ -1168,12 +1168,12 @@ def risk_block_problem(context: str) -> Optional[str]:
         seen: Dict[str, str] = {}
         for t, m in zip(body, hits):
             if not m:
-                return f"malformed-risk-block: ## Risk holds {t[:60]!r}; it takes exactly four '- Axis: value' lines ({RISK_HELP})"
+                return f"malformed-risk-block: ## Risk has an unrecognized line; it takes exactly four '- Axis: value' lines ({RISK_HELP})"
             key, value = m.group(1).lower(), m.group(2).lower()
             if key in seen:
                 return f"malformed-risk-block: ## Risk names {key} twice"
             if value not in allowed[key]:
-                return f"malformed-risk-block: ## Risk {key}: {value!r} is not one of {'|'.join(allowed[key])}"
+                return f"malformed-risk-block: ## Risk {key} must be one of {'|'.join(allowed[key])}"
             seen[key] = value
         missing = [k for k in allowed if k not in seen]
         if missing:
