@@ -602,7 +602,7 @@ def _boot_roles(env: Any) -> Dict[str, Dict[str, Any]]:
 
 
 def _wake_guard_enabled(env: Any) -> Optional[bool]:
-    """Is the Playbook that drives the ladder switched on? None when the database cannot say."""
+    """Is the Playbook that drives the ladder switched on? None when neither the DB nor workspace snapshot can say."""
     import contextlib
     import sqlite3
 
@@ -613,7 +613,23 @@ def _wake_guard_enabled(env: Any) -> Optional[bool]:
             conn.execute("SELECT 1 FROM meta LIMIT 1")
             return bool(steer_presets.read_stored_presets(conn)[WAKE_GUARD]["enabled"])
     except (OSError, sqlite3.Error, KeyError):
-        return None
+        pass
+    # Workspace accounts are isolated from the operator's desk.db; read the non-secret boolean exported to their
+    # own steer-cards.json snapshot (strictly O_NOFOLLOW, workspace-scoped).
+    try:
+        import steer_cli
+
+        _user, caller_biz = steer_cli.resolve_caller_identity()
+        if caller_biz is not None:
+            raw_snap_dir = (env.environ or {}).get("STEER_SNAPSHOT_DIR")
+            snap_dir = Path(raw_snap_dir) if raw_snap_dir else steer_cli.DEFAULT_SNAPSHOT_BASE_DIR
+            snap = steer_cli.read_business_snapshot(caller_biz, snapshot_base_dir=snap_dir)
+            val = snap.get("wake_guard_enabled") if isinstance(snap, dict) else None
+            if isinstance(val, bool):
+                return val
+    except Exception:
+        pass
+    return None
 
 
 def _launch_check(check: Any, role_id: str, boot: Dict[str, Dict[str, Any]], agents: Optional[Dict[str, Any]],

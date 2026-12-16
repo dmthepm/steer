@@ -58,6 +58,15 @@ class SnapshotOperatorThemeTests(unittest.TestCase):
             self.assertTrue(steer_config.THEME_HEX_RE.fullmatch(v) or steer_config.THEME_RGBA_RE.fullmatch(v), (k, v))
         self.assertNotIn("updated_at", json.dumps(ot))
 
+    def test_every_workspace_snapshot_includes_wake_guard_enabled(self) -> None:
+        inbox_sync.export_business_card_snapshots(self.daemon, self.snap_base)
+        for biz in self.businesses:
+            self.assertIs(self._snap(biz)["wake_guard_enabled"], False)
+        self.daemon.set_routine_preset("agent-blocked", {"enabled": True})
+        inbox_sync.export_business_card_snapshots(self.daemon, self.snap_base)
+        for biz in self.businesses:
+            self.assertIs(self._snap(biz)["wake_guard_enabled"], True)
+
 
 class GateEnvelopeAutoDoneTests(unittest.TestCase):
     def test_ingested_and_rejected_desk_cards_auto_mark_done_without_touching_plain_messages(self) -> None:

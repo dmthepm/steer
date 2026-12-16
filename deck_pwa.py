@@ -413,19 +413,26 @@ class DeckApp:
         # Snapshot export writes files per workspace, so it runs after the lock is released. Exports are serialized
         # and each reads the theme only once it holds the export lock, so the last one to publish always carries
         # the newest saved theme: a slow export from an older PUT can never overwrite a newer PUT's snapshot.
-        if theme is not None and snap_dir is not None and snap_dir.is_dir():
-            try:
-                import inbox_sync
-
-                with self._preferences_export_lock:
-                    d = self._open(read_only=True)
-                    try:
-                        inbox_sync.export_business_card_snapshots(d, snap_dir)
-                    finally:
-                        d.close()
-            except Exception:  # best-effort: the preference is already saved
-                pass
+        if theme is not None:
+            self._refresh_business_snapshots()
         return out
+
+    def _refresh_business_snapshots(self) -> None:
+        """Best-effort serialized refresh of per-workspace steer-cards.json snapshots outside self.lock."""
+        snap_dir = self._preferences_snapshot_dir()
+        if snap_dir is None or not snap_dir.is_dir():
+            return
+        try:
+            import inbox_sync
+
+            with self._preferences_export_lock:
+                d = self._open(read_only=True)
+                try:
+                    inbox_sync.export_business_card_snapshots(d, snap_dir)
+                finally:
+                    d.close()
+        except Exception:
+            pass
 
     def reset_icon_preset(self) -> Dict[str, Any]:
         return self.set_icon_preset(str(self.config.get("default_icon") or app_icons.DEFAULT_ICON_PRESET))
@@ -481,6 +488,8 @@ class DeckApp:
                 d.close()
         finally:
             self.lock.release()
+        if preset_id == "agent-blocked":
+            self._refresh_business_snapshots()
         out = self.get_routine_presets()
         out["preset"] = next(p for p in out["presets"] if p["id"] == preset_id)
         return out
@@ -1406,6 +1415,7 @@ class DeckApp:
         reply: str,
         created_at: str,
     ) -> None:
+        drained_any = False
         with self.lock:
             d = self._open()
             try:
@@ -1417,7 +1427,8 @@ class DeckApp:
                 if not row or row["status"] == "open" or row["decision_id"] != decision_id:
                     return  # Undone or superseded by a newer decision before delivery window elapsed!
                 if not self.dry_run_deliveries:
-                    d.drain_deliveries()
+                    drain_res = d.drain_deliveries()
+                    drained_any = bool(drain_res.get("delivered"))
                     d.recover_abandoned_attachment_claims()
                     if self.legacy_ledger:
                         rcpt = d.has_delivered_receipt(code, decision_id)
@@ -1433,6 +1444,8 @@ class DeckApp:
                             )
             finally:
                 d.close()
+        if drained_any:
+            self._refresh_business_snapshots()
         if not self.dry_run_deliveries and self.file_sender is not None:
             for _ in range(10):
                 with self.lock:
@@ -1587,6 +1600,8 @@ class DeckApp:
                             res["legacy_closed"] = False
             finally:
                 d.close()
+        if delay == 0 and isinstance(res.get("drain"), dict) and res["drain"].get("delivered"):
+            self._refresh_business_snapshots()
         if delay == 0:
             for att_row in att_to_send:
                 if self.file_sender is self._send_attachments_to_business:
@@ -1695,6 +1710,7 @@ class DeckApp:
         codes = [str(c).strip() for c in (dump_codes or []) if str(c).strip()]
         if not codes:
             return
+        drained_any = False
         with self.lock:
             d = self._open()
             try:
@@ -1706,10 +1722,13 @@ class DeckApp:
                 if alive is None:
                     return  # Undone before delivery window elapsed!
                 if not self.dry_run_deliveries:
-                    d.drain_deliveries()
+                    drain_res = d.drain_deliveries()
+                    drained_any = bool(drain_res.get("delivered"))
                     d.recover_abandoned_attachment_claims()
             finally:
                 d.close()
+        if drained_any:
+            self._refresh_business_snapshots()
         if not self.dry_run_deliveries and self.file_sender is not None:
             for _ in range(10):
                 with self.lock:
@@ -1909,6 +1928,8 @@ class DeckApp:
                     res["drain"] = d.drain_deliveries()
             finally:
                 d.close()
+        if delay == 0 and isinstance(res.get("drain"), dict) and res["drain"].get("delivered"):
+            self._refresh_business_snapshots()
 
         if delay == 0:
             for att_row in att_to_send:

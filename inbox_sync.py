@@ -1097,6 +1097,13 @@ def export_business_card_snapshots(
         # Strictly non-secret public palette metadata so workspace agents theme visuals to the operator's PWA.
         operator_theme = daemon.get_operator_theme()
         priorities = daemon.get_team_priorities()
+        wake_guard_enabled: Optional[bool] = None
+        try:
+            import role_contract
+            import steer_presets
+            wake_guard_enabled = bool(steer_presets.read_stored_presets(daemon.conn)[role_contract.WAKE_GUARD]["enabled"])
+        except (OSError, sqlite3.Error, KeyError, ImportError):
+            wake_guard_enabled = None
         for biz in businesses:
             try:
                 biz_fd = os.open(biz, o_flags, dir_fd=base_fd)
@@ -1167,6 +1174,7 @@ def export_business_card_snapshots(
                         "exported_at": exported_at,
                         "open_count": open_count,
                         "operator_theme": operator_theme,
+                        "wake_guard_enabled": wake_guard_enabled,
                         "priority": priorities.get(biz),
                         "focus": focus_state.load_focus_state(daemon.db_path.parent, allowed_owners=[biz]),
                         "owed": _snapshot_owed(daemon.conn, biz, now),

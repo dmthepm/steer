@@ -208,6 +208,32 @@ class RolesDoctorTests(SetupTestBase):
         self.assertEqual([(c["id"], c["status"]) for c in steer_setup.run_doctor(
             _doctor_args(phase="roles"), self.make_env())["phases"]["roles"]], [("roles", "fail")])
 
+    def test_workspace_account_reads_wake_guard_enabled_from_own_snapshot(self) -> None:
+        write_role(self.root, "ops-orchestrator", role_text=role_md("ops-orchestrator", window="weekdays 09:00-18:00"))
+        snap_base = self.home / "snaps"
+        biz = next(k for k in desk_d.OWNERS if k != steer_cli.LOCAL_OWNER)
+        biz_dir = snap_base / biz
+        biz_dir.mkdir(parents=True, mode=0o750)
+        os.chmod(snap_base, 0o755)
+        snap_file = biz_dir / "steer-cards.json"
+        # Ensure desk.db is absent so direct SQLite check cannot answer.
+        if self.paths.db.exists():
+            self.paths.db.unlink()
+        env = self.make_env()
+        env.environ = {**dict(env.environ or {}), "STEER_SNAPSHOT_DIR": str(snap_base)}
+        with mock.patch.object(steer_cli, "resolve_caller_identity", return_value=(f"{biz}-agent", biz)):
+            snap_file.write_text(json.dumps({"schema": "steer-cards.v1", "business": biz, "cards": [], "wake_guard_enabled": True}))
+            rows = {c["id"]: c for c in steer_setup.run_doctor(_doctor_args(phase="roles"), env)["phases"]["roles"]}
+            self.assertEqual(rows["role.ops-orchestrator.wake"]["status"], "pass")
+            snap_file.write_text(json.dumps({"schema": "steer-cards.v1", "business": biz, "cards": [], "wake_guard_enabled": False}))
+            rows = {c["id"]: c for c in steer_setup.run_doctor(_doctor_args(phase="roles"), env)["phases"]["roles"]}
+            self.assertEqual(rows["role.ops-orchestrator.wake"]["status"], "warn")
+            self.assertIn("Blocked agents Playbook is off", rows["role.ops-orchestrator.wake"]["detail"])
+            snap_file.write_text(json.dumps({"schema": "steer-cards.v1", "business": biz, "cards": [], "wake_guard_enabled": "yes"}))
+            rows = {c["id"]: c for c in steer_setup.run_doctor(_doctor_args(phase="roles"), env)["phases"]["roles"]}
+            self.assertEqual(rows["role.ops-orchestrator.wake"]["status"], "warn")
+            self.assertIn("unverified", rows["role.ops-orchestrator.wake"]["detail"])
+
 
 class LadderTests(unittest.TestCase):
     def setUp(self) -> None:

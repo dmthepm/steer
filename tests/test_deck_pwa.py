@@ -103,6 +103,40 @@ class PreferencesApiTests(unittest.TestCase):
             snap = json.loads((self.snap_base / self.biz / "steer-cards.json").read_text(encoding="utf-8"))
             self.assertEqual(snap["operator_theme"]["resolved"], f"dither-{scheme}")
 
+    def test_delivery_and_wake_preset_immediately_refresh_workspace_snapshot(self) -> None:
+        # Regression test: after the operator answers a workspace Decision and delivery drains,
+        # steer-cards.json immediately carries status=delivered and reply_text (no wait for the next sync tick).
+        class FakeTransport:
+            def deliver(self, owner, target, prompt):
+                return ("delivered", "ok")
+
+        app = deck_pwa.DeckApp(
+            db_path=self.root / "deliver.db", token=TOKEN, dry_run_deliveries=False,
+            transport=FakeTransport(),
+            config=steer_config.load_steer_config(use_starter_only=True), snapshot_base_dir=self.snap_base,
+        )
+        d = app._open()
+        try:
+            item = d.create_item(
+                owner=self.biz, kind="question", subject="Promote rule?",
+                body="Approve rule promotion.",
+                context="## Rule\n> Keep it crisp.",
+                options=[{"key": "A", "label": "Add rule"}, {"key": "B", "label": "Skip"}],
+            )
+        finally:
+            d.close()
+        res = app.decide(item["code"], decision="option", note="A: Add rule", idempotency_key="idemp-snap-1", delay_seconds=0)
+        self.assertEqual(res["drain"]["delivered"], 1)
+        snap = json.loads((self.snap_base / self.biz / "steer-cards.json").read_text(encoding="utf-8"))
+        card = next(c for c in snap["cards"] if c["code"] == item["code"])
+        self.assertEqual(card["status"], "delivered")
+        self.assertEqual(card["reply_text"], "A: Add rule")
+        # Toggling Blocked agents also refreshes wake_guard_enabled in the snapshot immediately.
+        self.assertIs(snap["wake_guard_enabled"], False)
+        app.set_routine_preset("agent-blocked", {"enabled": True}, idempotency_key="idemp-wake-1")
+        snap2 = json.loads((self.snap_base / self.biz / "steer-cards.json").read_text(encoding="utf-8"))
+        self.assertIs(snap2["wake_guard_enabled"], True)
+
     def test_put_migrates_retired_theme_keys_from_stale_pwas(self) -> None:
         # HS328: a PWA cached before the cut still PUTs classic / forest / ceramic; each lands on its survivor.
         for old, scheme, want_theme, want_resolved in (
