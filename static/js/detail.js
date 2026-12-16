@@ -336,7 +336,7 @@ function openDetail(code, fetchedItem = null, opts = null) {
   const ctxText = risk ? risk.restContext : item.context;
   // No context, no box: an empty "Context" card only adds a line to scroll past.
   const hasCtx = Boolean(ctxText && String(ctxText).trim());
-  const detailCtxHtml = !hasCtx ? "" : renderContextBlockHtml(ctxText, item, isAlert ? false : bodyBlock.folded);
+  const detailCtxHtml = !hasCtx ? "" : renderContextBlockHtml(ctxText, item, isAlert ? false : (isFyi || bodyBlock.folded));
   const navBadgesHtml = isAlert
     ? alertTagHtml(alertSev)
     : (isAction

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import stat
+import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -458,6 +459,46 @@ def item_media_slots(item: Dict[str, Any]) -> list[Optional[Path]]:
     return slots
 
 
+def media_type(p: Path) -> str:
+    """How the deck shows a stored attachment: video, diagram or image."""
+    ext = p.suffix.lower()
+    return "video" if ext in ALLOWED_VIDEO_EXTS else ("diagram" if ext in ALLOWED_DIAGRAM_EXTS else "image")
+
+
+_UNSHOWN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
+def display_name(name: str) -> str:
+    """A file name as it may be shown: no control, format, bidi, surrogate or line-separator character."""
+    return "".join(ch for ch in str(name)
+                   if ch.isprintable() and unicodedata.category(ch) not in _UNSHOWN_CATEGORIES)
+
+
+def _regular_size(p: Path) -> Optional[int]:
+    """Size of p if it is still a regular file (never a symlink's own length); None otherwise."""
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return None
+    return int(st.st_size) if stat.S_ISREG(st.st_mode) else None
+
+
+def item_attachments(item: Dict[str, Any]) -> list[Dict[str, Any]]:
+    """Name, type and size of each attachment the deck would serve; files that vanished or were replaced by
+    anything but a regular file are left out."""
+    out: list[Dict[str, Any]] = []
+    for p in item_media_list(item):
+        size = _regular_size(p)
+        if size is None:
+            continue
+        att: Dict[str, Any] = {"type": media_type(p), "bytes": size}
+        name = display_name(p.name)
+        if name:
+            att = {"name": name, **att}
+        out.append(att)
+    return out
+
+
 def item_media_list(item: Dict[str, Any]) -> list[Path]:
     return [p for p in item_media_slots(item) if p is not None]
 
@@ -569,18 +610,22 @@ def serialize_item(
     valid_entries = [(idx, p) for idx, p in enumerate(slots) if p is not None]
     it["media_count"] = len(valid_entries)
     it["has_media"] = len(valid_entries) > 0
-    it["media_items"] = [
-        {
+    media_items: list[Dict[str, Any]] = []
+    for idx, p in valid_entries:
+        entry: Dict[str, Any] = {
             "url": f"/media/{it['id']}/{idx}",
-            "type": (
-                "video" if p.suffix.lower() in ALLOWED_VIDEO_EXTS
-                else ("diagram" if p.suffix.lower() in ALLOWED_DIAGRAM_EXTS else "image")
-            ),
+            "type": media_type(p),
             # The client converts SVG to PNG for Copy, Share and long-press (D82).
             **({"svg": True} if p.suffix.lower() == ".svg" else {}),
         }
-        for idx, p in valid_entries
-    ]
+        name = display_name(p.name)  # the file name only, never its directory
+        if name:
+            entry["name"] = name
+        size = _regular_size(p)
+        if size is not None:  # gone or replaced since the slot check: the entry keeps its url, without a size
+            entry["bytes"] = size
+        media_items.append(entry)
+    it["media_items"] = media_items
     try:
         parsed_links = json.loads(it.get("links_json") or "[]")
         it["links"] = parsed_links if isinstance(parsed_links, list) else []

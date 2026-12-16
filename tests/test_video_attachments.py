@@ -364,15 +364,17 @@ class VideoInboxAndPwaTests(unittest.TestCase):
             item_id = created[0]["id"]
             row = daemon.conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
             item_dict = deck_views.serialize_item(dict(row))
+            stored_paths = json.loads(row["media_paths_json"])
+            self.assertEqual(len(stored_paths), 2)
             self.assertEqual(
                 item_dict["media_items"],
                 [
-                    {"url": f"/media/{item_id}/0", "type": "video"},
-                    {"url": f"/media/{item_id}/1", "type": "image"},
+                    {"url": f"/media/{item_id}/0", "type": "video", "name": Path(stored_paths[0]).name,
+                     "bytes": len(MP4_BYTES)},
+                    {"url": f"/media/{item_id}/1", "type": "image", "name": Path(stored_paths[1]).name,
+                     "bytes": len(PNG_BYTES)},
                 ],
             )
-            stored_paths = json.loads(row["media_paths_json"])
-            self.assertEqual(len(stored_paths), 2)
 
             token = "test-video-token-123456"
             app = deck_pwa.DeckApp(db_path=db_path, token=token, config={"app_name": "Steer", "owner_name": "Operator"})

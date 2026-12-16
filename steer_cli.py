@@ -2182,6 +2182,59 @@ def handle_deliveries(args: argparse.Namespace, *, caller_biz: Optional[str],
         conn.close()
 
 
+def _local_card_attachments(row: sqlite3.Row, cols: set) -> Optional[List[Dict[str, Any]]]:
+    """A card's attachments as the deck serves them (names only, never directories); None without the deck code."""
+    if "media_path" not in cols and "media_paths_json" not in cols:
+        return []
+    try:
+        _import_local_desk_d()
+        import deck_views  # type: ignore
+    except (SteerError, ImportError):
+        return None
+    item = {k: row[k] for k in ("media_path", "media_paths_json") if k in cols}
+    return deck_views.item_attachments(item)
+
+
+def _display_text(text: str) -> str:
+    """Text as it may be shown: no control, format, bidi, surrogate or line-separator character."""
+    return "".join(ch for ch in text
+                   if ch.isprintable() and unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Zl", "Zp"))
+
+
+def _attachments_from_media_items(card: Dict[str, Any]) -> None:
+    """Give a card read over HTTPS the same attachments fields a desk.db read has, built here from media_items
+    (a server's own attachments field is never passed through)."""
+    card.pop("attachments", None)
+    card.pop("attachment_count", None)
+    if not isinstance(card.get("media_items"), list):
+        return
+    atts: List[Dict[str, Any]] = []
+    for mi in card["media_items"]:
+        if not isinstance(mi, dict):
+            continue
+        att: Dict[str, Any] = {}
+        if "name" in mi:
+            # The server's own entry is cleaned too, so --json never echoes a raw control or bidi character.
+            raw = mi.pop("name")
+            name = _display_text(raw.replace("\\", "/").rsplit("/", 1)[-1]) if isinstance(raw, str) else ""
+            if name:
+                att["name"] = mi["name"] = name
+        att["type"] = _display_text(str(mi.get("type") or "")) or "image"
+        if isinstance(mi.get("bytes"), int) and not isinstance(mi.get("bytes"), bool):
+            att["bytes"] = mi["bytes"]
+        atts.append(att)
+    card["attachments"] = atts
+    card["attachment_count"] = len(atts)
+
+
+def _human_size(n: int) -> str:
+    if n < 1000:
+        return f"{n} B"
+    if n < 1000 * 1000:
+        return f"{round(n / 1000)} KB"
+    return f"{n / 1000 / 1000:.1f} MB"
+
+
 def query_operator_db_cards(
     *,
     db_path: Path,
@@ -2220,7 +2273,7 @@ def query_operator_db_cards(
         extra_cols = []
         if code:
             extra_cols.extend(["body", "context"])
-            extra_cols.extend(c for c in ("reply_text", "resolved_at") if c in cols)
+            extra_cols.extend(c for c in ("reply_text", "resolved_at", "media_path", "media_paths_json") if c in cols)
         if has_links:
             extra_cols.append("links_json")
         if has_action_meta:
@@ -2272,6 +2325,10 @@ def query_operator_db_cards(
                 rec["reply_text"] = row["reply_text"] if "reply_text" in cols else None
                 rec["reply_at"] = row["resolved_at"] if "resolved_at" in cols else None
                 rec["deliveries"] = query_delivery_rows(conn, code=code)
+                atts = _local_card_attachments(row, cols)
+                if atts is not None:
+                    rec["attachments"] = atts
+                    rec["attachment_count"] = len(atts)
                 if rec["kind"] == "question":
                     import role_contract
                     promo = role_contract.parse_promotion_binding(rec["context"])
@@ -2628,6 +2685,8 @@ def handle_ask_or_notice(
                 db_path=args.db,
                 raw_media_paths=raw_media_paths,
             )
+        if raw_media_paths:
+            out["attachment_count"] = len(raw_media_paths)
     return out
 
 
@@ -3079,6 +3138,7 @@ def handle_open_or_show(
             card = remote_get_json(url_info, f"/api/item/{quote(target, safe='')}{own_qs}", token=token)
             if owner_filter is not None and card.get("owner") != owner_filter:
                 raise SteerError(f"card {target} not found for owner {owner_filter!r}")
+            _attachments_from_media_items(card)
             return {"ok": True, "source": "remote", "url": url_info["url"], "card": card}
 
         deck = remote_get_json(url_info, "/api/deck", token=token)
@@ -4388,7 +4448,12 @@ def build_parser() -> argparse.ArgumentParser:
             default=None,
             help="2-3 crisp plain-English sentences (<=320c target, <=2000c cap; optional for action)",
         )
-        sp.add_argument("--context", default=None, help="Structured context; required for decisions (## Headings, - Key: Value, > quotes); or use --context-file")
+        sp.add_argument(
+            "--context", default=None,
+            help=("Optional structured detail shown in a collapsible Context section (## Headings, - Key: Value); "
+                  "or use --context-file") if mode == "notice" else
+            "Structured context; required for decisions (## Headings, - Key: Value, > quotes); or use --context-file",
+        )
         sp.add_argument("--context-file", default=None, help="UTF-8 file for context")
         if mode == "ask":
             sp.add_argument("--opt", action="append", default=[], help="Structured option 'KEY:Label|detail|rec' (repeatable)")
@@ -4811,7 +4876,9 @@ def _print_human(cmd: str, res: Dict[str, Any]) -> None:
         for row in c.get("deliveries") or []:
             print(f"Delivery: {row['status']} ({row['target']})" +
                   (f"; last_error: {row['last_error']}" if row.get('last_error') else ""))
-        is_rich = bool(am or c.get("body") or c.get("context") or c.get("links") or c.get("reply_text") or c.get("deliveries"))
+        atts = c.get("attachments") if isinstance(c.get("attachments"), list) else []
+        is_rich = bool(am or c.get("body") or c.get("context") or c.get("links") or c.get("reply_text") or c.get("deliveries")
+                       or atts)
         if is_rich:
             state = "parked" if (c.get("status") == "open" and c.get("parked")) else str(c.get("status") or "open")
             head_parts = [str(c.get("code") or ""), f"[{c.get('kind', 'question')}/{state}]", str(c.get("owner") or "")]
@@ -4835,6 +4902,16 @@ def _print_human(cmd: str, res: Dict[str, Any]) -> None:
                     if isinstance(lk, dict) and lk.get("url"):
                         lbl = lk.get("label") or lk["url"]
                         print(f"  - {lbl}: {lk['url']}")
+            if atts:
+                print(f"\nAttachments ({len(atts)}):")
+                for a in atts:
+                    if not isinstance(a, dict):
+                        continue
+                    # A file name can hold anything a file system allows: print no control or format character.
+                    kind = _display_text(str(a.get("type") or "")) or "image"
+                    name = _display_text(str(a.get("name") or "")) or kind
+                    size = f", {_human_size(a['bytes'])}" if isinstance(a.get("bytes"), int) else ""
+                    print(f"  - {name} ({kind}{size})")
             if c.get("context"):
                 print(f"\nContext:\n{c['context']}")
             return
@@ -4879,6 +4956,9 @@ def _print_human(cmd: str, res: Dict[str, Any]) -> None:
         elif cmd in ("ask", "notice", "action", "reply"):
             outcome = (f"supersedes {result['superseded']}" if result.get("superseded") else
                        "revised, no push" if result.get("updated") else "new")
+            n_att = res.get("attachment_count") or 0
+            if n_att:
+                outcome += f", {n_att} attachment" + ("" if n_att == 1 else "s")
             print(f"OK sent {result['code']} ({outcome})")
         else:
             print(f"OK sent ({transport})")

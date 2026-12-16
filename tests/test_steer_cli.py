@@ -1309,5 +1309,170 @@ class BuriedHumanActionSendTests(unittest.TestCase):
             self.assertNotIn(marker_context, warning)
 
 
+PNG_BYTES = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x40\x00\x00\x00\x40\x08\x02\x00\x00\x00\x25\x0b\xe6\x89"
+MP4_BYTES = (20).to_bytes(4, "big") + b"ftypisom\x00\x00\x02\x00isom" + b"\x00\x00\x00\x08free"
+
+
+class ShowAttachmentTests(unittest.TestCase):
+    """`steer show` and `--send` say what was attached: names and sizes only, never a directory."""
+
+    setUp = SteerCliPublicTests.setUp
+    _run_cli = SteerCliPublicTests._run_cli
+
+    def _files(self):
+        shots = self.root / "shots"
+        shots.mkdir()
+        png = shots / "19-result.png"
+        png.write_bytes(PNG_BYTES + b"\x00" * (433_000 - len(PNG_BYTES)))
+        mp4 = shots / "walkthrough.mp4"
+        mp4.write_bytes(MP4_BYTES)
+        return png, mp4
+
+    def _send(self, *extra):
+        args = ["notice", "--subject", "Result screens are ready", "--body", "The result screens are attached.",
+                *extra, "--db", str(self.db_path), "--send"]
+        with mock.patch("steer_cli.push_new_local_card", return_value={}), mock.patch("steer_cli._stamp_provider"):
+            rc, out, err = self._run_cli(args)
+        self.assertEqual(rc, 0, err)
+        return out.strip(), out.split()[2]
+
+    def test_send_counts_attachments_and_a_bare_send_is_unchanged(self):
+        png, mp4 = self._files()
+        out, code = self._send("--attach", str(png))
+        self.assertEqual(out, f"OK sent {code} (new, 1 attachment)")
+        out, code = self._send("--attach", str(png), "--attach", str(mp4), "--topic", "shots:two")
+        self.assertEqual(out, f"OK sent {code} (new, 2 attachments)")
+        out, code = self._send("--topic", "shots:none")
+        self.assertEqual(out, f"OK sent {code} (new)")
+
+    def test_local_show_lists_attachments_by_name_type_and_size(self):
+        png, mp4 = self._files()
+        _, code = self._send("--attach", str(png), "--attach", str(mp4))
+        rc, out, err = self._run_cli(["show", code, "--json", "--db", str(self.db_path)])
+        self.assertEqual(rc, 0, err)
+        card = json.loads(out)["card"]
+        self.assertEqual(card["attachments"], [
+            {"name": "19-result.png", "type": "image", "bytes": 433_000},
+            {"name": "walkthrough.mp4", "type": "video", "bytes": len(MP4_BYTES)},
+        ])
+        self.assertEqual(card["attachment_count"], 2)
+        self.assertNotIn(str(self.root), out)
+        rc, out, err = self._run_cli(["show", code, "--db", str(self.db_path)])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Attachments (2):", out)
+        self.assertIn("  - 19-result.png (image, 433 KB)", out)
+        self.assertIn(f"  - walkthrough.mp4 (video, {len(MP4_BYTES)} B)", out)
+        self.assertNotIn(str(self.root), out)
+
+    def test_a_vanished_or_symlinked_file_is_not_reported(self):
+        png, mp4 = self._files()
+        link = self.root / "shots" / "linked.png"
+        link.symlink_to(png)
+        _, code = self._send("--attach", str(png), "--attach", str(mp4))
+        d = desk_d.DeskDaemon(self.db_path)
+        self.addCleanup(d.close)
+        d.conn.execute("UPDATE items SET media_path = NULL, media_paths_json = ? WHERE code = ?",
+                       (json.dumps([str(link), str(mp4)]), code))
+        d.conn.commit()
+        mp4.unlink()
+        rc, out, err = self._run_cli(["show", code, "--json", "--db", str(self.db_path)])
+        self.assertEqual(rc, 0, err)
+        card = json.loads(out)["card"]
+        self.assertEqual(card["attachments"], [])
+        self.assertEqual(card["attachment_count"], 0)
+        rc, out, err = self._run_cli(["show", code, "--db", str(self.db_path)])
+        self.assertNotIn("Attachments", out)
+
+    def test_remote_show_has_the_same_attachment_fields(self):
+        remote_card = {"code": "N7", "owner": "ops", "kind": "notice", "status": "open", "subject": "Shots",
+                       "body": "Attached.", "media_items": [
+                           {"url": "/media/7/0", "type": "image", "name": "19-result.png", "bytes": 433_000},
+                           {"url": "/media/7/1", "type": "diagram", "svg": True},
+                           {"url": "/media/7/2", "type": "image", "name": "a\x1b[2Jb\u202e.png", "bytes": 1_500_000},
+                       ], "attachments": [{"name": "\u202eforged.png", "type": "image"}], "attachment_count": 9}
+        with mock.patch("steer_cli._resolve_remote_context",
+                        return_value=({"url": "https://deck.example"}, "tok", "file")), \
+                mock.patch("steer_cli.remote_get_json", return_value=dict(remote_card)):
+            rc, out, err = self._run_cli(["show", "N7", "--remote", "--json"])
+            self.assertEqual(rc, 0, err)
+            card = json.loads(out)["card"]
+            self.assertEqual(card["attachments"][:2], [{"name": "19-result.png", "type": "image", "bytes": 433_000},
+                                                       {"type": "diagram"}])
+            self.assertEqual(card["attachment_count"], 3)
+            self.assertEqual(card["attachments"][2], {"name": "a[2Jb.png", "type": "image", "bytes": 1_500_000})
+            for ch in ("\x1b", "\u202e", "\\u202e", "\\u001b"):
+                self.assertNotIn(ch, out)
+            rc, out, err = self._run_cli(["show", "N7", "--remote"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Attachments (3):", out)
+        self.assertIn("  - 19-result.png (image, 433 KB)", out)
+        self.assertIn("  - diagram (diagram)", out)
+        self.assertIn("  - a[2Jb.png (image, 1.5 MB)", out)
+        # A card with no media_items list never passes a server-sent attachments field through.
+        forged = {"code": "N8", "owner": "ops", "kind": "notice", "status": "open", "subject": "Shots", "body": "None.",
+                  "attachments": [{"name": "\u202eforged.png", "type": "image"}], "attachment_count": 1}
+        with mock.patch("steer_cli._resolve_remote_context",
+                        return_value=({"url": "https://deck.example"}, "tok", "file")), \
+                mock.patch("steer_cli.remote_get_json", return_value=forged):
+            rc, out, err = self._run_cli(["show", "N8", "--remote", "--json"])
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("attachments", json.loads(out)["card"])
+        self.assertNotIn("forged", out)
+        self.assertNotIn("\x1b", out)
+        self.assertNotIn("\u202e", out)
+
+    def test_a_bidi_or_control_character_in_a_file_name_never_reaches_json(self):
+        import deck_views
+        shots = self.root / "shots"
+        shots.mkdir()
+        odd = shots / "re\u202esult\u200b\u2028\x07\u2066.png"
+        odd.write_bytes(PNG_BYTES)
+        _, code = self._send("--attach", str(odd))
+        rc, out, err = self._run_cli(["show", code, "--json", "--db", str(self.db_path)])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["card"]["attachments"],
+                         [{"name": "result.png", "type": "image", "bytes": len(PNG_BYTES)}])
+        for ch in ("\u202e", "\u200b", "\u2028", "\x07", "\u2066"):
+            self.assertNotIn(ch, out)
+            self.assertNotIn(json.dumps(ch), out)
+        item = {"id": 9, "media_path": str(odd), "media_paths_json": "[]"}
+        self.assertEqual(deck_views.serialize_item(item)["media_items"][0]["name"], "result.png")
+        # A name with nothing showable is left out, never sent blank.
+        blank = shots / "\u202e\u200b.png"
+        blank.write_bytes(PNG_BYTES)
+        self.assertEqual(deck_views.display_name(blank.name), ".png")
+        self.assertEqual(deck_views.display_name("\u202e\u200b"), "")
+
+    def test_a_leaf_replaced_after_the_slot_check_reports_no_size(self):
+        import deck_views
+        png, _ = self._files()
+        link = self.root / "shots" / "swapped.png"
+        link.symlink_to(png)
+        # The slot check passed on a regular file; by the size read the leaf is a symlink.
+        with mock.patch.object(deck_views, "item_media_list", return_value=[link]):
+            self.assertEqual(deck_views.item_attachments({}), [])
+        with mock.patch.object(deck_views, "item_media_slots", return_value=[link]):
+            entry = deck_views.serialize_item({"id": 3})["media_items"][0]
+        self.assertEqual(entry, {"url": "/media/3/0", "type": "image", "name": "swapped.png"})
+        self.assertNotIn("bytes", entry)
+
+    def test_deck_media_items_carry_name_and_size_and_stay_compatible(self):
+        import deck_views
+        png, mp4 = self._files()
+        item = {"id": 5, "media_path": None, "media_paths_json": json.dumps([str(png), str(mp4)])}
+        self.assertEqual(deck_views.serialize_item(item)["media_items"], [
+            {"url": "/media/5/0", "type": "image", "name": "19-result.png", "bytes": 433_000},
+            {"url": "/media/5/1", "type": "video", "name": "walkthrough.mp4", "bytes": len(MP4_BYTES)},
+        ])
+
+    def test_notice_help_says_context_is_a_collapsible_section(self):
+        rc, out, err = self._run_cli(["notice", "--help"])
+        self.assertIn("collapsible Context section", " ".join(out.split()))
+        self.assertNotIn("required for decisions", out)
+        rc, out, err = self._run_cli(["ask", "--help"])
+        self.assertIn("required for decisions", out)
+        self.assertNotIn("collapsible", out)
+
+
 if __name__ == "__main__":
     unittest.main()

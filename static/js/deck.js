@@ -662,10 +662,6 @@ function renderDeck() {
   }
   currentFamilyNote = null;
   currentClearBrow = null;
-  const imgIcon = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>`;
-  const vidIcon = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>`;
-  const diagIcon = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><path d="M10 6.5h4.5a3 3 0 0 1 3 3V14"/></svg>`;
-
   deck.innerHTML = shown.map(item => {
     const isNew = newlyArrivedCodes.has(item.code);
     // HS111: Dedicated Living Alert card (Urgent / Watch / Resolved)
@@ -692,36 +688,12 @@ function renderDeck() {
         </div>
         <p class="notice-text">${item.subject ? `<strong>${esc(item.subject)}</strong> — ` : ''}${formatInline(item.body, item)}</p>
         <button class="btn-ack" type="button" onclick="event.stopPropagation();captureTap(event);ackCard('${esc(item.code)}')">✓ Got it</button>
+        ${cardHintsRowHtml(item, { details: true })}
         ${skillRefFooterHtml(item)}
       </article>`;
     }
 
-    const mediaItems = item.media_items || [];
-    const mc = mediaItems.length || item.media_count || 0;
-    const hasVid = mediaItems.some(m => m.type === "video");
-    const hasDiag = mediaItems.some(m => m.type === "diagram");
-    const links = item.links || [];
-    const isProj = lk => lk.kind === "project" || /linear\.app\/[^/]+\/project\//i.test(lk.url || "");
-    const projLinks = links.filter(isProj);
-    const childLinks = links.filter(lk => !isProj(lk));
-    const visualLabel = mc > 1
-      ? `${mc} visuals`
-      : (hasVid ? 'Video' : (hasDiag ? 'Diagram' : 'Visual'));
-    const visualSvg = hasVid ? vidIcon : (hasDiag ? diagIcon : imgIcon);
-
-    const visibleFrontLinks = projLinks.length ? projLinks.slice(0, 2) : [];
-    const hiddenProjCount = Math.max(0, projLinks.length - 2);
-    const linkPills = visibleFrontLinks.map(lk => {
-      const p = isProj(lk);
-      const lbl = formatLinkLabel(lk, p);
-      return `<a class="link-chip ${p ? 'is-project' : ''}" href="${esc(lk.url)}" title="${esc(lbl)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">${linkIcon(lk)}<span class="link-lbl">${esc(lbl)}</span></a>`;
-    }).join("");
-    const extraParts = [];
-    if (hiddenProjCount > 0) extraParts.push(`+${hiddenProjCount} ${hiddenProjCount === 1 ? 'project' : 'projects'}`);
-    if (childLinks.length > 0) extraParts.push(`${childLinks.length} ${childLinks.length === 1 ? 'link' : 'links'}`);
-    const extraPill = extraParts.length ? `<span class="meta-pill">${extraParts.join(" · ")}</span>` : '';
-    const hintHtml = mc > 0 ? `<div class="ctx-hint has-visual">${visualSvg} ${visualLabel}</div>` : '';
-
+    const hintsRow = cardHintsRowHtml(item);
     return `
     <article class="card tappable ${item.urgency === 'urgent' ? 'is-urgent' : ''} ${isNew ? 'is-new-flash' : ''}" id="card-${esc(item.code)}" onclick="onCardTap(event, '${esc(item.code)}')">
       <div class="meta">
@@ -736,12 +708,49 @@ function renderDeck() {
       </div>
       ${item.subject ? `<h2 class="subject">${esc(item.subject)}</h2>` : ''}
       <p class="body">${formatInline(item.body, item)}</p>
-      ${(hintHtml || linkPills || extraPill) ? `<div class="hints-row">${hintHtml}${linkPills}${extraPill}</div>` : '<div style="height:2px"></div>'}
+      ${hintsRow || '<div style="height:2px"></div>'}
       ${renderActionControls(item, false)}
       ${skillRefFooterHtml(item)}
     </article>`;
   }).join("");
   if (typeof syncReplyDock === "function") syncReplyDock();
+}
+
+// A card's front hints: its visuals, its project links and a count of the other links. A slim FYI also says
+// when it carries Details (its Context, collapsed in Detail). No hints, no row: a bare FYI stays one line tall.
+const _HINT_IMG_ICON = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>`;
+const _HINT_VID_ICON = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>`;
+const _HINT_DIAG_ICON = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><path d="M10 6.5h4.5a3 3 0 0 1 3 3V14"/></svg>`;
+
+function cardHintsRowHtml(item, opts = {}) {
+  const mediaItems = item.media_items || [];
+  const mc = mediaItems.length || item.media_count || 0;
+  const hasVid = mediaItems.some(m => m.type === "video");
+  const hasDiag = mediaItems.some(m => m.type === "diagram");
+  const links = item.links || [];
+  const isProj = lk => lk.kind === "project" || /linear\.app\/[^/]+\/project\//i.test(lk.url || "");
+  const projLinks = links.filter(isProj);
+  const childLinks = links.filter(lk => !isProj(lk));
+  const visualLabel = mc > 1
+    ? `${mc} visuals`
+    : (hasVid ? 'Video' : (hasDiag ? 'Diagram' : 'Visual'));
+  const visualSvg = hasVid ? _HINT_VID_ICON : (hasDiag ? _HINT_DIAG_ICON : _HINT_IMG_ICON);
+
+  const visibleFrontLinks = projLinks.length ? projLinks.slice(0, 2) : [];
+  const hiddenProjCount = Math.max(0, projLinks.length - 2);
+  const linkPills = visibleFrontLinks.map(lk => {
+    const p = isProj(lk);
+    const lbl = formatLinkLabel(lk, p);
+    return `<a class="link-chip ${p ? 'is-project' : ''}" href="${esc(lk.url)}" title="${esc(lbl)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">${linkIcon(lk)}<span class="link-lbl">${esc(lbl)}</span></a>`;
+  }).join("");
+  const extraParts = [];
+  if (hiddenProjCount > 0) extraParts.push(`+${hiddenProjCount} ${hiddenProjCount === 1 ? 'project' : 'projects'}`);
+  if (childLinks.length > 0) extraParts.push(`${childLinks.length} ${childLinks.length === 1 ? 'link' : 'links'}`);
+  const extraPill = extraParts.length ? `<span class="meta-pill">${extraParts.join(" · ")}</span>` : '';
+  const hintHtml = mc > 0 ? `<div class="ctx-hint has-visual">${visualSvg} ${visualLabel}</div>` : '';
+  const detailsPill = opts.details && String(item.context || "").trim() ? '<span class="meta-pill">Details</span>' : '';
+  const inner = hintHtml + linkPills + extraPill + detailsPill;
+  return inner ? `<div class="hints-row">${inner}</div>` : '';
 }
 
 // A finished catch-up rollup linked to a skill-backed catch-up request carries a persisted
