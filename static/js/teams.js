@@ -81,10 +81,16 @@ function _teamBodyHtml(team) {
     + `<span class="team-card-t">${esc(c.text)}</span><span class="team-card-m">${esc(c.snoozed ? `${c.code} · snoozed` : c.code)}</span></button>`).join("")
     + (team.moreCards ? `<div class="team-more">+${team.moreCards} more on the deck</div>` : "");
   const quietOpen = openSystemTiles.has(`quiet:${team.owner}`);
-  const quiet = team.quiet.length
+  const unknownRoles = Array.isArray(team.unknown) ? team.unknown : [];
+  const foldedRoles = [...team.quiet, ...unknownRoles];
+  const foldLabel = [
+    team.quiet.length ? `${team.quiet.length} quiet` : "",
+    unknownRoles.length ? `${unknownRoles.length} unverified` : "",
+  ].filter(Boolean).join(" · ");
+  const quiet = foldedRoles.length
     ? `<button class="team-quiet-btn" type="button" data-tile-key="quiet:${own}" aria-expanded="${quietOpen ? "true" : "false"}" onclick="toggleSystemTile(this)">`
-      + `<span>${team.quiet.length} quiet</span>${TEAM_CHEV}</button>`
-      + (quietOpen ? `<div class="team-roles is-quiet">${team.quiet.map(_teamRoleHtml).join("")}</div>` : "")
+      + `<span>${esc(foldLabel)}</span>${TEAM_CHEV}</button>`
+      + (quietOpen ? `<div class="team-roles is-quiet">${foldedRoles.map(_teamRoleHtml).join("")}</div>` : "")
     : "";
   return `<div class="team-body" id="sys-team-body-${own}">`
     + `<div class="team-sec team-pri-sec">${_teamPriorityHtml(team)}</div>`

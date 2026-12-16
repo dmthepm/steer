@@ -766,3 +766,48 @@ test("non-interactive running lanes count and render as working rather than quie
   assert.equal(live.rows[0].name, "north-site-build");
   assert.equal(live.rows[0].tone, "ok");
 });
+
+test("unknown role rows stay separate from quiet counts and render as unverified", () => {
+  const page = loadPwa();
+  const fleet = [
+    role("garden", "garden-orchestrator", "done", { role_kind: "orchestrator", app: "antigravity", state_since_ts: NOW - 60 }),
+    role("garden", "garden-worker", "unknown", { role_kind: "task", app: "" }),
+  ];
+  const data = snapshot([team("garden", "quiet", 0, 2)], fleet);
+  const model = core.fleetByTeam(fleet, data.pulse, { workspaces: WORKSPACES, nowSec: NOW });
+  const garden = model.teams.find((t) => t.owner === "garden");
+  assert.deepEqual(garden.quiet.map((r) => r.name), ["garden-orchestrator"]);
+  assert.deepEqual(garden.unknown.map((r) => r.name), ["garden-worker"]);
+  open(page, "team:garden", "quiet:garden");
+  const html = teamsHtml(page, data);
+  assert.match(rowOf(html, "garden"), /<span>1 quiet · 1 unverified<\/span>/);
+  assert.doesNotMatch(rowOf(html, "garden"), /<span>2 quiet<\/span>/);
+});
+
+test("quiet team with active in-flight work promotes header mark to working (violet) without faking agent count", () => {
+  const nowMs = Date.parse("2026-12-15T12:00:00Z");
+  const nowSec = nowMs / 1000;
+  const fleet = [
+    role("garden", "garden-orchestrator", "done", { role_kind: "orchestrator", app: "antigravity", state_since_ts: nowSec - 60 }),
+    role("atlas", "atlas-orchestrator", "done", { role_kind: "orchestrator", app: "claude", state_since_ts: nowSec - 120 }),
+  ];
+  const pulse = [
+    team("garden", "quiet", 0, 2, { seen_ts: nowSec }),
+    team("atlas", "quiet", 0, 1, { seen_ts: nowSec }),
+  ];
+  const { teams } = core.fleetByTeam(fleet, pulse, { workspaces: WORKSPACES, nowSec });
+  const waiting = [
+    { code: "G1", owner: "garden", waiting_since: "2026-12-15T11:58:00Z" },
+    { code: "A1", owner: "atlas", waiting_since: "2026-12-15T11:00:00Z", waiting_until: "2026-12-15T15:00:00Z" },
+  ];
+  const { cards, waits } = core.agentsCards(teams, waiting, { nowMs, workspaces: WORKSPACES });
+  assert.deepEqual(waits.map((w) => w.code), ["A1"]);
+  const gardenCard = cards.find((c) => c.owner === "garden");
+  const atlasCard = cards.find((c) => c.owner === "atlas");
+  assert.equal(gardenCard.team.status.key, "working");
+  assert.equal(gardenCard.team.status.tone, "working");
+  assert.equal(gardenCard.team.line, "0 of 2 agents · 1 in flight");
+  assert.equal(gardenCard.team.quietTier, "");
+  assert.equal(atlasCard.team.status.key, "quiet", "paused waits must not promote a quiet team header");
+  assert.ok(cards.indexOf(gardenCard) < cards.indexOf(atlasCard), "in-flight team sorts ahead of quiet teams");
+});

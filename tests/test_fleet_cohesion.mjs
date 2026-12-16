@@ -64,7 +64,7 @@ test("D248 fleetByTeam: every configured team is one row (no cap), worst status 
   assert.deepEqual(by.personal.quiet.map((r) => r.name), ["personal-notes", "personal-orchestrator"]);
   for (const t of teams) {
     assert.deepEqual(Object.keys(t).sort(), ["active", "cards", "isSystem", "letter", "line", "moreCards", "owner", "priority", "pulse", "quiet",
-      "quietAgeText", "quietTier", "roster", "size", "status", "teamName", "working"], "one team shape for both clients");
+      "quietAgeText", "quietTier", "roster", "size", "status", "teamName", "unknown", "working"], "one team shape for both clients");
     assert.doesNotMatch(t.line, /\d+ working|ready|standby|Clear/i);
   }
 });

@@ -888,11 +888,17 @@ function renderTeamBody(v, t, sc, team) {
     if (team.moreCards) cards.child(div().id(`sys-team-cards-more-${team.owner}`).px(8).text_size(ts.pill).text_color(t.muted).child(`+${team.moreCards} more on the deck`));
     body.child(cards);
   }
-  if (team.active.length || team.quiet.length) {
+  const unknownRoles = Array.isArray(team.unknown) ? team.unknown : [];
+  const foldedRoles = [...team.quiet, ...unknownRoles];
+  if (team.active.length || foldedRoles.length) {
     const roles = v_flex().id(`sys-team-roles-${team.owner}`).w_full().pt(4).border_t(1).border_color(t.border);
     roles.children(team.active.map((role) => renderRoleRow(v, t, sc, role, `sys-${team.owner}`)));
-    if (team.quiet.length) {
+    if (foldedRoles.length) {
       const open = s.openIdle.has(team.owner);
+      const foldLabel = [
+        team.quiet.length ? `${team.quiet.length} quiet` : "",
+        unknownRoles.length ? `${unknownRoles.length} unverified` : "",
+      ].filter(Boolean).join(" · ");
       roles.child(
         h_flex()
           .id(`sys-idle-toggle-${team.owner}`)
@@ -909,10 +915,10 @@ function renderTeamBody(v, t, sc, team) {
             else s.openIdle.add(team.owner);
             cx.notify();
           })
-          .child(div().text_size(ts.sub).font_semibold().text_color(t.muted).child(`${team.quiet.length} quiet`))
+          .child(div().text_size(ts.sub).font_semibold().text_color(t.muted).child(foldLabel))
           .child(div().flex_none().text_size(ts.sub).text_color(t.muted).child(open ? "⌄" : "›")),
       );
-      if (open) roles.children(team.quiet.map((role) => renderRoleRow(v, t, sc, role, `sys-${team.owner}-idle`)));
+      if (open) roles.children(foldedRoles.map((role) => renderRoleRow(v, t, sc, role, `sys-${team.owner}-idle`)));
     }
     body.child(roles);
   }
