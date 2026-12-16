@@ -745,3 +745,68 @@ test("A failed header vote restores both thumb states and focuses the opener", a
   assert.equal(btn.focused, 1);
   assert.deepEqual(toasts, ["Couldn't save that vote"]);
 });
+
+test("Reader puts Open original above the fold, beside the byline, and keeps the bottom link", () => {
+  const { ctx, els } = loadMixEnv();
+  ctx.ingestQueueZeroMix(null, SAMPLE_NEWS);
+  ctx.openReaderSheet("story-1");
+  const html = els.get("readerPage").innerHTML;
+  const byline = html.match(/<div class="rdr-byline">([\s\S]*?)<\/div><div class="rdr-body">/);
+  assert.ok(byline, "the byline sits directly above the article body");
+  assert.match(byline[1], /^<span class="rdr-byline-meta">Field Notes · .* · 6 min read<\/span>/);
+  const pill = byline[1].match(/<a class="rdr-byline-orig" ([^>]*)><span>Open original<\/span>(<svg[\s\S]*?<\/svg>)<\/a>$/);
+  assert.ok(pill, "a compact Open original link closes the byline row");
+  assert.equal(pill[1], 'href="https://example.org/main-street" target="_blank" rel="noopener noreferrer"');
+  assert.match(pill[2], /aria-hidden="true"/);
+  assert.match(pill[2], /<polyline points="15 3 21 3 21 9"\/><line x1="10" y1="14" x2="21" y2="3"\/>/);
+  assert.ok(html.indexOf('class="rdr-byline-orig"') < html.indexOf('class="rdr-body"'), "above the fold");
+  assert.ok(html.indexOf('class="rdr-foot-orig"') > html.indexOf('class="rdr-body"'), "the bottom link stays");
+  assert.match(html, /<a class="rdr-foot-orig" href="https:\/\/example\.org\/main-street" target="_blank" rel="noopener noreferrer">Open original ↗<\/a>/);
+});
+
+test("Reader shows no Open original link for a missing or unsafe URL", () => {
+  for (const url of [undefined, "", "javascript:alert(1)", "data:text/html,<b>x</b>", "JaVaScRiPt:alert(1)", "/relative/path"]) {
+    const { ctx, els } = loadMixEnv();
+    ctx.ingestQueueZeroMix(null, [{ ...SAMPLE_NEWS[0], url }]);
+    ctx.openReaderSheet("story-1");
+    const html = els.get("readerPage").innerHTML;
+    assert.doesNotMatch(html, /rdr-byline-orig|rdr-foot-orig|Open original/, String(url));
+    assert.doesNotMatch(html, /href="(?:javascript|data):/i, String(url));
+    assert.match(html, /<div class="rdr-byline"><span class="rdr-byline-meta">Field Notes · /, "the byline itself stays");
+  }
+});
+
+test("Reader keeps the byline row for the Open original link when there is no byline text", () => {
+  const { ctx, els } = loadMixEnv();
+  ctx.ingestQueueZeroMix(null, SAMPLE_NEWS);
+  const feedMeta = ctx._feedMeta;
+  ctx._feedMeta = (item) => ({ ...feedMeta(item), meta: "" });
+  ctx.openReaderSheet("story-1");
+  const html = els.get("readerPage").innerHTML;
+  assert.match(html, /<div class="rdr-byline"><a class="rdr-byline-orig" href="https:\/\/example\.org\/main-street" target="_blank" rel="noopener noreferrer"><span>Open original<\/span><svg /);
+  assert.doesNotMatch(html, /rdr-byline-meta/);
+  // With neither byline text nor a safe link there is no byline row at all.
+  ctx.ingestQueueZeroMix(null, [{ ...SAMPLE_NEWS[0], url: "javascript:alert(1)" }]);
+  ctx.openReaderSheet("story-1");
+  assert.doesNotMatch(els.get("readerPage").innerHTML, /rdr-byline/);
+});
+
+test("the above-the-fold Open original pill is styled as a themed link with a focus ring and a large hit area", () => {
+  const css = read("static/css/components.css");
+  const rule = (sel) => {
+    const m = css.match(new RegExp(`(?:^|\\n)${sel.replace(/[.:()]/g, "\\$&")} \\{([^}]*)\\}`));
+    assert.ok(m, sel);
+    return m[1];
+  };
+  const byline = rule(".rdr-byline");
+  for (const decl of ["display: flex", "align-items: center", "justify-content: space-between", "flex-wrap: wrap",
+    "font-size: 13px", "color: var(--muted)", "border-bottom: 1px solid var(--border)"]) assert.ok(byline.includes(decl), decl);
+  const pill = rule(".rdr-byline-orig");
+  for (const decl of ["position: relative", "display: inline-flex", "margin-left: auto", "border-radius: 999px",
+    "border: 1px solid var(--border)", "color: var(--ink)", "text-decoration: none", "white-space: nowrap", "flex-shrink: 0"]) assert.ok(pill.includes(decl), decl);
+  assert.match(rule(".rdr-byline-orig::after"), /content: ""; position: absolute; inset: -8px -4px;/);
+  assert.match(rule(".rdr-byline-orig:hover"), /border-color: var\(--ink\)/);
+  const focus = css.match(/([^{}]*\.rdr-byline-orig:focus-visible[^{}]*)\{([^}]*)\}/);
+  assert.ok(focus, "the pill is in a focus-visible rule");
+  assert.match(focus[2], /outline: 2px solid var\(--approve\); outline-offset: 2px;/);
+});
