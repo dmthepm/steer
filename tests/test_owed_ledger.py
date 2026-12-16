@@ -1174,11 +1174,18 @@ class OwedViewTests(OwedFixture):
         self.assertEqual(rc, 1)
         self.assertIn("nothing to close", err)
         for argv, msg in ((["done", owed_q, "--proof", "  "], "needs the evidence"),
-                          (["done", owed_q, "--proof", "x", "--note", "y"], "not both"),
-                          (["done", owed_q, "--proof", "x", "--remote"], "no remote path")):
+                          (["done", owed_q, "--proof", "x", "--note", "y"], "not both")):
             rc, _out, err = self._cli(argv + ["--db", str(self.db_path)])
             self.assertEqual(rc, 1, argv)
             self.assertIn(msg, err)
+        # Remote `steer done --proof` closes Action cards remotely, and still refuses non-Action owed items.
+        ctx = ({"url": "https://steer.example"}, "tok", "file")
+        with mock.patch("steer_cli._resolve_remote_context", return_value=ctx), \
+             mock.patch("steer_cli.remote_get_json",
+                        return_value={"code": owed_q, "owner": "ops", "kind": "question", "status": "answered", "revision_count": 1}):
+            rc, _out, err = self._cli(["done", owed_q, "--proof", "x", "--remote"])
+            self.assertEqual(rc, 1)
+            self.assertIn("no remote path", err)
 
     def test_workspace_account_closes_through_the_gate_and_reads_its_snapshot(self) -> None:
         *_, prod = self.seed()

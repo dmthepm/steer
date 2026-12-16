@@ -3143,9 +3143,12 @@ MAX_DONE_NOTE_CHARS = 4000
 
 
 def _read_done_note(args: argparse.Namespace, *, stdin: Any = None) -> str:
-    """Resolve the optional proof note from --note or --note-file PATH (or '-' for multi-line stdin)."""
+    """Resolve the optional proof note from --note, --note-file PATH (or '-'), or --proof (Action-card alias)."""
     note_arg = getattr(args, "note", None)
     note_file = getattr(args, "note_file", None)
+    proof_arg = getattr(args, "proof", None)
+    if proof_arg is not None and (note_arg is not None or note_file is not None):
+        raise SteerError("pass --proof or --note/--note-file, not both")
     if note_arg is not None and note_file is not None:
         raise SteerError("pass either --note or --note-file, not both")
     if note_file is not None:
@@ -3161,6 +3164,10 @@ def _read_done_note(args: argparse.Namespace, *, stdin: Any = None) -> str:
                 text = raw.decode("utf-8")
             except UnicodeDecodeError:
                 raise SteerError("--note-file must be valid UTF-8") from None
+    elif proof_arg is not None:
+        text = str(proof_arg or "")
+        if not text.strip():
+            raise SteerError("--proof needs the evidence: what you verified or shipped")
     else:
         text = str(note_arg or "")
     text = text.replace("\r\n", "\n").strip()
@@ -3173,17 +3180,31 @@ def _read_done_note(args: argparse.Namespace, *, stdin: Any = None) -> str:
     return text
 
 
-def _guard_open_action(card: Dict[str, Any], code: str) -> None:
-    """Refuse anything that is not an open Action card, so Done can never close a Decision, FYI, or Alert."""
+def _is_bare_closed_action(card: Dict[str, Any]) -> bool:
+    """True when card is an Action closed as bare 'Done' with no closing note attached yet."""
+    return (
+        str(card.get("kind") or "").strip().lower() == "action"
+        and str(card.get("status") or "").strip().lower() in ("answered", "delivered")
+        and str(card.get("reply_text") or "").strip() == "Done"
+    )
+
+
+def _guard_open_action(card: Dict[str, Any], code: str, *, note: str = "", via_proof: bool = False) -> None:
+    """Refuse anything that is not an open Action card (or a bare-closed Action receiving a closing note)."""
     kind = str(card.get("kind") or "").strip().lower()
     status = str(card.get("status") or "").strip().lower()
     if kind != "action":
-        raise SteerError(
-            f"refusing to mark {code} done: it is a {kind or 'unknown'} card, not an action "
-            "(answer Decisions, FYI, and Alerts in Steer instead)"
+        extra = (
+            " (steer done --proof on owed items has no remote path; run it on the desk host)"
+            if via_proof
+            else " (answer Decisions, FYI, and Alerts in Steer instead)"
         )
-    if status != "open":
-        raise SteerError(f"refusing to mark {code} done: it is not open (status={status or 'unknown'})")
+        raise SteerError(f"refusing to mark {code} done: it is a {kind or 'unknown'} card, not an action{extra}")
+    if status == "open":
+        return
+    if note.strip() and _is_bare_closed_action(card):
+        return
+    raise SteerError(f"refusing to mark {code} done: it is not open (status={status or 'unknown'})")
 
 
 REPLY_SUBJECT_MAX = 100
@@ -3616,18 +3637,50 @@ def handle_done(
 ) -> Dict[str, Any]:
     """Mark one open Action card Done (with optional proof note) so Steer clears it and wakes its orchestrator once.
 
-    With --proof it is the agent-side close of an owed dump or answered decision instead (handle_done_proof)."""
+    With --proof on a non-action owed dump or answered decision, closes that owed item instead (handle_done_proof).
+    On an operator Action card (local or --remote), --proof is accepted as an alias for --note so callers never
+    need to remember two different flag names."""
     code = str(getattr(args, "code", "") or "").strip().upper()
     if not CARD_CODE_RE.fullmatch(code):
         raise SteerError(f"invalid card code: {getattr(args, 'code', '')!r}")
-    if getattr(args, "proof", None) is not None:
-        return handle_done_proof(args, code=code, caller_user=caller_user, caller_biz=caller_biz,
-                                 gate_cmd=gate_cmd, runner=runner)
     remote_req = _is_remote_requested(args)
+    proof_arg = getattr(args, "proof", None)
+    if proof_arg is not None and (getattr(args, "note", None) is not None or getattr(args, "note_file", None) is not None):
+        raise SteerError("pass --proof or --note/--note-file, not both")
     if caller_biz is not None:
+        if proof_arg is not None:
+            return handle_done_proof(args, code=code, caller_user=caller_user, caller_biz=caller_biz,
+                                     gate_cmd=gate_cmd, runner=runner)
         raise SteerError(
             "workspace users cannot mark cards done; the operator closes Action cards from Steer or `steer done --remote`"
         )
+    # Local operator `steer done CODE --proof "..."`: route open or bare-closed Action cards to the operator Action
+    # path (regardless of workspace), and everything else (owed dumps/decisions) to handle_done_proof.
+    if proof_arg is not None and not remote_req and not getattr(args, "token_file", None):
+        if caller_user != OPERATOR_USERNAME:
+            raise SteerError(f"local `steer done` requires the operator account ({OPERATOR_USERNAME}); use --remote")
+        db_path_peek = Path(args.db) if getattr(args, "db", None) else (steer_paths.state_dir() / "desk.db")
+        desk_peek = _import_local_desk_d()
+        d_peek = desk_peek.DeskDaemon(db_path_peek)
+        try:
+            try:
+                peek_row = desk_peek.resolve_item_row(d_peek.conn, code)
+            except ValueError as exc:
+                raise SteerError(str(exc)) from None
+        finally:
+            d_peek.close()
+        peek_card = (
+            {"kind": peek_row["kind"], "status": peek_row["status"], "reply_text": peek_row["reply_text"]}
+            if peek_row is not None else None
+        )
+        is_operator_action = peek_card is not None and (
+            (str(peek_card.get("kind") or "").strip().lower() == "action"
+             and str(peek_card.get("status") or "").strip().lower() == "open")
+            or _is_bare_closed_action(peek_card)
+        )
+        if not is_operator_action:
+            return handle_done_proof(args, code=code, caller_user=caller_user, caller_biz=caller_biz,
+                                     gate_cmd=gate_cmd, runner=runner)
     note = _read_done_note(args, stdin=stdin)
     # --owner binds the card to that workspace here too: a code in another workspace is refused, never marked done.
     owner = supplied_owner_filter(args)
@@ -3641,13 +3694,13 @@ def handle_done(
         card = remote_get_json(url_info, f"/api/item/{quote(code, safe='')}{bound}", token=token)
         if owner is not None and card.get("owner") != owner:
             raise SteerError(wrong_owner)
-        _guard_open_action(card, code)
+        _guard_open_action(card, code, note=note, via_proof=(proof_arg is not None))
         payload: Dict[str, Any] = {"code": code, "decision": "done", "note": note}
         raw_rev = card.get("revision_count")
         if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) and raw_rev >= 1:
             payload["expected_revision"] = raw_rev
         res = remote_post_json(url_info, "/api/decide", payload, token=token)
-        return {
+        out_remote = {
             "ok": True,
             "source": "remote",
             "url": url_info["url"],
@@ -3657,6 +3710,9 @@ def handle_done(
             "status": res.get("status"),
             "decision_id": res.get("decision_id"),
         }
+        if res.get("note_updated"):
+            out_remote["note_updated"] = True
+        return out_remote
 
     if getattr(args, "token_file", None):
         raise SteerError("--token-file requires --remote or --url")
@@ -3674,8 +3730,9 @@ def handle_done(
             raise SteerError(f"card not found: {code}")
         if owner is not None and row["owner"] != owner:
             raise SteerError(wrong_owner)
-        card = {"kind": row["kind"], "status": row["status"], "revision_count": row["revision_count"]}
-        _guard_open_action(card, code)
+        card = {"kind": row["kind"], "status": row["status"], "revision_count": row["revision_count"],
+                "reply_text": row["reply_text"]}
+        _guard_open_action(card, code, note=note, via_proof=(proof_arg is not None))
         try:
             res = d.decide_item(
                 code, "done", note, expected_revision=int(row["revision_count"] or 1)
@@ -3684,7 +3741,7 @@ def handle_done(
             raise SteerError(str(exc).strip("'\"")) from None
     finally:
         d.close()
-    return {
+    out_local = {
         "ok": True,
         "source": "desk.db",
         "code": code,
@@ -3693,6 +3750,9 @@ def handle_done(
         "status": res.get("status"),
         "decision_id": res.get("decision_id"),
     }
+    if res.get("note_updated"):
+        out_local["note_updated"] = True
+    return out_local
 
 
 def installed_version(*, runner: Callable[..., Any] = subprocess.run) -> str:
@@ -4307,8 +4367,17 @@ def handle_update_check(args: argparse.Namespace, *, caller_user: str, caller_bi
     return result
 
 
+class _HintArgumentParser(argparse.ArgumentParser):
+    _error_hint: str = ""
+
+    def error(self, message: str) -> None:
+        self.print_usage(sys.stderr)
+        hint = f"\n{self._error_hint}" if self._error_hint else ""
+        self.exit(2, f"{self.prog}: error: {message}{hint}\n")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="steer", description="Shared Steer decision-card & visual CLI")
+    p = _HintArgumentParser(prog="steer", description="Shared Steer decision-card & visual CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def _add_card_common(sp: argparse.ArgumentParser, *, mode: str) -> None:
@@ -4348,9 +4417,23 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--send", action="store_true", help="Dispatch card after local pre-flight passes")
         sp.add_argument("--json", action="store_true", help="Emit JSON output")
 
-    _add_card_common(sub.add_parser("ask", help="Build, pre-flight, and send a Steer question/decision card"), mode="ask")
-    _add_card_common(sub.add_parser("notice", help="Build, pre-flight, and send a Steer FYI notice card"), mode="notice")
-    _add_card_common(sub.add_parser("action", help="Build, pre-flight, and send a device-neutral human Action card"), mode="action")
+    p_ask = sub.add_parser("ask", help="Build, pre-flight, and send a Steer question/decision card")
+    p_ask._error_hint = (
+        'Example: steer ask --subject "<question>" --body "<short summary>" '
+        '--opt "A:Option|detail|rec" --opt "B:Alternative|detail" --send'
+    )
+    _add_card_common(p_ask, mode="ask")
+    p_notice = sub.add_parser("notice", help="Build, pre-flight, and send a Steer FYI notice card")
+    p_notice._error_hint = (
+        'Example: steer notice --parent CODE --subject "<short title>" --body "<plain English>" --send\n'
+        'Tip: to close a card with evidence (no extra inbox card), run: steer done CODE --proof "<what shipped>"'
+    )
+    _add_card_common(p_notice, mode="notice")
+    p_action = sub.add_parser("action", help="Build, pre-flight, and send a device-neutral human Action card")
+    p_action._error_hint = (
+        'Example: steer action --subject "<task>" --body "<why>" --step "1. Do X" --unblocks "<what>" --send'
+    )
+    _add_card_common(p_action, mode="action")
 
     p_reply = sub.add_parser("reply", help="Post a threaded status on an open card, e.g. who it is waiting on (local only)")
     p_reply.add_argument("code", help="Open parent card code, e.g. HS524")
@@ -4470,12 +4553,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_owed.add_argument("--db", default=None, help="SQLite DB path (operator UID only)")
     p_owed.add_argument("--json", action="store_true")
 
-    p_done = sub.add_parser("done", help="Close an owed dump or answered decision with --proof, or mark an open Action card Done (operator)")
+    p_done = sub.add_parser("done", help="Close an owed item or open Action card with --proof (or --note), or attach a closing note to a bare-closed Action card")
     p_done.add_argument("code", help="Card code (e.g. D12, HS40, A12)")
     p_done.add_argument("--proof", default=None,
-                        help="Agent close: what shipped and where to check it (<=280c; commit ids and links are fine)")
-    p_done.add_argument("--owner", action=OwnerSelector, default=None, help="Workspace of the card (operator UID only; with --proof)")
-    p_done.add_argument("--note", default=None, help="Short proof text stored in Activity (e.g. 'rotated key, smoke tests green')")
+                        help="Closing evidence: what shipped or was verified (works on owed items AND Action cards, local or --remote)")
+    p_done.add_argument("--owner", action=OwnerSelector, default=None, help="Workspace of the card (operator UID only)")
+    p_done.add_argument("--note", default=None, help="Alias for --proof when closing an Action card (e.g. 'rotated key, smoke tests green')")
     p_done.add_argument("--note-file", default=None, help="UTF-8 proof note file, or '-' to read multi-line proof from stdin")
     p_done.add_argument("--db", default=None)
     p_done.add_argument("--url", default=None, help="Remote Steer HTTPS URL (or loopback http://127.0.0.1:...)")
@@ -4698,8 +4781,15 @@ def _print_human(cmd: str, res: Dict[str, Any]) -> None:
         return
     if cmd == "done":
         note = str(res.get("note") or "")
+        if res.get("note_updated"):
+            print(f"OK {res.get('code')} closing note saved: {note.splitlines()[0][:80]}")
+            return
         suffix = f" with proof: {note.splitlines()[0][:80]}" if note else ""
         print(f"OK {res.get('code')} marked done{suffix}")
+        if not note:
+            sys.stderr.write(
+                f'steer tip: attach closing evidence anytime with: steer done {res.get("code")} --proof "<what you verified>"\n'
+            )
         return
     if cmd == "open":
         cards = res.get("cards") or []

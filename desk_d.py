@@ -2981,6 +2981,12 @@ class DeskDaemon:
             if done and row["status"] == "open":
                 # Nothing is owed on a card the operator has yet to answer, and a close written now would hide
                 # the work his later tap starts.
+                if proof:
+                    raise ValueError(
+                        f"nothing to close: {canonical} still waits on {OWNER_NAME} "
+                        f'(use `steer ack {canonical} "<status>" --send` for a status update; '
+                        f'only Action cards close with `steer done` before a reply)'
+                    )
                 raise ValueError(f"nothing to close: {canonical} still waits on {OWNER_NAME}; send the status without --done")
             prev_row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (f"waiting_ack:{canonical}",)).fetchone()
             try:
@@ -4591,6 +4597,48 @@ class DeskDaemon:
             # lookup by code.
             folded_row = self._card_row(code_or_id)
             row = folded_row if folded_row is not None and folded_row["status"] == "open" else None
+            if (
+                row is None
+                and decision == "done"
+                and note.strip()
+                and folded_row is not None
+                and folded_row["folded_into"] is None
+                and str(folded_row["kind"] or "") == "action"
+                and str(folded_row["status"] or "") in ("answered", "delivered")
+                and str(folded_row["reply_text"] or "").strip() == "Done"
+            ):
+                if live_owner(folded_row["owner"]) is None:
+                    self.conn.execute("ROLLBACK")
+                    raise ValueError(RETIRED_OWNER_ERROR.format(code=folded_row["code"], owner=folded_row["owner"]))
+                resolved_at = parse_iso(str(folded_row["resolved_at"] or "")) if folded_row["resolved_at"] else None
+                if resolved_at is not None and (now - resolved_at).total_seconds() <= 86400:
+                    current_rev = int(folded_row["revision_count"] or 1)
+                    if expected_revision is not None and current_rev != expected_revision:
+                        self.conn.execute("ROLLBACK")
+                        raise RevisionConflictError(str(folded_row["code"]), expected_revision, current_rev)
+                    new_reply = f"Done: {note.strip()}"
+                    new_rev = current_rev + 1
+                    cur = self.conn.execute(
+                        "UPDATE items SET reply_text = ?, revision_count = ? "
+                        "WHERE id = ? AND status IN ('answered', 'delivered') "
+                        "AND COALESCE(revision_count, 1) = ? AND TRIM(COALESCE(reply_text, '')) = 'Done'",
+                        (new_reply, new_rev, folded_row["id"], current_rev),
+                    )
+                    if cur.rowcount != 1:
+                        self.conn.execute("ROLLBACK")
+                        raise KeyError(f"open item not found: {code_or_id!r}")
+                    attach_out = {
+                        "code": folded_row["code"],
+                        "owner": folded_row["owner"],
+                        "status": folded_row["status"],
+                        "reply": new_reply,
+                        "decision_id": str(folded_row["decision_id"] or ""),
+                        "revision_count": new_rev,
+                        "note_updated": True,
+                    }
+                    self._record_idempotency_in_tx("/api/decide", idemp_key, idempotency_hash, 200, attach_out, now_str)
+                    self.conn.execute("COMMIT")
+                    return {**attach_out, "created_at": str(folded_row["created_at"] or "")}
             if row is None:
                 if folded_row is not None and folded_row["folded_into"] is None:
                     folded_row = None

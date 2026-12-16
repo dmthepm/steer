@@ -621,6 +621,100 @@ class SteerCliPublicTests(unittest.TestCase):
         self.assertIn("not open", err4)
         self.assertEqual(len(posted), 3)
 
+    def test_done_proof_unified_on_action_cards_and_bare_close_attach(self) -> None:
+        # --proof works on open and recently bare-closed Action cards (local & remote, any owner),
+        # bare `steer done` tips stderr, and missing-flag errors on ask/notice/action print runnable examples.
+        d = desk_d.DeskDaemon(self.db_path)
+        try:
+            a_local = d.create_item(
+                owner="product", target_agent="product-orchestrator", kind="action",
+                subject="Verify billing settings", body="Check live prices.",
+                action_meta={"steps": ["Check live prices"]},
+            )["code"]
+            a_bare = d.create_item(
+                owner="product", target_agent="product-orchestrator", kind="action",
+                subject="Close bare then attach note", body="Verify.",
+                action_meta={"steps": ["Verify"]},
+            )["code"]
+            a_remote = d.create_item(
+                owner="product", target_agent="product-orchestrator", kind="action",
+                subject="Remote proof action", body="Check remote.",
+                action_meta={"steps": ["Check"]},
+            )["code"]
+        finally:
+            d.close()
+
+        # 1. Local `steer done CODE --proof "..."` works on another workspace's open Action card without --owner
+        rc, out, err = self._run_cli(
+            ["done", a_local, "--proof", "All 3 prices already inclusive", "--db", str(self.db_path)],
+            user=steer_cli.OPERATOR_USERNAME,
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn(f"OK {a_local} marked done with proof: All 3 prices already inclusive", out)
+
+        # 2. Bare `steer done CODE` prints clean stdout and actionable stderr tip, then `--proof` attaches quietly
+        rc2, out2, err2 = self._run_cli(
+            ["done", a_bare, "--owner", "product", "--db", str(self.db_path)],
+            user=steer_cli.OPERATOR_USERNAME,
+        )
+        self.assertEqual(rc2, 0, err2)
+        self.assertEqual(out2.strip(), f"OK {a_bare} marked done")
+        self.assertIn(f"steer done {a_bare} --proof", err2)
+
+        rc3, out3, err3 = self._run_cli(
+            ["done", a_bare, "--owner", "product", "--proof", "Confirmed set Nov 29; no change", "--db", str(self.db_path)],
+            user=steer_cli.OPERATOR_USERNAME,
+        )
+        self.assertEqual(rc3, 0, err3)
+        self.assertIn(f"OK {a_bare} closing note saved: Confirmed set Nov 29; no change", out3)
+
+        # Second attach attempt on already-annotated Action card is refused (never overwrites recorded proof)
+        rc4, _out4, err4 = self._run_cli(
+            ["done", a_bare, "--proof", "Overwrite attempt", "--db", str(self.db_path)],
+            user=steer_cli.OPERATOR_USERNAME,
+        )
+        self.assertEqual(rc4, 1)
+
+        # 3. Remote `steer done CODE --proof "..."` closes Action card over HTTPS
+        secret_tok = "tok_public_done_proof_test_987654321"
+        app = deck_pwa.DeckApp(
+            db_path=self.db_path, token=secret_tok, dry_run_deliveries=True, demo_mode=False,
+            config=steer_config.load_steer_config(use_starter_only=True),
+        )
+        base_url = self._start_server(deck_pwa.make_handler(app))
+        tok_file, herdr_home = self._token_file(secret_tok)
+        rc5, out5, err5 = self._run_cli(
+            ["done", a_remote, "--url", base_url, "--token-file", str(tok_file), "--proof", "Verified over HTTPS"],
+            user="remote-laptop", herdr_app_home=herdr_home,
+        )
+        self.assertEqual(rc5, 0, err5)
+        self.assertIn(f"OK {a_remote} marked done with proof: Verified over HTTPS", out5)
+
+        # Verify DB state and zero extra cards created
+        d = desk_d.DeskDaemon(self.db_path)
+        try:
+            rows = {r["code"]: r["reply_text"] for r in d.conn.execute("SELECT code, reply_text FROM items").fetchall()}
+        finally:
+            d.close()
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[a_local], "Done: All 3 prices already inclusive")
+        self.assertEqual(rows[a_bare], "Done: Confirmed set Nov 29; no change")
+        self.assertEqual(rows[a_remote], "Done: Verified over HTTPS")
+
+        # 4. Missing-flag errors on notice/ask/action include runnable examples
+        for argv, want in (
+            (["notice", "--parent", "OS12", "text"], "steer done CODE --proof"),
+            (["notice"], "Example: steer notice --parent CODE"),
+            (["ask"], "Example: steer ask --subject"),
+            (["action"], "Example: steer action --subject"),
+        ):
+            buf = io.StringIO()
+            with mock.patch("sys.stderr", buf):
+                with self.assertRaises(SystemExit) as cm:
+                    steer_cli.build_parser().parse_args(argv)
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn(want, buf.getvalue())
+
     def test_done_refuses_non_action_cards_without_posting(self) -> None:
         cards = {
             "Q11": {"code": "Q11", "kind": "question", "status": "open", "revision_count": 1},
