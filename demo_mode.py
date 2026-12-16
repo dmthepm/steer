@@ -254,6 +254,7 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
             subject="Checkout latency: ship edge cache tonight?",
             body="Staging benchmarks cut p95 checkout latency from 410 ms to 142 ms with zero cache-key leaks across tenants.",
             context=(
+                "## Risk\n- Undo: easy\n- Blast: public\n- Prod: live\n- Deps: few\n\n"
                 "## Benchmark summary\n"
                 "- Edge cache (Option A): 142 ms p95, instant purge on price edit\n"
                 "- Origin Redis (Option B): 248 ms p95, zero CDN rule changes\n"
@@ -278,7 +279,10 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
             owner="ops",
             subject="Publish v0.5.4 release notes to changelog?",
             body="Merged 4 fixes since yesterday's tag with zero breaking changes. Draft changelog is ready for sign-off.",
-            context="- Included PRs: #410, #411, #412, #415\n- Verification: all CI suites green, docs updated",
+            context=(
+                "## Risk\n- Undo: easy\n- Blast: team\n- Prod: no\n- Deps: none\n\n"
+                "- Included PRs: #410, #411, #412, #415\n- Verification: all CI suites green, docs updated"
+            ),
             kind="question",
             # Multi-letter keys (up to 8 chars are valid) so the 390 gate and catalog catch keycap regressions.
             options=[

@@ -1398,6 +1398,20 @@ html.kb-open .detail-page.open:has(.composer-dock) {
   margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border);
 }
 
+/* Risk Strip (steer ask --risk): 4 equal cells under the Detail title; low is a hairline, med/high reuse the
+   watch/urgent badge pairs (AA in every scheme). The word always carries the level, never the colour alone. */
+.risk-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin: 4px 0 12px; }
+.risk-cell {
+  min-width: 0; padding: 7px 8px 8px; border-radius: var(--r-btn);
+  background: var(--card); border: 1px solid var(--border); color: var(--ink);
+}
+.risk-cell.is-med { background: var(--alert-watch-bg); border-color: transparent; color: var(--alert-watch-ink); }
+.risk-cell.is-high { background: var(--alert-urgent-bg); border-color: transparent; color: var(--alert-urgent-ink); }
+.risk-cell dt { font-size: 10.5px; font-weight: 700; letter-spacing: 0.07em; text-transform: uppercase; color: var(--muted); }
+.risk-cell:is(.is-med, .is-high) dt { color: inherit; }
+.risk-cell dd { margin: 2px 0 0; font-size: 14px; font-weight: 650; line-height: 1.25; text-transform: capitalize; overflow-wrap: anywhere; }
+@media (max-width: 359px) { .risk-cell { padding: 6px 6px 7px; } .risk-cell dd { font-size: 12.5px; } }
+
 /* Context Card */
 .ctx-block {
   background: var(--card); border: 1px solid var(--border); border-radius: var(--r-sys);

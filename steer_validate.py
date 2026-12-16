@@ -7,6 +7,7 @@ on, so the CLI can never pass a card the gate bounces (or the reverse) because o
 
   - card pre-flight (kind, options, prose options, status-as-question, open-ended questions, escaped newlines,
     wall-of-text context, unrendered media) with PREFLIGHT_FIXES one-line fixes;
+  - the 4-axis Risk Strip block (parse_risk_flags, render_risk_block, risk_block_problem);
   - the context budget (CONTEXT_WARN_CHARS soft tip, MAX_CONTEXT_TEXT hard cap matching the deck render cap);
   - credential and URL screening (credential_like, credential_like_with_urls, screen_link_url, LOCAL_PATH_RE);
   - action_meta limits and validate_action_meta;
@@ -1081,6 +1082,103 @@ def missing_linear_project_link(subject: str, body: str, context: str, links: Li
     if not any(is_issue_link(lk) for lk in links):
         return False
     return bool(MILESTONE_REF_RE.search(f"{subject}\n{body}\n{context}"))
+
+
+# ---- 4-axis Risk Strip (`steer ask --risk`): one canonical `## Risk` block at the top of context ----
+# Mirrors shared/steer_core.js parseRiskStrip(): the same axes, values and block shape, so a card the CLI
+# writes is the strip both clients draw. Stored as plain context text: readable raw, no schema change.
+
+RISK_AXES: Tuple[Tuple[str, str, Tuple[str, str, str]], ...] = (
+    # (key, label, values ordered low -> med -> high)
+    ("undo", "Undo", ("easy", "hard", "none")),
+    ("blast", "Blast", ("local", "team", "public")),
+    ("prod", "Prod", ("no", "staging", "live")),
+    ("deps", "Deps", ("none", "few", "many")),
+)
+RISK_HELP = ", ".join(f"{k}={'|'.join(vals)}" for k, _l, vals in RISK_AXES)
+_RISK_HEADING_RE = re.compile(r"^##\s+risk\s*$", re.IGNORECASE)
+_RISK_LINE_RE = re.compile(r"^[-*]\s+(undo|blast|prod|deps)\s*:\s*(.*?)\s*$", re.IGNORECASE)
+
+
+def parse_risk_flags(raw_list: Optional[List[str]]) -> Optional[Dict[str, str]]:
+    """Parse repeatable / comma-separated `--risk key=value` flags. All four axes, or a ValueError."""
+    if not raw_list:
+        return None
+    allowed = {k: vals for k, _l, vals in RISK_AXES}
+    risk: Dict[str, str] = {}
+    for entry in raw_list:
+        for tok in str(entry).split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            key, sep, value = tok.partition("=")
+            key, value = key.strip().lower(), value.strip().lower()
+            if not sep or not value:
+                raise ValueError(f"--risk {tok!r} must be key=value ({RISK_HELP})")
+            if key not in allowed:
+                raise ValueError(f"--risk has unknown axis {key!r} ({RISK_HELP})")
+            if value not in allowed[key]:
+                raise ValueError(f"--risk {key}={value!r} is not one of {'|'.join(allowed[key])}")
+            if key in risk and risk[key] != value:
+                raise ValueError(f"--risk sets {key} twice ({risk[key]} and {value})")
+            risk[key] = value
+    missing = [k for k, _l, _v in RISK_AXES if k not in risk]
+    if missing:
+        raise ValueError(f"--risk needs all four axes; missing {', '.join(missing)} ({RISK_HELP})")
+    return risk
+
+
+def render_risk_block(risk: Dict[str, str]) -> str:
+    """The canonical `## Risk` context block for a parsed --risk dict."""
+    return "\n".join(["## Risk"] + [f"- {label}: {risk[key]}" for key, label, _v in RISK_AXES])
+
+
+def has_risk_heading(context: str) -> bool:
+    return any(_RISK_HEADING_RE.match(line.strip()) for line in str(context or "").splitlines())
+
+
+def risk_block_problem(context: str) -> Optional[str]:
+    """Return a one-line error when context holds a `## Risk` block that tries to be the strip but is malformed.
+
+    A `## Risk` section that names none of the four axes is ordinary prose and stays untouched."""
+    lines = str(context or "").splitlines()
+    allowed = {k: vals for k, _l, vals in RISK_AXES}
+    in_code = False
+    strips = 0
+    for i, line in enumerate(lines):
+        if line.strip().startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code or not _RISK_HEADING_RE.match(line.strip()):
+            continue
+        body: List[str] = []
+        for nxt in lines[i + 1:]:
+            t = nxt.strip()
+            if not t and not body:
+                continue
+            if not t or t.startswith("#") or t.startswith("```"):
+                break
+            body.append(t)
+        hits = [_RISK_LINE_RE.match(t) for t in body]
+        if not any(hits):
+            continue
+        strips += 1
+        if strips > 1:
+            return "duplicate-risk-block: context holds more than one ## Risk block; keep one"
+        seen: Dict[str, str] = {}
+        for t, m in zip(body, hits):
+            if not m:
+                return f"malformed-risk-block: ## Risk holds {t[:60]!r}; it takes exactly four '- Axis: value' lines ({RISK_HELP})"
+            key, value = m.group(1).lower(), m.group(2).lower()
+            if key in seen:
+                return f"malformed-risk-block: ## Risk names {key} twice"
+            if value not in allowed[key]:
+                return f"malformed-risk-block: ## Risk {key}: {value!r} is not one of {'|'.join(allowed[key])}"
+            seen[key] = value
+        missing = [k for k in allowed if k not in seen]
+        if missing:
+            return f"malformed-risk-block: ## Risk is missing {', '.join(missing)} ({RISK_HELP})"
+    return None
 
 
 def context_budget_problem(context: str) -> Tuple[Optional[str], Optional[str]]:

@@ -83,6 +83,13 @@ steer ask \
 ```
 `--opt` is `KEY:Label|detail|rec`; `rec` marks the recommended option.
 
+PR, deploy and release decisions add `--risk` (all four axes; comma-separated or repeatable). It writes a `## Risk` block at the top of context, which Steer draws as a 4-cell Risk Strip:
+```bash
+steer ask --subject "Merge the auth PR?" --body "Ready to merge." --context-file /tmp/ctx.md \
+  --opt "A:Merge|rec" --opt "B:Hold" --risk "undo=easy,blast=team,prod=live,deps=few" --send
+```
+Axes: `undo=easy|hard|none`, `blast=local|team|public`, `prod=no|staging|live`, `deps=none|few|many`.
+
 ### Human action (`steer action`)
 ```bash
 steer action \

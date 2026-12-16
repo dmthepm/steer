@@ -99,7 +99,12 @@ from steer_validate import (
     missing_linear_project_link,
     notice_close_error,
     parse_card_options,
+    parse_risk_flags,
     preflight_card_problem,
+    RISK_HELP,
+    has_risk_heading,
+    render_risk_block,
+    risk_block_problem,
     raster_magic_problem,
     screen_link_url,
     validate_action_meta,
@@ -581,6 +586,9 @@ def validate_card_payload(
     context_error, context_tip = context_budget_problem(context)
     if context_error:
         errors.append(context_error)
+    risk_error = risk_block_problem(context)
+    if risk_error:
+        errors.append(risk_error)
     elif context_tip:
         warnings.append(context_tip)
 
@@ -2469,6 +2477,14 @@ def handle_ask_or_notice(
 
     links = [parse_link_flag(raw) for raw in (args.link or [])]
     context = _resolve_context(args)
+    try:
+        risk = parse_risk_flags(getattr(args, "risk", None))
+    except ValueError as exc:
+        raise SteerError(str(exc)) from None
+    if risk:
+        if has_risk_heading(context):
+            raise SteerError("context already has a ## Risk section; pass --risk or write the block, not both")
+        context = render_risk_block(risk) + ("\n\n" + context.strip() if context.strip() else "")
     closes_codes = _parse_closes(args.closes)
     if kind == "notice" and closes_codes:
         _preflight_notice_closes(owner, closes_codes, caller_biz=caller_biz, db=args.db, snapshot_base_dir=snapshot_base_dir)
@@ -4307,6 +4323,8 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--context-file", default=None, help="UTF-8 file for context")
         if mode == "ask":
             sp.add_argument("--opt", action="append", default=[], help="Structured option 'KEY:Label|detail|rec' (repeatable)")
+            sp.add_argument("--risk", action="append", default=[],
+                            help=f"4-axis Risk Strip for PR/deploy/release decisions, all four axes: {RISK_HELP} (comma-separated or repeatable)")
         if mode == "action":
             sp.add_argument("--unblocks", default=None, help="One-line explanation of what completing this action unblocks (<=240c)")
             sp.add_argument("--hint", default=None, help="Optional descriptive hint chip, e.g. '~60s', 'sudo', 'sentry.io' (<=40c)")

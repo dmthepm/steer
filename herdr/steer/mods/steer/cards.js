@@ -18,6 +18,7 @@ import {
   isStaleDecision,
   normalizeActionMeta,
   parseContextBlocks,
+  parseRiskStrip,
   providerMark,
   quickSteerChips,
   routineRefOf,
@@ -1188,6 +1189,24 @@ export function detailSysButton(v, t, item, workspaces = []) {
     .child(div().text_size(typeScale().sub).font_bold().text_color(t.muted).child(">_"));
 }
 
+/** Risk Strip: low = hairline on the canvas, med/high = the watch/urgent badge fill + AA ink (sevBadge pairs). */
+function renderRiskStrip(t, sc, ts, code, risk) {
+  return h_flex()
+    .id(`detail-risk-${code}`)
+    .w_full()
+    .gap(6)
+    .children(risk.axes.map((a) => {
+      const bar = a.level === "high" ? sc.alertUrgent : a.level === "med" ? sc.alertWatch : null;
+      const ink = a.level === "high" ? sc.urgentInk : a.level === "med" ? sc.watchInk : t.foreground;
+      let cell = v_flex().flex_1().min_w(0).px(8).py(6).gap(1).rounded(8);
+      cell = bar ? cell.bg(sc.badgeBg(bar)) : cell.bg(t.background).border_1().border_color(t.border);
+      return cell
+        .child(div().text_size(ts.pill).font_bold().text_color(bar ? ink : t.muted).child(a.label.toUpperCase()))
+        .child(div().text_size(ts.body).font_semibold().text_color(ink).truncate()
+          .child(a.value.charAt(0).toUpperCase() + a.value.slice(1)));
+    }));
+}
+
 export function renderDetailView(v, t, item, { workspaces = [], isParked = false, embedded = false, closeable = false, compact = false, pad = 16, containerW = 0 } = {}) {
   const sc = semanticColors(t);
   const code = item.code;
@@ -1454,6 +1473,10 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
     );
   }
 
+  // Risk Strip (PWA .risk-strip parity): 4 equal cells under the title; the ## Risk block leaves Context below.
+  const risk = parseRiskStrip(item.context);
+  if (risk) root.child(renderRiskStrip(t, sc, ts, code, risk));
+
   const bodyProse = String(item.body || "").replace(/```[\s\S]*?```/g, "").trim();
   if (bodyProse) {
     root.child(div().text_size(ts.body).text_color(t.foreground).child(bodyProse));
@@ -1478,9 +1501,11 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
   // Decision options stay in the body, above Context, so the choice reads with the question.
   if (!isClosedItem && decision) root.child(renderPrimitiveControls(v, t, sc, "detail", item, { inDetail: true, isParked }));
 
-  const ctxBlocks = (Array.isArray(item.context_blocks) && item.context_blocks.length)
-    ? item.context_blocks
-    : parseContextBlocks(item.context);
+  const ctxBlocks = risk
+    ? parseContextBlocks(risk.restContext)
+    : (Array.isArray(item.context_blocks) && item.context_blocks.length)
+      ? item.context_blocks
+      : parseContextBlocks(item.context);
   const renderedCtx = renderContextBlocks(v, t, "detail-ctx", code, ctxBlocks);
   if (renderedCtx) {
     root.child(

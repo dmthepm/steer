@@ -5,7 +5,7 @@ description: "Create, update, fold, ack and inspect Steer cards and read team pr
 
 # Steer Card
 
-This skill is the judgment: which card to send and how to write it. The syntax lives in the CLI, so it cannot go stale:
+This skill is the judgment: which card to send and how to write it. The syntax lives in the CLI:
 
 - `steer --skill` prints the full manual, with an example of every verb and every pre-flight limit.
 - `steer <verb> --help` lists one verb's flags; `steer schema --json` gives the command tree as data.
@@ -27,7 +27,7 @@ For inbound replies, catch-up, nudges, Fix & resend, batches or rejections, read
 | `steer alert` | A monitor found a problem: one living Alert per `--key`; `steer breakdown` updates it in place. |
 | `steer focus` | The workspace's goal or queue changed: `steer focus set`, and `steer focus clear` when work ends. |
 | `steer priority --owner ops --json` | Read the operator’s priority for your workspace (`ops` is its ID). Only the operator edits it, in Live → Teams. |
-| `steer owed` | You need the owed list: what waits on the operator and what no agent has closed, with ages. |
+| `steer owed` | The owed list: what waits on the operator and what no agent has closed, with ages. |
 | `steer actions`, `steer open`, `steer show` | Read open cards, parked My Actions, or one card with its reply and delivery state. |
 | `steer role promote` | The operator gave a lasting correction: propose it for your role.md; `--apply` it on A. |
 
@@ -36,7 +36,7 @@ For inbound replies, catch-up, nudges, Fix & resend, batches or rejections, read
 - Never send a status update as `steer ask` unless something in it needs the operator.
 - One topic shows one card: a follow-up `steer ask` or `steer action` with `--parent` (or the same `--topic`) takes the thread over. Fold what a new card supersedes.
 - Print `steer owed` at checkpoints instead of hand-writing "Waiting on" lists.
-- Use `steer deliveries --stuck --json` before claiming an agent received a reply.
+- Use `steer deliveries --stuck --json` before claiming an agent got a reply.
 
 ## 2. Catch-up and status cards
 
@@ -62,18 +62,18 @@ At kickoff, ack the card so Working shows progress.
   - *Good:* `Cleaned up desktop colors and card borders. Now fixing how it resizes on smaller laptop screens.`
 - **While work, PRs, CI or lanes run:** keep it in Working with `steer ack ... --until <time>`; re-ack at milestones.
 - **Closing:** only after promised work ships; SHAs/links are welcome in `--proof`. Refused while waiting on the operator or if `--proof` describes active work. Locking a plan or starting builds is never `steer done`. `steer ack ... --done` closes without evidence.
-- Acknowledging a Thought Dump: add `--title` with a five or six word title.
+- Acknowledging a Thought Dump: add a five or six word `--title`.
 
 ## 4. Writing
 
 1. **Subject:** a short plain-English headline or question the operator reads first. Name the thing in words, never a bare ticket id.
 2. **Body:** two or three crisp sentences. Lists and sections belong in context; no internal pane ids, no backticks on normal words and numbers.
-3. **Options:** the 2–4 things you will actually execute next, each with a unique key and a plain label. Omit options only for a genuine Yes/No. When you need open direction, ask one sharp question the operator can answer in a sentence.
+3. **Options:** the 2–4 things you will actually execute next, each with a unique key and a plain label. Omit options only for a genuine Yes/No. When you need open direction, ask one sharp question the operator can answer in a sentence. PR, deploy and release decisions add `steer ask --risk` (all 4 axes).
 4. **Context:** `## Headings` for sections, `- Key: Value` bullets for facts, `> quote` blocks for ready-to-approve drafts, and fenced `copy` blocks for text the operator will copy in one tap. Pass real line breaks (a context file or bash `$'...'`). Long detail belongs in `--link` or `--attach`.
 5. **Tracker links:** `--link` the project and each issue a card is about, follow-ups too, so the operator can tap through. A card about a Doc links the doc itself, its content in place as it will be presented; a project link is not the doc (`missing-doc-link`). Persistent Project PMs pass `--target-agent` with their own terminal name so the reply routes straight back.
 6. **Visuals:** when a visual communicates faster than text, or the operator tapped `Show visual`, follow the `steer-visual` skill: check, render and look at the PNG, then `--attach`.
 
-When pre-flight bounces a card, the message names the rule. The limits are listed in `steer --skill`; fix the card and rerun, never work around the check.
+When pre-flight bounces a card, the message names the rule. Limits: `steer --skill`. Fix the card and rerun, never work around the check.
 
 ## 5. Hard security rules
 

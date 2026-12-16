@@ -245,6 +245,51 @@ export function parseContextBlocks(raw) {
   return blocks;
 }
 
+/* 4-axis Risk Strip (`steer ask --risk`), mirroring steer_validate.RISK_AXES: values run low -> med -> high. */
+export const RISK_AXES = Object.freeze([
+  ["undo", "Undo", ["easy", "hard", "none"]],
+  ["blast", "Blast", ["local", "team", "public"]],
+  ["prod", "Prod", ["no", "staging", "live"]],
+  ["deps", "Deps", ["none", "few", "many"]],
+]);
+const RISK_LEVELS = ["low", "med", "high"];
+
+/**
+ * Find the first canonical `## Risk` block (exactly the four axes, valid values, any order) outside fences.
+ * Returns { axes: [{ key, label, value, level }], restContext } with the block removed, or null so a card
+ * without one (or with a prose `## Risk` section) renders exactly as before.
+ */
+export function parseRiskStrip(context) {
+  const lines = String(context || "").split(/\r?\n/);
+  let inCode = false;
+  for (let i = 0; i < lines.length; i++) {
+    const head = lines[i].trim();
+    if (head.startsWith("```")) { inCode = !inCode; continue; }
+    if (inCode || !/^##\s+risk\s*$/i.test(head)) continue;
+    let j = i + 1;
+    while (j < lines.length && !lines[j].trim()) j++;
+    const found = {};
+    for (; j < lines.length; j++) {
+      const t = lines[j].trim();
+      if (!t || t.startsWith("#") || t.startsWith("```")) break;
+      const m = t.match(/^[-*]\s+(undo|blast|prod|deps)\s*:\s*(\S+)$/i);
+      const key = m ? m[1].toLowerCase() : "";
+      if (!m || found[key]) return null;
+      found[key] = m[2].toLowerCase();
+    }
+    const axes = [];
+    for (const [key, label, values] of RISK_AXES) {
+      const idx = values.indexOf(found[key]);
+      if (idx < 0) return null;
+      axes.push({ key, label, value: found[key], level: RISK_LEVELS[idx] });
+    }
+    while (j < lines.length && !lines[j].trim()) j++;
+    const restContext = lines.slice(0, i).concat(lines.slice(j)).join("\n").trim();
+    return { axes, restContext };
+  }
+  return null;
+}
+
 /**
  * Extract Markdown `> quote` draft-reply blocks for 1-tap Copy callouts.
  * Returns [{ label, text }].

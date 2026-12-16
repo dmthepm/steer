@@ -329,9 +329,14 @@ function openDetail(code, fetchedItem = null, opts = null) {
   const bodyBlock = (isAlert || isAction || bodyRepeatsTitle) ? { html: "", folded: false } : renderBodyBlockHtml(item.body, item);
   const actionDetailHtml = isAction && typeof renderActionBodyHtml === "function"
     ? renderActionBodyHtml(item, true) : "";
+  // Risk Strip: a canonical ## Risk block becomes 4 cells under the title, and leaves Context so it never shows twice.
+  const risk = window.SteerCore.parseRiskStrip(item.context);
+  const riskHtml = !risk ? "" : `<dl class="risk-strip" aria-label="Risk">${risk.axes.map(a =>
+    `<div class="risk-cell is-${a.level}"><dt>${esc(a.label)}</dt><dd>${esc(a.value)}</dd></div>`).join("")}</dl>`;
+  const ctxText = risk ? risk.restContext : item.context;
   // No context, no box: an empty "Context" card only adds a line to scroll past.
-  const hasCtx = Boolean(item.context && String(item.context).trim());
-  const detailCtxHtml = !hasCtx ? "" : renderContextBlockHtml(item.context, item, isAlert ? false : bodyBlock.folded);
+  const hasCtx = Boolean(ctxText && String(ctxText).trim());
+  const detailCtxHtml = !hasCtx ? "" : renderContextBlockHtml(ctxText, item, isAlert ? false : bodyBlock.folded);
   const navBadgesHtml = isAlert
     ? alertTagHtml(alertSev)
     : (isAction
@@ -373,6 +378,7 @@ function openDetail(code, fetchedItem = null, opts = null) {
         ${ageBannerHtml}
         ${typeof playbookTagHtml === "function" && playbookTagHtml(item) ? `<div class="detail-pb-row">${playbookTagHtml(item)}</div>` : ""}
         ${isDump ? `<h1 class="subject" style="font-size:19px;margin-bottom:8px">${esc(item.subject && item.subject !== DUMP_SUBJECT_SENTINEL ? item.subject : "Thought dump")}</h1>` : (item.subject ? `<h1 class="subject" style="font-size:19px;margin-bottom:8px">${esc(item.subject)}</h1>` : '')}
+        ${riskHtml}
         ${isAlert ? alertDetailHtml : (isAction ? `${actionDetailHtml}${linksHtml}` : `${bodyBlock.html}${linksHtml}`)}
         ${galleryHtml}
         ${detailCtxHtml}
