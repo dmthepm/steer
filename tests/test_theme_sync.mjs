@@ -9,9 +9,11 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 function load({ theme = null, dark = true, demo = false, saved = undefined, boot = false, standalone = true, visibility = "visible",
-  coarse = true, navigator = {}, respond = () => Promise.reject(new Error("offline")) } = {}) {
+  coarse = true, navigator = {}, respond = () => Promise.reject(new Error("offline")), clock = null, hasFocus = undefined } = {}) {
   const calls = [];
   const listeners = {};
+  const winListeners = {};
+  const media = { dark };
   const attrs = { "data-theme": theme };
   const store = new Map(saved === undefined ? [] : [["steer_theme_v1", saved]]);
   const metas = ["(prefers-color-scheme: light)", "(prefers-color-scheme: dark)"].map(media => {
@@ -20,11 +22,12 @@ function load({ theme = null, dark = true, demo = false, saved = undefined, boot
   });
   const ctx = {
     console,
-    setTimeout,
-    clearTimeout,
+    setTimeout: clock ? clock.setTimeout : setTimeout,
+    clearTimeout: clock ? clock.clearTimeout : clearTimeout,
+    window: { addEventListener: (type, fn) => { winListeners[type] = fn; } },
     STEER_CONFIG: { demo_mode: demo },
     matchMedia: q => ({
-      matches: q.includes("display-mode") ? standalone : q.includes("pointer") ? coarse : dark, addEventListener() {},
+      matches: q.includes("display-mode") ? standalone : q.includes("pointer") ? coarse : media.dark, addEventListener() {},
     }),
     navigator,
     fetch: (url, opts) => { calls.push({ url, opts }); return respond(opts); },
@@ -44,6 +47,7 @@ function load({ theme = null, dark = true, demo = false, saved = undefined, boot
       getElementById: () => null,
       visibilityState: visibility,
       addEventListener: (type, fn) => { listeners[type] = fn; },
+      ...(hasFocus === undefined ? {} : { hasFocus }),
     },
   };
   vm.createContext(ctx);
@@ -52,7 +56,7 @@ function load({ theme = null, dark = true, demo = false, saved = undefined, boot
   for (const f of files) {
     vm.runInContext(fs.readFileSync(path.join(ROOT, f), "utf8"), ctx, { filename: f });
   }
-  return { ctx, calls, attrs, store, listeners, metas: metas.map(x => x.m) };
+  return { ctx, calls, attrs, store, listeners, winListeners, media, metas: metas.map(x => x.m) };
 }
 
 test("syncThemePreference PUTs the theme with the OS scheme and swallows network errors", async () => {
@@ -350,4 +354,106 @@ test("surface tagging: a non-standalone browser tab still never reports, from an
     ctx.syncThemePreference("dither");
     assert.equal(calls.length, 0, String(coarse));
   }
+});
+
+// A manual clock for the scheme settle timer: timers fire only when advanced.
+function manualClock() {
+  let now = 0;
+  let seq = 0;
+  const timers = new Map();
+  return {
+    setTimeout: (fn, ms = 0) => { const id = ++seq; timers.set(id, { fn, at: now + ms }); return id; },
+    clearTimeout: id => { timers.delete(id); },
+    advance(ms) {
+      now += ms;
+      for (const [id, t] of [...timers].sort((a, b) => a[1].at - b[1].at)) {
+        if (t.at <= now && timers.delete(id)) t.fn();
+      }
+    },
+    pending: () => timers.size,
+  };
+}
+
+test("D721: app.js reports an OS scheme change through the settle timer, never straight away", () => {
+  const app = fs.readFileSync(path.join(ROOT, "static/js/app.js"), "utf8");
+  const wired = app.match(/matchMedia\("\(prefers-color-scheme: dark\)"\)\.addEventListener\("change", ([^;]*)\);/);
+  assert.ok(wired, "scheme change listener");
+  assert.equal(wired[1], "() => scheduleThemeSchemeSync()");
+});
+
+test("D721: a scheme flip followed by hidden, pagehide or blur inside the settle window sends nothing", async () => {
+  for (const leave of ["visibilitychange", "pagehide", "blur"]) {
+    const clock = manualClock();
+    const { ctx, calls, listeners, winListeners, media } = load({ theme: "dither", dark: true, clock });
+    media.dark = false;  // iOS app-switcher snapshot
+    ctx.scheduleThemeSchemeSync();
+    clock.advance(100);
+    if (leave === "visibilitychange") foreground(ctx, listeners, "hidden");
+    else winListeners[leave]();
+    assert.equal(clock.pending(), 0, leave);
+    clock.advance(5000);
+    await settle();
+    assert.equal(calls.length, 0, leave);
+  }
+});
+
+test("D721: a scheme change that settles visible and focused sends one report with the new scheme", async () => {
+  for (const hasFocus of [undefined, () => true]) {
+    const clock = manualClock();
+    const server = fakeServer({ theme: "dither", scheme: "dark", surface: "phone" });
+    const { ctx, calls, media } = load({ theme: "dither", dark: true, clock, hasFocus, respond: server.respond });
+    media.dark = false;
+    ctx.scheduleThemeSchemeSync();
+    clock.advance(200);
+    ctx.scheduleThemeSchemeSync();  // a second change restarts the window and still sends once
+    clock.advance(449);
+    assert.equal(calls.length, 0);
+    clock.advance(1);
+    await settle();
+    assert.equal(calls.length, 1);
+    assert.deepEqual(server.stored, { theme: "dither", scheme: "light", surface: "phone" });
+    clock.advance(5000);
+    assert.equal(calls.length, 1);
+  }
+});
+
+test("D721: a scheme change while the app is not focused sends nothing until the window is focused again", async () => {
+  const clock = manualClock();
+  const server = fakeServer({ theme: "dither", scheme: "dark", surface: "phone" });
+  const { ctx, calls, media, winListeners } = load({ theme: "dither", dark: true, clock, hasFocus: () => false, respond: server.respond });
+  media.dark = false;
+  ctx.scheduleThemeSchemeSync();
+  clock.advance(5000);
+  await settle();
+  assert.equal(calls.length, 0);
+  winListeners.focus();
+  await settle();
+  winListeners.focus();  // a repeat focus in the same foreground is skipped
+  await settle();
+  assert.equal(calls.length, 1);
+  assert.deepEqual(server.stored, { theme: "dither", scheme: "light", surface: "phone" });
+});
+
+test("D721: a direct report (theme pick or foreground return) supersedes a pending scheme report", async () => {
+  const clock = manualClock();
+  const { ctx, calls, media } = load({ theme: "dither", dark: true, clock });
+  ctx.triggerHaptic = () => {};
+  media.dark = false;
+  ctx.scheduleThemeSchemeSync();
+  ctx.setTheme("kyoto");
+  assert.equal(clock.pending(), 0);
+  clock.advance(5000);
+  await settle();
+  assert.deepEqual(calls.map(c => JSON.parse(c.opts.body)), [{ theme: "kyoto", scheme: "dark", surface: "phone" }]);
+  // A foreground report (here a repeat visibilitychange to visible) takes over the pending one too.
+  const backClock = manualClock();
+  const back = load({ theme: "dither", dark: true, clock: backClock });
+  back.media.dark = false;
+  back.ctx.scheduleThemeSchemeSync();
+  foreground(back.ctx, back.listeners, "visible");
+  assert.equal(backClock.pending(), 0);
+  backClock.advance(5000);
+  await settle();
+  assert.equal(back.calls.length, 1);
+  assert.deepEqual(JSON.parse(back.calls[0].opts.body), { theme: "dither", scheme: "light", surface: "phone" });
 });

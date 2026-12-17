@@ -1437,7 +1437,7 @@ class DeckApp:
                     drain_res = d.drain_deliveries()
                     drained_any = bool(drain_res.get("delivered"))
                     d.recover_abandoned_attachment_claims()
-                    if self.legacy_ledger:
+                    if self.legacy_ledger and legacy_bridge is not None:
                         rcpt = d.has_delivered_receipt(code, decision_id)
                         if rcpt is not None:
                             legacy_bridge.close_in_legacy(
@@ -1591,7 +1591,9 @@ class DeckApp:
                         })
                 if delay == 0 and not self.dry_run_deliveries:
                     res["drain"] = d.drain_deliveries()
-                    if self.legacy_ledger:
+                    if self.legacy_ledger and legacy_bridge is None:
+                        res["legacy_closed"] = False  # Retired bridge absent: nothing to close, delivery stands.
+                    elif self.legacy_ledger:
                         rcpt = d.has_delivered_receipt(res["code"], dec_id)
                         if rcpt is not None:
                             res["legacy_closed"] = legacy_bridge.close_in_legacy(

@@ -187,6 +187,7 @@ let themeForegroundReport = "";
 // D234: tell the server which theme the operator sees so agents' visuals match it. Silent and best-effort.
 // The scheme is the resolved palette (Kyoto is always dark). Unforced, a repeat within one foreground is skipped.
 function syncThemePreference(key, force = true) {
+  cancelThemeSchemeSync();
   if (STEER_CONFIG && STEER_CONFIG.demo_mode) return;
   if (typeof fetch !== "function") return;
   if (!canReportRenderedTheme()) return;
@@ -206,12 +207,43 @@ function syncThemePreference(key, force = true) {
   }
 }
 
+// D721: iOS flips prefers-color-scheme while it snapshots the app for the app switcher, a moment before the page
+// reports hidden. An OS scheme change is reported only once it has settled with the app still visible and focused;
+// leaving (hidden, pagehide, blur) or any direct report drops the pending one.
+const THEME_SCHEME_SETTLE_MS = 450;
+let themeSchemeSyncTimer = null;
+
+function cancelThemeSchemeSync() {
+  if (themeSchemeSyncTimer === null) return;
+  clearTimeout(themeSchemeSyncTimer);
+  themeSchemeSyncTimer = null;
+}
+
+function scheduleThemeSchemeSync(delayMs = THEME_SCHEME_SETTLE_MS) {
+  cancelThemeSchemeSync();
+  themeSchemeSyncTimer = setTimeout(() => {
+    themeSchemeSyncTimer = null;
+    if (!canReportRenderedTheme()) return;
+    if (typeof document.hasFocus === "function" && !document.hasFocus()) return;
+    syncThemePreference(activeThemeKey());
+  }, delayMs);
+}
+
 // HS658b: report what the app renders on each return to the foreground; flips seen while hidden are dropped.
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") syncThemePreference(activeThemeKey(), false);
-    else themeForegroundReport = "";
+    else {
+      cancelThemeSchemeSync();
+      themeForegroundReport = "";
+    }
   });
+}
+if (typeof window !== "undefined" && window && typeof window.addEventListener === "function") {
+  window.addEventListener("pagehide", cancelThemeSchemeSync);
+  window.addEventListener("blur", cancelThemeSchemeSync);
+  // A scheme change dropped while unfocused (a visible desktop window behind another) is reported on refocus.
+  window.addEventListener("focus", () => syncThemePreference(activeThemeKey(), false));
 }
 
 function setPushUiState(state) {
