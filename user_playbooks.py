@@ -454,8 +454,8 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None, path=None):
                 settled = not dry_run and desk_d.settle_scheduled_wake(
                     conn, previous, still_due=slot == previous.get("slot"))
                 verdict = None if dry_run else desk_d.reconcile_playbook_receipt(
-                    conn, previous, routine_id=spec["id"], target_role=previous.get("target"), roles_root=roles_root,
-                    now_ts=now)
+                    conn, previous, routine_id=spec["id"], owner=previous.get("owner"),
+                    target_role=previous.get("target"), roles_root=roles_root, now_ts=now)
                 if settled or verdict:
                     settled = True
                     save_runs(conn, state)
@@ -513,7 +513,7 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None, path=None):
                             row["delivery_id"] = desk_d.enqueue_scheduled_wake(
                                 conn, request["owner"], request["target"], request["prompt"],
                                 desk_d.scheduled_wake_key("playbook", spec["id"], slot), now)
-                            row["target"] = request["target"]
+                            row["owner"], row["target"] = request["owner"], request["target"]
                         state[spec["id"]] = row
                         save_runs(conn, state)
                         conn.commit()

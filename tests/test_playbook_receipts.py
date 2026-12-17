@@ -100,6 +100,25 @@ class PresetReceiptTests(PresetBase):
         self.assertEqual(self.tick(now=SUNDAY + 4000)["runs"], [])
         self.assertEqual(runner.read_runs(self.daemon.conn)["evenings-back"]["status"], "done")
 
+    def test_a_card_from_another_workspace_is_never_this_wakes_receipt(self):
+        run = self.wake_now()
+        self.assertEqual(runner.read_runs(self.daemon.conn)["evenings-back"]["owner"], "ops")
+        self.card("evenings-back", SUNDAY + 300)
+        with self.daemon.conn:
+            self.daemon.conn.execute("UPDATE items SET owner = 'project' WHERE routine_id = 'evenings-back'")
+        self.assertEqual(self.tick(now=SUNDAY + 600)["runs"], [])  # same routine id, other inbox: not a receipt
+        run = self.tick(now=SUNDAY + 2700)["runs"][0]
+        self.assertEqual((run["status"], run["missed_runs"]), ("no_receipt", 1))
+        self.assertEqual(self.alert_calls(), [(KEY, False)])
+
+    def test_reconcile_counts_cards_only_in_the_named_owners_inbox(self):
+        self.card("evenings-back", SUNDAY + 300)
+        base = {"status": "awaiting_receipt", "woken_at": "2026-12-06T18:00:00Z"}
+        for owner, want in ((None, None), ("", None), ("project", None), ("ops", "done")):
+            receipt = dict(base)
+            self.assertEqual(desk_d.reconcile_playbook_receipt(self.daemon.conn, receipt, routine_id="evenings-back",
+                                                               owner=owner, now_ts=SUNDAY + 600), want, owner)
+
     def test_a_checkpoint_replaced_after_the_wake_is_a_receipt_but_only_through_custody(self):
         write_role(self.roles, "ops-orchestrator", role_text=role_md("ops-orchestrator"))
         checkpoint = self.roles / "ops-orchestrator" / "checkpoint.md"
@@ -232,6 +251,14 @@ class QuotaGateTests(unittest.TestCase):
         self.assertEqual(len(self.alert.call_args_list), 2)
 
 
+    def test_a_failing_alert_keeps_the_full_blocked_verdict_and_leaves_the_alert_state(self):
+        seed_burns(self.daemon.conn, "2026-12-06", {"claude:5h": 12.0})
+        self.alert.side_effect = OSError("desk unavailable")
+        gate = steer_guards.quota_gate_status(self.daemon.conn, self.config(10), now=SUNDAY)
+        self.assertEqual(gate, {"blocked": True, "pool": "claude:5h", "burn_pct": 12.0, "cap_pct": 10.0})
+        self.assertEqual(steer_guards._meta_read(self.daemon.conn, steer_guards.DAILY_CAP_ALERT_META), {})
+
+
 class PresetQuotaSkipTests(PresetBase):
     def test_over_the_cap_a_wake_is_skipped_and_health_checks_still_run(self):
         seed_burns(self.daemon.conn, "2026-12-06", {"claude:5h": 40.0})
@@ -248,6 +275,32 @@ class PresetQuotaSkipTests(PresetBase):
         blocked.assert_called_once()
         self.assertEqual(self.wake_rows(), [])
         self.assertEqual(self.alert_calls(), [("quota:daily-cap:claude:5h", False)])
+
+
+    def test_a_failing_alert_still_skips_the_wake_and_retries_the_alert_next_tick(self):
+        seed_burns(self.daemon.conn, "2026-12-06", {"claude:5h": 40.0})
+        self.enable("evenings-back")
+        config = {**PRESET_CONFIG, "runtime": {"daily_quota_cap_pct": 25}}
+        self.alert.side_effect = RuntimeError("desk unavailable")
+        with self.owners(), mock.patch.object(runner, "preflight", return_value=0):
+            run = runner.tick(self.path, config, now=SUNDAY)["runs"][0]
+        self.assertEqual((run["status"], run["last_result"]), ("quota_skipped", "quota-cap"))
+        self.assertEqual(self.wake_rows(), [])
+        self.assertEqual(steer_guards._meta_read(self.daemon.conn, steer_guards.DAILY_CAP_ALERT_META), {})
+        # Tried by the preset tick and again by the user Playbook tick it runs; neither recorded it as sent.
+        self.assertEqual(self.alert_calls(), [("quota:daily-cap:claude:5h", False)] * 2)
+        self.alert.side_effect = None
+        for later in (60, 120):
+            self.assertTrue(steer_guards.quota_gate_status(self.daemon.conn, config, now=SUNDAY + later)["blocked"])
+        self.assertEqual(self.alert_calls(), [("quota:daily-cap:claude:5h", False)] * 3)
+        self.assertEqual(steer_guards._meta_read(self.daemon.conn, steer_guards.DAILY_CAP_ALERT_META),
+                         {"pool": "claude:5h"})
+
+    def test_an_unreadable_gate_blocks_only_when_a_cap_is_set(self):
+        with mock.patch.object(steer_guards, "quota_gate_status", side_effect=RuntimeError("bad meta")):
+            capped = runner.gate_status(self.daemon.conn, {"runtime": {"daily_quota_cap_pct": 25}}, SUNDAY, alert=True)
+            open_ = runner.gate_status(self.daemon.conn, {"runtime": {}}, SUNDAY, alert=True)
+        self.assertEqual((capped["blocked"], open_["blocked"]), (True, False))
 
 
 class PlaybookReceiptTests(unittest.TestCase):
@@ -299,6 +352,22 @@ class PlaybookReceiptTests(unittest.TestCase):
         self.assertEqual([(r["status"], r["slot"]) for r in runs],
                          [("no_receipt", "2026-12-06T18:00Z"), ("busy", "2026-12-06T18:50Z")])
 
+    def test_a_card_in_another_workspace_with_the_same_routine_id_is_not_a_receipt(self):
+        self.write()
+        drain, clock, sent = self.drainer(["delivered"])
+        with self.owners():
+            self.tick()
+            drain.drain_deliveries()
+            self.assertEqual(self.tick(now=NOW + 60)["runs"][0]["status"], "awaiting_receipt")
+            self.assertEqual(self.read()["morning-brief"]["owner"], "ops")
+            item = self.daemon.create_item(owner="project", kind="notice", subject="Brief", body="Done.",
+                                           routine_id="morning-brief")
+            with self.daemon.conn:
+                self.daemon.conn.execute("UPDATE items SET created_at = ? WHERE code = ?", (iso(NOW + 300), item["code"]))
+            self.assertEqual(self.tick(now=NOW + 600)["runs"], [])
+            run = self.tick(now=NOW + 2700)["runs"][0]
+        self.assertEqual(run["status"], "no_receipt")
+
     def test_over_the_cap_a_playbook_wake_is_skipped(self):
         self.write()
         seed_burns(self.daemon.conn, "2026-12-06", {"codex:5h": 30.0})
@@ -311,6 +380,15 @@ class PlaybookReceiptTests(unittest.TestCase):
         self.assertEqual(self.daemon.conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0], 0)
         listed = pb.inspect(config, self.db, now=NOW)["playbooks"][0]
         self.assertEqual(listed["status"], "quota_skipped")
+
+    def test_over_the_cap_with_a_failing_alert_a_playbook_wake_is_still_skipped(self):
+        self.write()
+        seed_burns(self.daemon.conn, "2026-12-06", {"codex:5h": 30.0})
+        self.alert.side_effect = OSError("desk unavailable")
+        with self.owners():
+            run = pb.tick(self.db, {**PLAYBOOK_CONFIG, "runtime": {"daily_quota_cap_pct": 30}}, now=NOW)["runs"][0]
+        self.assertEqual(run["status"], "quota_skipped")
+        self.assertEqual(self.daemon.conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0], 0)
 
 
 if __name__ == "__main__":

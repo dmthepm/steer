@@ -297,7 +297,10 @@ def quota_gate_status(conn, config, *, now=None, db_path=None, alert=True):
         if over:
             out.update(blocked=True, pool=over[0][1], burn_pct=over[0][0])
     if alert:
-        _sync_daily_cap_alert(conn, config, db_path, out)
+        try:
+            _sync_daily_cap_alert(conn, config, db_path, out)
+        except Exception:
+            pass  # The verdict stands without its alert; the alert state is left as it was, so the next tick retries.
     return out
 
 

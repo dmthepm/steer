@@ -132,13 +132,18 @@ def read_priorities(conn):
 
 
 def gate_status(conn, config, now, *, alert):
-    """The daily quota gate for this tick; an unreadable gate never blocks a wake."""
+    """The daily quota gate for this tick. A gate that cannot be read fails closed when a cap is configured
+    (no wake is queued) and stays open when none is."""
     import steer_guards
 
     try:
         return steer_guards.quota_gate_status(conn, config, now=now, alert=alert)
     except Exception:
-        return {"blocked": False}
+        try:
+            capped = steer_guards.daily_quota_cap(config) is not None
+        except Exception:
+            capped = True
+        return {"blocked": capped, "pool": None, "burn_pct": None, "cap_pct": None}
 
 
 def settle_receipt_alerts(config, db_path, verdicts):
@@ -246,7 +251,8 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None):
                 prev_slot = prev.get("slot")
                 settled = not dry_run and desk_d.settle_scheduled_wake(conn, prev, still_due=slot == prev_slot)
                 verdict = None if dry_run else desk_d.reconcile_playbook_receipt(
-                    conn, prev, routine_id=spec["id"], target_role=prev.get("target"), roles_root=roles_root, now_ts=now)
+                    conn, prev, routine_id=spec["id"], owner=prev.get("owner"), target_role=prev.get("target"),
+                    roles_root=roles_root, now_ts=now)
                 if settled or verdict:
                     settled = True
                     save_runs(conn, state)
@@ -298,7 +304,7 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None):
                             row["delivery_id"] = desk_d.enqueue_scheduled_wake(
                                 conn, request["owner"], request["target"], request["prompt"],
                                 desk_d.scheduled_wake_key("preset", spec["id"], slot), now)
-                            row["target"] = request["target"]
+                            row["owner"], row["target"] = request["owner"], request["target"]
                         state[spec["id"]] = row
                         save_runs(conn, state)
                         conn.commit()

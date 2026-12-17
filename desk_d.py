@@ -2100,23 +2100,27 @@ def _receipt_ts(value: Any) -> Optional[float]:
 
 
 def reconcile_playbook_receipt(conn: sqlite3.Connection, receipt: Dict[str, Any], *, routine_id: str,
-                               target_role: Optional[str] = None, roles_root: Optional[Path] = None,
-                               now_ts: float, timeout_sec: float = PLAYBOOK_RECEIPT_TIMEOUT_SEC) -> Optional[str]:
+                               owner: Optional[str] = None, target_role: Optional[str] = None,
+                               roles_root: Optional[Path] = None, now_ts: float,
+                               timeout_sec: float = PLAYBOOK_RECEIPT_TIMEOUT_SEC) -> Optional[str]:
     """Settle a receipt that is awaiting_receipt from read-only evidence, inside the caller's transaction:
-    "done" (a card with this routine_id created at or after woken_at, or the target role's custody-checked
-    checkpoint.md replaced after it; last_useful_at becomes the earliest such time), "no_receipt" (none by
-    timeout_sec after woken_at; counted in missed_runs), or None (still waiting, or not awaiting a receipt)."""
+    "done" (a card in the woken workspace (owner) with this routine_id, created at or after woken_at, or the
+    target role's custody-checked checkpoint.md replaced after it; last_useful_at becomes the earliest such time),
+    "no_receipt" (none by timeout_sec after woken_at; counted in missed_runs), or None (still waiting, or not
+    awaiting a receipt). Without an owner no card counts: another workspace's card never completes this wake."""
     if receipt.get("status") != "awaiting_receipt":
         return None
     woken = _receipt_ts(receipt.get("woken_at"))
     if woken is None:
         woken = _receipt_ts(receipt.get("last_run_at"))
     evidence: List[float] = []
-    if woken is not None:
-        for (created,) in conn.execute("SELECT created_at FROM items WHERE routine_id = ?", (routine_id,)):
+    if woken is not None and owner:
+        for (created,) in conn.execute("SELECT created_at FROM items WHERE routine_id = ? AND owner = ?",
+                                       (routine_id, owner)):
             ts = _receipt_ts(created)
             if ts is not None and ts >= woken:
                 evidence.append(ts)
+    if woken is not None:
         if target_role and roles_root is not None:
             import role_contract
             try:
