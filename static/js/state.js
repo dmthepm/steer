@@ -352,6 +352,7 @@ let allItems = [];
 let parkedActionItems = [];
 let snoozedItems = [];
 let waitingItems = [];
+let activityFreshness = "pending"; // where waitingItems came from: pending, cached or live
 let catchupCooldowns = {};
 let activeOwner = "all";
 let sortDir = "newest";

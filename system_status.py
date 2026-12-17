@@ -2891,17 +2891,25 @@ def collect_verified_waiting_meta(
     targets: List[tuple[str, str]],
     *,
     probe_agents: bool = True,
+    report: Optional[Dict[str, Any]] = None,
 ) -> Dict[tuple[str, str], Dict[str, Any]]:
     """Return {(owner, target_agent): {working_since, agent_state, live_label}} from verified hc/gate probes.
 
     Never infers active working time from queue age, and NEVER reads raw scrollback or status.msg.
+    When `report` is a dict it receives `timed_out` (the snapshot is partial) and `answered`: the pairs whose
+    probe finished with a verdict. A pair missing from the result but in `answered` is known not to be working;
+    a pair in neither timed out or failed, and the caller may keep its previous value.
     """
+    if report is not None:
+        report.update(timed_out=False, answered=set())
     if not probe_agents or not targets:
         return {}
     now_mono = time.monotonic()
     unique_targets = sorted(set(targets))
     cache_key = tuple(unique_targets)
     if _WAIT_META_CACHE.get("key") == cache_key and (now_mono - _WAIT_META_CACHE["at"]) < _WORK_CACHE_TTL_SEC:
+        if report is not None:
+            report["answered"] = set(unique_targets)
         return {k: dict(v) for k, v in _WAIT_META_CACHE["data"].items()}
 
     env = _clean_env()
@@ -2916,61 +2924,13 @@ def collect_verified_waiting_meta(
     def _remaining() -> float:
         return max(0.0, deadline - time.monotonic())
 
-    # Discover live local terminal addresses via `hc ls --json` strictly for address binding;
-    # NEVER trust summary status, labels, or parent edges without live `_hc_get_foreground` verification.
-    local_addr_by_name: Dict[str, Optional[str]] = {}
-    local_name_by_addr: Dict[str, Optional[str]] = {}
-    local_ls_parent_by_addr: Dict[str, str] = {}
-    local_children_by_parent: Dict[str, List[tuple[str, str, bool]]] = {}
-    has_local_targets = any(_routes_local(o) for o, _ in unique_targets)
-    if has_local_targets and Path(hc_bin).is_file():
-        rem_ls = _remaining()
-        if rem_ls <= 0.0:
-            timed_out_ev.set()
-        else:
-            try:
-                ls_proc = subprocess.run(
-                    [hc_bin, "ls", "--json"],
-                    stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                    timeout=min(HC_GET_TIMEOUT_SEC, rem_ls), env=env,
-                )
-                if ls_proc.returncode == 0:
-                    parsed = json.loads(ls_proc.stdout or "{}")
-                    terms = parsed.get("terminals", []) if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
-                    for t in terms:
-                        if not isinstance(t, dict) or t.get("state") != "live":
-                            continue
-                        tname = t.get("name")
-                        taddr = str(t.get("address") or "")
-                        if not isinstance(tname, str) or not tname or not _HC_ADDRESS_RE.fullmatch(taddr):
-                            continue
-                        # Ambiguous duplicate live names or addresses fail closed (None)
-                        if tname in local_addr_by_name:
-                            local_addr_by_name[tname] = None
-                        else:
-                            local_addr_by_name[tname] = taddr
-                        if taddr in local_name_by_addr:
-                            local_name_by_addr[taddr] = None
-                            local_ls_parent_by_addr.pop(taddr, None)
-                            continue
-                        local_name_by_addr[taddr] = tname
-                        paddr = str(t.get("parent") or "")
-                        if paddr and _HC_ADDRESS_RE.fullmatch(paddr):
-                            local_ls_parent_by_addr[taddr] = paddr
-                            st_obj = t.get("status")
-                            summary_working = isinstance(st_obj, dict) and str(st_obj.get("state") or "").strip().lower() == "working"
-                            local_children_by_parent.setdefault(paddr, []).append((taddr, tname, summary_working))
-            except subprocess.TimeoutExpired:
-                timed_out_ev.set()
-                local_addr_by_name = {}
-                local_name_by_addr = {}
-                local_ls_parent_by_addr = {}
-                local_children_by_parent = {}
-            except (OSError, subprocess.SubprocessError, ValueError):
-                local_addr_by_name = {}
-                local_name_by_addr = {}
-                local_ls_parent_by_addr = {}
-                local_children_by_parent = {}
+    # Remote pairs need no local addresses: their gate probes start now and run alongside `hc ls` below,
+    # so a remote workspace never gets only what is left of the budget after local discovery.
+    remote_targets = [pair for pair in unique_targets if not _routes_local(pair[0])]
+    local_targets = [pair for pair in unique_targets if _routes_local(pair[0])]
+    ex = ThreadPoolExecutor(max_workers=min(6, len(unique_targets)))
+    futs: List[Any] = []
+    ls_ok = False
 
     # Request-scoped single-flight probe cache: each (addr, name) is probed at most once across all
     # targets and parent-chain hops, strictly respecting the shared request-wide deadline.
@@ -3092,22 +3052,23 @@ def collect_verified_waiting_meta(
                         earliest_ms = float(cms)
         return earliest_ms
 
-    def _probe(pair: tuple[str, str]) -> Optional[tuple[tuple[str, str], Dict[str, Any]]]:
+    def _probe(pair: tuple[str, str]) -> tuple[tuple[str, str], Optional[Dict[str, Any]], bool]:
+        """(pair, meta or None, answered): answered is False when the probe timed out or failed without a verdict."""
         owner, name = pair
         try:
             if _remaining() <= 0.0:
                 timed_out_ev.set()
-                return None
+                return (pair, None, False)
             if _routes_local(owner):
                 if not Path(hc_bin).is_file():
-                    return None
+                    return (pair, None, False)
                 addr = local_addr_by_name.get(name)
                 if not addr or local_name_by_addr.get(addr) != name:
-                    return None
+                    return (pair, None, ls_ok)  # a completed `hc ls` without this live role is a verdict
                 fg_state, _fg_app, detail = _cached_hc_get(addr, name)
                 # Suppress working_since, agent_state, AND live_label whenever foreground or identity is unverified or a bare shell.
                 if fg_state not in HC_AGENT_STATUSES or not isinstance(detail, dict):
-                    return None
+                    return (pair, None, fg_state != "unknown")
                 agent_state = fg_state if fg_state in _WAITING_ALLOWED_STATES else None
                 status_ms = detail.get("status_ms")
                 working_since: Optional[str] = None
@@ -3120,21 +3081,21 @@ def collect_verified_waiting_meta(
                         working_since = dt.datetime.fromtimestamp(child_ms / 1000.0, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 live_label = _extract_waiting_live_label(owner, detail.get("labels"))
                 if working_since or agent_state or live_label:
-                    return (pair, {"working_since": working_since, "agent_state": agent_state, "live_label": live_label})
-                return None
+                    return (pair, {"working_since": working_since, "agent_state": agent_state, "live_label": live_label}, True)
+                return (pair, None, True)
             if not Path(gp_bin).is_file():
-                return None
+                return (pair, None, False)
             rem_gp = _remaining()
             if rem_gp <= 0.0:
                 timed_out_ev.set()
-                return None
+                return (pair, None, False)
             proc = subprocess.run(
                 [gp_bin, owner, "--get", name],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True,
                 timeout=min(GATE_GET_TIMEOUT_SEC, rem_gp), env=env,
             )
             if proc.returncode != 0:
-                return None
+                return (pair, None, False)
             ag = json.loads(proc.stdout or "{}").get("result", {}).get("agent", {})
             st = str(ag.get("agent_status") or "").strip().lower()
             agent_state = st if st in _WAITING_ALLOWED_STATES else None
@@ -3149,33 +3110,97 @@ def collect_verified_waiting_meta(
                         working_since = started_iso
             live_label = _extract_waiting_live_label(owner, ag.get("labels"))
             if working_since or agent_state or live_label:
-                return (pair, {"working_since": working_since, "agent_state": agent_state, "live_label": live_label})
-            return None
+                return (pair, {"working_since": working_since, "agent_state": agent_state, "live_label": live_label}, True)
+            return (pair, None, True)
         except subprocess.TimeoutExpired:
             timed_out_ev.set()
-            return None
+            return (pair, None, False)
         except Exception:
-            return None
+            return (pair, None, False)
 
-    rem_pool = _remaining()
-    if rem_pool > 0.0:
-        ex = ThreadPoolExecutor(max_workers=min(6, len(unique_targets)))
-        futs = [ex.submit(_probe, pair) for pair in unique_targets]
-        futures_wait(futs, timeout=max(0.0, deadline - time.monotonic()))
-        for fut in futs:
-            if fut.done() and not fut.cancelled():
-                try:
-                    item = fut.result()
-                    if item is not None:
-                        result[item[0]] = item[1]
-                except Exception:
-                    pass
-            else:
+    # Discover live local terminal addresses via `hc ls --json` strictly for address binding;
+    # NEVER trust summary status, labels, or parent edges without live `_hc_get_foreground` verification.
+    local_addr_by_name: Dict[str, Optional[str]] = {}
+    local_name_by_addr: Dict[str, Optional[str]] = {}
+    local_ls_parent_by_addr: Dict[str, str] = {}
+    local_children_by_parent: Dict[str, List[tuple[str, str, bool]]] = {}
+    has_local_targets = bool(local_targets)
+    if remote_targets and _remaining() > 0.0:
+        futs.extend(ex.submit(_probe, pair) for pair in remote_targets)
+    if has_local_targets and Path(hc_bin).is_file():
+        rem_ls = _remaining()
+        if rem_ls <= 0.0:
+            timed_out_ev.set()
+        else:
+            try:
+                ls_proc = subprocess.run(
+                    [hc_bin, "ls", "--json"],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                    timeout=min(HC_GET_TIMEOUT_SEC, rem_ls), env=env,
+                )
+                if ls_proc.returncode == 0:
+                    parsed = json.loads(ls_proc.stdout or "{}")
+                    terms = parsed.get("terminals", []) if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+                    ls_ok = True
+                    for t in terms:
+                        if not isinstance(t, dict) or t.get("state") != "live":
+                            continue
+                        tname = t.get("name")
+                        taddr = str(t.get("address") or "")
+                        if not isinstance(tname, str) or not tname or not _HC_ADDRESS_RE.fullmatch(taddr):
+                            continue
+                        # Ambiguous duplicate live names or addresses fail closed (None)
+                        if tname in local_addr_by_name:
+                            local_addr_by_name[tname] = None
+                        else:
+                            local_addr_by_name[tname] = taddr
+                        if taddr in local_name_by_addr:
+                            local_name_by_addr[taddr] = None
+                            local_ls_parent_by_addr.pop(taddr, None)
+                            continue
+                        local_name_by_addr[taddr] = tname
+                        paddr = str(t.get("parent") or "")
+                        if paddr and _HC_ADDRESS_RE.fullmatch(paddr):
+                            local_ls_parent_by_addr[taddr] = paddr
+                            st_obj = t.get("status")
+                            summary_working = isinstance(st_obj, dict) and str(st_obj.get("state") or "").strip().lower() == "working"
+                            local_children_by_parent.setdefault(paddr, []).append((taddr, tname, summary_working))
+            except subprocess.TimeoutExpired:
                 timed_out_ev.set()
-                fut.cancel()
-        ex.shutdown(wait=False, cancel_futures=True)
-    else:
-        timed_out_ev.set()
+                ls_ok = False
+                local_addr_by_name = {}
+                local_name_by_addr = {}
+                local_ls_parent_by_addr = {}
+                local_children_by_parent = {}
+            except (OSError, subprocess.SubprocessError, ValueError):
+                ls_ok = False
+                local_addr_by_name = {}
+                local_name_by_addr = {}
+                local_ls_parent_by_addr = {}
+                local_children_by_parent = {}
+
+    answered: set = set()
+    if local_targets and _remaining() > 0.0:
+        futs.extend(ex.submit(_probe, pair) for pair in local_targets)
+    if len(futs) < len(unique_targets):
+        timed_out_ev.set()  # the budget ran out before every pair could start
+    futures_wait(futs, timeout=max(0.0, deadline - time.monotonic()))
+    for fut in futs:
+        if fut.done() and not fut.cancelled():
+            try:
+                pair, meta, verdict = fut.result()
+            except Exception:
+                continue
+            if meta is not None:
+                result[pair] = meta
+            if verdict:
+                answered.add(pair)
+        else:
+            timed_out_ev.set()
+            fut.cancel()
+    ex.shutdown(wait=False, cancel_futures=True)
+    if report is not None:
+        report.update(timed_out=timed_out_ev.is_set(), answered=answered)
 
     if not timed_out_ev.is_set():
         _WAIT_META_CACHE["key"] = cache_key
@@ -3241,7 +3266,14 @@ def get_cached_pulse(db_path: Optional[Path], *, probe_agents: bool = True) -> L
     pulse = cached["data"].get("pulse", []) if same_source else []
     if same_source and (time.monotonic() - cached["at"]) < _CACHE_TTL_SEC:
         return pulse
+    _kick_snapshot_refresh(cache_key)
+    return pulse
 
+
+def _kick_snapshot_refresh(cache_key: tuple[Optional[Path], bool, Path]) -> bool:
+    """Start one background System snapshot refresh unless one (or a foreground collect) holds the lock."""
+    global _BG_REFRESH_THREAD, _BG_REFRESH_DB_PATH
+    db_path = cache_key[0]
     # Share the System lock so an existing foreground probe also counts as a refresh.
     if _CACHE_LOCK.acquire(blocking=False):
         def refresh() -> None:
@@ -3266,7 +3298,8 @@ def get_cached_pulse(db_path: Optional[Path], *, probe_agents: bool = True) -> L
             else:
                 _BG_REFRESH_THREAD = t
                 _BG_REFRESH_DB_PATH = db_path
-    return pulse
+                return True
+    return False
 
 
 def wait_for_background_refresh(db_path: Optional[Path] = None, *, timeout: float = 5.0) -> None:
@@ -3665,9 +3698,19 @@ def collect_snapshot(
     quota_dir: Path = QUOTA_DIR,
     allow_bg_refresh: bool = True,
 ) -> Dict[str, Any]:
-    with _CACHE_LOCK:
-        snap = dict(_collect_system_snapshot((db_path, probe_agents, quota_dir), force=force,
-                                             allow_bg_refresh=allow_bg_refresh))
+    cache_key = (db_path, probe_agents, quota_dir)
+    cached = _CACHE
+    if not force and cached.get("key") == cache_key and (
+        time.monotonic() - cached["at"] >= _CACHE_TTL_SEC or _CACHE_LOCK.locked()
+    ):
+        # Stale-while-revalidate: a dated snapshot now (its collected_at stays honest) and at most one
+        # background refresh. Only a first collect or an explicit refresh (force) waits for probes.
+        if time.monotonic() - cached["at"] >= _CACHE_TTL_SEC:
+            _kick_snapshot_refresh(cache_key)
+        snap = dict(cached["data"])
+    else:
+        with _CACHE_LOCK:
+            snap = dict(_collect_system_snapshot(cache_key, force=force, allow_bg_refresh=allow_bg_refresh))
 
     snap["boxes"] = load_boxes_state()
     snap["system_owner"] = _STEER_CFG.get("system_owner")

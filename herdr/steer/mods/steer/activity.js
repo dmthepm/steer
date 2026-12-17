@@ -73,6 +73,8 @@ export function newActivityState() {
     workingFilter: "all",
     searchOpen: false,
     collapsed: new Set(),
+    // Fleet › Agents: workspaces whose In flight rows are folded (apart from History's `collapsed`).
+    flightCollapsed: new Set(),
     searchSeq: 0,
     error: "",
     // The History ledger: window, q, items, counts, more and its request bookkeeping, shared with the PWA.
@@ -244,6 +246,14 @@ export function toggleHistoryGroup(v, owner, cx) {
   cx.notify();
 }
 
+/** Fold or open one workspace's In flight rows on Fleet › Agents; its count stays on the head. */
+export function toggleFlightGroup(v, owner, cx) {
+  const set = v.activity.flightCollapsed;
+  if (set.has(owner)) set.delete(owner);
+  else set.add(owner);
+  cx.notify();
+}
+
 function filterChip(t, id, label, active, onClick, { mark = false } = {}) {
   return chip(t, { id, label, active, isSystem: mark, onClick });
 }
@@ -398,23 +408,30 @@ function renderFleetAlert(v, t, sc) {
     .child(div().flex_none().text_size(ts.pill).text_color(t.muted).child("Machine ›"));
 }
 
-/** A workspace card's "In flight · N" rows (or the Waiting card's), under its head. */
-function renderFlight(v, t, sc, owner, rows, { label = "In flight" } = {}) {
+/** A workspace card's "In flight · N" rows (or the Waiting card's), under its head. A workspace's head folds
+ * its rows (the PWA's flight:<owner>); the count stays visible while folded. */
+function renderFlight(v, t, sc, owner, rows, { label = "In flight", foldable = true } = {}) {
   const ts = typeScale();
+  const shut = foldable && Boolean(v.activity.flightCollapsed?.has(owner));
   const box = v_flex().id(`agents-flight-${owner}`).w_full().border_t(1).border_color(t.border);
-  box.child(
-    h_flex()
-      .id(`agents-flight-h-${owner}`)
-      .px(14)
-      .pt(10)
-      .pb(2)
-      .gap(6)
-      .items_center()
-      .child(squareDot(sc.rec, { id: `agents-flight-mark-${owner}` }))
-      .child(div().text_size(ts.pill).font_bold().text_color(t.muted).child(label.toUpperCase()))
-      .child(countBubble(t, rows.length)),
-  );
-  return box.children(rows.map((w) => renderWorkingRow(v, t, sc, w)));
+  const head = h_flex()
+    .id(`agents-flight-h-${owner}`)
+    .px(14)
+    .pt(10)
+    .pb(2)
+    .gap(6)
+    .items_center()
+    .child(squareDot(sc.rec, { id: `agents-flight-mark-${owner}` }))
+    .child(div().text_size(ts.pill).font_bold().text_color(t.muted).child(label.toUpperCase()))
+    .child(countBubble(t, rows.length));
+  if (foldable) {
+    head.min_h(44).pt(0).pb(0).cursor_pointer()
+      .on_click((_e, cx) => toggleFlightGroup(v, owner, cx))
+      .child(div().flex_1())
+      .child(iconEl(shut ? "chevron-right" : "chevron-down", 14, t.muted));
+  }
+  box.child(head);
+  return shut ? box : box.children(rows.map((w) => renderWorkingRow(v, t, sc, w)));
 }
 
 function agentsCard(t, id) {
@@ -449,7 +466,7 @@ function renderAgentsFeed(v, t, sc) {
     );
   }
   const teams = fleetTeams(v);
-  const { cards, waits } = agentsCards(teams.reported ? teams.teams : [], filtered, { workspaces: v.workspaces || [] });
+  const { cards, waits } = agentsCards(teams.reported ? teams.teams : [], filtered, { workspaces: v.workspaces || [], fresh: v.waitingFresh !== false });
   const ts = typeScale();
   // One list of workspace cards (Teams), then the Waiting card.
   const list = v_flex().id("sys-teams").w_full().gap(8);
@@ -485,7 +502,7 @@ function renderAgentsFeed(v, t, sc) {
     list.child(card);
   }
   if (waits.length) {
-    list.child(agentsCard(t, "activity-working-waits").child(renderFlight(v, t, sc, "waits", waits, { label: "Paused" })));
+    list.child(agentsCard(t, "activity-working-waits").child(renderFlight(v, t, sc, "waits", waits, { label: "Paused", foldable: false })));
   }
   if (teams.reported || cards.length || waits.length) box.child(list);
   if (!cards.length && !waits.length) {

@@ -152,6 +152,8 @@ async function handleForegroundResume({ persisted = false } = {}) {
   try { sessionStorage.removeItem(SHELL_AUTO_KEY); } catch (_) {}
   if (shellStaleRev) noteStaleShell(shellStaleRev);
   const resumeEpoch = viewEpoch;
+  // What is on screen is from before the pause: it reads as syncing until the live answer lands.
+  if (typeof activityFreshness !== "undefined" && activityFreshness === "live") activityFreshness = "cached";
   maybeResetWaitingDrawerOnResume(persisted);
   hideLiveBanner();
   reportPresence(true);
@@ -861,6 +863,8 @@ async function _applyStatePayload(data, { fromCache = false, photoRead = 0, seq 
   snoozedItems = data.snoozed || [];
   parkedActionItems = (data.parked_actions || []).filter(i => !held(i));
   // HS228: Working | Later | History panes, the Home pill and header dot paint from one payload.
+  if (typeof activityFreshness !== "undefined") activityFreshness = fromCache ? "cached" : "live";
+  if (!fromCache) scheduleWaitingRecheck(data.waiting_meta);
   if (typeof renderActivityFromState === "function") renderActivityFromState(data);
 
   const toastedCodes = fromCache ? [] : await handlePendingInApp(data.pending_in_app || []);
@@ -1032,6 +1036,32 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
     if (typeof purgeOfflineDataOnAuthFailure === "function") purgeOfflineDataOnAuthFailure();
     else onAuthRevoked();
   });
+}
+
+// An answer whose agent probes were stale asks once more after 3.5 s instead of the 10 s tick. One
+// recheck per stale run (a fresh answer re-arms it), and any live answer first cancels a pending one.
+const WAITING_RECHECK_MS = 3500;
+let waitingRecheckTimer = null;
+let waitingRecheckUsed = false;
+function scheduleWaitingRecheck(meta) {
+  if (waitingRecheckTimer) clearTimeout(waitingRecheckTimer);
+  waitingRecheckTimer = null;
+  if (!meta || meta.fresh !== false) {
+    waitingRecheckUsed = false;
+    return;
+  }
+  if (waitingRecheckUsed) return;
+  waitingRecheckUsed = true;
+  waitingRecheckTimer = setTimeout(() => {
+    waitingRecheckTimer = null;
+    if (!document.hidden) loadState(true);
+  }, WAITING_RECHECK_MS);
+}
+
+// False for a stored copy or stale probes: un-probed rows stay in flight and the syncing cue shows.
+function activityWaitingFresh() {
+  if (activityFreshness === "cached") return false;
+  return typeof lastActivityStateData === "undefined" || lastActivityStateData?.waiting_meta?.fresh !== false;
 }
 
 async function loadState(silent = false) {

@@ -1251,3 +1251,36 @@ test('Desktop failed dismissal keeps the release strip visible',async()=>{
   assert.ok(byId(settle(mod,cx,1280),'mission-release-strip'));
   assert.equal(mod.releaseDismissBusy,false);
 });
+
+test("WM-12. Agents: each workspace's In flight folds from its head (apart from History); stale probes keep un-probed waits in flight", async () => {
+  const { mod, cx } = await bootMission();
+  const later = new Date(Date.now() + 3 * 3600e3).toISOString();
+  const state = (fresh) => ({ ...STATE, waiting_meta: { age_s: fresh ? 3 : 90, fresh }, waiting: [
+    { code: "W2", kind: "dump", owner: "product", subject: "Draft", waiting_since: isoAgo(4e3) },
+    { code: "W3", kind: "dump", owner: "product", subject: "Copy pass", waiting_since: isoAgo(3e3), waiting_until: later },
+  ] });
+  mod.applyState(state(true));
+  assert.equal(mod.waitingFresh, true);
+  await missionRender(mod, cx, 1280, "agents");
+  let tree = settle(mod, cx, 1280);
+  assert.ok(byId(byId(tree, "activity-working-waits"), "activity-working-row-W3"), "fresh probes: an un-probed wait is paused");
+  mod.applyState(state(false));
+  assert.equal(mod.waitingFresh, false);
+  tree = settle(mod, cx, 1280);
+  const product = () => byId(settle(mod, cx, 1280), "agents-card-product");
+  assert.ok(byId(product(), "activity-working-row-W3"), "stale probes: the unknown wait stays in its workspace's In flight");
+  assert.equal(byId(tree, "activity-working-waits"), null);
+  const head = byId(product(), "agents-flight-h-product");
+  assert.match(texts(head), /IN FLIGHT/);
+  head.handlers.click({}, cx);
+  assert.ok(mod.activity.flightCollapsed.has("product"));
+  assert.equal(mod.activity.collapsed.size, 0, "History's folds are a separate set");
+  assert.equal(byId(product(), "activity-working-row-W2"), null, "folded: the rows leave");
+  assert.match(texts(byId(product(), "agents-flight-h-product")), /\b2\b/, "the count stays on the folded head");
+  byId(product(), "agents-flight-h-product").handlers.click({}, cx);
+  assert.ok(byId(product(), "activity-working-row-W2"), "open again");
+  mod.applyState(state(true));
+  const waitsHead = byId(settle(mod, cx, 1280), "agents-flight-h-waits");
+  assert.ok(waitsHead && !waitsHead.handlers.click, "Paused keeps its static head");
+  await mod.close(cx);
+});

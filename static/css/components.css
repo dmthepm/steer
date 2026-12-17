@@ -3429,6 +3429,8 @@ div.vitals-col:active { background: transparent; }
 .hap-dot[hidden] { display: none; }
 .home-activity-pill.is-working .hap-dot { --pulse-ring: color-mix(in srgb, var(--ok) 55%, transparent); animation: waitPulse 1.8s ease-out infinite; }
 .hap-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Counts from a stored copy or stale probes: a still, dimmed dot until the live answer lands (every theme). */
+.home-activity-pill.is-working.is-syncing .hap-dot { background: var(--muted); box-shadow: none; animation: none; }
 .hap-chev { font-size: 15px; line-height: 1; color: var(--muted); }
 
 /* You: Later on top (its own heading and count), then History › and Settings › rows. One level: History is a
@@ -3481,11 +3483,21 @@ div.vitals-col:active { background: transparent; }
   display: flex; align-items: center; gap: 9px; min-height: 52px; padding: 10px 14px; min-width: 0;
 }
 .agents-card-line { font-size: 12.5px; color: var(--muted); font-variant-numeric: lining-nums tabular-nums; }
-.agents-flight { border-top: 1px solid var(--border); }
-.agents-flight-h {
-  display: flex; align-items: center; gap: var(--space-2); padding: 10px 14px 2px;
+/* In flight folds like a .wait-group but stays a hairline section of its workspace card, never a nested card. */
+.agents-flight, .agents-flight.wait-group {
+  border: 0; border-top: 1px solid var(--border); border-radius: 0; background: transparent; box-shadow: none; overflow: visible;
+}
+.agents-flight-toggle.wait-group-toggle {
+  min-height: 44px; gap: var(--space-2); padding: 0 14px;
   font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted);
 }
+.agents-flight-all {
+  display: inline-flex; align-items: center; gap: 4px; min-height: 44px; padding: 0 4px; margin: -12px -4px;
+  border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; -webkit-tap-highlight-color: transparent;
+}
+.agents-flight-all:focus-visible { outline: 2px solid var(--approve); outline-offset: -2px; border-radius: var(--r-sys); }
+.agents-flight-all.is-collapsed .wait-group-chev { transform: rotate(-90deg); }
+.agents-sync { color: var(--muted); font-weight: 500; }
 .agents-flight .drawer-item.wait-row:last-child { border-bottom: none; }
 .agents-loading { padding: 8px 2px; }
 /* While anything alerts: one line at the top of Agents that opens Machine. */
@@ -3760,6 +3772,7 @@ html[data-theme="dither"] .pulse-dot,
 html[data-theme="dither"] .home-activity-pill.is-working .hap-dot {
   box-shadow: none; animation: ditherBlink 1.6s steps(1, end) infinite;
 }
+html[data-theme="dither"] .home-activity-pill.is-syncing .hap-dot { animation: none; }
 @keyframes ditherBlink { 0% { opacity: 1; } 50%, 100% { opacity: 0.35; } }
 
 html[data-theme="dither"] .btn-no { background: transparent; color: var(--ink); box-shadow: inset 0 0 0 1px var(--border); }

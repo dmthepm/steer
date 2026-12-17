@@ -3035,8 +3035,8 @@ export function fleetAlertLine(data) {
  * in-flight rows ride inside its card. A workspace with rows in flight but no team row gets its own card first.
  * Paused waits (`steer ack --until`, splitWorkingRows) come back apart as `waits`, for one Waiting card below.
  */
-export function agentsCards(teams, waiting, { nowMs = Date.now(), workspaces = [] } = {}) {
-  const split = splitWorkingRows(waiting, nowMs);
+export function agentsCards(teams, waiting, { nowMs = Date.now(), workspaces = [], fresh = true } = {}) {
+  const split = splitWorkingRows(waiting, nowMs, { fresh });
   const groups = groupWaitingByOwner(split.active, { workspaces });
   const byOwner = new Map(groups.map((g) => [g.owner, g.items]));
   const list = Array.isArray(teams) ? teams.filter((t) => t && typeof t === "object" && t.owner) : [];
@@ -3874,11 +3874,15 @@ export function workingDueState(w, nowMs = Date.now()) {
 
 /** Working's rows: `active` (owner groups, late rows included) and `waiting` (due later), soonest due first.
  * A row whose agent is working right now (`active_working_since`) stays with its workspace whatever its --until:
- * the due time shows quietly on that row, and only a paused wait goes to the Waiting card. */
-export function splitWorkingRows(waiting, nowMs = Date.now()) {
+ * the due time shows quietly on that row, and only a paused wait goes to the Waiting card. While the agent probes
+ * behind the rows are not fresh (`fresh: false`: /api/state's waiting_meta, or a stored copy), a row no probe has
+ * answered for (no agent_state) stays in flight: unknown is never shown as paused. */
+export function splitWorkingRows(waiting, nowMs = Date.now(), { fresh = true } = {}) {
   const active = [], waits = [];
   for (const w of Array.isArray(waiting) ? waiting : []) {
-    if (w) (!w.active_working_since && workingDueState(w, nowMs) === "waiting" ? waits : active).push(w);
+    if (!w) continue;
+    const paused = !w.active_working_since && workingDueState(w, nowMs) === "waiting" && (fresh || Boolean(w.agent_state));
+    (paused ? waits : active).push(w);
   }
   waits.sort((a, b) => Date.parse(a.waiting_until) - Date.parse(b.waiting_until));
   return { active, waiting: waits };
@@ -3898,20 +3902,25 @@ export function waitUntilLabel(iso, nowMs = Date.now()) {
 }
 
 /** The Working pill: "3 working · 2 paused", "3 working", "2 paused". A paused wait (`steer ack --until`) is
- * owed, not in motion; "waiting" is kept for "waiting on you" alone, so it never means two things on one screen. */
+ * owed, not in motion; "waiting" is kept for "waiting on you" alone, so it never means two things on one screen.
+ * While the agent probes are syncing (`c.syncing`) the rows not known to be paused read "N in flight": a count,
+ * never a confident "working". */
 export function workingPillLabel(c) {
   const n = (k) => (Number.isFinite(Number(c?.[k])) && Number(c[k]) > 0 ? Math.floor(Number(c[k])) : 0);
   const paused = Math.min(n("waiting"), n("working")), active = n("working") - paused;
-  return [active ? `${active} working` : "", paused ? `${paused} paused` : ""].filter(Boolean).join(" · ");
+  const word = c?.syncing ? "in flight" : "working";
+  return [active ? `${active} ${word}` : "", paused ? `${paused} paused` : ""].filter(Boolean).join(" · ");
 }
 
 export function activityCounts(v) {
   const waiting = Array.isArray(v?.waiting) ? v.waiting : [];
   const parked = Array.isArray(v?.parkedActions) ? v.parkedActions.length : 0;
   const snoozed = Array.isArray(v?.snoozed) ? v.snoozed.length : 0;
-  const waits = splitWorkingRows(waiting, Number.isFinite(v?.now) ? v.now : Date.now()).waiting.length;
+  const fresh = v?.waitingFresh !== false;
+  const waits = splitWorkingRows(waiting, Number.isFinite(v?.now) ? v.now : Date.now(), { fresh }).waiting.length;
   return {
     working: waiting.length,
+    syncing: !fresh && waiting.length > 0,
     waiting: waits,
     active: waiting.length - waits,
     live: waiting.filter((w) => w && w.active_working_since).length,

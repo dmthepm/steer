@@ -62,12 +62,12 @@ test("each workspace with work in flight is one card: its head, then In flight Â
   assert.equal((out.match(/<section class="team-list agents-card has-flight"/g) || []).length, 2, "one card per workspace");
   const product = cardHtml(out, "product");
   assert.match(product, /<div class="agents-card-h"><span class="wait-group-name">Product<\/span><span class="agents-card-line">2 in flight<\/span><\/div>/);
-  assert.match(product, /<div class="agents-flight" role="group" aria-label="Product: 2 in flight">/);
+  assert.match(product, /<div class="agents-flight wait-group" role="group" data-owner="flight:product" aria-label="Product: 2 in flight"><button class="wait-group-toggle agents-flight-toggle" type="button" aria-expanded="true" aria-controls="agentsFlight-product"/);
   assert.equal((product.match(/class="drawer-item tappable wait-row/g) || []).length, 2);
   assert.match(product, /<div class="wait-ack">Canary at 25%<\/div>/);
   assert.match(product, /data-nudge-code="PR1"/);
   assert.doesNotMatch(out, /btn-catchup|Catch me up/);
-  assert.match(out, /<section class="agents-list" id="sysTeams" data-tile-group="teams"><div class="sys-sec-h agents-h"><span>Teams<\/span><span class="agents-h-flight">4 in flight<\/span><\/div>/);
+  assert.match(out, /<section class="agents-list" id="sysTeams" data-tile-group="teams"><div class="sys-sec-h agents-h"><span>Teams<\/span><button class="agents-h-flight agents-flight-all" type="button" data-owner="flight:\*" aria-expanded="true"[^>]*>[\s\S]*?<span>4 in flight<\/span><\/button><\/div>/);
 });
 
 test("a paused wait leaves its workspace card for one Waiting card; minimizing it persists across polls", () => {

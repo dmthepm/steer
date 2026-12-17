@@ -543,6 +543,8 @@ export default class SteerMod extends View {
     this.parkedActions = Array.isArray(state?.parked_actions) ? state.parked_actions : [];
     const waiting = Array.isArray(state?.waiting) ? state.waiting : [];
     this.waiting = waiting.filter((w) => !this.hiddenWaiting.has(w.code));
+    // Stale agent probes behind waiting[] keep un-probed rows in flight (core splitWorkingRows).
+    this.waitingFresh = state?.waiting_meta?.fresh !== false;
     this.snoozed = Array.isArray(state?.snoozed) ? state.snoozed : [];
     this.workspaces = Array.isArray(state?.config?.workspaces) ? state.config.workspaces : this.workspaces;
     this.balanceDeck = mergeBalanceDeck(this.balanceDeck, state?.balance_deck);

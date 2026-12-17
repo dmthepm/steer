@@ -128,13 +128,36 @@ function fleetAlertHtml(data) {
     + `<span class="fleet-alert-text">${esc(line.text)}</span><span class="fleet-alert-cta" aria-hidden="true">Machine ›</span></button>`;
 }
 
+// Agents head: fold every In flight block, or open them all when all are folded.
+function toggleAllFlight() {
+  const keys = [...document.querySelectorAll("#sysScroll .agents-flight[data-owner]")].map(el => el.dataset.owner);
+  const set = collapsedWaitOwners(), fold = keys.some(k => !set.has(k));
+  for (const k of keys) fold ? set.add(k) : set.delete(k);
+  try { localStorage.setItem(WAIT_COLLAPSED_KEY, JSON.stringify([...set].slice(-24))); } catch (_) {}
+  renderWaitingList();
+}
+
 // A workspace's requests in flight, inside its card (renderWaitingRow is activity.js: one anatomy everywhere).
+// Its head folds the rows (flight:<owner>, apart from Paused and History); the count stays.
 function _agentsFlightHtml(card, name) {
   if (!card.working.length || typeof renderWaitingRow !== "function") return "";
-  const n = card.working.length;
-  return `<div class="agents-flight" role="group" aria-label="${esc(`${name}: ${n} in flight`)}">`
-    + `<div class="agents-flight-h"><span class="pulse-dot" aria-hidden="true"></span><span>In flight</span><span class="act-sec-count">${n}</span></div>`
-    + card.working.map(w => renderWaitingRow(w)).join("") + `</div>`;
+  const n = card.working.length, key = esc(`flight:${card.owner}`), rows = esc(`agentsFlight-${card.owner}`);
+  const shut = typeof collapsedWaitOwners === "function" && collapsedWaitOwners().has(`flight:${card.owner}`);
+  return `<div class="agents-flight wait-group${shut ? " is-collapsed" : ""}" role="group" data-owner="${key}" aria-label="${esc(`${name}: ${n} in flight`)}">`
+    + `<button class="wait-group-toggle agents-flight-toggle" type="button" aria-expanded="${!shut}" aria-controls="${rows}" data-owner="${key}" onclick="toggleWaitGroup(this.dataset.owner)">`
+    + `${WAIT_GROUP_CHEV}<span class="pulse-dot" aria-hidden="true"></span><span>In flight</span><span class="act-sec-count">${n}</span></button>`
+    + `<div class="wait-group-rows" id="${rows}"${shut ? " hidden" : ""}>${card.working.map(w => renderWaitingRow(w)).join("")}</div></div>`;
+}
+
+// The head's "N in flight" folds or opens them all.
+function _agentsFlightAllHtml(cards, flight, syncing) {
+  const owners = cards.filter(c => c.working.length).map(c => c.owner);
+  const sync = syncing ? `<span class="agents-sync"> · updating</span>` : "";
+  if (!owners.length) return `<span class="agents-h-flight">${flight} in flight${sync}</span>`;
+  const folded = collapsedWaitOwners(), open = owners.some(o => !folded.has(`flight:${o}`));
+  return `<button class="agents-h-flight agents-flight-all${open ? "" : " is-collapsed"}" type="button" data-owner="flight:*" aria-expanded="${open}"`
+    + ` aria-controls="${esc(owners.map(o => `agentsFlight-${o}`).join(" "))}" aria-label="${flight} in flight. ${open ? "Fold" : "Open"} all" onclick="toggleAllFlight()">`
+    + `${WAIT_GROUP_CHEV}<span>${flight} in flight</span>${sync}</button>`;
 }
 
 function agentsCardHtml(card) {
@@ -166,12 +189,18 @@ function _agentsWaitsHtml(waits) {
 function agentsSegmentHtml(data) {
   const waiting = Array.isArray(waitingItems) ? waitingItems : [];
   const live = data ? liveTeams(data) : { teams: [], activeCount: 0, reported: false };
-  const { cards, waits } = window.SteerCore.agentsCards(live.reported ? live.teams : [], waiting, { workspaces: typeof chipWorkspaces === "function" ? chipWorkspaces() : [] });
+  const fresh = typeof activityWaitingFresh !== "function" || activityWaitingFresh();
+  const { cards, waits } = window.SteerCore.agentsCards(live.reported ? live.teams : [], waiting, { workspaces: typeof chipWorkspaces === "function" ? chipWorkspaces() : [], fresh });
   const flight = cards.reduce((n, c) => n + c.working.length, 0) + waits.length;
-  const head = `<div class="sys-sec-h agents-h"><span>Teams${live.activeCount ? ` · ${live.activeCount} active` : ""}</span>${flight ? `<span class="agents-h-flight">${flight} in flight</span>` : ""}</div>`;
+  // Until a live answer confirms it, empty is unknown.
+  const checking = typeof activityFreshness !== "undefined" && activityFreshness !== "live";
+  const flightHead = flight ? _agentsFlightAllHtml(cards, flight, !fresh)
+    : checking ? `<span class="agents-h-flight agents-sync">Checking requests…</span>` : "";
+  const head = `<div class="sys-sec-h agents-h"><span>Teams${live.activeCount ? ` · ${live.activeCount} active` : ""}</span>${flightHead}</div>`;
   const alert = data ? fleetAlertHtml(data) : "";
   if (!live.reported && !cards.length && !waits.length) {
     // Nothing reported and nothing in flight: the quiet line (with its setup row) stands in for the list.
+    if (checking) return alert + `<p class="meter-sub agents-loading">Checking requests…</p>`;
     return alert + (data ? `<div class="sys-empty">No agents reported yet.</div>${typeof setupRowHtml === "function" ? setupRowHtml("teams") : ""}`
       : `<p class="meter-sub agents-loading">Loading teams…</p>`);
   }
@@ -218,12 +247,19 @@ function teamsBeforeRender() {
   const e = teamPriorityEdit;
   if (e && !e.editing && !e.saving && !openSystemTiles.has(`team:${e.owner}`)) teamPriorityEdit = null;
   const el = typeof document !== "undefined" ? document.activeElement : null;
+  // A fold button keeps focus across a repaint.
+  const fold = el?.closest?.("#sysTeams button[data-owner]");
+  if (fold) return { fold: String(fold.dataset.owner).replace(/["\\]/g, "") };
   if (!el || el.id !== "teamPriorityInput") return null;
   return { start: el.selectionStart, end: el.selectionEnd };
 }
 
 function teamsAfterRender(held) {
   if (!held) return;
+  if (held.fold) {
+    try { document.querySelector(`#sysTeams button[data-owner="${held.fold}"]`)?.focus({ preventScroll: true }); } catch (_) {}
+    return;
+  }
   const el = document.getElementById("teamPriorityInput");
   if (!el) return;
   try {

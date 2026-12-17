@@ -21,6 +21,7 @@ import hashlib
 import hmac
 import html
 import http.cookies
+import inspect
 import json
 import mimetypes
 import os
@@ -64,6 +65,9 @@ PUSH_AVAILABLE = bool(getattr(webpush, "CRYPTO_AVAILABLE", False))
 DEFAULT_PORT = 8787
 # Request threads read waiting-agent probes from a snapshot this often refreshed off-thread.
 WAITING_META_REFRESH_SEC = 15.0
+# A pair keeps its last verified probe value through at most this many refreshes in a row that left it
+# unanswered (timed out or failed); then the row stops showing an old "working" state.
+WAITING_META_MAX_MISSES = 4
 PRESENCE_FLUSH_SEC = 3.0
 # D279 preset toggles never queue behind a long write: wait at most this long for the lock, then 503.
 PRESET_WRITE_WAIT_SEC = 1.0
@@ -280,7 +284,8 @@ class DeckApp:
         self._bg_running: set = set()
         self._bg_threads: set = set()
         self._priority_notices: deque[Tuple[Any, str, str, str]] = deque()
-        self._waiting_snapshot: Dict[str, Any] = {"key": None, "at": 0.0, "data": {}}
+        self._waiting_snapshot: Dict[str, Any] = {"key": None, "at": 0.0, "data": {}, "misses": {}}
+        self._waiting_status = threading.local()  # the last _waiting_meta answer's freshness, per request thread
         self._presence_lock = threading.Lock()
         self._presence_db: Dict[str, Tuple[bool, float]] = {}  # what SQLite holds per endpoint
         self._presence_pending: Dict[str, float] = {}  # coalesced visible heartbeats not yet flushed
@@ -709,24 +714,70 @@ class DeckApp:
                 self._bg_threads.add(t)
 
     def _waiting_meta(self, targets: List[Tuple[str, str]]) -> Dict[Tuple[str, str], Any]:
-        """working_starts_provider for request threads: never forks probes on the caller's thread."""
+        """working_starts_provider for request threads: never forks probes on the caller's thread.
+
+        Stale-while-revalidate: the last verified values are served whatever their age while one background
+        refresh runs, and the answer's freshness ({"age_s", "fresh"}) is left for get_state to report. A row
+        loses its "working" state only when a finished probe says so or after WAITING_META_MAX_MISSES refreshes
+        in a row left it unanswered (see _refresh_waiting_meta).
+        """
         if not self._async_waiting_meta:
+            self._waiting_status.value = {"age_s": 0.0, "fresh": True}
             return self.working_starts_provider(targets)
         want = tuple(sorted(set(targets)))
         with self._bg_lock:
             snap = self._waiting_snapshot
+            probed = snap["key"] is not None
             age = time.monotonic() - snap["at"]
-            fresh = snap["key"] == want and age < WAITING_META_REFRESH_SEC
-            # If probes keep failing, stop showing an old "working" state rather than serving it forever.
-            data = dict(snap["data"]) if age < 4 * WAITING_META_REFRESH_SEC else {}
-        if not fresh:
+            covered = probed and set(want) <= set(snap["key"])
+            unanswered = any(snap["misses"].get(pair) for pair in want)
+            data = {pair: snap["data"][pair] for pair in want if pair in snap["data"]}
+        due = snap["key"] != want or age >= WAITING_META_REFRESH_SEC
+        self._waiting_status.value = {
+            "age_s": round(age, 1) if probed else None,
+            "fresh": covered and not unanswered and age < 4 * WAITING_META_REFRESH_SEC,
+        }
+        if due:
             self._kick_background("waiting-meta", lambda: self._refresh_waiting_meta(want))
         return data
 
     def _refresh_waiting_meta(self, want: Tuple[Tuple[str, str], ...]) -> None:
-        data = self.working_starts_provider(list(want)) or {}
+        report: Dict[str, Any] = {}
+        provider = self.working_starts_provider
+        try:
+            params = inspect.signature(provider).parameters.values()
+            reports = any(p.name == "report" or p.kind is p.VAR_KEYWORD for p in params)
+        except (TypeError, ValueError):
+            reports = False
+        try:
+            data = (provider(list(want), report=report) if reports else provider(list(want))) or {}
+        except Exception:
+            data, report = {}, {"timed_out": True, "answered": set()}
+        # A provider that reports nothing answered every pair it was asked about.
+        answered = set(want) if "timed_out" not in report else set(report.get("answered") or ())
+        if not report.get("timed_out"):
+            answered |= set(data)
         with self._bg_lock:
-            self._waiting_snapshot = {"key": want, "at": time.monotonic(), "data": dict(data)}
+            previous = self._waiting_snapshot
+            misses = {pair: n for pair, n in previous["misses"].items() if pair in want}
+            merged: Dict[Tuple[str, str], Any] = {}
+            for pair in want:
+                if pair in data:
+                    merged[pair] = data[pair]
+                    misses.pop(pair, None)
+                elif pair in answered:
+                    misses.pop(pair, None)  # a finished probe found it not working
+                else:
+                    misses[pair] = misses.get(pair, 0) + 1
+                    if misses[pair] < WAITING_META_MAX_MISSES and pair in previous["data"]:
+                        merged[pair] = previous["data"][pair]
+            self._waiting_snapshot = {"key": want, "at": time.monotonic(), "data": merged, "misses": misses}
+
+    def _last_waiting_status(self) -> Dict[str, Any]:
+        """Freshness of the probe data behind this thread's last load_waiting_items; no probe needed reads fresh."""
+        status = getattr(self._waiting_status, "value", None)
+        self._waiting_status.value = None
+        return dict(status) if status else {"age_s": None, "fresh": True}
 
     def _try_expire_due_items(self) -> None:
         """Expire due cards for a read path without ever waiting: one attempt with busy_timeout=0.
@@ -1061,11 +1112,13 @@ class DeckApp:
             ).fetchall()
             recent_stats = self._recent_stats(d)
             cutoff = desk_d.iso_utc(d.now_fn() - dt.timedelta(hours=6))
+            self._waiting_status.value = None
             waiting_out = deck_views.load_waiting_items(
                 d.conn,
                 cutoff=cutoff,
                 working_starts_provider=self._waiting_meta,
             )
+            waiting_meta = self._last_waiting_status()
             pending_in_app = webpush.list_pending_in_app(d.conn, endpoint, _ensure=False) if endpoint else []
             from release_flow import release_update
             # Hash the visible rows so votes and mutes invalidate the revision even without a file edit.
@@ -1079,6 +1132,9 @@ class DeckApp:
                 "parked_actions": parked_actions,
                 "snoozed": snoozed,
                 "waiting": waiting_out,
+                # Freshness of the agent probes behind waiting[]: when fresh is false the client keeps un-probed
+                # rows in flight (never demoted to Paused) and asks again soon.
+                "waiting_meta": waiting_meta,
                 "recent": [deck_views.clean_routine_meta(r_dict, r_dict) for r_dict in (dict(r) for r in recent_rows)],
                 "recent_stats": recent_stats,
                 "history_range_ends_at": deck_views.local_day_start_iso(d.now_fn(), days_back=-1, tz_name=LOCAL_TZ_NAME),

@@ -15,7 +15,7 @@ const nudgePendingCodes = new Set();
 const ACT_ROW_CHEV = `<svg class="row-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
 
 function activityCounts() {
-  return window.SteerCore.activityCounts({ waiting: waitingItems, parkedActions: parkedActionItems, snoozed: snoozedItems, recentStats: recentStatsCache, activity: histState() });
+  return window.SteerCore.activityCounts({ waiting: waitingItems, parkedActions: parkedActionItems, snoozed: snoozedItems, recentStats: recentStatsCache, activity: histState(), waitingFresh: globalThis.activityWaitingFresh?.() !== false });
 }
 
 function _setText(id, text) {
@@ -38,7 +38,8 @@ function renderActivityChrome() {
     const text = c.working ? window.SteerCore.workingPillLabel(c) : "";
     pill.hidden = !text;
     pill.classList.toggle("is-working", Boolean(text));
-    pill.setAttribute("aria-label", text ? `Agents: ${text}` : "Agents");
+    pill.classList.toggle("is-syncing", !!text && c.syncing);
+    pill.setAttribute("aria-label", text ? `Agents: ${text}${c.syncing ? ", updating" : ""}` : "Agents");
     _setText("homeActivityText", text);
     _setHidden("homeActivityDot", !text);
   }
