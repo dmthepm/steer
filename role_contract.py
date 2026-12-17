@@ -21,7 +21,7 @@ import re
 import stat
 import unicodedata
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 ROLES_ENV = "STEER_ROLES_DIR"
@@ -299,7 +299,7 @@ def read_role(root: Path, role_id: str, uid: Optional[int] = None) -> Dict[str, 
     out: Dict[str, Any] = {"id": role_id, "dir": Path(root) / role_id, "problems": [], "role": {}, "checkpoint": {},
                            "workspace": "", "window": None, "wake": dict(WAKE_DEFAULTS), "task": "", "progress": None,
                            "next_check_due": None, "pause_until": None, "blocker": "", "digest": "", "mtime": None,
-                           "extra_checkpoints": [], "role_lines": 0}
+                           "extra_checkpoints": [], "role_lines": 0, "owed": []}
     problems: List[str] = out["problems"]
     if not ROLE_ID_RE.fullmatch(role_id):
         problems.append("the directory name is not a valid role ID (lowercase letters, digits and hyphens, 32 at most)")
@@ -327,6 +327,7 @@ def read_role(root: Path, role_id: str, uid: Optional[int] = None) -> Dict[str, 
                     out["role_lines"] = len(text.splitlines())
                 else:
                     out["digest"], out["mtime"] = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16], mtime
+                    out["owed"] = parse_owed(text)
                 missing = [f for f in required if not fields.get(f, "").strip()]
                 if missing:
                     problems.append(f"{name} is missing {', '.join(missing)}")
@@ -403,12 +404,18 @@ def launch(root: Path, role_id: str, uid: Optional[int] = None) -> Dict[str, Any
 
 
 def render_checkpoint(role_id: str, *, task: str = "none", result: str, evidence: str, progress: str,
-                      next_action: str, next_check_due: str, blocker: str = "none", pause_until: str = "none") -> str:
-    """checkpoint.md in the contract's shape. Values are single lines."""
+                      next_action: str, next_check_due: str, blocker: str = "none", pause_until: str = "none",
+                      owed: Sequence[str] = ()) -> str:
+    """checkpoint.md in the contract's shape. Values are single lines. Owed rows (`what | owner | due | code`)
+    go last, under `## Owed`, so every field above stays a `- Name: value` line; none leaves the file unchanged."""
     rows = (("Role", role_id), ("Task", task), ("Last verified result", result), ("Evidence", evidence),
             ("Progress", progress), ("Next action", next_action), ("Blocker", blocker), ("Pause until", pause_until),
             ("Next check due", next_check_due))
-    return f"# Checkpoint: {role_id}\n\n" + "".join(f"- {name}: {' '.join(str(value).split())}\n" for name, value in rows)
+    text = f"# Checkpoint: {role_id}\n\n" + "".join(f"- {name}: {' '.join(str(value).split())}\n" for name, value in rows)
+    owed_rows = [line for line in (_clean_text(item, OWED_LINE_MAX) for item in owed) if line][:OWED_MAX]
+    if owed_rows:
+        text += "\n## Owed\n\n" + "".join(f"- {line}\n" for line in owed_rows)
+    return text
 
 
 def write_checkpoint(role_dir: Path, text: str) -> None:
@@ -428,6 +435,101 @@ def write_checkpoint(role_dir: Path, text: str) -> None:
         except FileNotFoundError:
             pass
 
+
+
+# ---- the owed ledger and the focus digest a session hook injects ----
+
+OWED_MAX = 16
+OWED_LINE_MAX = 400
+OWED_PART_MAX = {"what": 160, "owner": 40, "due": 40, "code": 16}
+OWED_KEYS = ("what", "owner", "due", "code")
+DIGEST_DEFAULT_BYTES = 700
+DIGEST_BYTES_MIN, DIGEST_BYTES_MAX = 120, 2000
+_STRIP_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_CLAUSE_RE = re.compile(r"(?<=[.;!?])\s")
+
+
+def _clean_text(value: Any, limit: int) -> str:
+    """One line: control, format (bidi), surrogate and line/paragraph separators become spaces; runs of space
+    collapse; at most `limit` characters."""
+    text = "".join(" " if unicodedata.category(ch) in _STRIP_CATEGORIES else ch for ch in str(value))
+    return " ".join(text.split())[:limit].rstrip()
+
+
+def parse_owed(text: str) -> List[Dict[str, str]]:
+    """The optional owed ledger of a checkpoint: bullets under a `## Owed` heading, or indented bullets under a
+    bare `- Owed:` line. Each bullet is `what | owner | due | code` (1 to 4 parts; extra pipes stay in the code
+    part). At most OWED_MAX items; a checkpoint without the section owes nothing."""
+    items: List[Dict[str, str]] = []
+    in_section = in_list = False
+    for line in text.replace("\r\n", "\n").split("\n"):  # only a newline ends a row; U+2028 and kin are cleaned
+        heading = _HEADING_RE.match(line)
+        if heading:
+            in_section, in_list = " ".join(heading.group(1).lower().split()) == "owed", False
+            continue
+        if not in_section:
+            field = _FIELD_RE.match(line)
+            if field and not line[:1].isspace():
+                in_list = " ".join(field.group(1).lower().split()) == "owed" and not field.group(2).strip()
+                continue
+            if in_list and line.strip() and not line[:1].isspace():
+                in_list = False
+            if not in_list:
+                continue
+        bullet = _BULLET_RE.match(line)
+        if not bullet:
+            continue
+        parts = [part.strip() for part in bullet.group(1).split("|", 3)]
+        row = {key: _clean_text(parts[i], OWED_PART_MAX[key]) if i < len(parts) else ""
+               for i, key in enumerate(OWED_KEYS)}
+        if not row["what"] or row["what"].lower() in NO_VALUE:
+            continue
+        items.append(row)
+        if len(items) >= OWED_MAX:
+            break
+    return items
+
+
+def _owed_label(row: Dict[str, str]) -> str:
+    label = f"{row['code']} {row['what']}" if row.get("code") else row["what"]
+    return f"{label} ({row['due']})" if row.get("due") else label
+
+
+def _fit_bytes(text: str, limit: int) -> str:
+    """At most `limit` UTF-8 bytes, cut on a code point boundary, marked with an ellipsis when cut."""
+    raw = text.encode("utf-8")
+    if len(raw) <= limit:
+        return text
+    mark = "\u2026"
+    return raw[:limit - len(mark.encode("utf-8"))].decode("utf-8", "ignore").rstrip() + mark
+
+
+def focus_digest(root: Path, role_id: str, *, max_bytes: int = DIGEST_DEFAULT_BYTES, uid: Optional[int] = None,
+                 priority: str = "") -> str:
+    """A few plain lines a session hook can inject at start or after compaction: who the role is, the team
+    priority, the task, the next action, any blocker and what it owes. At most `max_bytes` UTF-8 bytes (clamped
+    to 120..2000). Fields are single lines with control and format characters removed. RoleError when the role's
+    files fail custody or the contract, exactly as a launch would refuse them."""
+    role_id = _role_id(role_id)
+    limit = max(DIGEST_BYTES_MIN, min(DIGEST_BYTES_MAX, int(max_bytes)))
+    role = read_role(root, role_id, uid)
+    if role["problems"]:
+        raise RoleError(f"{role_id}: {role['problems'][0]}")
+    mandate = _clean_text(role["role"].get("mandate", ""), 400)
+    mandate = _CLAUSE_RE.split(mandate, maxsplit=1)[0][:160].rstrip()
+    checkpoint = role["checkpoint"]
+    lines = [f"Role: {role_id}" + (f" \u2014 {mandate}" if mandate else "")]
+    priority = _clean_text(priority, 160)
+    if priority:
+        lines.append(f"Priority: {priority}")
+    lines.append(f"Task: {_clean_text(role['task'], 160) or 'none'}")
+    lines.append(f"Next: {_clean_text(checkpoint.get('next action', ''), 240) or 'none'}")
+    blocker = _clean_text(checkpoint.get("blocker", ""), 160)
+    if blocker and blocker.lower() not in NO_VALUE:
+        lines.append(f"Blocker: {blocker}")
+    if role["owed"]:
+        lines.append("Owed: " + "; ".join(_owed_label(row) for row in role["owed"]))
+    return _fit_bytes("\n".join(lines), limit)
 
 
 # ---- promoting a durable correction into role.md ----

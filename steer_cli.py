@@ -3364,6 +3364,99 @@ def _fmt_owed_age(seconds: Any) -> str:
     return f"{days}d {rem_h}h" if rem_h else f"{days}d"
 
 
+ROLE_ID_ENV = "STEER_ROLE_ID"
+
+
+def _role_priority(workspace: str, *, override_user: Optional[str], snapshot_base_dir: Path,
+                   db_path: Optional[Path]) -> str:
+    """The role's workspace priority text, best effort: the operator reads desk.db read-only, a workspace account
+    reads its own snapshot. Anything unavailable or unreadable is simply no priority."""
+    import focus_state
+
+    try:
+        _, caller_biz = resolve_caller_identity(override_user)
+        if not workspace:
+            return ""
+        if caller_biz is not None:
+            if workspace != caller_biz:
+                return ""
+            record = focus_state.priority_record(read_business_snapshot(caller_biz, snapshot_base_dir=snapshot_base_dir).get("priority"))
+        else:
+            path = Path(db_path) if db_path is not None else steer_paths.state_dir() / "desk.db"
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+                record = focus_state.read_priorities(conn).get(workspace)
+        return record["text"] if record else ""
+    except Exception:  # noqa: BLE001 - the priority is optional; a digest never fails for it
+        return ""
+
+
+def run_role_digest(args: argparse.Namespace, *, override_user: Optional[str], snapshot_base_dir: Path,
+                    db_path: Optional[Path]) -> int:
+    """`steer role digest`: read-only and 0-token. Hook formats are fail-safe: unless --strict, any problem
+    prints {} and exits 0, so a session-start or compaction hook can never stop the agent from starting."""
+    import role_contract
+
+    hook = args.format != "text"
+    try:
+        role_id = args.role or os.environ.get(ROLE_ID_ENV, "")
+        if not role_id:
+            raise role_contract.RoleError(f"name a role, or set {ROLE_ID_ENV}")
+        root = role_contract.roles_root()
+        role = role_contract.read_role(root, role_contract._role_id(role_id))
+        priority = _role_priority(role["workspace"], override_user=override_user,
+                                  snapshot_base_dir=snapshot_base_dir, db_path=db_path)
+        digest = role_contract.focus_digest(root, role_id, max_bytes=args.max_bytes, priority=priority)
+    except Exception as exc:  # noqa: BLE001 - hooks must never break a session
+        if hook and not args.strict:
+            print("{}")
+            return 0
+        reason = str(exc) if isinstance(exc, role_contract.RoleError) else f"digest unavailable ({type(exc).__name__})"
+        if args.json:
+            print(json.dumps({"ok": False, "error": reason}, ensure_ascii=False))
+        else:
+            sys.stderr.write(f"steer error: {reason}\n")
+        return 1
+    if args.format in ("claude", "codex"):
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": digest}},
+                         ensure_ascii=False))
+    elif args.format == "agy":
+        print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": digest}}]}, ensure_ascii=False))
+    elif args.json:
+        print(json.dumps({"ok": True, "role": role_id, "digest": digest, "bytes": len(digest.encode("utf-8"))},
+                         ensure_ascii=False, indent=2))
+    else:
+        print(digest)
+    return 0
+
+
+def run_focus_stale(args: argparse.Namespace, *, caller_biz: Optional[str], db_path: Optional[Path]) -> int:
+    """`steer focus stale`: read-only and 0-token. With --preflight, exit 10 when nothing is stale (the quiet
+    preflight convention: no wake) and 0 when at least one workspace is."""
+    import focus_state
+
+    if caller_biz is not None:
+        raise SteerError("steer focus stale runs as the operator")
+    if not (0 < args.hours <= 24 * 365):
+        raise SteerError("--hours must be more than 0 and at most a year")
+    owner = supplied_owner_filter(args)
+    if owner is not None and owner not in ALL_OWNERS:
+        raise SteerError(f"unknown workspace: {owner!r}")
+    owners = None if owner is None else [owner]
+    directory = Path(db_path).parent if db_path is not None else steer_paths.state_dir()
+    stale = focus_state.stale_focus_owners(directory, max_age_hours=args.hours, owners=owners)
+    if args.json:
+        print(json.dumps({"ok": True, "hours": args.hours, "stale": stale}, ensure_ascii=False, indent=2))
+    elif not stale:
+        print(f"No workspace focus older than {args.hours:g}h")
+    else:
+        for row in stale:
+            age = "never set" if row["age_hours"] is None else f"{row['age_hours']:g}h old"
+            print(f"{row['owner']}: focus {age}")
+    if args.preflight:
+        return 0 if stale else 10
+    return 0
+
+
 def handle_priority(
     args: argparse.Namespace, *, caller_biz: Optional[str], snapshot_base_dir: Path,
     db_path: Optional[Path], herdr_app_home: Optional[Path], runner: Callable[..., Any],
@@ -4541,6 +4634,13 @@ def build_parser() -> argparse.ArgumentParser:
         if verb == "projects":
             sp.add_argument("--file", default=None, help="steer-focus-projects.v1 JSON rows from your collector ('-' = stdin)")
             sp.add_argument("--clear", action="store_true", help="Remove this workspace's project rows")
+    f_stale = focus_sub.add_parser("stale", help="Read-only: workspaces whose Current Focus was not set recently")
+    f_stale.add_argument("--owner", action=OwnerSelector, default=None,
+                         help="Check this workspace only (no focus at all counts as stale). Default: every saved focus")
+    f_stale.add_argument("--hours", type=float, default=24.0, help="Stale after this many hours (default 24)")
+    f_stale.add_argument("--preflight", action="store_true",
+                         help="Quiet-preflight exit: 10 when nothing is stale, 0 when at least one workspace is")
+    f_stale.add_argument("--json", action="store_true")
 
     p_ack = sub.add_parser("ack", help="Silently update a Waiting item's status in plain English, or clear it with --done")
     p_ack.add_argument("code", help="Existing same-owner card code (e.g. CS212)")
@@ -4719,6 +4819,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_role = sub.add_parser("role", help="Standing roles under the role contract")
     rolesub = p_role.add_subparsers(dest="role_cmd", required=True)
+    r_dig = rolesub.add_parser("digest", help="Read-only: the role's focus digest (role, priority, task, next, owed) for a session hook")
+    r_dig.add_argument("role", nargs="?", default=None, help=f"Role ID (default: ${ROLE_ID_ENV})")
+    r_dig.add_argument("--max-bytes", type=int, default=700, help="UTF-8 byte cap, clamped to 120..2000 (default 700)")
+    r_dig.add_argument("--format", choices=("text", "claude", "codex", "agy"), default="text",
+                       help="text, or a SessionStart hook payload; hook formats print {} instead of failing")
+    r_dig.add_argument("--strict", action="store_true", help="Hook formats fail (exit 1) on a missing or broken role")
+    r_dig.add_argument("--json", action="store_true", help="With --format text: {ok, role, digest, bytes}")
     r_pro = rolesub.add_parser("promote", help="Propose a durable correction as a 1-tap Decision, or --apply it to role.md")
     r_pro.add_argument("role", help="Role ID (its exact hc terminal name)")
     r_pro.add_argument("--rule", required=True, help="The standing rule: one plain-text line, at most 240 characters")
@@ -4983,6 +5090,8 @@ def main(
 ) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.cmd == "role" and args.role_cmd == "digest":
+        return run_role_digest(args, override_user=override_user, snapshot_base_dir=snapshot_base_dir, db_path=db_path)
     caller_user, caller_biz = resolve_caller_identity(override_user)
     try:
         # A blank --owner / --business is refused for every verb, before any default or "no filter" can replace it.
@@ -4994,6 +5103,8 @@ def main(
             )
         if args.cmd not in ("visual", "version", "schema", "changelog") and not is_remote_readonly and caller_biz is None and caller_user != OPERATOR_USERNAME:
             raise SteerError(f"unsupported caller identity {caller_user!r}; run as {OPERATOR_USERNAME} or an allowlisted <workspace>-agent")
+        if args.cmd == "focus" and args.focus_cmd == "stale":
+            return run_focus_stale(args, caller_biz=caller_biz, db_path=db_path)
         if args.cmd in ("init", "doctor"):
             import steer_setup
 

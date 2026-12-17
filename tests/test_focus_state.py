@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import functools
+import io
 import json
 import os
 import sys
@@ -246,6 +249,92 @@ class FocusStateTests(unittest.TestCase):
         self.assertEqual(pers["queued"], [])
         self.assertEqual(pers["shipped"], [])
         self.assertEqual(snap["steer_counts"]["personal"], 0)
+
+
+class FocusStaleTests(unittest.TestCase):
+    """`stale_focus_owners` and `steer focus stale`: a 0-token freshness check over focus.json."""
+
+    NOW = dt.datetime(2026, 12, 17, 12, 0, tzinfo=dt.timezone.utc)
+    _write_focus = FocusStateTests._write_focus
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="steer-focus-")
+        self.addCleanup(self.tmp.cleanup)
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.state_dir.mkdir(mode=0o700)
+        import steer_cli
+
+        self.cli = steer_cli
+        self.a, self.b, self.c = sorted(steer_cli.ALL_OWNERS)[:3]
+
+    def ago(self, hours: float) -> str:
+        return (self.NOW - dt.timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
+
+    def stale(self, **kw):
+        return focus_state.stale_focus_owners(self.state_dir, now=self.NOW, **kw)
+
+    def test_fresh_old_missing_and_unparseable_times(self) -> None:
+        self._write_focus({"owners": {
+            self.a: {"headline": "fresh", "updated_at": self.ago(1)},
+            self.b: {"headline": "old", "updated_at": self.ago(50)},
+            self.c: {"headline": "never stamped"},
+        }})
+        self.assertEqual(self.stale(owners=None), [
+            {"owner": self.c, "updated_at": None, "age_hours": None, "stale_days": None},
+            {"owner": self.b, "updated_at": self.ago(50), "age_hours": 50.0, "stale_days": 2},
+        ])
+        self._write_focus({"owners": {self.a: {"headline": "x", "updated_at": "yesterday"},
+                                      self.b: {"headline": "y", "updated_at": "2026-12-17T10:00:00"},
+                                      self.c: {"headline": "z", "updated_at": self.ago(24)}}})
+        self.assertEqual([(r["owner"], r["updated_at"]) for r in self.stale(owners=None)],
+                         [(self.a, "yesterday"), (self.b, "2026-12-17T10:00:00")])
+        self.assertEqual([r["owner"] for r in self.stale(owners=None, max_age_hours=23.9)], [self.a, self.b, self.c])
+
+    def test_named_owners_are_each_checked_and_others_ignored(self) -> None:
+        self._write_focus({"owners": {self.a: {"headline": "fresh", "updated_at": self.ago(1)},
+                                      self.b: {"headline": "old", "updated_at": self.ago(30)}}})
+        self.assertEqual(self.stale(owners=[self.a]), [])
+        self.assertEqual(self.stale(owners=[self.a, self.c]),
+                         [{"owner": self.c, "updated_at": None, "age_hours": None, "stale_days": None}])
+        # The focus.json path itself works as well as its directory.
+        self.assertEqual(focus_state.stale_focus_owners(self.state_dir / "focus.json", now=self.NOW, owners=[self.b]),
+                         [{"owner": self.b, "updated_at": self.ago(30), "age_hours": 30.0, "stale_days": 1}])
+
+    def test_an_unsafe_focus_file_is_read_as_empty(self) -> None:
+        self._write_focus({"owners": {self.a: {"headline": "fresh", "updated_at": self.ago(1)}}}, mode=0o666)
+        self.assertEqual(self.stale(owners=None), [])
+        self.assertEqual([r["owner"] for r in self.stale(owners=[self.a])], [self.a])
+
+    def run_cli(self, *argv: str, user=None):
+        out = io.StringIO()
+        pinned = functools.partial(focus_state.stale_focus_owners, now=self.NOW)
+        with mock.patch.object(focus_state, "stale_focus_owners", pinned):
+            with contextlib.redirect_stdout(out):
+                rc = self.cli.main(["focus", "stale", *argv], override_user=user or self.cli.OPERATOR_USERNAME,
+                                   db_path=self.state_dir / "desk.db")
+        return rc, out.getvalue()
+
+    def test_cli_preflight_exit_codes_and_output(self) -> None:
+        self._write_focus({"owners": {self.a: {"headline": "fresh", "updated_at": self.ago(1)},
+                                      self.b: {"headline": "old", "updated_at": self.ago(30)}}})
+        self.assertEqual(self.run_cli("--owner", self.a, "--preflight"), (10, "No workspace focus older than 24h\n"))
+        self.assertEqual(self.run_cli("--preflight"), (0, f"{self.b}: focus 30h old\n"))
+        self.assertEqual(self.run_cli("--owner", self.c, "--preflight"), (0, f"{self.c}: focus never set\n"))
+        self.assertEqual(self.run_cli("--hours", "48", "--preflight")[0], 10)
+        self.assertEqual(self.run_cli("--owner", self.a), (0, "No workspace focus older than 24h\n"))
+        rc, out = self.run_cli("--json", "--owner", self.b)
+        self.assertEqual((rc, json.loads(out)), (0, {"ok": True, "hours": 24.0, "stale": [
+            {"owner": self.b, "updated_at": self.ago(30), "age_hours": 30.0, "stale_days": 1}]}))
+
+    def test_cli_refuses_unknown_owners_bad_hours_and_workspace_callers(self) -> None:
+        for argv in (["--owner", "not-a-workspace"], ["--owner", ""], ["--hours", "0"], ["--hours", "nan"],
+                     ["--hours", "100000"]):
+            rc, out = self.run_cli("--json", *argv)
+            self.assertEqual(rc, 1, argv)
+            self.assertFalse(json.loads(out)["ok"], argv)
+        biz = sorted(self.cli.ALLOWLISTED_BUSINESSES)[0]
+        rc, out = self.run_cli("--json", "--preflight", user=f"{biz}-agent")
+        self.assertEqual((rc, json.loads(out)), (1, {"ok": False, "error": "steer focus stale runs as the operator"}))
 
 
 if __name__ == "__main__":

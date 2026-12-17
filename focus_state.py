@@ -12,7 +12,7 @@ import secrets
 import sqlite3
 import stat
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
 
 import boxes_state
 from steer_validate import LOCAL_PATH_RE, credential_like, credential_like_with_urls
@@ -406,6 +406,43 @@ def read_priorities(conn: sqlite3.Connection) -> Dict[str, Dict[str, str]]:
 
 def priority_suffix(record: Optional[Dict[str, str]]) -> str:
     return f"\nCurrent team priority: {record['text']}" if record else ""
+
+
+# ---- Freshness: a 0-token check that each workspace's Current Focus was set recently ----
+
+FOCUS_STALE_HOURS = 24.0
+
+
+def stale_focus_owners(
+    focus_path: Path,
+    *,
+    max_age_hours: float = FOCUS_STALE_HOURS,
+    owners: Optional[Sequence[str]] = None,
+    now: Optional[dt.datetime] = None,
+) -> List[Dict[str, Any]]:
+    """Owners whose focus `updated_at` is missing, unparseable or older than max_age_hours, oldest first, as
+    {"owner", "updated_at", "age_hours", "stale_days"} (age and days are None when there is no usable time).
+    Read-only, through the fail-closed reader. `focus_path` is the state directory or its focus.json. Named
+    owners are each checked, so one with no entry at all is stale; otherwise every owner with an entry is."""
+    path = Path(focus_path)
+    directory = path.parent if path.name == FOCUS_FILENAME else path
+    named = None if owners is None else sorted({str(o or "").strip().lower() for o in owners} - {""})
+    entries = load_focus_state(directory, allowed_owners=named) if named is not None else load_focus_state(directory)
+    now = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
+    limit = max(0.0, float(max_age_hours))
+    stale: List[Dict[str, Any]] = []
+    for owner in (named if named is not None else sorted(entries)):
+        if not _OWNER_RE.fullmatch(owner):
+            continue
+        raw = (entries.get(owner) or {}).get("updated_at")
+        stamp = parse_feed_time(raw)
+        if stamp is None:
+            stale.append({"owner": owner, "updated_at": raw or None, "age_hours": None, "stale_days": None})
+            continue
+        age = max(0.0, (now - stamp).total_seconds() / 3600)
+        if age > limit:
+            stale.append({"owner": owner, "updated_at": raw, "age_hours": round(age, 1), "stale_days": int(age // 24)})
+    return sorted(stale, key=lambda row: (row["age_hours"] is not None, -(row["age_hours"] or 0), row["owner"]))
 
 
 # ---- Project rows: a business's own collector publishes facts per project, beside (never inside) the headline ----
