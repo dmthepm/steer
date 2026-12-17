@@ -1440,7 +1440,10 @@ def delivery_reason(raw: Any) -> str:
         ("not found", "terminal not found"), ("not live", "terminal not live"),
         ("timed out", "transport timed out"), ("timeout", "transport timed out"),
         ("busy", "agent busy"), ("state=working", "agent busy"),
-        ("state=blocked", "agent blocked"), ("verification", "target verification failed"),
+        ("state=blocked", "agent blocked"), ("agent is blocked", "agent blocked"),
+        ("state=error", "agent errored"), ("agent is error", "agent errored"),
+        ("state=offline", "agent offline"), ("agent is offline", "agent offline"),
+        ("verification", "target verification failed"),
         ("verify", "target verification failed"), ("mismatch", "target mismatch"),
         ("expired", "delivery expired"), ("stale", "stale delivery claim"),
     ):
