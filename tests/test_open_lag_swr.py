@@ -190,6 +190,45 @@ def snapshot(collected_at):
             "machine": {"psi": {}, "ram": {}, "swap": {"used_pct": None}, "disks": []}}
 
 
+class CachedFailedProbeTests(unittest.TestCase):
+    """A failed probe (gate-prompt non-zero) is not a verdict, and a cache hit inside the TTL must not make it one."""
+
+    def test_a_repeat_read_of_a_failed_probe_keeps_it_unanswered_and_the_old_working_row(self):
+        gate_calls = []
+
+        def run(cmd, **kw):
+            if cmd[1:] == ["ls", "--json"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"terminals": [
+                    {"address": "t20", "name": LOCAL[1], "state": "live"}]}))
+            gate_calls.append(cmd)
+            return mock.Mock(returncode=2, stdout="")
+
+        reports = []
+
+        def provider(targets, *, report=None):
+            got = system_status.collect_verified_waiting_meta(targets, report=report)
+            reports.append({k: (set(v) if isinstance(v, set) else v) for k, v in report.items()})
+            return got
+        app = fake_app(provider)
+        seed(app, {LOCAL: IDLE, REMOTE: WORKING}, age=30)
+        want = tuple(sorted((LOCAL, REMOTE)))
+        with mock.patch.dict(system_status._WAIT_META_CACHE, {"key": None, "at": 0.0, "data": {}}), \
+                mock.patch.object(system_status, "_routes_local", side_effect=lambda owner: owner == LOCAL[0]), \
+                mock.patch.object(system_status.shutil, "which", return_value=sys.executable), \
+                mock.patch.object(system_status.subprocess, "run", side_effect=run), \
+                mock.patch.object(system_status, "_hc_get_foreground",
+                                  return_value=("idle", "claude", {"address": "t20", "state": "live", "labels": {}})):
+            for _ in range(2):
+                app._refresh_waiting_meta(want)
+            self.assertIsNotNone(system_status._WAIT_META_CACHE["key"], "the second read came from the cache")
+        self.assertEqual(len(gate_calls), 1, "one gate probe: the repeat read was a cache hit inside the TTL")
+        self.assertEqual(reports, [{"timed_out": False, "answered": {LOCAL}}] * 2)
+        self.assertEqual(app._waiting_snapshot["data"][REMOTE], WORKING, "the retained working row survives both reads")
+        self.assertEqual(app._waiting_snapshot["misses"], {REMOTE: 2})
+        app._waiting_meta([LOCAL, REMOTE])
+        self.assertFalse(app._last_waiting_status()["fresh"], "no new evidence: not fresh")
+
+
 class SystemSnapshotSwrTests(unittest.TestCase):
     KEY = (None, True, system_status.QUOTA_DIR)
 

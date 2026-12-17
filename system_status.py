@@ -2909,7 +2909,8 @@ def collect_verified_waiting_meta(
     cache_key = tuple(unique_targets)
     if _WAIT_META_CACHE.get("key") == cache_key and (now_mono - _WAIT_META_CACHE["at"]) < _WORK_CACHE_TTL_SEC:
         if report is not None:
-            report["answered"] = set(unique_targets)
+            # Only the pairs whose probes gave a verdict when this was cached: a failed probe stays unanswered.
+            report["answered"] = set(_WAIT_META_CACHE.get("answered") or ()) & set(unique_targets)
         return {k: dict(v) for k, v in _WAIT_META_CACHE["data"].items()}
 
     env = _clean_env()
@@ -3206,6 +3207,7 @@ def collect_verified_waiting_meta(
         _WAIT_META_CACHE["key"] = cache_key
         _WAIT_META_CACHE["at"] = now_mono
         _WAIT_META_CACHE["data"] = {k: dict(v) for k, v in result.items()}
+        _WAIT_META_CACHE["answered"] = set(answered)
     return result
 
 
