@@ -169,6 +169,10 @@ def check_quota(config, *, db_path, now):
                 return
             tracked = watch.get("windows", {})
             auth = watch.get("auth", {})
+            day = utc_day(now)
+            daily = watch.get("daily") if isinstance(watch.get("daily"), dict) and watch["daily"].get("day") == day else {}
+            baselines = dict(daily.get("baselines") or {})
+            burns = dict(daily.get("burns") or {})
             for provider, file in (("agy", "antigravity"), ("claude", "claude"), ("codex", "codex")):
                 if provider == "agy":
                     cache = system_status._read_json(system_status.quota_cache_path(root, file)) or {}
@@ -202,6 +206,7 @@ def check_quota(config, *, db_path, now):
                             living_alert(config, path, key, previous["subject"], True, "The quota window reset.")
                             tracked[key] = {**previous, "end": end, "state": "ok"}
                         continue
+                    track_daily_burn(baselines, burns, f"{pool['id']}:{name}", window.get("remaining_fraction"))
                     if state == "unknown":
                         # Usage unknown, but a future reset for an open alert whose window end was not yet
                         # known is still evidence: keep it, so the alert resolves on time if samples stop.
@@ -236,7 +241,84 @@ def check_quota(config, *, db_path, now):
                         # Same window and no new alert: keep the reset time learned now, so the open alert
                         # resolves when this window ends even if the provider stops reporting it.
                         tracked[key] = {**previous, "end": end}
-            _meta_write(conn, "quota_watch", {"sampled_at": now, "windows": tracked, "auth": auth})
+            _meta_write(conn, "quota_watch", {"sampled_at": now, "windows": tracked, "auth": auth,
+                                              "daily": {"day": day, "baselines": baselines, "burns": burns}})
+
+
+# ---- Daily burn cap: scheduled Playbook wakes pause once a pool has used runtime.daily_quota_cap_pct today ----
+
+DAILY_CAP_ALERT_META = "quota_daily_cap_alert"
+
+
+def utc_day(now):
+    return time.strftime("%Y-%m-%d", time.gmtime(now))
+
+
+def track_daily_burn(baselines, burns, key, remaining):
+    """Today's burn of one quota window in percentage points: used now minus the first use seen today. A use
+    below the baseline means the provider window reset, so the baseline restarts there."""
+    if type(remaining) not in (int, float) or not 0 <= remaining <= 1:
+        return
+    used = round((1 - remaining) * 100, 1)
+    base = baselines.get(key)
+    if type(base) not in (int, float) or used < base:
+        baselines[key] = base = used
+    burns[key] = round(used - base, 1)
+
+
+def daily_quota_cap(config):
+    """runtime.daily_quota_cap_pct as a float in 1..100, or None: the gate is off unless it is configured."""
+    raw = (config.get("runtime") or {}).get("daily_quota_cap_pct")
+    if type(raw) not in (int, float) or not math.isfinite(raw) or not 1 <= raw <= 100:
+        return None
+    return float(raw)
+
+
+def daily_cap_alert_key(pool):
+    return "quota:daily-cap:" + re.sub(r"[^a-z0-9.:-]", "-", str(pool).lower())[:80]
+
+
+def quota_gate_status(conn, config, *, now=None, db_path=None, alert=True):
+    """{"blocked", "pool", "burn_pct", "cap_pct"} for scheduled wakes, from the burns check_quota recorded today.
+    Blocked when any pool's burn today is at or over the cap; never blocked while the cap is unset. With alert, one
+    living alert per capped pool is raised when the gate closes and resolved when it opens (a new UTC day or a
+    provider reset); only a change is written, so every tick can ask."""
+    now = time.time() if now is None else now
+    cap = daily_quota_cap(config)
+    out = {"blocked": False, "pool": None, "burn_pct": None, "cap_pct": cap}
+    try:
+        watch = _meta_read(conn, "quota_watch")
+    except (ValueError, TypeError, RecursionError):
+        watch = {}
+    daily = watch.get("daily") if isinstance(watch, dict) else None
+    if cap is not None and isinstance(daily, dict) and daily.get("day") == utc_day(now) and isinstance(daily.get("burns"), dict):
+        over = sorted(((burn, key) for key, burn in daily["burns"].items()
+                       if isinstance(key, str) and type(burn) in (int, float) and burn >= cap), reverse=True)
+        if over:
+            out.update(blocked=True, pool=over[0][1], burn_pct=over[0][0])
+    if alert:
+        _sync_daily_cap_alert(conn, config, db_path, out)
+    return out
+
+
+def _sync_daily_cap_alert(conn, config, db_path, gate):
+    try:
+        previous = _meta_read(conn, DAILY_CAP_ALERT_META).get("pool")
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        previous = None
+    wanted = gate["pool"] if gate["blocked"] else None
+    if previous == wanted:
+        return
+    if db_path is None:
+        db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+    if previous:
+        living_alert(config, db_path, daily_cap_alert_key(previous), "Daily quota cap", True,
+                     "Today's quota use is back under the daily cap; scheduled Playbook wakes resume.")
+    if wanted:
+        living_alert(config, db_path, daily_cap_alert_key(wanted), "Daily quota cap reached", False,
+                     f"{wanted} has used {gate['burn_pct']:g} points today, at or over the {gate['cap_pct']:g}% daily cap. "
+                     "Scheduled Playbook wakes are skipped until it resets; health checks keep running.")
+    _meta_write(conn, DAILY_CAP_ALERT_META, {"pool": wanted})
 
 
 RESCUE_HEALTHY = ("idle", "working", "ready", "done")

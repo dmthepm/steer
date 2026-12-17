@@ -23,8 +23,9 @@ STATES = ("verified", "awaiting", "pending", "overdue", "interrupted", "failed",
 # States that do not block a required capability: it is set up correctly and its proof is not yet due or still
 # in flight. Every other state but verified does.
 NOT_YET_STATES = ("awaiting", "pending")
-USEFUL_OUTCOMES = ("quiet", "checked", "woken")
-IN_FLIGHT_STATUSES = ("running", "busy")
+USEFUL_OUTCOMES = ("quiet", "checked", "woken", "receipt-ok")
+# A delivered Playbook wake is still in flight until its agent leaves a receipt (or the receipt times out).
+IN_FLIGHT_STATUSES = ("running", "busy", "awaiting_receipt")
 # A running slot older than this was interrupted (the runner's own rule).
 INTERRUPTED_AFTER_SECONDS = 900
 # How long after a due time its run may take before the due time must be proven: three periods, at most this.

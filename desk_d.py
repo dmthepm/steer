@@ -2071,12 +2071,69 @@ def settle_scheduled_wake(conn: sqlite3.Connection, receipt: Dict[str, Any], *, 
         receipt["last_result"] = outcome
         return True
     receipt["last_result"] = outcome
-    receipt["status"] = {"woken": "woken", "uncertain": "ambiguous"}.get(outcome, "missed")
+    receipt["status"] = {"woken": "awaiting_receipt", "uncertain": "ambiguous"}.get(outcome, "missed")
     if outcome == "woken":
-        receipt["last_useful_at"] = receipt.get("last_run_at")
+        # Delivered is not done: the run counts once the woken agent leaves evidence (reconcile_playbook_receipt).
+        row = conn.execute("SELECT delivered_at FROM deliveries WHERE id = ? AND item_id IS NULL", (did,)).fetchone()
+        woken_at = row[0] if row is not None and isinstance(row[0], str) and _receipt_ts(row[0]) is not None else None
+        receipt["woken_at"] = woken_at or receipt.get("last_run_at")
     elif outcome == "gave-up":
         receipt["missed_runs"] = int(receipt.get("missed_runs") or 0) + 1
     return True
+
+
+# A Playbook wake is done when the woken agent leaves evidence after the wake: a card carrying the Playbook's
+# routine_id, or its standing role's checkpoint.md replaced. Without either by the timeout, the run is no_receipt.
+PLAYBOOK_RECEIPT_TIMEOUT_SEC = 2700
+
+
+def playbook_receipt_alert_key(routine_id: str) -> str:
+    return f"playbook-receipt:{routine_id}"
+
+
+def _receipt_ts(value: Any) -> Optional[float]:
+    try:
+        stamp = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return stamp.timestamp() if stamp.tzinfo else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def reconcile_playbook_receipt(conn: sqlite3.Connection, receipt: Dict[str, Any], *, routine_id: str,
+                               target_role: Optional[str] = None, roles_root: Optional[Path] = None,
+                               now_ts: float, timeout_sec: float = PLAYBOOK_RECEIPT_TIMEOUT_SEC) -> Optional[str]:
+    """Settle a receipt that is awaiting_receipt from read-only evidence, inside the caller's transaction:
+    "done" (a card with this routine_id created at or after woken_at, or the target role's custody-checked
+    checkpoint.md replaced after it; last_useful_at becomes the earliest such time), "no_receipt" (none by
+    timeout_sec after woken_at; counted in missed_runs), or None (still waiting, or not awaiting a receipt)."""
+    if receipt.get("status") != "awaiting_receipt":
+        return None
+    woken = _receipt_ts(receipt.get("woken_at"))
+    if woken is None:
+        woken = _receipt_ts(receipt.get("last_run_at"))
+    evidence: List[float] = []
+    if woken is not None:
+        for (created,) in conn.execute("SELECT created_at FROM items WHERE routine_id = ?", (routine_id,)):
+            ts = _receipt_ts(created)
+            if ts is not None and ts >= woken:
+                evidence.append(ts)
+        if target_role and roles_root is not None:
+            import role_contract
+            try:
+                role = role_contract.read_role(Path(roles_root), str(target_role))
+            except (OSError, ValueError):
+                role = None
+            if role is not None and not role["problems"] and isinstance(role["mtime"], (int, float)) and role["mtime"] > woken:
+                evidence.append(float(role["mtime"]))
+    if evidence:
+        receipt.update(status="done", last_result="receipt-ok",
+                       last_useful_at=dt.datetime.fromtimestamp(min(evidence), dt.timezone.utc).isoformat().replace("+00:00", "Z"))
+        return "done"
+    if woken is None or now_ts - woken >= timeout_sec:
+        receipt.update(status="no_receipt", last_result="no-receipt",
+                       missed_runs=int(receipt.get("missed_runs") or 0) + 1)
+        return "no_receipt"
+    return None
 
 
 def _scheduled_wake_runner(decision_id: Any) -> Optional[Tuple[Any, str, str]]:

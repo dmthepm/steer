@@ -653,7 +653,7 @@ def host_tiles(machine: Any) -> List[Dict[str, Any]]:
 
 # ---- Routines (HS231: read-only; the only action pre-fills a Steer note) ------------------------
 
-ROUTINE_CARE_STATUSES = ("error", "ambiguous", "timeout", "kill-failed", "mismatch")
+ROUTINE_CARE_STATUSES = ("error", "ambiguous", "timeout", "kill-failed", "mismatch", "no_receipt")
 _SIMPLE_DAILY_CRON_RE = re.compile(r"^(\d{1,2}) (\d{1,2}) \* \* \*$")
 _US_TZ_ABBR_RE = re.compile(r"^([A-Z]{1,2})[SD]T$")
 

@@ -229,8 +229,9 @@ class RunnerTests(unittest.TestCase):
             clock[0] += dt.timedelta(hours=2)
             drain.drain_deliveries()
             run = self.tick(now=SUNDAY + 2 * 3600 + 120)["runs"][0]
-        self.assertEqual((run["status"], run["last_result"]), ("woken", "woken"))
-        self.assertEqual(run["last_useful_at"], "2026-12-06T18:00:00Z")
+        # Delivered is not yet done: the run waits for its receipt (test_playbook_receipts.py).
+        self.assertEqual((run["status"], run["last_result"]), ("awaiting_receipt", "woken"))
+        self.assertEqual((run["woken_at"], run["last_useful_at"]), ("2026-12-06T20:01:00Z", None))
         self.assertEqual(run["missed_runs"], 0)
         self.assertEqual([s[1] for s in sent], ["ops-orchestrator"] * 3)
         self.assertEqual(self.wake_rows()[0]["status"], "delivered")
@@ -244,7 +245,7 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(result["runs"][0]["status"], "busy")
             for _ in range(3):
                 drain.drain_deliveries()
-            self.assertEqual(self.tick(now=SUNDAY + 60)["runs"][0]["status"], "woken")
+            self.assertEqual(self.tick(now=SUNDAY + 60)["runs"][0]["status"], "awaiting_receipt")
             for minute in range(2, 6):
                 self.assertEqual(self.tick(now=SUNDAY + minute * 60)["runs"], [])
                 drain.drain_deliveries()
@@ -376,7 +377,7 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(drain.retry_delivery(did)["status"], "queued")
             drain.drain_deliveries()
             run = self.tick(now=now + 11 * 60)["runs"][0]
-        self.assertEqual((run["status"], run["missed_runs"]), ("woken", 3))
+        self.assertEqual((run["status"], run["missed_runs"]), ("awaiting_receipt", 3))
         self.assertEqual(len(sent), 5)
 
     def queue_reply(self, at):
@@ -425,7 +426,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_overlapping_tick_sees_claim_before_wake(self):
         self.enable("evenings-back")
-        def overlapping_wake(spec, config):
+        def overlapping_wake(spec, config, priorities=None):
             self.assertEqual(self.tick()["runs"], [])
             return "woken"
         with mock.patch.object(runner, "preflight", return_value=0), mock.patch.object(runner, "wake", side_effect=overlapping_wake) as wake:

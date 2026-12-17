@@ -385,12 +385,17 @@ def preflight(spec):
         os.close(fd)
 
 
-def wake(spec, skill, config):
+def wake(spec, skill, config, priorities=None):
     """The wake request for tick() to queue with its claim. The delivery queue sends it over the same-UID,
-    foreground-process-verified local path (desk_d.DeskDaemon._scheduled_wake_transport)."""
+    foreground-process-verified local path (desk_d.DeskDaemon._scheduled_wake_transport). The card it asks for
+    carries the Playbook as its routine (the run's completion receipt), with the workspace's team priority."""
+    import focus_state
+
     workspace = next(w for w in config["workspaces"] if w["id"] == spec["workspace"])
     prompt = (f"Run the Steer Playbook {spec['id']}. Read SKILL.md at {json.dumps(str(skill))}. "
-              "Send at most one card. Propose changes only; obtain operator approval before mutations.")
+              f"Send at most one card, with --routine {spec['id']}. "
+              "Propose changes only; obtain operator approval before mutations.")
+    prompt += focus_state.priority_suffix((priorities or {}).get(workspace["id"]))
     return {"owner": workspace["id"], "target": workspace["orchestrator"], "prompt": prompt}
 
 
@@ -409,8 +414,13 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None, path=None):
     runs = []
     if not specs and (dry_run or not Path(db_path).exists()):
         return {"ok": True, "runs": [], "warnings": [], "dry_run": dry_run}
+    import preset_runner
+    import role_contract
+    roles_root = role_contract.roles_root()
+    verdicts = []
     uri = Path(db_path).resolve().as_uri() + ("?mode=ro" if dry_run else "?mode=rw")
     with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+        gate = preset_runner.gate_status(conn, config, now, alert=not dry_run)
         if not dry_run:
             # Every tick notes the definitions it sees (a targeted one, its own). An ordinary tick also settles a
             # wake a Playbook removed from the file still waits on: it never comes due again.
@@ -443,12 +453,19 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None, path=None):
                 previous = state.get(spec["id"], {})
                 settled = not dry_run and desk_d.settle_scheduled_wake(
                     conn, previous, still_due=slot == previous.get("slot"))
-                if settled:
+                verdict = None if dry_run else desk_d.reconcile_playbook_receipt(
+                    conn, previous, routine_id=spec["id"], target_role=previous.get("target"), roles_root=roles_root,
+                    now_ts=now)
+                if settled or verdict:
+                    settled = True
                     save_runs(conn, state)
                     runs.append(dict(previous))
+                    if verdict:
+                        verdicts.append((spec["id"], verdict))
                 if (slot is None or (isinstance(previous.get("slot"), str) and slot <= previous["slot"])
-                        or (not dry_run and previous.get("status") == "busy")):
-                    # Not due, already claimed, or a wake still mid-send: one wake per Playbook at a time.
+                        or (not dry_run and previous.get("status") in ("busy", "awaiting_receipt"))):
+                    # Not due, already claimed, or a wake still mid-send or awaiting its receipt: one wake per
+                    # Playbook at a time.
                     if not dry_run:
                         conn.commit() if settled else conn.rollback()
                     continue
@@ -473,13 +490,16 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None, path=None):
                 skill = resolve_skill(spec["skill"])
                 outcome = "missing-skill" if skill is None else preflight(spec)
                 if outcome == "actionable" and not dry_run:
-                    outcome = wake(spec, skill, config)
-                    if isinstance(outcome, dict):
-                        request, outcome = outcome, "queued"
+                    if gate.get("blocked"):
+                        outcome = "quota_skipped"  # over today's quota cap: the slot is recorded, no wake is queued
+                    else:
+                        outcome = wake(spec, skill, config, preset_runner.read_priorities(conn))
+                        if isinstance(outcome, dict):
+                            request, outcome = outcome, "queued"
             except Exception:
                 outcome = "error"
-            row.update(last_result=outcome, status={"uncertain": "ambiguous", "busy": "error",
-                                                    "queued": "busy"}.get(outcome, outcome))
+            row.update(last_result="quota-cap" if outcome == "quota_skipped" else outcome,
+                       status={"uncertain": "ambiguous", "busy": "error", "queued": "busy"}.get(outcome, outcome))
             if outcome in ("quiet", "woken"):
                 row["last_useful_at"] = row["last_run_at"]
             if not dry_run:
@@ -493,16 +513,22 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None, path=None):
                             row["delivery_id"] = desk_d.enqueue_scheduled_wake(
                                 conn, request["owner"], request["target"], request["prompt"],
                                 desk_d.scheduled_wake_key("playbook", spec["id"], slot), now)
+                            row["target"] = request["target"]
                         state[spec["id"]] = row
                         save_runs(conn, state)
                         conn.commit()
+                        if outcome == "quiet":
+                            verdicts.append((spec["id"], "quiet"))
                     else:
                         conn.rollback()
                 except Exception:
                     conn.rollback()
                     raise
             runs.append(row)
-    return {"ok": all(r["status"] in ("quiet", "woken", "actionable", "busy") for r in runs),
+    if not dry_run:
+        preset_runner.settle_receipt_alerts(config, db_path, verdicts)
+    return {"ok": all(r["status"] in ("quiet", "woken", "actionable", "busy", "awaiting_receipt", "done", "quota_skipped")
+                      for r in runs),
             "runs": runs, "warnings": [], "dry_run": dry_run}
 
 

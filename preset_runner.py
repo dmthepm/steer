@@ -13,6 +13,8 @@ from zoneinfo import ZoneInfo
 import steer_presets as presets
 
 RUNS_KEY = "routine_preset_runs"
+# Presets that run a check themselves and never wake an agent, so they never owe a receipt.
+CHECK_PRESETS = ("host-pressure", "agent-blocked", "release-updates", "agent-currency")
 
 
 def read_runs(conn):
@@ -98,9 +100,13 @@ def preflight(pid, conn, db_path, now):
     raise ValueError("unknown preflight")
 
 
-def wake(spec, config):
+def wake(spec, config, priorities=None):
     """The wake request for tick() to queue with its claim. The delivery queue sends it over the same-UID,
-    foreground-process-verified local path (desk_d.DeskDaemon._scheduled_wake_transport)."""
+    foreground-process-verified local path (desk_d.DeskDaemon._scheduled_wake_transport). The card it asks for
+    carries the Playbook as its routine, which is the run's completion receipt; the workspace's team priority
+    rides along like a role wake's."""
+    import focus_state
+
     owner = config.get("system_owner") or config.get("local_owner")
     ws = next((w for w in config.get("workspaces", []) if w["id"] == owner), None)
     if ws is None:
@@ -109,9 +115,52 @@ def wake(spec, config):
     if not skill.is_file():
         return "error"
     prompt = (f"Run the Steer {spec['id']} Playbook. Its read-only preflight found work. "
-              f"Read {skill}. Send at most one approval card for this run. "
+              f"Read {skill}. Send at most one approval card for this run, with --routine {spec['id']}. "
               "Propose changes only; do not mutate settings, files or close cards before operator approval.")
+    prompt += focus_state.priority_suffix((priorities or {}).get(owner))
     return {"owner": owner, "target": ws["orchestrator"], "prompt": prompt}
+
+
+def read_priorities(conn):
+    """Team priorities for wake prompts; a wake never fails for want of one."""
+    import focus_state
+
+    try:
+        return focus_state.read_priorities(conn)
+    except (sqlite3.Error, ValueError, TypeError):
+        return {}
+
+
+def gate_status(conn, config, now, *, alert):
+    """The daily quota gate for this tick; an unreadable gate never blocks a wake."""
+    import steer_guards
+
+    try:
+        return steer_guards.quota_gate_status(conn, config, now=now, alert=alert)
+    except Exception:
+        return {"blocked": False}
+
+
+def settle_receipt_alerts(config, db_path, verdicts):
+    """Raise or resolve each Playbook's one receipt alert, after the tick's transactions have committed."""
+    import desk_d
+    import steer_guards
+    from system_tiles import routine_label
+
+    for routine_id, verdict in verdicts:
+        key = desk_d.playbook_receipt_alert_key(routine_id)
+        subject = f"{routine_label(routine_id)} Playbook left no receipt"
+        try:
+            if verdict == "no_receipt":
+                steer_guards.living_alert(
+                    config, db_path, key, subject, False,
+                    "Its wake was delivered, but no card for this routine and no checkpoint update followed "
+                    f"within {desk_d.PLAYBOOK_RECEIPT_TIMEOUT_SEC // 60} minutes.")
+            else:
+                steer_guards.living_alert(config, db_path, key, subject, True,
+                                          "Its latest run finished with a receipt or found nothing to do.")
+        except Exception:
+            pass  # An alert is best effort; the receipt itself already records the outcome.
 
 
 def execute(spec, conn, db_path, config, now, dry_run):
@@ -149,7 +198,7 @@ def execute(spec, conn, db_path, config, now, dry_run):
         return "quiet"
     if rc != 0:
         return "error"
-    return "actionable" if dry_run else wake(spec, config)
+    return "actionable" if dry_run else wake(spec, config, read_priorities(conn))
 
 
 def tick(db_path, config, *, now=None, dry_run=False, only=None):
@@ -178,8 +227,12 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None):
             pass  # Another scheduled tick owns the quota watch.
         except (OSError, ValueError, sqlite3.Error):
             quota_warning.append("quota watch unavailable")
+    import role_contract
+    roles_root = role_contract.roles_root()
+    verdicts = []
     # closing() closes the connection; the inner `conn` context keeps sqlite3's commit-or-rollback on exit.
     with contextlib.closing(sqlite3.connect(path.as_uri() + ("?mode=ro" if dry_run else "?mode=rw"), uri=True, timeout=2)) as conn, conn:
+        gate = gate_status(conn, config, now, alert=not dry_run)
         for spec in presets.PRESET_SPECS:
             if only and spec["id"] != only:
                 continue
@@ -192,12 +245,18 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None):
                 prev = state.get(spec["id"], {})
                 prev_slot = prev.get("slot")
                 settled = not dry_run and desk_d.settle_scheduled_wake(conn, prev, still_due=slot == prev_slot)
-                if settled:
+                verdict = None if dry_run else desk_d.reconcile_playbook_receipt(
+                    conn, prev, routine_id=spec["id"], target_role=prev.get("target"), roles_root=roles_root, now_ts=now)
+                if settled or verdict:
+                    settled = True
                     save_runs(conn, state)
                     runs.append(dict(prev))
+                    if verdict:
+                        verdicts.append((spec["id"], verdict))
                 if (slot is None or (isinstance(prev_slot, str) and slot <= prev_slot)
-                        or (not dry_run and prev.get("status") == "busy")):
-                    # Not due, already claimed, or a wake still mid-send: one wake per Playbook at a time.
+                        or (not dry_run and prev.get("status") in ("busy", "awaiting_receipt"))):
+                    # Not due, already claimed, or a wake still mid-send or awaiting its receipt: one wake per
+                    # Playbook at a time.
                     if not dry_run:
                         conn.commit() if settled else conn.rollback()
                     continue
@@ -218,13 +277,14 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None):
             try:
                 row["status"] = execute(spec, conn, path, config, now, dry_run)
                 if isinstance(row["status"], dict):
-                    request, row["status"] = row["status"], "queued"
+                    # Over today's quota cap the slot is recorded and no wake is queued (no tokens burned).
+                    request, row["status"] = (None, "quota_skipped") if gate.get("blocked") else (row["status"], "queued")
                 if row["status"] in ("quiet", "checked", "woken"):
                     row["last_useful_at"] = row["last_run_at"]
             except Exception:
                 # Do not store exception text: external errors can contain paths or credentials.
                 row["status"] = "error"
-            row["last_result"] = row["status"]
+            row["last_result"] = "quota-cap" if row["status"] == "quota_skipped" else row["status"]
             # Use the existing UI care states while retaining the exact delivery outcome.
             row["status"] = {"uncertain": "ambiguous", "busy": "error", "queued": "busy"}.get(row["status"], row["status"])
             if not dry_run:
@@ -238,20 +298,25 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None):
                             row["delivery_id"] = desk_d.enqueue_scheduled_wake(
                                 conn, request["owner"], request["target"], request["prompt"],
                                 desk_d.scheduled_wake_key("preset", spec["id"], slot), now)
+                            row["target"] = request["target"]
                         state[spec["id"]] = row
                         save_runs(conn, state)
                         conn.commit()
+                        if row["status"] == "quiet" and spec["id"] not in CHECK_PRESETS:
+                            verdicts.append((spec["id"], "quiet"))
                     else:
                         conn.rollback()
                 except Exception:
                     conn.rollback()
                     raise
             runs.append(row)
+    if not dry_run:
+        settle_receipt_alerts(config, path, verdicts)
     import user_playbooks
     try:
         custom = user_playbooks.tick(db_path, config, now=now, dry_run=dry_run) if only is None else {
             "ok": True, "runs": [], "warnings": []}
     except (OSError, ValueError, sqlite3.Error):
         custom = {"ok": False, "runs": [], "warnings": ["playbooks runner unavailable"]}
-    return {"ok": all(r["status"] not in ("error", "ambiguous", "missed") for r in runs) and custom["ok"] and not quota_warning,
+    return {"ok": all(r["status"] not in ("error", "ambiguous", "missed", "no_receipt") for r in runs) and custom["ok"] and not quota_warning,
             "runs": runs + custom["runs"], "warnings": custom["warnings"] + quota_warning, "dry_run": dry_run}

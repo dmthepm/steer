@@ -336,7 +336,7 @@ class PlaybooksTests(unittest.TestCase):
             self.assertEqual(self.tick()["runs"][0]["status"], "busy")
             local.assert_not_called()  # the tick only queues; the delivery queue sends
             drain.drain_deliveries()
-            self.assertEqual(self.tick(now=NOW + 60)["runs"][0]["status"], "woken")
+            self.assertEqual(self.tick(now=NOW + 60)["runs"][0]["status"], "awaiting_receipt")
             gate.assert_not_called()
             used, target, prompt, _env = local.call_args.args
             self.assertTrue(used.single_user and used.verify_local_proc)
@@ -378,8 +378,9 @@ class PlaybooksTests(unittest.TestCase):
             clock[0] += dt.timedelta(minutes=10)
             drain.drain_deliveries()
             run = self.tick(now=NOW + 11 * 60)["runs"][0]
-            self.assertEqual((run["status"], run["last_result"], run["missed_runs"]), ("woken", "woken", 0))
-            self.assertEqual(self.read()["morning-brief"]["last_useful_at"], "2026-12-06T18:00:00Z")
+            self.assertEqual((run["status"], run["last_result"], run["missed_runs"]), ("awaiting_receipt", "woken", 0))
+            receipt = self.read()["morning-brief"]
+            self.assertEqual((receipt["woken_at"], receipt["last_useful_at"]), ("2026-12-06T18:10:00Z", None))
             for minute in (12, 20, 40):
                 self.assertEqual(self.tick(now=NOW + minute * 60)["runs"], [])
                 drain.drain_deliveries()
@@ -401,10 +402,10 @@ class PlaybooksTests(unittest.TestCase):
             self.assertEqual((run["status"], run["missed_runs"]), ("busy", 1))
             clock[0] = dt.datetime.fromtimestamp(NOW + 86400, dt.timezone.utc)
             drain.drain_deliveries()
-            self.assertEqual(self.tick(now=NOW + 86400 + 60)["runs"][0]["status"], "woken")
+            self.assertEqual(self.tick(now=NOW + 86400 + 60)["runs"][0]["status"], "awaiting_receipt")
         self.assertEqual(len(sent), 2)
         listed = pb.inspect(CONFIG, self.db, now=NOW + 86400 + 60)["playbooks"][0]
-        self.assertEqual((listed["status"], listed["missed_runs"]), ("woken", 1))
+        self.assertEqual((listed["status"], listed["missed_runs"]), ("awaiting_receipt", 1))
 
     def test_drain_after_catchup_before_the_tick_sends_nothing_and_counts_missed(self):
         self.write(catchup_minutes=5)
@@ -557,7 +558,7 @@ class PlaybooksTests(unittest.TestCase):
             drains[0].drain_deliveries()
             run = self.tick(now=NOW + 120)["runs"][0]
         self.assertEqual(sent, ["reply", "wake", "wake"])
-        self.assertEqual((run["status"], run["missed_runs"]), ("woken", 0))
+        self.assertEqual((run["status"], run["missed_runs"]), ("awaiting_receipt", 0))
 
     def test_reassigned_playbook_withdraws_the_old_wake_and_wakes_the_new_target_only_by_its_own_claim(self):
         self.write()
@@ -576,7 +577,7 @@ class PlaybooksTests(unittest.TestCase):
             drain.drain_deliveries()
             run = self.tick(now=NOW + 86400 + 60)["runs"][0]
         self.assertEqual(sent, ["project-orchestrator"])
-        self.assertEqual((run["status"], run["missed_runs"]), ("woken", 1))
+        self.assertEqual((run["status"], run["missed_runs"]), ("awaiting_receipt", 1))
 
     def test_tick_settles_a_removed_playbooks_held_wake_even_with_no_file(self):
         self.write()
