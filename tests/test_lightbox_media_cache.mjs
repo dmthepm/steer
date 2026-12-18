@@ -85,7 +85,7 @@ function setup({ fetchable = true } = {}) {
     requestAnimationFrame: fn => fn(),
     setTimeout(fn, ms) { timers.push({ fn, ms, live: true }); return timers.length; },
     clearTimeout(id) { if (id && timers[id - 1]) timers[id - 1].live = false; },
-    Image: class { set src(v) { decoded.push(v); } decode() { ctx.onDecode?.(); return Promise.resolve(); } },
+    Image: class { set src(v) { decoded.push(v); } decode() { ctx.onDecode?.(); return ctx.decodeGate || Promise.resolve(); } },
   };
   if (fetchable) {
     ctx.fetch = (href, opts) => new Promise((resolve, reject) => {
@@ -558,35 +558,122 @@ test("an image the server sent whole (small, or no preview) shows no HD and zoom
   assert.equal(old.hd.hidden, true);
 });
 
-test("an HD upgrade frees its preview's slot and bytes, so it fits where a new image would not", async () => {
-  // Bytes: a 16 MiB image on screen + a 2 MiB preview; the 7 MiB original fits (16 + 7), a new image would not (25).
+test("a preview still on the Lightbox stays counted during an HD upgrade; one only on cards frees its slot and bytes", async () => {
+  // Security's boundary: 8 MiB pinned + a 1 MiB preview on the Lightbox + a 16 MiB original would hold 25 MiB
+  // until the swap, so it is refused: no object URL, the preview kept.
   const h = setup();
   const other = h.ctx.loadLightboxMedia("/media/9/9");
-  h.fetches[0].reply(200, "image/png", 16 * MiB);
+  h.fetches[0].reply(200, "image/png", 8 * MiB);
   await other;
   h.addCard("/media/9/9");
-  await previewOpen(h, PNG, 2 * MiB);
+  const { preview } = await previewOpen(h, PNG, MiB);
+  const minted = h.minted();
   h.ctx.upgradeLightboxToHd();
-  h.fetches[2].reply(200, "image/png", 7 * MiB, null, "original");
+  h.fetches[2].reply(200, "image/png", 16 * MiB, null, "original");
   await flush();
-  assert.equal(h.ctx.getCachedLightboxMediaEntry(PNG).variant, "original");
-  assert.equal(h.cacheBytes(), 23 * MiB);
-  // Slots: MEDIA_CACHE_MAX entries all on screen, one of them the preview being upgraded.
+  assert.equal(h.minted(), minted, "no object URL: 8 + 1 + 16 = 25 MiB would be live");
+  assert.equal(h.lbImg.getAttribute("src"), preview);
+  assert.ok(h.live.has(preview));
+  assert.equal(h.ctx.getCachedLightboxMediaEntry(PNG).variant, "preview");
+  assert.equal(h.hd.textContent, "Preview only");
+  assert.ok(h.cacheBytes() <= 24 * MiB);
+
+  // Bytes, preview only on its card (the Lightbox closed): the card switches and the preview is revoked at
+  // once, so its bytes are freed: 16 + 7 = 23 MiB fits beside a 2 MiB preview that 16 + 2 + 7 would not.
+  const b = setup();
+  const big = b.ctx.loadLightboxMedia("/media/9/9");
+  b.fetches[0].reply(200, "image/png", 16 * MiB);
+  await big;
+  b.addCard("/media/9/9");
+  const { card, preview: p2 } = await previewOpen(b, PNG, 2 * MiB);
+  b.ctx.closeLightbox();
+  const up = b.ctx.loadLightboxMedia(PNG, { preferPreview: false });
+  b.fetches[2].reply(200, "image/png", 7 * MiB, null, "original");
+  const entry = await up;
+  assert.equal(entry.variant, "original");
+  assert.equal(card.img.getAttribute("src"), entry.objectUrl);
+  assert.ok(b.revoked.includes(p2), "revoked at once: nothing else shows it");
+  assert.equal(b.cacheBytes(), 23 * MiB);
+
+  // Slots: MEDIA_CACHE_MAX entries all pinned. With the preview on the Lightbox, its original would be one
+  // live URL too many; with it only on its card, the upgrade reuses its slot.
+  for (const onLightbox of [true, false]) {
+    const k = setup();
+    for (let n = 0; n < k.MAX - 1; n++) {
+      const p = k.ctx.loadLightboxMedia(`/media/4/${n}`);
+      k.fetches.at(-1).reply(200, "image/png", 1024);
+      await p;
+      k.addCard(`/media/4/${n}`);
+    }
+    await previewOpen(k, PNG, 1024);
+    if (!onLightbox) k.ctx.closeLightbox();
+    assert.equal(k.run("_mediaBlobCache.size"), k.MAX);
+    const hd = k.ctx.loadLightboxMedia(PNG, { preferPreview: false });
+    k.fetches.at(-1).reply(200, "image/png", 4096, null, "original");
+    const got = await hd;
+    assert.equal(got === null, onLightbox, `on the Lightbox: ${onLightbox}`);
+    assert.equal(k.minted(), onLightbox ? k.MAX : k.MAX + 1);
+    assert.equal(k.ctx.getCachedLightboxMediaEntry(PNG).variant, onLightbox ? "preview" : "original");
+  }
+});
+
+test("while HD decodes, the retired preview still on screen counts against later admissions until the swap", async () => {
+  // Bytes: 2 MiB pinned + a 1 MiB preview on the Lightbox; its 16 MiB original is admitted (19 MiB live).
+  const h = setup();
+  const other = h.ctx.loadLightboxMedia("/media/9/9");
+  h.fetches[0].reply(200, "image/png", 2 * MiB);
+  await other;
+  h.addCard("/media/9/9");
+  const { preview } = await previewOpen(h, PNG, MiB);
+  let release;
+  h.ctx.decodeGate = new Promise(r => { release = r; });
+  h.ctx.upgradeLightboxToHd();
+  h.fetches[2].reply(200, "image/png", 16 * MiB, null, "original");
+  await flush();
+  assert.equal(h.ctx.getCachedLightboxMediaEntry(PNG).variant, "original", "admitted");
+  assert.equal(h.lbImg.getAttribute("src"), preview, "the preview is still on screen while HD decodes");
+  assert.ok(h.live.has(preview));
+  // 2 + 16 in the cache + 1 retired = 19 MiB live: a 6 MiB image (25) is refused, a 5 MiB one (24) fits.
+  const tooBig = h.ctx.loadLightboxMedia("/media/5/1");
+  h.fetches.at(-1).reply(200, "image/png", 6 * MiB);
+  assert.equal(await tooBig, null, "the retired preview's bytes count");
+  const fits = h.ctx.loadLightboxMedia("/media/5/2");
+  h.fetches.at(-1).reply(200, "image/png", 5 * MiB);
+  assert.ok(await fits);
+  const live = [...h.live];
+  assert.equal(live.length, 4);
+  // After the swap the retired preview is revoked and no longer counts.
+  release();
+  await flush();
+  assert.ok(h.revoked.includes(preview));
+  assert.equal(h.run("_lbRetired"), null);
+
+  // Slots: MEDIA_CACHE_MAX - 2 pinned + the preview on the Lightbox; its original is admitted (MAX - 1 entries
+  // plus the retired preview: MAX live). One more image is refused until the swap revokes the preview.
   const k = setup();
-  for (let n = 0; n < k.MAX - 1; n++) {
+  for (let n = 0; n < k.MAX - 2; n++) {
     const p = k.ctx.loadLightboxMedia(`/media/4/${n}`);
     k.fetches.at(-1).reply(200, "image/png", 1024);
     await p;
     k.addCard(`/media/4/${n}`);
   }
   await previewOpen(k, PNG, 1024);
-  assert.equal(k.run("_mediaBlobCache.size"), k.MAX);
+  let go;
+  k.ctx.decodeGate = new Promise(r => { go = r; });
   k.ctx.upgradeLightboxToHd();
   k.fetches.at(-1).reply(200, "image/png", 4096, null, "original");
   await flush();
-  assert.equal(k.ctx.getCachedLightboxMediaEntry(PNG).variant, "original", "the full cache still upgrades in place");
-  assert.equal(k.run("_mediaBlobCache.size"), k.MAX);
-  assert.deepEqual(k.revoked.length, 1, "only the replaced preview went");
+  assert.equal(k.ctx.getCachedLightboxMediaEntry(PNG).variant, "original");
+  assert.equal(k.live.size, k.MAX, "MAX live object URLs, the retired preview among them");
+  const extra = k.ctx.loadLightboxMedia("/media/5/9");
+  k.fetches.at(-1).reply(200, "image/png", 1024);
+  assert.equal(await extra, null, "one more would be MAX + 1 live");
+  go();
+  await flush();
+  const again = k.ctx.loadLightboxMedia("/media/5/9");
+  k.fetches.at(-1).reply(200, "image/png", 1024);
+  assert.ok(await again, "admitted once the swap revoked the preview");
+  assert.equal(k.live.size, k.MAX);
 });
 
 test("closing or signing out while HD decodes revokes the preview it still held", async () => {
@@ -623,7 +710,7 @@ test("HD offline: the preview stays, zoomed and visible; HD says so and comes ba
 
 test("HD over the RAM caps keeps the preview, says Preview only, and zooming does not download it again", async () => {
   const h = setup();
-  // Another card holds 16 MiB on screen; the HD original would take 16 + 9 MiB (the preview's 1 MiB freed).
+  // Another card holds 16 MiB on screen; 16 + 9 MiB is over the caps even before the 1 MiB preview still on screen.
   const other = h.ctx.loadLightboxMedia("/media/9/9");
   h.fetches[0].reply(200, "image/png", 16 * MiB);
   await other;

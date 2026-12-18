@@ -355,7 +355,8 @@ const _mediaBlobCache = new Map(); // href -> { blob, objectUrl, bytes, variant 
 const _mediaBlobInFlight = new Map(); // href -> its one preview download
 const _mediaHdInFlight = new Map(); // href -> its one original (HD) download
 let _mediaCacheGen = 0;
-let _lbRetiredUrl = null; // a replaced preview still on the Lightbox
+let _lbRetired = null; // { url, bytes }: a replaced preview still on the Lightbox, counted in the caps
+const _lbShows = u => document.getElementById("lightboxImg")?.getAttribute("src") === u;
 
 const _mediaAuthGen = () => (typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0);
 const _mediaSignedOut = () => typeof steerSignedOut !== "undefined" && steerSignedOut;
@@ -387,10 +388,13 @@ function _mediaObjectUrlPinned(objectUrl) {
   return false;
 }
 
-// Room for `size` more bytes (and a slot, unless `replacing` an entry) within both hard caps, by evicting
-// only unpinned entries, LRU first. Too little room: nothing is evicted, false, and the caller loads the URL.
+// Room for `size` bytes and a slot within both hard caps, evicting only unpinned entries, LRU first. A retired
+// preview counts; `replacing` frees its slot and bytes only if not on the Lightbox (else it stays live until
+// the swap). Too little room: nothing evicted, false.
 function _makeMediaRoom(size, replacing = null) {
-  let count = _mediaBlobCache.size + (replacing ? 0 : 1), bytes = size - (replacing?.bytes || 0);
+  const freed = replacing && !_lbShows(replacing.objectUrl);
+  let count = _mediaBlobCache.size + (freed ? 0 : 1) + (_lbRetired ? 1 : 0);
+  let bytes = size - (freed ? replacing.bytes : 0) + (_lbRetired?.bytes || 0);
   for (const entry of _mediaBlobCache.values()) bytes += entry.bytes;
   const evict = [];
   for (const [href, entry] of _mediaBlobCache) {
@@ -410,7 +414,7 @@ function _makeMediaRoom(size, replacing = null) {
 
 // One download per image: its entry, or null (not cacheable: the caller loads the URL). preferPreview takes
 // any cached copy, else the preview; false wants the original. .signedOut rejection (401, session changed):
-// bytes dropped, caller does nothing.
+// bytes dropped.
 function loadLightboxMedia(src, { preferPreview = true } = {}) {
   const url = lightboxMediaUrl(src);
   if (!url || !_mediaCacheable(src) || _mediaSignedOut()) return Promise.resolve(null);
@@ -440,7 +444,7 @@ function loadLightboxMedia(src, { preferPreview = true } = {}) {
     const entry = { blob, objectUrl: URL.createObjectURL(blob), bytes: blob.size, variant };
     _mediaBlobCache.delete(url.href);
     _mediaBlobCache.set(url.href, entry);
-    if (old) _retireMediaUrl(old.objectUrl, entry.objectUrl);
+    if (old) _retireMedia(old, entry.objectUrl);
     return entry;
   })();
   flights.set(url.href, run);
@@ -456,22 +460,23 @@ function clearLightboxMediaCache() {
   _mediaBlobCache.clear();
   _mediaBlobInFlight.clear();
   _mediaHdInFlight.clear();
-  if (_lbRetiredUrl) URL.revokeObjectURL(_lbRetiredUrl);
-  _lbRetiredUrl = null;
+  if (_lbRetired) URL.revokeObjectURL(_lbRetired.url);
+  _lbRetired = null;
 }
 
-// A preview replaced by its original: cards switch now; the Lightbox keeps it until upgradeLightboxToHd swaps.
-function _retireMediaUrl(from, to) {
+// A preview replaced by its original: cards switch now; the Lightbox keeps it until the HD swap.
+function _retireMedia(old, to) {
+  const from = old.objectUrl;
   for (const img of document.querySelectorAll?.(".card-img") || []) if (img.getAttribute("src") === from) img.src = to;
-  if (document.getElementById("lightboxImg")?.getAttribute("src") !== from) return URL.revokeObjectURL(from);
+  if (!_lbShows(from)) return URL.revokeObjectURL(from);
   _releaseRetiredUrl();
-  _lbRetiredUrl = from;
+  _lbRetired = { url: from, bytes: old.bytes };
 }
 
 function _releaseRetiredUrl() {
-  if (!_lbRetiredUrl || document.getElementById("lightboxImg")?.getAttribute("src") === _lbRetiredUrl) return;
-  URL.revokeObjectURL(_lbRetiredUrl);
-  _lbRetiredUrl = null;
+  if (!_lbRetired || _lbShows(_lbRetired.url)) return;
+  URL.revokeObjectURL(_lbRetired.url);
+  _lbRetired = null;
 }
 
 // HD shows only while the Lightbox image on screen is a cached preview.
@@ -935,7 +940,7 @@ async function lightboxPng(blob, name = "", vector = false) {
   }
 }
 
-// Copy and Share always use the untouched original: a cached preview is never copied or shared.
+// Copy and Share use only the untouched original, never a preview.
 function lightboxCachedImage(url) {
   if (lightboxRaster?.href === url.href) return lightboxRaster.image;
   const entry = _mediaBlobCache.get(url.href);
