@@ -380,20 +380,30 @@ function _mediaObjectUrlPinned(objectUrl) {
   return false;
 }
 
-function _trimMediaCache(keep) {
-  let bytes = 0;
+// Room for one more entry of `size` bytes inside both caps, made by evicting only unpinned entries, least
+// recently used first. If the pinned ones leave too little room, nothing is evicted and the answer is false:
+// the caps are hard, and the caller loads the URL directly instead.
+function _makeMediaRoom(size) {
+  let count = _mediaBlobCache.size + 1, bytes = size;
   for (const entry of _mediaBlobCache.values()) bytes += entry.bytes;
+  const evict = [];
   for (const [href, entry] of _mediaBlobCache) {
-    if (_mediaBlobCache.size <= MEDIA_CACHE_MAX && bytes <= MEDIA_CACHE_MAX_BYTES) return;
-    if (href === keep || _mediaObjectUrlPinned(entry.objectUrl)) continue;
-    _mediaBlobCache.delete(href);
-    URL.revokeObjectURL(entry.objectUrl);
+    if (count <= MEDIA_CACHE_MAX && bytes <= MEDIA_CACHE_MAX_BYTES) break;
+    if (_mediaObjectUrlPinned(entry.objectUrl)) continue;
+    evict.push(href);
+    count--;
     bytes -= entry.bytes;
   }
+  if (count > MEDIA_CACHE_MAX || bytes > MEDIA_CACHE_MAX_BYTES) return false;
+  for (const href of evict) {
+    URL.revokeObjectURL(_mediaBlobCache.get(href).objectUrl);
+    _mediaBlobCache.delete(href);
+  }
+  return true;
 }
 
 // The one download of a /media/ raster: its cache entry, or null when it may not be cached (SVG or another
-// type, over 16 MiB) and the caller loads the URL itself. Rejects with .signedOut on a 401 or when the
+// type, over 16 MiB, no unpinned room) and the caller loads the URL itself. Rejects with .signedOut on a 401 or when the
 // session changed while it ran: its bytes are dropped and the caller does nothing.
 function loadLightboxMedia(src) {
   const url = lightboxMediaUrl(src);
@@ -415,9 +425,9 @@ function loadLightboxMedia(src) {
     const blob = await res.blob();
     if (!live()) throw _mediaStale();
     if (!LIGHTBOX_NATIVE_TYPES.has(blob.type) || blob.size > MEDIA_CACHE_ITEM_MAX) return null;
+    if (!_makeMediaRoom(blob.size)) return null;
     const entry = { blob, objectUrl: URL.createObjectURL(blob), bytes: blob.size };
     _mediaBlobCache.set(url.href, entry);
-    _trimMediaCache(url.href);
     return entry;
   })();
   _mediaBlobInFlight.set(url.href, run);

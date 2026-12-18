@@ -134,7 +134,8 @@ function setup({ fetchable = true } = {}) {
     return { img, slide, attr };
   };
   const open = (urls, idx = 0) => { ctx.openLightboxUrls(urls, idx); };
-  return { ctx, doc, run, fetches, live, revoked, lbImg, stage, page, addCard, open, cardImgs, clipboardWrites, shared };
+  return { ctx, doc, run, fetches, live, revoked, lbImg, stage, page, addCard, open, cardImgs, clipboardWrites, shared,
+    minted: () => blobSeq };
 }
 
 const PNG = "/media/7/0";
@@ -251,6 +252,51 @@ test("the cache holds 12 entries and 24 MiB, evicting the oldest unpinned and ne
   shown.img.detached = true;
   for (let n = 30; n < 43; n++) await load(n);
   assert.ok(h.revoked.includes(first.objectUrl) && h.revoked.includes(second.objectUrl));
+});
+
+test("the caps are hard: a fully pinned 12-entry cache refuses a 13th image, which loads its URL directly", async () => {
+  const h = setup();
+  for (let n = 0; n < 12; n++) {
+    const p = h.ctx.loadLightboxMedia(`/media/2/${n}`);
+    h.fetches.at(-1).reply(200, "image/png", MiB);
+    await p;
+    assert.match(h.addCard(`/media/2/${n}`).img.getAttribute("src"), /^blob:/, "each one is on screen (pinned)");
+  }
+  assert.equal(h.minted(), 12);
+  const card = h.addCard("/media/2/12");
+  h.ctx._ensureDetailImagesPainted(h.page);
+  h.fetches.at(-1).reply(200, "image/png", MiB);
+  await flush();
+  assert.equal(h.minted(), 12, "no object URL for the 13th");
+  assert.deepEqual(h.revoked, [], "nothing on screen was evicted");
+  assert.equal(card.img.getAttribute("src"), "/media/2/12", "the 13th falls back to its URL");
+  assert.equal(card.img._imgWatch?.src, "/media/2/12", "with the loader's retries");
+  for (let n = 0; n < 12; n++) assert.ok(h.ctx.getCachedLightboxMediaUrl(`/media/2/${n}`), `entry ${n} kept`);
+  assert.equal(h.ctx.getCachedLightboxMediaUrl("/media/2/12"), null);
+});
+
+test("the caps are hard: a second 16 MiB gallery image beside a pinned one is not cached; the total stays in 24 MiB", async () => {
+  const h = setup();
+  const a = h.addCard("/media/3/0");
+  const b = h.addCard("/media/3/1");
+  h.ctx._ensureDetailImagesPainted(h.page);
+  assert.equal(h.fetches.length, 2);
+  h.fetches[0].reply(200, "image/png", 16 * MiB);
+  await flush();
+  assert.match(a.img.getAttribute("src"), /^blob:/, "the first is cached and on screen");
+  h.fetches[1].reply(200, "image/png", 16 * MiB);
+  await flush();
+  assert.equal(h.minted(), 1, "no object URL for the second: 32 MiB would pass the cap");
+  assert.equal(b.img.getAttribute("src"), "/media/3/1", "the second falls back to its URL");
+  assert.equal(h.ctx.getCachedLightboxMediaEntry("/media/3/0").bytes, 16 * MiB);
+  assert.equal(h.ctx.getCachedLightboxMediaUrl("/media/3/1"), null);
+  // Opening the second in the Lightbox also falls back to its URL, still with one object URL in total.
+  h.open(["/media/3/0", "/media/3/1"], 1);
+  h.fetches[2].reply(200, "image/png", 16 * MiB);
+  await flush();
+  assert.equal(h.lbImg.getAttribute("src"), "/media/3/1");
+  assert.equal(h.minted(), 1);
+  assert.deepEqual(h.revoked, []);
 });
 
 test("sign-out revokes every object URL (even on screen) and drops downloads still running", async () => {
