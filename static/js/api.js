@@ -987,6 +987,7 @@ function readStoredDeck() {
 // private views go blank, the boot request is dropped, and the shared epoch moves so other tabs discard
 // what they have in flight.
 function onAuthRevoked() {
+  if (typeof clearLightboxMediaCache === "function") clearLightboxMediaCache();
   if (steerSignedOut) return;
   steerSignedOut = true;
   if (typeof forgetHomeAttempt === "function") forgetHomeAttempt();

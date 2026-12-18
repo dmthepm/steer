@@ -231,7 +231,7 @@ function openDetail(code, fetchedItem = null, opts = null) {
           const lbIdx = imgSeq++;
           return `<div class="gallery-slide" data-img="loading">
             ${mc > 1 ? `<span class="gallery-count">${idx + 1} / ${mc}</span>` : ''}
-            <img class="card-img${m.svg ? ' is-svg' : ''}" src="${esc(m.url)}" alt="Visual ${idx + 1}" loading="eager" decoding="sync" onclick='openLightboxUrls(${JSON.stringify(imgUrls)}, ${lbIdx})' />
+            <img class="card-img${m.svg ? ' is-svg' : ''}" ${typeof cardMediaSrcAttr === "function" ? cardMediaSrcAttr(m.url, m.svg) : `src="${esc(m.url)}"`} alt="Visual ${idx + 1}" loading="eager" decoding="sync" onclick='openLightboxUrls(${JSON.stringify(imgUrls)}, ${lbIdx})' />
           </div>`;
         }).join("")}
       </div>
@@ -419,6 +419,7 @@ function _ensureDetailImagesPainted(page) {
   for (const img of imgs) {
     // D511: a skeleton while it loads, quiet retries if the server blinks, then "Tap to retry".
     if (typeof watchImageLoad === "function") watchImageLoad(img, img.parentElement);
+    if (img.getAttribute?.("data-media-src") && typeof hydrateCardMediaImage === "function") hydrateCardMediaImage(img);
     const repaint = () => {
       if (!img || !img.style) return;
       img.style.transform = "translateZ(0)";

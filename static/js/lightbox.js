@@ -315,8 +315,11 @@ function renderLightbox() {
       requestAnimationFrame(() => { wrap.scrollTop = 0; wrap.scrollLeft = 0; });
     }
   } else {
-    const rawSvg = svgMediaUrls.has(lightboxUrls[lightboxIdx]);
-    setLightboxImg(lightboxUrls[lightboxIdx], !rawSvg);
+    const src = lightboxUrls[lightboxIdx];
+    const rawSvg = svgMediaUrls.has(src);
+    const cached = !rawSvg && getCachedLightboxMediaUrl(src);
+    if (!rawSvg && !cached && _mediaCacheable(src)) showLightboxMedia(src);
+    else setLightboxImg(cached || src, !rawSvg);
     const img = document.getElementById("lightboxImg");
     if (img && img.complete && img.naturalWidth > 0) {
       layoutLightboxImage({ resetScroll: true });
@@ -338,6 +341,130 @@ function lightboxMediaUrl(src) {
   } catch (_) {
     return null;
   }
+}
+
+// A session-only RAM cache of /media/ raster images, never persisted: /media/ is no-store, so without it the
+// Lightbox downloads again the image the card just showed. Purged on sign-out (clearLightboxMediaCache).
+const MEDIA_CACHE_MAX = 12, MEDIA_CACHE_MAX_BYTES = 24 * 1024 * 1024, MEDIA_CACHE_ITEM_MAX = 16 * 1024 * 1024;
+const _mediaBlobCache = new Map(); // href -> { blob, objectUrl, bytes }, least recently used first
+const _mediaBlobInFlight = new Map(); // href -> the one download for it
+let _mediaCacheGen = 0;
+
+const _mediaAuthGen = () => (typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0);
+const _mediaSignedOut = () => typeof steerSignedOut !== "undefined" && steerSignedOut;
+const _mediaStale = () => Object.assign(new Error("Signed out"), { signedOut: true });
+
+function _mediaCacheable(src) {
+  return Boolean(lightboxMediaUrl(src)) && typeof fetch === "function" && typeof URL.createObjectURL === "function";
+}
+
+function getCachedLightboxMediaEntry(src) {
+  const url = lightboxMediaUrl(src);
+  const entry = url && _mediaBlobCache.get(url.href);
+  if (!entry) return null;
+  _mediaBlobCache.delete(url.href);
+  _mediaBlobCache.set(url.href, entry);
+  return entry;
+}
+
+function getCachedLightboxMediaUrl(src) {
+  return getCachedLightboxMediaEntry(src)?.objectUrl || null;
+}
+
+// An object URL on screen (the Lightbox, or a card image still in the page) is never revoked by eviction.
+function _mediaObjectUrlPinned(objectUrl) {
+  if (document.getElementById("lightboxImg")?.getAttribute("src") === objectUrl) return true;
+  for (const img of document.querySelectorAll?.(".card-img") || []) {
+    if (img.isConnected && img.getAttribute("src") === objectUrl) return true;
+  }
+  return false;
+}
+
+function _trimMediaCache(keep) {
+  let bytes = 0;
+  for (const entry of _mediaBlobCache.values()) bytes += entry.bytes;
+  for (const [href, entry] of _mediaBlobCache) {
+    if (_mediaBlobCache.size <= MEDIA_CACHE_MAX && bytes <= MEDIA_CACHE_MAX_BYTES) return;
+    if (href === keep || _mediaObjectUrlPinned(entry.objectUrl)) continue;
+    _mediaBlobCache.delete(href);
+    URL.revokeObjectURL(entry.objectUrl);
+    bytes -= entry.bytes;
+  }
+}
+
+// The one download of a /media/ raster: its cache entry, or null when it may not be cached (SVG or another
+// type, over 16 MiB) and the caller loads the URL itself. Rejects with .signedOut on a 401 or when the
+// session changed while it ran: its bytes are dropped and the caller does nothing.
+function loadLightboxMedia(src) {
+  const url = lightboxMediaUrl(src);
+  if (!url || !_mediaCacheable(src) || _mediaSignedOut()) return Promise.resolve(null);
+  const hit = getCachedLightboxMediaEntry(url.href);
+  if (hit) return Promise.resolve(hit);
+  if (_mediaBlobInFlight.has(url.href)) return _mediaBlobInFlight.get(url.href);
+  const gen = _mediaCacheGen, authGen = _mediaAuthGen();
+  const live = () => gen === _mediaCacheGen && authGen === _mediaAuthGen() && !_mediaSignedOut();
+  const run = (async () => {
+    const res = await fetch(url.href, { redirect: "error" });
+    if (res.status === 401) {
+      clearLightboxMediaCache();
+      if (typeof onAuthRevoked === "function") onAuthRevoked();
+      throw _mediaStale();
+    }
+    if (!live()) throw _mediaStale();
+    if (!res.ok) throw new Error("Image unavailable");
+    const blob = await res.blob();
+    if (!live()) throw _mediaStale();
+    if (!LIGHTBOX_NATIVE_TYPES.has(blob.type) || blob.size > MEDIA_CACHE_ITEM_MAX) return null;
+    const entry = { blob, objectUrl: URL.createObjectURL(blob), bytes: blob.size };
+    _mediaBlobCache.set(url.href, entry);
+    _trimMediaCache(url.href);
+    return entry;
+  })();
+  _mediaBlobInFlight.set(url.href, run);
+  const done = () => { if (_mediaBlobInFlight.get(url.href) === run) _mediaBlobInFlight.delete(url.href); };
+  run.then(done, done);
+  return run;
+}
+
+// Sign-out: every object URL goes (on screen or not), and a download still running is dropped when it lands.
+function clearLightboxMediaCache() {
+  _mediaCacheGen++;
+  for (const entry of _mediaBlobCache.values()) URL.revokeObjectURL(entry.objectUrl);
+  _mediaBlobCache.clear();
+  _mediaBlobInFlight.clear();
+}
+
+// The card image's source: a cached blob: URL at once; else data-media-src, which hydrateCardMediaImage
+// loads through the cache (one download, shared with the Lightbox); else the URL itself (SVG, no fetch).
+function cardMediaSrcAttr(src, svg) {
+  const hit = !svg && getCachedLightboxMediaUrl(src);
+  if (hit) return `src="${esc(hit)}"`;
+  return `${!svg && _mediaCacheable(src) ? "data-media-src" : "src"}="${esc(src)}"`;
+}
+
+async function hydrateCardMediaImage(img) {
+  const src = img.getAttribute("data-media-src");
+  if (!src) return;
+  img.removeAttribute("data-media-src");
+  const gen = _mediaCacheGen;
+  let entry = null;
+  try { entry = await loadLightboxMedia(src); } catch (e) { if (e.signedOut) return; }
+  if (!img.isConnected || img.getAttribute("src") || gen !== _mediaCacheGen || _mediaSignedOut()) return;
+  // A failed or uncacheable download falls back to the URL, so the quiet retries and "Tap to retry" still work.
+  img.src = entry?.objectUrl || src;
+  if (typeof watchImageLoad === "function") watchImageLoad(img, img.parentElement);
+}
+
+// A cold Lightbox image: the loading cue shows while the shared download runs, then the cached blob: URL.
+async function showLightboxMedia(src) {
+  const img = document.getElementById("lightboxImg");
+  const epoch = ++lightboxImgEpoch;
+  img.removeAttribute("src");
+  document.getElementById("lightboxStage").setAttribute("data-img", "loading");
+  let entry = null;
+  try { entry = await loadLightboxMedia(src); } catch (e) { if (e.signedOut) return; }
+  if (epoch !== lightboxImgEpoch || lightboxImageUrl()?.href !== lightboxMediaUrl(src).href) return;
+  setLightboxImg(entry?.objectUrl || src, true);
 }
 
 function lightboxImageUrl() {
@@ -721,7 +848,8 @@ async function lightboxPng(blob, name = "", vector = false) {
 }
 
 function lightboxCachedImage(url) {
-  return lightboxRaster?.href === url.href ? lightboxRaster.image : null;
+  if (lightboxRaster?.href === url.href) return lightboxRaster.image;
+  return _mediaBlobCache.get(url.href)?.blob || null;
 }
 
 // Swaps the on-screen SVG for a raster (its native embedded image, else its PNG rendering) so a native
@@ -840,7 +968,11 @@ function closeLightbox() {
   clearLightboxRaster();
   const img = document.getElementById("lightboxImg");
   if (typeof unwatchImageLoad === "function") unwatchImageLoad(img);
-  if (/^data:/.test(img.getAttribute("src") || "")) img.removeAttribute("src"); // drop a composer preview's bytes
+  // A download or decode landing after close never touches the image; reopening always loads afresh (an
+  // identical src can stall without a load event), and a composer preview's bytes are dropped.
+  lightboxImgEpoch++;
+  img.removeAttribute("src");
+  document.getElementById("lightboxStage").removeAttribute("data-img");
   if (typeof _syncBodyOverflow === "function") _syncBodyOverflow();
   const back = lightboxReturnFocus;
   lightboxReturnFocus = null;
