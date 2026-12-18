@@ -1332,7 +1332,8 @@ test("S2-14. Fleet parity: Agents (one card per workspace, no Catch me up) | Mac
   for (const id of ["agents-alert-line", "sys-teams", "sys-team-product", "agents-card-product", "agents-card-ops"]) {
     assert.ok(byId(tree, id), `missing #${id}`);
   }
-  assert.match(texts(byId(tree, "agents-alert-line")), /1 alert · .*Machine ›/);
+  // Needs you lists the legacy alert line and the incident it does not name: the line counts both.
+  assert.match(texts(byId(tree, "agents-alert-line")), /2 alerts · .*Machine ›/);
   assert.equal(byId(tree, "sys-team-catchup-product"), null, "Catch me up lives in Playbooks > On demand only");
   assert.doesNotMatch(texts(byId(tree, "sys-teams")), /Catch me up|standby/);
   for (const id of ["sys-pools", "sys-vitals", "sys-needs", "sys-pb-filters"]) assert.equal(byId(tree, id), null, `#${id} is Machine's`);
@@ -3418,4 +3419,55 @@ test("HS622. The poller's timer ages the host reading on every tick, even when i
   every.fn(cx);
   every.fn(cx);
   assert.equal(aged.length, 2, "the age check runs even when tick() polls nothing (setup screen, hidden, held)");
+});
+
+// ---- Incident Watch on Fleet › Agents: the team badge and its alert row (same model as the phone) ------
+
+test("S2-35. A team with an Incident Watch alert shows a badge on its face and one alert row that opens it", async () => {
+  h.reset();
+  setStage("triage");
+  const payload = systemPayload();
+  payload.pulse[0].incident = { p0: 0, p1: 1, breaker_tripped: false, first_steer_code: "AL5" };
+  const { mod, cx } = await bootSteer("mission", missionState(), { routes: (m, p) => (p.startsWith("/api/system") ? { body: payload } : null) });
+  const opened = [];
+  mod.openCardFromSystem = (code, _cx, owner) => opened.push([code, owner]);
+  mod.setMissionView("system", cx);
+  await cx.flush();
+  let tree = mod.render(cx);
+  assert.equal(texts(byId(tree, "sys-team-incident-product")), "1 watch alert");
+  assert.equal(byId(tree, "sys-team-incident-ops"), null, "a calm team has no badge");
+  assert.equal(byId(tree, "sys-team-incident-product").handlers.click, undefined, "the badge is not its own action");
+  assert.equal(byId(tree, "sys-team-incident-row-product"), null, "the row lives in the open card");
+  click(tree, "sys-team-head-product", cx);
+  tree = mod.render(cx);
+  const row = byId(tree, "sys-team-incident-row-product");
+  assert.equal(texts(row), "1 watch alert AL5");
+  const cards = byId(tree, "sys-team-cards-product");
+  assert.equal(cards.items[0], row, "the alert leads the team's cards");
+  click(tree, "sys-team-incident-row-product", cx);
+  assert.deepEqual(opened, [["AL5", "product"]], "the team's own card, never the code alone");
+  assert.equal(mod.missionView, "agents");
+
+  // A team with no cards waiting still gets its alert row, in a cards section of its own.
+  payload.pulse[1].incident = { p0: 0, p1: 1, breaker_tripped: false };
+  mod.system.data = payload;
+  click(mod.render(cx), "sys-team-head-ops", cx);
+  tree = mod.render(cx);
+  assert.equal(texts(byId(tree, "sys-team-incident-row-ops")), "1 watch alert Needs you ›");
+  assert.equal(byId(tree, "sys-team-cards-ops").items.length, 1, "the alert row alone");
+  delete payload.pulse[1].incident;
+
+  // Two alerts (or no stored card): Machine, with that team's alert open in Needs you.
+  payload.pulse[0].incident = { p0: 1, p1: 1, breaker_tripped: false, first_steer_code: "AL5" };
+  mod.system.data = payload;
+  tree = mod.render(cx);
+  assert.equal(texts(byId(tree, "sys-team-incident-product")), "1 urgent · 1 watch alerts");
+  assert.equal(texts(byId(tree, "sys-team-incident-row-product")), "1 urgent · 1 watch alerts Needs you ›");
+  click(tree, "sys-team-incident-row-product", cx);
+  await cx.flush();
+  assert.equal(mod.missionView, "machine");
+  assert.equal(opened.length, 1);
+  const needs = core.needsYouModel(payload).rows.find((r) => r.incident?.business === "product");
+  assert.ok(mod.system.openTiles.has(needs.key), "that team's alert is open in Needs you");
+  await mod.close(cx);
 });

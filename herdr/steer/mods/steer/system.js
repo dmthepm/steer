@@ -869,8 +869,9 @@ function renderTeamBody(v, t, sc, team) {
     );
   }
   if (s.priorityFailed?.owner === team.owner) body.child(renderPriorityFailed(v, t, sc, team.owner));
-  if (team.cards.length) {
+  if (team.cards.length || team.incident) {
     const cards = v_flex().id(`sys-team-cards-${team.owner}`).w_full().pt(4).border_t(1).border_color(t.border);
+    if (team.incident) cards.child(renderTeamIncidentRow(v, t, sc, team));
     cards.children(team.cards.map((card) => h_flex()
       .id(`sys-team-card-${team.owner}-${card.code}`)
       .w_full()
@@ -925,6 +926,53 @@ function renderTeamBody(v, t, sc, team) {
   return body;
 }
 
+/** A team's Incident Watch alert (steer_core teamIncident): its bar colour and AA ink. */
+function incidentColors(sc, inc) {
+  return inc.level === "crit" ? { bar: sc.alertUrgent, ink: sc.urgentInk } : { bar: sc.alertWatch, ink: sc.watchInk };
+}
+
+/** The calm badge on a team's face while it has an alert: a 6px dot and "1 watch alert" on the badge tint. */
+function renderTeamIncidentBadge(sc, team) {
+  const { bar, ink } = incidentColors(sc, team.incident);
+  return h_flex().id(`sys-team-incident-${team.owner}`).flex_none().gap(5).items_center().px(7).py(1).rounded(999).bg(sc.badgeBg(bar))
+    .child(div().size(6).rounded(999).flex_none().bg(bar))
+    .child(div().text_size(typeScale().pill).font_semibold().text_color(ink).child(team.incident.label));
+}
+
+/**
+ * Open a team's alert: its own card (this workspace's, never the code alone) when exactly one alert has one,
+ * else Machine with that team's first alert open in Needs you.
+ */
+export function openTeamIncident(v, team, cx) {
+  const inc = team.incident;
+  if (!inc) return;
+  if (inc.total === 1 && inc.firstCardCode) return v.openCardFromSystem(inc.firstCardCode, cx, team.owner);
+  const row = needsYouModel(v.system.data).rows.find((r) => r.incident && r.incident.business === team.owner);
+  if (row && !v.system.openTiles.has(row.key)) toggleNeedsRow(v, row.id, cx);
+  v.setMissionView("machine", cx);
+}
+
+/** One hairline row with the team's cards: the alert, coloured by severity, that opens it. */
+function renderTeamIncidentRow(v, t, sc, team) {
+  const ts = typeScale();
+  const inc = team.incident;
+  const { bar, ink } = incidentColors(sc, inc);
+  return h_flex()
+    .id(`sys-team-incident-row-${team.owner}`)
+    .w_full()
+    .min_h(30)
+    .px(8)
+    .gap(8)
+    .items_center()
+    .rounded(6)
+    .cursor_pointer()
+    .hover((st) => st.bg(t.hover || t.raised))
+    .on_click((_e, cx) => openTeamIncident(v, team, cx))
+    .child(div().size(6).rounded(999).flex_none().bg(bar))
+    .child(div().flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(ink).truncate().child(inc.label))
+    .child(div().flex_none().text_size(ts.pill).text_color(t.muted).child(inc.total === 1 && inc.firstCardCode ? inc.firstCardCode : "Needs you ›"));
+}
+
 /**
  * One team row. The whole face (mark · name · chevron, the count and status line, the priority line),
  * edge to edge and at least 58px tall, is the disclosure: a click opens or closes the row in place, and
@@ -962,6 +1010,7 @@ export function renderTeamRow(v, t, sc, team, idx) {
         .child(h_flex().flex_1().min_w(0).child(team.isSystem
           ? ownerBadge({ ...t, foreground: nameInk }, team.owner, v.workspaces || [], { size: ts.body, id: `sys-team-mark-${team.owner}` })
           : div().min_w(0).text_size(ts.body).font_semibold().text_color(nameInk).truncate().child(team.teamName)))
+        .when(Boolean(team.incident), (el) => el.child(renderTeamIncidentBadge(sc, team)))
         .child(div().id(`sys-team-chev-${team.owner}`).flex_none().text_size(ts.body).text_color(t.muted).child(open ? "⌄" : "›")),
     )
     .child(

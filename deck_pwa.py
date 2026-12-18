@@ -1154,16 +1154,22 @@ class DeckApp:
         finally:
             d.close()
         if self.demo_mode:
-            state["pulse"] = self._demo_system_status()["pulse"]
+            demo_snap = self._demo_system_status()
+            state["pulse"] = demo_snap["pulse"]
+            alerts = (demo_snap.get("incident_watch") or {}).get("active_alerts")
+            state["active_alerts"] = list(alerts) if isinstance(alerts, list) else []
         else:
             # Check _closed and admit/register any Pulse refresh atomically with DeckApp.close().
             with self._bg_lock:
                 if self._closed:
                     state["pulse"] = []
                 else:
-                    state["pulse"] = system_status.get_cached_pulse(
-                        self.db_path, probe_agents=self.transport is None and not self.dry_run_deliveries,
-                    )
+                    probe = self.transport is None and not self.dry_run_deliveries
+                    state["pulse"] = system_status.get_cached_pulse(self.db_path, probe_agents=probe)
+                    # Incident Watch's active alerts from the same cached System snapshot: no extra I/O.
+                    alerts = system_status.get_cached_active_alerts(self.db_path, probe_agents=probe)
+                    if alerts is not None:
+                        state["active_alerts"] = alerts
         return state
 
     def report_presence(self, endpoint: str, visible: bool) -> Dict[str, Any]:

@@ -1343,6 +1343,7 @@ export function needsYouModel(data) {
   const incidentSeen = new Set();
   const uniqueIncidents = [];
   const urgentByBiz = new Map();
+  const watchByBiz = new Map();
   const incLabelToBiz = new Map();
   const incIdToBiz = new Map();
   incidents.forEach((incident, i) => {
@@ -1356,7 +1357,8 @@ export function needsYouModel(data) {
     if (bizId) {
       bindUnique(incIdToBiz, bizId, bizId);
       if (rawLbl) bindUnique(incLabelToBiz, rawLbl, bizId);
-      if (incident.severity_label === "urgent") urgentByBiz.set(bizId, (urgentByBiz.get(bizId) || 0) + 1);
+      const by = incident.severity_label === "urgent" ? urgentByBiz : watchByBiz;
+      by.set(bizId, (by.get(bizId) || 0) + 1);
     }
   });
   const scopes = scopeAlerts(data);
@@ -1369,18 +1371,20 @@ export function needsYouModel(data) {
     const title = cleanSingleLine(String(raw ?? "")).slice(0, 200);
     if (!title || seen.has(title)) return;
     seen.add(title);
-    const summary = title.match(/^(.+?):\s*(\d+)\s+urgent alerts?$/i);
+    // "<Business>: N urgent|watch alerts" collapses into the incident rows below that it covers; any rest stays.
+    const summary = title.match(/^(.+?):\s*(\d+)\s+(urgent|watch) alerts?$/i);
     if (summary) {
+      const sev = summary[3].toLowerCase();
       const teamKey = norm(summary[1]);
       const total = Number(summary[2]);
       const summaryBiz = bizList.length
         ? (labelToBiz.has(teamKey) ? labelToBiz.get(teamKey) : (idFallback.get(teamKey) || null))
         : (incLabelToBiz.has(teamKey) ? incLabelToBiz.get(teamKey) : (incIdToBiz.get(teamKey) || null));
-      const covered = summaryBiz ? (urgentByBiz.get(summaryBiz) || 0) : 0;
+      const covered = summaryBiz ? ((sev === "urgent" ? urgentByBiz : watchByBiz).get(summaryBiz) || 0) : 0;
       if (total > 0 && covered >= total) return;
       if (total > 0 && covered > 0) {
         const rem = total - covered;
-        const remTitle = `${summary[1].trim()}: ${rem} more urgent alert${rem === 1 ? "" : "s"}`;
+        const remTitle = `${summary[1].trim()}: ${rem} more ${sev} alert${rem === 1 ? "" : "s"}`;
         rows.push({ title: remTitle, text: remTitle, kind: "agent", level: levels[i] === "crit" ? "crit" : "warn", auditable: true });
         return;
       }
@@ -2767,6 +2771,7 @@ export function fleetByTeam(fleet, pulse = [], { teamOrder = [], workspaces = []
       isSystem: Boolean(sysId) && owner === sysId, pulse: p, size: list.length, status, working, roster, line,
       priority: teamPriority(p), cards: waiting.cards, moreCards: Math.max(0, waiting.total - waiting.cards.length),
       active, quiet, unknown, quietTier: latest?.idleTier ?? "", quietAgeText,
+      incident: stale ? null : teamIncident(p),
     };
   });
   teams.sort((a, b) => (a.status.rank - b.status.rank) || a.teamName.localeCompare(b.teamName) || a.owner.localeCompare(b.owner));
@@ -2774,6 +2779,25 @@ export function fleetByTeam(fleet, pulse = [], { teamOrder = [], workspaces = []
     teams,
     activeCount: stale ? 0 : teams.filter((t) => t.working > 0).length,
     reported: teams.some((t) => t.size || t.pulse),
+  };
+}
+
+/**
+ * A team's Incident Watch badge from its Pulse row (system_status.incident_badge): { p0, p1, breakerTripped, total,
+ * level, label, firstCardCode } while it has an urgent or watch alert or a tripped breaker, else null.
+ * firstCardCode is "" unless the stored code passes storedCardCode(); it is the team's own card, never another's.
+ */
+export function teamIncident(p) {
+  const inc = p && typeof p === "object" ? ownValue(p, "incident") : null;
+  if (!inc || typeof inc !== "object") return null;
+  const p0 = quietCount(ownValue(inc, "p0")), p1 = quietCount(ownValue(inc, "p1"));
+  const breakerTripped = ownValue(inc, "breaker_tripped") === true;
+  if (!(p0 > 0 || p1 > 0 || breakerTripped)) return null;
+  const label = [p0 ? `${p0} urgent` : "", p1 ? `${p1} watch` : ""].filter(Boolean).join(" · ");
+  return {
+    p0, p1, breakerTripped, total: p0 + p1, level: p0 > 0 ? "crit" : "warn",
+    label: label ? `${label} alert${p0 + p1 === 1 ? "" : "s"}${breakerTripped ? " · breaker tripped" : ""}` : "Incident breaker tripped",
+    firstCardCode: storedCardCode(ownValue(inc, "first_steer_code")),
   };
 }
 
@@ -2864,7 +2888,7 @@ export function incidentWatchLine(iw) {
     if (p1) soft.push(`${label} ${p1} watch alert${p1 === 1 ? "" : "s"}`);
   }
   if (hard.length) return { text: hard.concat(soft).join(" · "), level: crit ? "crit" : "warn" };
-  return { text: soft.length ? soft.join(" · ") : "Healthy", level: "" };
+  return { text: soft.length ? soft.join(" · ") : "Healthy", level: soft.length ? "warn" : "" };
 }
 
 // ---- Two doors: You + Fleet (scoped alerts, Fleet tabs, vitals, playbook groups) ----------------------
@@ -2894,7 +2918,7 @@ export function classifyAlertText(text) {
   const s = String(text ?? "");
   // Watcher health (breaker, failed / stale poll, uncertain sends) is Machine even though it names a business.
   if (/incident (?:watch|breaker)/i.test(s)) return "machine";
-  if (/^Blocked:/.test(s) || /orchestrator (?:down|offline|unverified)/i.test(s) || /at bare shell/i.test(s) || /urgent alerts?\b/i.test(s)) {
+  if (/^Blocked:/.test(s) || /orchestrator (?:down|offline|unverified)/i.test(s) || /at bare shell/i.test(s) || /\b(?:urgent|watch) alerts?\b/i.test(s)) {
     return "fleet";
   }
   return "machine";
@@ -2920,6 +2944,11 @@ export function scopeAlerts(data) {
     if (scope === "fleet") out.levelFleet = worseLevel(out.levelFleet, level);
     else out.levelMachine = worseLevel(out.levelMachine, level);
   });
+  // Every active Incident Watch alert (what Needs you lists) colours Fleet too, even on a payload whose alert
+  // lines miss it, so no dot, count or line is calmer than Needs you.
+  for (const a of collectActiveAlerts(ownValue(data, "incident_watch"))) {
+    out.levelFleet = worseLevel(out.levelFleet, ownValue(a, "severity_label") === "urgent" ? "crit" : "warn");
+  }
   // A server-computed per-job level wins only when it is louder (it may count alerts we never saw).
   out.levelFleet = worseLevel(out.levelFleet, systemLevel(ownValue(data, "level_fleet")));
   out.levelMachine = worseLevel(out.levelMachine, systemLevel(ownValue(data, "level_machine")));
@@ -2993,7 +3022,7 @@ export function systemAlertCount(data) {
   const list = Array.isArray(ownValue(data, "routines")) ? ownValue(data, "routines") : [];
   const care = list.filter((r) => r && typeof r === "object" && ownValue(r, "enabled") === true
     && ROUTINE_CARE_STATUSES.includes(String(ownValue(r, "status") ?? ""))).length;
-  return s.fleet.length + s.machine.length + care;
+  return Math.max(s.fleet.length + s.machine.length, needsYouModel(data).count) + care;
 }
 
 /**
@@ -3024,7 +3053,10 @@ export function fleetAlertLine(data) {
   if (level === "ok") return null;
   const s = scopeAlerts(data);
   const n = systemAlertCount(data);
-  const first = [...s.machine, ...s.fleet].sort((a, b) => SYSTEM_LEVEL_RANK[b.level] - SYSTEM_LEVEL_RANK[a.level])[0];
+  const inc = needsYouModel(data).rows.find((r) => r.incident)?.incident;
+  const first = [...s.machine, ...s.fleet].sort((a, b) => SYSTEM_LEVEL_RANK[b.level] - SYSTEM_LEVEL_RANK[a.level])[0]
+    || (inc && { text: `${[inc.business_label || inc.business, inc.short_id].filter(Boolean).map(String).join(" · ") || "Sentry"} `
+      + `${inc.severity_label === "urgent" ? "urgent" : "watch"} alert` });
   const lead = n ? plural(n, "alert") : "Machine needs a look";
   return { level, count: n, text: first && n ? `${lead} · ${first.text}` : lead };
 }

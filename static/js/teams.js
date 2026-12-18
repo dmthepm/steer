@@ -76,7 +76,7 @@ function _teamPriorityHtml(team) {
 
 function _teamBodyHtml(team) {
   const own = esc(team.owner);
-  const cards = team.cards.map(c => `<button class="team-card" type="button" data-code="${esc(c.code)}" data-owner="${esc(c.owner)}"`
+  const cards = teamIncidentRowHtml(team) + team.cards.map(c => `<button class="team-card" type="button" data-code="${esc(c.code)}" data-owner="${esc(c.owner)}"`
     + ` aria-label="${esc(`${c.text}. Open ${c.kind} card ${c.code}`)}" onclick="openTeamTileCard(event, this.dataset.code, this.dataset.owner)">`
     + `<span class="team-card-t">${esc(c.text)}</span><span class="team-card-m">${esc(c.snoozed ? `${c.code} · snoozed` : c.code)}</span></button>`).join("")
     + (team.moreCards ? `<div class="team-more">+${team.moreCards} more on the deck</div>` : "");
@@ -109,11 +109,11 @@ function teamRowHtml(team) {
     : `<span class="team-name">${esc(team.teamName)}</span>`;
   // 14 days and older: the line leaves the closed row, and stays readable and editable inside the open one.
   const shown = p && !(p.hidden && !open);
-  const aria = `${team.teamName}: ${team.line}${shown ? `. Priority: ${p.text}${p.ageText ? `, set ${p.ageText === "today" ? "today" : `${p.ageText} ago`}` : ""}` : ""}`;
+  const aria = `${team.teamName}: ${team.line}${team.incident ? `. ${team.incident.label}` : ""}${shown ? `. Priority: ${p.text}${p.ageText ? `, set ${p.ageText === "today" ? "today" : `${p.ageText} ago`}` : ""}` : ""}`;
   const stateClass = open ? " is-open" : _idleClass(team.quietTier);
   return `<div class="team-row is-${esc(team.status.tone)}${stateClass}${team.isSystem ? " is-system" : ""}" id="sys-team-${own}" data-team="${own}" data-status="${esc(team.status.key)}">`
     + `<button class="team-face" type="button" data-tile-key="team:${own}" aria-expanded="${open ? "true" : "false"}"${open ? ` aria-controls="sys-team-body-${own}"` : ""} aria-label="${esc(aria)}" onclick="toggleSystemTile(this)">`
-    + `<span class="team-face-top">${teamStatusMarkHtml(team.status)}${name}${TEAM_CHEV}</span>`
+    + `<span class="team-face-top">${teamStatusMarkHtml(team.status)}${name}${teamIncidentBadgeHtml(team)}${TEAM_CHEV}</span>`
     + `<span class="team-line">${esc(team.line)}</span>`
     + (shown && !open ? _teamPriorityLineHtml(p) : "")
     + `</button>${open ? _teamBodyHtml(team) : ""}</div>`;

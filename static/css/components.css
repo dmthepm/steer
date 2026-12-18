@@ -2956,6 +2956,17 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 .team-card-t { flex: 1 1 auto; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .team-card-m, .team-more { font-size: 11.5px; color: var(--muted); font-variant-numeric: lining-nums tabular-nums; }
 .team-card-m { flex-shrink: 0; }
+/* A team's Incident Watch alert: a calm opaque badge on the closed row and one hairline row in the open card. */
+.team-incident-badge {
+  display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; max-width: 50%; padding: 2px 8px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 600; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.team-incident-badge.is-watch { background: var(--alert-watch-bg); color: var(--alert-watch-ink); }
+.team-incident-badge.is-crit { background: var(--alert-urgent-bg); color: var(--alert-urgent-ink); }
+.team-incident-dot { width: 6px; height: 6px; flex-shrink: 0; border-radius: 50%; background: var(--alert-watch-bar); }
+.is-crit > .team-incident-dot { background: var(--alert-urgent-bar); }
+.team-card.is-alert.is-watch .team-card-t { color: var(--alert-watch-ink); }
+.team-card.is-alert.is-crit .team-card-t { color: var(--alert-urgent-ink); }
 .team-more { padding: 2px 0 8px; }
 /* One grid for the list, so every row's status word and its age or ticket line up in columns. */
 .team-roles { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; column-gap: 12px; padding: 4px 0; }

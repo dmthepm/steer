@@ -2358,10 +2358,11 @@ def collect_incident_watch(db_path: Optional[Path] = None, now: Optional[float] 
 
 
 def incident_watch_alerts_scoped(iw: Optional[Dict[str, Any]]) -> List[tuple[str, str, str]]:
-    """(level, text, scope) System alerts for anomalies only. Healthy, absent or Watch-only ledgers raise none.
+    """(level, text, scope) System alerts. Healthy or absent ledgers raise none.
 
-    Issue #4: a business incident (urgent alert) is a Fleet job ("who needs me"); everything about the
-    watcher itself (unreadable ledger, breaker, failed or stale poll, uncertain sends) is Machine health.
+    Issue #4: a business incident is a Fleet job ("who needs me"): urgent alerts are crit, Watch alerts warn, so
+    every Fleet dot agrees with Needs you. Everything about the watcher itself (unreadable ledger, breaker,
+    failed or stale poll, uncertain sends) is Machine health.
     """
     if not iw or not iw.get("present"):
         return []
@@ -2373,6 +2374,9 @@ def incident_watch_alerts_scoped(iw: Optional[Dict[str, Any]]) -> List[tuple[str
         if biz.get("active_p0"):
             n = biz["active_p0"]
             alerts.append(("crit", f"{label}: {n} urgent alert{'s' if n != 1 else ''}", SCOPE_FLEET))
+        if biz.get("active_p1"):
+            n = biz["active_p1"]
+            alerts.append(("warn", f"{label}: {n} watch alert{'s' if n != 1 else ''}", SCOPE_FLEET))
         if biz.get("breaker_tripped"):
             alerts.append(("warn", f"{label} incident breaker tripped", SCOPE_MACHINE))
         if biz.get("last_run_ok") is False:
@@ -3270,6 +3274,18 @@ def get_cached_pulse(db_path: Optional[Path], *, probe_agents: bool = True) -> L
         return pulse
     _kick_snapshot_refresh(cache_key)
     return pulse
+
+
+def get_cached_active_alerts(db_path: Optional[Path], *, probe_agents: bool = True) -> Optional[List[Dict[str, Any]]]:
+    """Incident Watch's active alerts from the same cached System snapshot as get_cached_pulse(): no I/O, no lock,
+    no refresh of its own (get_cached_pulse starts that). None while no snapshot for this source exists (the caller
+    then says nothing, rather than clearing alerts /api/system showed); [] when the ledger is absent or unreadable."""
+    cached = _CACHE
+    if cached.get("key") != (db_path, probe_agents, QUOTA_DIR):
+        return None
+    iw = cached["data"].get("incident_watch")
+    alerts = iw.get("active_alerts") if isinstance(iw, dict) and not iw.get("error") else None
+    return [a for a in alerts if isinstance(a, dict)] if isinstance(alerts, list) else []
 
 
 def _kick_snapshot_refresh(cache_key: tuple[Optional[Path], bool, Path]) -> bool:

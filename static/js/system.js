@@ -290,6 +290,29 @@ function _collectSystemActiveAlerts(iw) {
   return window.SteerCore.collectActiveAlerts(iw);
 }
 
+// A team's Incident Watch alert (steer_core teamIncident) on Fleet › Agents: a calm badge in the closed row and one
+// row in the open card. The row opens the team's own alert card when exactly one alert has one, else Needs you.
+function teamIncidentBadgeHtml(team) {
+  const inc = team.incident;
+  return inc ? `<span class="team-incident-badge is-${inc.level === "crit" ? "crit" : "watch"}"><span class="team-incident-dot" aria-hidden="true"></span>${esc(inc.label)}</span>` : "";
+}
+
+function teamIncidentRowHtml(team) {
+  const inc = team.incident;
+  if (!inc) return "";
+  const code = inc.total === 1 && inc.firstCardCode && isKnownTeam(team.owner) ? inc.firstCardCode : "";
+  return `<button class="team-card is-alert is-${inc.level === "crit" ? "crit" : "watch"}" type="button" data-owner="${esc(team.owner)}" data-alert-code="${esc(code)}"`
+    + ` aria-label="${esc(`${inc.label}. ${code ? `Open alert card ${code}` : "Open Needs you"}`)}" onclick="openTeamIncident(event, this)">`
+    + `<span class="team-incident-dot" aria-hidden="true"></span><span class="team-card-t">${esc(inc.label)}</span>`
+    + `<span class="team-card-m">${esc(code || "Needs you ›")}</span></button>`;
+}
+
+function openTeamIncident(event, btn) {
+  const { alertCode, owner } = btn.dataset;
+  if (alertCode) openTeamTileCard(event, alertCode, owner);
+  else focusSystemActiveAlerts(owner);
+}
+
 function focusSystemActiveAlerts(match = pendingNeedsMatch) {
   pendingNeedsMatch = "";
   const card = document.getElementById("sysNeedsYou");
