@@ -16,7 +16,7 @@ let lightboxReturnFocus = null; // the control that opened the Lightbox, refocus
 // lbScale is the settled zoom over the fitted size, applied as real layout width/height (never a CSS
 // scale, which iOS paints from a small cached bitmap: D85). A transform is used only while a finger
 // is down (pinch, dismiss or swipe drag) and for the settle animation.
-let lbScale = 1, lbDragX = 0, lbDragY = 0;
+let lbScale = 1, lbDragX = 0, lbDragY = 0, lbHdSwap = false; // lbHdSwap: next load is HD, keep the view
 let lbEdgeRgb = null; // [r, g, b] sampled from top-edge pixel of same-origin decoded tall image (D169)
 
 function clearLightboxEdgeBg() {
@@ -156,6 +156,9 @@ function commitLightboxZoom(scale, left, top, from = null, animate = false) {
     setLightboxTransform("none");
   }
   updateLightboxResetButton();
+  // Zoomed into a preview: auto-HD.
+  const shown = lbScale > 1.15 && lightboxMode === "image" && _mediaBlobCache.get(lightboxImageUrl()?.href);
+  if (shown?.variant === "preview" && !shown.noHd) upgradeLightboxToHd();
 }
 
 // Zooms so the image point under stage point (px, py) moves to (toX, toY).
@@ -272,6 +275,7 @@ function setLightboxImg(src, safe) {
   if (!safe) img.classList.add("is-svg-raw");
   img.src = src;
   if (typeof watchImageLoad === "function") watchImageLoad(img, document.getElementById("lightboxStage"));
+  _releaseRetiredUrl();
   if (!safe || !img.classList.contains("is-svg-raw")) return;
   let expected;
   try { expected = new URL(src, location.origin).href; } catch (_) { return; }
@@ -330,6 +334,7 @@ function renderLightbox() {
     }
     if (rawSvg) showLightboxSvgAsPng(lightboxUrls[lightboxIdx]);
   }
+  syncLightboxHd();
   document.getElementById("lightboxCounter").textContent = lightboxUrls.length > 1 ? `${lightboxIdx + 1} / ${lightboxUrls.length}` : "";
   document.getElementById("lightboxNav").style.display = lightboxUrls.length > 1 ? "flex" : "none";
 }
@@ -343,12 +348,14 @@ function lightboxMediaUrl(src) {
   }
 }
 
-// A session-only RAM cache of /media/ raster images, never persisted: /media/ is no-store, so without it the
-// Lightbox downloads again the image the card just showed. Purged on sign-out (clearLightboxMediaCache).
-const MEDIA_CACHE_MAX = 12, MEDIA_CACHE_MAX_BYTES = 24 * 1024 * 1024, MEDIA_CACHE_ITEM_MAX = 16 * 1024 * 1024;
-const _mediaBlobCache = new Map(); // href -> { blob, objectUrl, bytes }, least recently used first
-const _mediaBlobInFlight = new Map(); // href -> the one download for it
+// Session-only RAM cache of /media/ rasters (never persisted; /media/ is no-store), purged on sign-out.
+// Cards and cold opens load the small ?v=preview; HD replaces it with the original.
+const MEDIA_CACHE_MAX = 48, MEDIA_CACHE_MAX_BYTES = 24 * 1024 * 1024, MEDIA_CACHE_ITEM_MAX = 16 * 1024 * 1024;
+const _mediaBlobCache = new Map(); // href -> { blob, objectUrl, bytes, variant }, LRU first
+const _mediaBlobInFlight = new Map(); // href -> its one preview download
+const _mediaHdInFlight = new Map(); // href -> its one original (HD) download
 let _mediaCacheGen = 0;
+let _lbRetiredUrl = null; // a replaced preview still on the Lightbox
 
 const _mediaAuthGen = () => (typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0);
 const _mediaSignedOut = () => typeof steerSignedOut !== "undefined" && steerSignedOut;
@@ -371,7 +378,7 @@ function getCachedLightboxMediaUrl(src) {
   return getCachedLightboxMediaEntry(src)?.objectUrl || null;
 }
 
-// An object URL on screen (the Lightbox, or a card image still in the page) is never revoked by eviction.
+// On screen (the Lightbox or a card image in the page): never evicted.
 function _mediaObjectUrlPinned(objectUrl) {
   if (document.getElementById("lightboxImg")?.getAttribute("src") === objectUrl) return true;
   for (const img of document.querySelectorAll?.(".card-img") || []) {
@@ -380,16 +387,15 @@ function _mediaObjectUrlPinned(objectUrl) {
   return false;
 }
 
-// Room for one more entry of `size` bytes inside both caps, made by evicting only unpinned entries, least
-// recently used first. If the pinned ones leave too little room, nothing is evicted and the answer is false:
-// the caps are hard, and the caller loads the URL directly instead.
-function _makeMediaRoom(size) {
-  let count = _mediaBlobCache.size + 1, bytes = size;
+// Room for `size` more bytes (and a slot, unless `replacing` an entry) within both hard caps, by evicting
+// only unpinned entries, LRU first. Too little room: nothing is evicted, false, and the caller loads the URL.
+function _makeMediaRoom(size, replacing = null) {
+  let count = _mediaBlobCache.size + (replacing ? 0 : 1), bytes = size - (replacing?.bytes || 0);
   for (const entry of _mediaBlobCache.values()) bytes += entry.bytes;
   const evict = [];
   for (const [href, entry] of _mediaBlobCache) {
     if (count <= MEDIA_CACHE_MAX && bytes <= MEDIA_CACHE_MAX_BYTES) break;
-    if (_mediaObjectUrlPinned(entry.objectUrl)) continue;
+    if (entry === replacing || _mediaObjectUrlPinned(entry.objectUrl)) continue;
     evict.push(href);
     count--;
     bytes -= entry.bytes;
@@ -402,19 +408,20 @@ function _makeMediaRoom(size) {
   return true;
 }
 
-// The one download of a /media/ raster: its cache entry, or null when it may not be cached (SVG or another
-// type, over 16 MiB, no unpinned room) and the caller loads the URL itself. Rejects with .signedOut on a 401 or when the
-// session changed while it ran: its bytes are dropped and the caller does nothing.
-function loadLightboxMedia(src) {
+// One download per image: its entry, or null (not cacheable: the caller loads the URL). preferPreview takes
+// any cached copy, else the preview; false wants the original. .signedOut rejection (401, session changed):
+// bytes dropped, caller does nothing.
+function loadLightboxMedia(src, { preferPreview = true } = {}) {
   const url = lightboxMediaUrl(src);
   if (!url || !_mediaCacheable(src) || _mediaSignedOut()) return Promise.resolve(null);
   const hit = getCachedLightboxMediaEntry(url.href);
-  if (hit) return Promise.resolve(hit);
-  if (_mediaBlobInFlight.has(url.href)) return _mediaBlobInFlight.get(url.href);
+  if (hit && (preferPreview || hit.variant === "original")) return Promise.resolve(hit);
+  const flights = preferPreview ? _mediaBlobInFlight : _mediaHdInFlight;
+  if (flights.has(url.href)) return flights.get(url.href);
   const gen = _mediaCacheGen, authGen = _mediaAuthGen();
   const live = () => gen === _mediaCacheGen && authGen === _mediaAuthGen() && !_mediaSignedOut();
   const run = (async () => {
-    const res = await fetch(url.href, { redirect: "error" });
+    const res = await fetch(preferPreview ? `${url.href}${url.search ? "&" : "?"}v=preview` : url.href, { redirect: "error" });
     if (res.status === 401) {
       clearLightboxMediaCache();
       if (typeof onAuthRevoked === "function") onAuthRevoked();
@@ -425,27 +432,97 @@ function loadLightboxMedia(src) {
     const blob = await res.blob();
     if (!live()) throw _mediaStale();
     if (!LIGHTBOX_NATIVE_TYPES.has(blob.type) || blob.size > MEDIA_CACHE_ITEM_MAX) return null;
-    if (!_makeMediaRoom(blob.size)) return null;
-    const entry = { blob, objectUrl: URL.createObjectURL(blob), bytes: blob.size };
+    const variant = res.headers?.get?.("X-Steer-Media-Variant") === "preview" ? "preview" : "original";
+    const old = _mediaBlobCache.get(url.href);
+    // One entry per image, never downgraded.
+    if (old && (old.variant === "original" || variant === "preview")) return old;
+    if (!_makeMediaRoom(blob.size, old)) return null;
+    const entry = { blob, objectUrl: URL.createObjectURL(blob), bytes: blob.size, variant };
+    _mediaBlobCache.delete(url.href);
     _mediaBlobCache.set(url.href, entry);
+    if (old) _retireMediaUrl(old.objectUrl, entry.objectUrl);
     return entry;
   })();
-  _mediaBlobInFlight.set(url.href, run);
-  const done = () => { if (_mediaBlobInFlight.get(url.href) === run) _mediaBlobInFlight.delete(url.href); };
+  flights.set(url.href, run);
+  const done = () => { if (flights.get(url.href) === run) flights.delete(url.href); };
   run.then(done, done);
   return run;
 }
 
-// Sign-out: every object URL goes (on screen or not), and a download still running is dropped when it lands.
+// Sign-out: every object URL goes (even on screen); running downloads are dropped.
 function clearLightboxMediaCache() {
   _mediaCacheGen++;
   for (const entry of _mediaBlobCache.values()) URL.revokeObjectURL(entry.objectUrl);
   _mediaBlobCache.clear();
   _mediaBlobInFlight.clear();
+  _mediaHdInFlight.clear();
+  if (_lbRetiredUrl) URL.revokeObjectURL(_lbRetiredUrl);
+  _lbRetiredUrl = null;
 }
 
-// The card image's source: a cached blob: URL at once; else data-media-src, which hydrateCardMediaImage
-// loads through the cache (one download, shared with the Lightbox); else the URL itself (SVG, no fetch).
+// A preview replaced by its original: cards switch now; the Lightbox keeps it until upgradeLightboxToHd swaps.
+function _retireMediaUrl(from, to) {
+  for (const img of document.querySelectorAll?.(".card-img") || []) if (img.getAttribute("src") === from) img.src = to;
+  if (document.getElementById("lightboxImg")?.getAttribute("src") !== from) return URL.revokeObjectURL(from);
+  _releaseRetiredUrl();
+  _lbRetiredUrl = from;
+}
+
+function _releaseRetiredUrl() {
+  if (!_lbRetiredUrl || document.getElementById("lightboxImg")?.getAttribute("src") === _lbRetiredUrl) return;
+  URL.revokeObjectURL(_lbRetiredUrl);
+  _lbRetiredUrl = null;
+}
+
+// HD shows only while the Lightbox image on screen is a cached preview.
+function syncLightboxHd() {
+  const btn = document.getElementById("lightboxHd"), url = lightboxImageUrl();
+  if (!btn) return;
+  clearTimeout(btn._feedbackTimer);
+  btn.hidden = !url || _mediaBlobCache.get(url.href)?.variant !== "preview";
+  btn.disabled = false;
+  btn.textContent = "HD";
+}
+
+// HD: the original downloads behind the preview, decodes off screen, then swaps in keeping zoom and scroll.
+// Offline or over the caps, the preview stays.
+async function upgradeLightboxToHd() {
+  const btn = document.getElementById("lightboxHd"), url = lightboxImageUrl();
+  if (!url || !btn || btn.disabled) return;
+  const epoch = lightboxImgEpoch, gen = _mediaCacheGen;
+  const same = () => epoch === lightboxImgEpoch && gen === _mediaCacheGen && lightboxImageUrl()?.href === url.href;
+  btn.disabled = true;
+  btn.textContent = "Loading HD…";
+  let entry = null, offline = false;
+  try { entry = await loadLightboxMedia(url.href, { preferPreview: false }); } catch (e) { if (e.signedOut) return; offline = true; }
+  if (!same()) return;
+  if (entry?.variant !== "original") {
+    const preview = _mediaBlobCache.get(url.href);
+    if (preview && !offline) preview.noHd = true; // no room: zoom won't retry
+    btn.disabled = false;
+    lightboxActionFeedback(btn, "HD", offline ? "Offline · preview" : "Preview only");
+    return;
+  }
+  if (typeof Image === "function") {
+    const probe = new Image();
+    probe.src = entry.objectUrl;
+    try { await probe.decode?.(); } catch (_) {}
+    if (!same()) return;
+  }
+  const img = document.getElementById("lightboxImg"), stage = document.getElementById("lightboxStage");
+  const [left, top] = [stage.scrollLeft, stage.scrollTop];
+  if (img.getAttribute("src") !== entry.objectUrl) {
+    lbHdSwap = true;
+    img.src = entry.objectUrl;
+    stage.scrollLeft = left;
+    stage.scrollTop = top;
+    _releaseRetiredUrl();
+  }
+  lightboxActionFeedback(btn, "HD", "HD ✓");
+  btn._feedbackTimer = setTimeout(() => { if (same()) btn.hidden = true; }, 1200);
+}
+
+// Card image source: a cached blob: URL; else data-media-src for hydrateCardMediaImage; else the URL (SVG).
 function cardMediaSrcAttr(src, svg) {
   const hit = !svg && getCachedLightboxMediaUrl(src);
   if (hit) return `src="${esc(hit)}"`;
@@ -460,12 +537,12 @@ async function hydrateCardMediaImage(img) {
   let entry = null;
   try { entry = await loadLightboxMedia(src); } catch (e) { if (e.signedOut) return; }
   if (!img.isConnected || img.getAttribute("src") || gen !== _mediaCacheGen || _mediaSignedOut()) return;
-  // A failed or uncacheable download falls back to the URL, so the quiet retries and "Tap to retry" still work.
+  // Failed or uncacheable: the URL, with the quiet retries and "Tap to retry".
   img.src = entry?.objectUrl || src;
   if (typeof watchImageLoad === "function") watchImageLoad(img, img.parentElement);
 }
 
-// A cold Lightbox image: the loading cue shows while the shared download runs, then the cached blob: URL.
+// A cold Lightbox image: loading cue, shared download, then its blob: URL.
 async function showLightboxMedia(src) {
   const img = document.getElementById("lightboxImg");
   const epoch = ++lightboxImgEpoch;
@@ -475,6 +552,7 @@ async function showLightboxMedia(src) {
   try { entry = await loadLightboxMedia(src); } catch (e) { if (e.signedOut) return; }
   if (epoch !== lightboxImgEpoch || lightboxImageUrl()?.href !== lightboxMediaUrl(src).href) return;
   setLightboxImg(entry?.objectUrl || src, true);
+  syncLightboxHd();
 }
 
 function lightboxImageUrl() {
@@ -857,9 +935,11 @@ async function lightboxPng(blob, name = "", vector = false) {
   }
 }
 
+// Copy and Share always use the untouched original: a cached preview is never copied or shared.
 function lightboxCachedImage(url) {
   if (lightboxRaster?.href === url.href) return lightboxRaster.image;
-  return _mediaBlobCache.get(url.href)?.blob || null;
+  const entry = _mediaBlobCache.get(url.href);
+  return entry?.variant === "original" ? entry.blob : null;
 }
 
 // Swaps the on-screen SVG for a raster (its native embedded image, else its PNG rendering) so a native
@@ -982,6 +1062,8 @@ function closeLightbox() {
   // identical src can stall without a load event), and a composer preview's bytes are dropped.
   lightboxImgEpoch++;
   img.removeAttribute("src");
+  _releaseRetiredUrl();
+  syncLightboxHd();
   document.getElementById("lightboxStage").removeAttribute("data-img");
   if (typeof _syncBodyOverflow === "function") _syncBodyOverflow();
   const back = lightboxReturnFocus;
@@ -1156,7 +1238,10 @@ function closeLightbox() {
     const p = lightboxStagePoint(e.clientX || 0, e.clientY || 0);
     zoomLightboxAt(lbScale * (e.deltaY < 0 ? 1.18 : 0.85), p.x, p.y);
   }, {passive: false});
-  img.addEventListener("load", () => { if (lightboxMode === "image") layoutLightboxImage({ resetScroll: true }); });
+  img.addEventListener("load", () => {
+    if (lightboxMode === "image") layoutLightboxImage({ resetScroll: !lbHdSwap });
+    lbHdSwap = false;
+  });
   img.addEventListener("transitionend", () => img.classList.remove("anim"));
   if (typeof window.addEventListener === "function") {
     window.addEventListener("resize", () => { if (lb.classList.contains("open")) layoutLightboxImage({ resetScroll: false }); });

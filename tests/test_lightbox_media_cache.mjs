@@ -69,6 +69,7 @@ function setup({ fetchable = true } = {}) {
     FakeURL.revokeObjectURL = () => {};
   }
   const fetches = [];
+  const timers = [], decoded = [];
   const clipboardWrites = [];
   const shared = [];
   const store = {};
@@ -82,15 +83,18 @@ function setup({ fetchable = true } = {}) {
     File: class { constructor(parts, name, o) { this.parts = parts; this.name = name; this.type = o.type; } },
     localStorage: { setItem: (k, v) => { store[k] = v; }, removeItem: k => { delete store[k]; }, getItem: k => store[k] ?? null },
     requestAnimationFrame: fn => fn(),
-    setTimeout: () => 0, clearTimeout() {},
+    setTimeout(fn, ms) { timers.push({ fn, ms, live: true }); return timers.length; },
+    clearTimeout(id) { if (id && timers[id - 1]) timers[id - 1].live = false; },
+    Image: class { set src(v) { decoded.push(v); } decode() { ctx.onDecode?.(); return Promise.resolve(); } },
   };
   if (fetchable) {
     ctx.fetch = (href, opts) => new Promise((resolve, reject) => {
       fetches.push({
         href, opts, reject,
-        reply(status, type = "image/png", size = 2.5 * MiB, beforeBody = null) {
+        reply(status, type = "image/png", size = 2.5 * MiB, beforeBody = null, variant = null) {
           const blob = { type, size, tag: href };
-          resolve({ ok: status >= 200 && status < 300, status, blob: async () => { beforeBody?.(); return blob; } });
+          const headers = { get: k => (k === "X-Steer-Media-Variant" ? variant : null) };
+          resolve({ ok: status >= 200 && status < 300, status, headers, blob: async () => { beforeBody?.(); return blob; } });
           return blob;
         },
       });
@@ -134,8 +138,11 @@ function setup({ fetchable = true } = {}) {
     return { img, slide, attr };
   };
   const open = (urls, idx = 0) => { ctx.openLightboxUrls(urls, idx); };
+  // Fires every live timer of exactly `ms` (the feedback and HD-label timers), as if that time passed.
+  const runTimers = ms => { for (const t of timers) if (t.live && t.ms === ms) { t.live = false; t.fn(); } };
+  const cacheBytes = () => run("[..._mediaBlobCache.values()].reduce((a, e) => a + e.bytes, 0)");
   return { ctx, doc, run, fetches, live, revoked, lbImg, stage, page, addCard, open, cardImgs, clipboardWrites, shared,
-    minted: () => blobSeq };
+    minted: () => blobSeq, timers, runTimers, decoded, cacheBytes, MAX: run("MEDIA_CACHE_MAX"), hd: doc.getElementById("lightboxHd") };
 }
 
 const PNG = "/media/7/0";
@@ -147,7 +154,7 @@ test("a card image downloads once; tapping it opens the cached blob at once; Cop
   assert.equal(card.attr, `data-media-src="${PNG}"`, "no direct <img> GET: the card waits for the shared download");
   h.ctx._ensureDetailImagesPainted(h.page);
   assert.equal(h.fetches.length, 1);
-  assert.deepEqual([h.fetches[0].href, h.fetches[0].opts.redirect], [href(PNG), "error"]);
+  assert.deepEqual([h.fetches[0].href, h.fetches[0].opts.redirect], [`${href(PNG)}?v=preview`, "error"], "cards ask for the preview");
   const blob = h.fetches[0].reply(200);
   await flush();
   const objectUrl = card.img.getAttribute("src");
@@ -218,9 +225,11 @@ test("SVG, data:, cross-origin, non-raster and >16 MiB images are never cached a
   assert.equal(h.lbImg.getAttribute("src"), "/media/9/5", "the raw SVG shows first, as before");
 });
 
-test("the cache holds 12 entries and 24 MiB, evicting the oldest unpinned and never what is on screen", async () => {
+test("the cache holds MEDIA_CACHE_MAX (48) entries and 24 MiB, evicting the oldest unpinned, never what is on screen", async () => {
   const h = setup();
-  const load = async (n, size = MiB) => {
+  assert.equal(h.MAX, 48);
+  const S = 256 * 1024; // 48 of these are 12 MiB: the entry cap binds first
+  const load = async (n, size = S) => {
     const p = h.ctx.loadLightboxMedia(`/media/1/${n}`);
     h.fetches.at(-1).reply(200, "image/png", size);
     return p;
@@ -232,47 +241,48 @@ test("the cache holds 12 entries and 24 MiB, evicting the oldest unpinned and ne
   const shown = h.addCard("/media/1/1");
   assert.equal(shown.img.getAttribute("src"), second.objectUrl, "a card rendered from the cache pins its URL too");
   const rest = [];
-  for (let n = 2; n < 13; n++) rest.push(await load(n));
+  for (let n = 2; n <= h.MAX; n++) rest.push(await load(n));
+  assert.equal(h.run("_mediaBlobCache.size"), h.MAX);
   assert.ok(!h.revoked.includes(first.objectUrl), "the Lightbox's URL survives the entry cap");
   assert.ok(!h.revoked.includes(second.objectUrl), "the card's URL survives the entry cap");
   assert.deepEqual(h.revoked, [rest[0].objectUrl], "the oldest unpinned entry went");
   assert.equal(h.ctx.getCachedLightboxMediaUrl("/media/1/2"), null);
 
-  // Bytes: 12 x 1 MiB + 14 MiB is 26 MiB. One eviction meets the entry cap (25 MiB); the byte cap takes one more.
-  const big = await load(20, 14 * MiB);
+  // Bytes: 48 x 256 KiB (12 MiB) + 14 MiB. One eviction meets the entry cap; seven more bring it to 24 MiB.
+  const big = await load(100, 14 * MiB);
   assert.ok(h.live.has(big.objectUrl), "the newest entry stays");
   assert.ok(h.live.has(first.objectUrl) && h.live.has(second.objectUrl));
-  assert.deepEqual(h.revoked, [rest[0], rest[1], rest[2]].map(e => e.objectUrl));
-  let total = 0;
-  for (const n of [0, 1, 5, 6, 7, 8, 9, 10, 11, 12, 20]) total += h.ctx.getCachedLightboxMediaEntry(`/media/1/${n}`).bytes;
-  assert.equal(total, 24 * MiB);
+  assert.deepEqual(h.revoked, rest.slice(0, 9).map(e => e.objectUrl));
+  assert.equal(h.cacheBytes(), 24 * MiB);
 
   // Once the Lightbox closes and the card leaves, those URLs are evictable again.
   h.ctx.closeLightbox();
   shown.img.detached = true;
-  for (let n = 30; n < 43; n++) await load(n);
+  for (let n = 200; n <= 200 + h.MAX; n++) await load(n);
   assert.ok(h.revoked.includes(first.objectUrl) && h.revoked.includes(second.objectUrl));
 });
 
-test("the caps are hard: a fully pinned 12-entry cache refuses a 13th image, which loads its URL directly", async () => {
+test("the caps are hard: a fully pinned MEDIA_CACHE_MAX cache refuses one more image, which loads its URL directly", async () => {
   const h = setup();
-  for (let n = 0; n < 12; n++) {
+  const S = 256 * 1024;
+  for (let n = 0; n < h.MAX; n++) {
     const p = h.ctx.loadLightboxMedia(`/media/2/${n}`);
-    h.fetches.at(-1).reply(200, "image/png", MiB);
+    h.fetches.at(-1).reply(200, "image/png", S);
     await p;
     assert.match(h.addCard(`/media/2/${n}`).img.getAttribute("src"), /^blob:/, "each one is on screen (pinned)");
   }
-  assert.equal(h.minted(), 12);
-  const card = h.addCard("/media/2/12");
+  assert.equal(h.minted(), h.MAX);
+  const extra = `/media/2/${h.MAX}`;
+  const card = h.addCard(extra);
   h.ctx._ensureDetailImagesPainted(h.page);
-  h.fetches.at(-1).reply(200, "image/png", MiB);
+  h.fetches.at(-1).reply(200, "image/png", S);
   await flush();
-  assert.equal(h.minted(), 12, "no object URL for the 13th");
+  assert.equal(h.minted(), h.MAX, "no object URL for one more");
   assert.deepEqual(h.revoked, [], "nothing on screen was evicted");
-  assert.equal(card.img.getAttribute("src"), "/media/2/12", "the 13th falls back to its URL");
-  assert.equal(card.img._imgWatch?.src, "/media/2/12", "with the loader's retries");
-  for (let n = 0; n < 12; n++) assert.ok(h.ctx.getCachedLightboxMediaUrl(`/media/2/${n}`), `entry ${n} kept`);
-  assert.equal(h.ctx.getCachedLightboxMediaUrl("/media/2/12"), null);
+  assert.equal(card.img.getAttribute("src"), extra, "it falls back to its URL");
+  assert.equal(card.img._imgWatch?.src, extra, "with the loader's retries");
+  for (let n = 0; n < h.MAX; n++) assert.ok(h.ctx.getCachedLightboxMediaUrl(`/media/2/${n}`), `entry ${n} kept`);
+  assert.equal(h.ctx.getCachedLightboxMediaUrl(extra), null);
 });
 
 test("the caps are hard: a second 16 MiB gallery image beside a pinned one is not cached; the total stays in 24 MiB", async () => {
@@ -427,6 +437,295 @@ test("without fetch or createObjectURL the Lightbox and cards keep their direct 
   assert.equal(h.lbImg.getAttribute("src"), PNG);
 });
 
+// A card whose preview is cached (the server tagged it X-Steer-Media-Variant: preview), open in the Lightbox.
+async function previewOpen(h, src = PNG, size = 240 * 1024) {
+  const card = h.addCard(src);
+  h.ctx._ensureDetailImagesPainted(h.page);
+  h.fetches.at(-1).reply(200, "image/webp", size, null, "preview");
+  await flush();
+  h.open([src]);
+  Object.assign(h.lbImg, { naturalWidth: 780, naturalHeight: 2956, complete: true });
+  h.lbImg.fire("load"); // the preview's own load (lays out, consumes the first-open scroll reset)
+  return { card, preview: card.img.getAttribute("src") };
+}
+
+test("cards and cold opens ask for ?v=preview; a cached preview opens at once and offers HD", async () => {
+  const h = setup();
+  const { card, preview } = await previewOpen(h);
+  assert.equal(h.fetches[0].href, `${href(PNG)}?v=preview`);
+  assert.match(preview, /^blob:/);
+  assert.equal(h.ctx.getCachedLightboxMediaEntry(PNG).variant, "preview");
+  assert.equal(h.lbImg.getAttribute("src"), preview, "opens at once on the cached preview");
+  assert.equal(h.fetches.length, 1);
+  assert.deepEqual([h.hd.hidden, h.hd.textContent, h.hd.disabled], [false, "HD", false]);
+  assert.equal(h.run("lightboxUrls[0]"), PNG, "the Lightbox still keys on the canonical URL");
+  assert.equal(card.img.getAttribute("data-media-src"), null);
+  const cold = setup();
+  cold.open(["/media/8/0"]);
+  assert.equal(cold.fetches[0].href, `${href("/media/8/0")}?v=preview`, "a cold open asks for the preview too");
+  // An HD request while the preview is still downloading is its own download, and the preview landing
+  // after the original never replaces it.
+  const hd = cold.ctx.loadLightboxMedia("/media/8/0", { preferPreview: false });
+  assert.equal(cold.fetches[1].href, href("/media/8/0"));
+  const original = cold.fetches[1].reply(200, "image/png", 2.5 * MiB, null, "original");
+  await hd;
+  cold.fetches[0].reply(200, "image/webp", 1000, null, "preview");
+  await flush();
+  const entry = cold.ctx.getCachedLightboxMediaEntry("/media/8/0");
+  assert.deepEqual([entry.variant, entry.blob], ["original", original], "never downgraded to the preview");
+  assert.equal(cold.minted(), 1);
+  assert.equal(cold.hd.hidden, true, "no HD for an original");
+  const fresh = setup();
+  fresh.open(["/media/8/1"]);
+  fresh.fetches[0].reply(200, "image/webp", 1000, null, "preview");
+  await flush();
+  assert.equal(fresh.hd.hidden, false, "HD appears once a preview lands");
+});
+
+test("zooming past 1.15x into a preview loads the original behind it and swaps it in, keeping zoom and scroll", async () => {
+  const h = setup();
+  const { card, preview } = await previewOpen(h);
+  h.ctx.commitLightboxZoom(1.1, 0, 0);
+  assert.equal(h.fetches.length, 1, "1.1x does not ask for HD");
+  h.ctx.commitLightboxZoom(2, 0, 0);
+  assert.equal(h.fetches.length, 2, "past 1.15x asks for the original");
+  assert.equal(h.fetches[1].href, href(PNG), "the canonical URL, no ?v=preview");
+  assert.deepEqual([h.hd.disabled, h.hd.textContent], [true, "Loading HD…"]);
+  assert.equal(h.lbImg.getAttribute("src"), preview, "the preview stays on screen meanwhile");
+  assert.notEqual(h.stage.getAttribute("data-img"), "loading", "no loading state, no black screen");
+  h.ctx.commitLightboxZoom(2.5, 0, 0);
+  assert.equal(h.fetches.length, 2, "one HD download however the zoom moves");
+  h.stage.scrollLeft = 40;
+  h.stage.scrollTop = 120;
+  let atDecode = null;
+  h.ctx.onDecode = () => { atDecode = { shown: h.lbImg.getAttribute("src"), revoked: h.revoked.includes(preview) }; };
+  const original = h.fetches[1].reply(200, "image/png", 2.5 * MiB, null, "original");
+  await flush();
+  assert.deepEqual(atDecode, { shown: preview, revoked: false }, "while HD decodes, the preview on screen is still live");
+  assert.notEqual(h.stage.getAttribute("data-img"), "loading", "the swap shows no loading state");
+  const entry = h.ctx.getCachedLightboxMediaEntry(PNG);
+  assert.deepEqual([entry.variant, entry.blob], ["original", original]);
+  assert.ok(h.decoded.includes(entry.objectUrl), "decoded off screen before the swap");
+  assert.equal(h.lbImg.getAttribute("src"), entry.objectUrl);
+  assert.equal(card.img.getAttribute("src"), entry.objectUrl, "the card switches too");
+  assert.ok(h.revoked.includes(preview), "the preview URL is revoked once nothing shows it");
+  assert.equal(h.live.size, 1);
+  assert.equal(h.run("lbScale"), 2.5);
+  assert.deepEqual([h.stage.scrollLeft, h.stage.scrollTop], [40, 120]);
+  h.lbImg.fire("load");
+  assert.equal(h.run("lbScale"), 2.5, "the HD load keeps the zoom");
+  assert.deepEqual([h.stage.scrollLeft, h.stage.scrollTop], [40, 120], "and the scroll");
+  assert.equal(h.hd.textContent, "HD ✓");
+  h.runTimers(1200);
+  assert.equal(h.hd.hidden, true, "then HD hides");
+  h.ctx.commitLightboxZoom(3, 0, 0);
+  assert.equal(h.fetches.length, 2, "an original never asks again");
+});
+
+test("the HD button at 1x swaps in place without jumping the scroll back to the top", async () => {
+  const h = setup();
+  await previewOpen(h);
+  h.stage.scrollTop = 900;
+  h.ctx.upgradeLightboxToHd();
+  h.fetches[1].reply(200, "image/png", 2.5 * MiB, null, "original");
+  await flush();
+  h.lbImg.fire("load");
+  assert.equal(h.stage.scrollTop, 900);
+  assert.equal(h.run("lbScale"), 1);
+  // A later ordinary load (a new image) still resets to the top.
+  h.lbImg.fire("load");
+  assert.equal(h.stage.scrollTop, 0);
+});
+
+test("an image the server sent whole (small, or no preview) shows no HD and zooming fetches nothing", async () => {
+  const h = setup();
+  const card = h.addCard(PNG);
+  h.ctx._ensureDetailImagesPainted(h.page);
+  h.fetches[0].reply(200, "image/png", 90 * 1024, null, "original");
+  await flush();
+  h.open([PNG]);
+  Object.assign(h.lbImg, { naturalWidth: 780, naturalHeight: 2956, complete: true });
+  assert.equal(h.ctx.getCachedLightboxMediaEntry(PNG).variant, "original");
+  assert.equal(h.hd.hidden, true);
+  h.ctx.commitLightboxZoom(3, 0, 0);
+  assert.equal(h.fetches.length, 1);
+  assert.match(card.img.getAttribute("src"), /^blob:/);
+  // A server without the header is treated as sending the original.
+  const old = setup();
+  old.open([PNG]);
+  old.fetches[0].reply(200, "image/png", 1000);
+  await flush();
+  assert.equal(old.hd.hidden, true);
+});
+
+test("an HD upgrade frees its preview's slot and bytes, so it fits where a new image would not", async () => {
+  // Bytes: a 16 MiB image on screen + a 2 MiB preview; the 7 MiB original fits (16 + 7), a new image would not (25).
+  const h = setup();
+  const other = h.ctx.loadLightboxMedia("/media/9/9");
+  h.fetches[0].reply(200, "image/png", 16 * MiB);
+  await other;
+  h.addCard("/media/9/9");
+  await previewOpen(h, PNG, 2 * MiB);
+  h.ctx.upgradeLightboxToHd();
+  h.fetches[2].reply(200, "image/png", 7 * MiB, null, "original");
+  await flush();
+  assert.equal(h.ctx.getCachedLightboxMediaEntry(PNG).variant, "original");
+  assert.equal(h.cacheBytes(), 23 * MiB);
+  // Slots: MEDIA_CACHE_MAX entries all on screen, one of them the preview being upgraded.
+  const k = setup();
+  for (let n = 0; n < k.MAX - 1; n++) {
+    const p = k.ctx.loadLightboxMedia(`/media/4/${n}`);
+    k.fetches.at(-1).reply(200, "image/png", 1024);
+    await p;
+    k.addCard(`/media/4/${n}`);
+  }
+  await previewOpen(k, PNG, 1024);
+  assert.equal(k.run("_mediaBlobCache.size"), k.MAX);
+  k.ctx.upgradeLightboxToHd();
+  k.fetches.at(-1).reply(200, "image/png", 4096, null, "original");
+  await flush();
+  assert.equal(k.ctx.getCachedLightboxMediaEntry(PNG).variant, "original", "the full cache still upgrades in place");
+  assert.equal(k.run("_mediaBlobCache.size"), k.MAX);
+  assert.deepEqual(k.revoked.length, 1, "only the replaced preview went");
+});
+
+test("closing or signing out while HD decodes revokes the preview it still held", async () => {
+  for (const act of ["close", "signout"]) {
+    const h = setup();
+    const { preview } = await previewOpen(h);
+    h.ctx.upgradeLightboxToHd();
+    h.ctx.onDecode = () => (act === "close" ? h.ctx.closeLightbox() : h.ctx.onAuthRevoked());
+    h.fetches[1].reply(200, "image/png", 2.5 * MiB, null, "original");
+    await flush();
+    assert.ok(h.revoked.includes(preview), `${act}: the preview is revoked`);
+    assert.ok(!h.live.has(preview));
+    assert.equal(h.minted(), 2);
+    assert.notEqual(h.lbImg.getAttribute("src"), `blob:${ORIGIN}/b2`, `${act}: the original is never swapped in after it`);
+    if (act === "signout") assert.equal(h.live.size, 0);
+  }
+});
+
+test("HD offline: the preview stays, zoomed and visible; HD says so and comes back to try again", async () => {
+  const h = setup();
+  const { preview } = await previewOpen(h);
+  h.ctx.commitLightboxZoom(2, 0, 0);
+  h.fetches[1].reject(new TypeError("offline"));
+  await flush();
+  assert.equal(h.lbImg.getAttribute("src"), preview);
+  assert.ok(h.live.has(preview), "the preview URL is still live");
+  assert.equal(h.run("lbScale"), 2);
+  assert.deepEqual([h.hd.hidden, h.hd.disabled, h.hd.textContent], [false, false, "Offline · preview"]);
+  h.runTimers(1600);
+  assert.equal(h.hd.textContent, "HD");
+  h.ctx.commitLightboxZoom(2.4, 0, 0);
+  assert.equal(h.fetches.length, 3, "back online, zooming tries again");
+});
+
+test("HD over the RAM caps keeps the preview, says Preview only, and zooming does not download it again", async () => {
+  const h = setup();
+  // Another card holds 16 MiB on screen; the HD original would take 16 + 9 MiB (the preview's 1 MiB freed).
+  const other = h.ctx.loadLightboxMedia("/media/9/9");
+  h.fetches[0].reply(200, "image/png", 16 * MiB);
+  await other;
+  h.addCard("/media/9/9");
+  const { preview } = await previewOpen(h, PNG, MiB);
+  const minted = h.minted();
+  h.ctx.commitLightboxZoom(2, 0, 0);
+  h.fetches[2].reply(200, "image/png", 9 * MiB, null, "original");
+  await flush();
+  assert.equal(h.minted(), minted, "no object URL over the caps");
+  assert.equal(h.lbImg.getAttribute("src"), preview);
+  assert.equal(h.ctx.getCachedLightboxMediaEntry(PNG).variant, "preview");
+  assert.ok(h.cacheBytes() <= 24 * MiB);
+  assert.deepEqual([h.hd.disabled, h.hd.textContent], [false, "Preview only"]);
+  h.ctx.commitLightboxZoom(3, 0, 0);
+  assert.equal(h.fetches.length, 3, "zoom does not retry a refused HD");
+  // An original over 16 MiB is refused the same way.
+  const big = setup();
+  await previewOpen(big);
+  big.ctx.upgradeLightboxToHd();
+  big.fetches[1].reply(200, "image/png", 16 * MiB + 1, null, "original");
+  await flush();
+  assert.equal(big.hd.textContent, "Preview only");
+  assert.equal(big.minted(), 1);
+});
+
+test("Copy and Share on a preview fetch the untouched original; they never use the preview", async () => {
+  const h = setup();
+  await previewOpen(h);
+  const previewBlob = h.ctx.getCachedLightboxMediaEntry(PNG).blob;
+  const copied = h.ctx.copyLightboxImage();
+  assert.equal(h.fetches[1].href, href(PNG), "Copy asks for the original");
+  const original = h.fetches[1].reply(200, "image/png", 2.5 * MiB);
+  await copied;
+  assert.equal(h.clipboardWrites[0], original);
+  assert.notEqual(h.clipboardWrites[0], previewBlob);
+  const sharing = h.ctx.shareLightboxImage();
+  await flush();
+  assert.equal(h.fetches[2].href, href(PNG));
+  const again = h.fetches[2].reply(200, "image/png", 2.5 * MiB);
+  await sharing;
+  assert.equal(h.shared[0].parts[0], again);
+  // With the original cached (after HD), they reuse it with no download.
+  h.ctx.upgradeLightboxToHd();
+  const hd = h.fetches[3].reply(200, "image/png", 2.5 * MiB, null, "original");
+  await flush();
+  await h.ctx.copyLightboxImage();
+  assert.equal(h.clipboardWrites[1], hd);
+  assert.equal(h.fetches.length, 4);
+});
+
+test("sign-out or a 401 during an HD download drops its bytes and revokes every object URL", async () => {
+  for (const how of ["signout", "401"]) {
+    const h = setup();
+    const { preview } = await previewOpen(h);
+    h.ctx.upgradeLightboxToHd();
+    assert.equal(h.run("_mediaHdInFlight.size"), 1);
+    if (how === "signout") {
+      h.ctx.onAuthRevoked();
+      assert.equal(h.run("_mediaHdInFlight.size"), 0, "sign-out drops the HD download at once");
+      h.fetches[1].reply(200, "image/png", 2.5 * MiB, null, "original");
+    } else {
+      h.fetches[1].reply(401);
+    }
+    await flush();
+    assert.equal(h.minted(), 1, `${how}: no object URL for the original`);
+    assert.ok(h.revoked.includes(preview), `${how}: the preview on screen is revoked too`);
+    assert.equal(h.live.size, 0);
+    assert.equal(h.run("steerSignedOut"), true);
+    assert.equal(h.run("_mediaHdInFlight.size"), 0);
+  }
+});
+
+test("closing during an HD download: the original is cached, the old preview revoked, nothing on the closed Lightbox", async () => {
+  const h = setup();
+  const { card, preview } = await previewOpen(h);
+  h.ctx.upgradeLightboxToHd();
+  h.ctx.closeLightbox();
+  assert.equal(h.hd.hidden, true, "HD hides on close");
+  assert.deepEqual([h.hd.disabled, h.hd.textContent], [false, "HD"]);
+  h.fetches[1].reply(200, "image/png", 2.5 * MiB, null, "original");
+  await flush();
+  const entry = h.ctx.getCachedLightboxMediaEntry(PNG);
+  assert.equal(entry.variant, "original");
+  assert.equal(h.lbImg.getAttribute("src"), null);
+  assert.equal(card.img.getAttribute("src"), entry.objectUrl);
+  assert.ok(h.revoked.includes(preview));
+  assert.deepEqual([...h.live], [entry.objectUrl], "exactly one live object URL");
+});
+
+test("stepping to another image during an HD download leaves the new image alone", async () => {
+  const h = setup();
+  await previewOpen(h);
+  h.open([PNG, "/media/7/8"]);
+  h.ctx.upgradeLightboxToHd();
+  h.ctx.stepLightbox(1);
+  h.fetches.find(f => f.href === href(PNG)).reply(200, "image/png", 2.5 * MiB, null, "original");
+  await flush();
+  assert.notEqual(h.lbImg.getAttribute("src"), h.ctx.getCachedLightboxMediaUrl(PNG));
+  assert.equal(h.hd.textContent, "HD");
+});
+
 test("sources: the card template, sign-out hook, cache scope and the loading cue", () => {
   const detail = read("static/js/detail.js");
   assert.match(detail, /<img class="card-img\$\{m\.svg \? ' is-svg' : ''\}" \$\{typeof cardMediaSrcAttr === "function" \? cardMediaSrcAttr\(m\.url, m\.svg\) : `src="\$\{esc\(m\.url\)\}"`\}/);
@@ -442,4 +741,9 @@ test("sources: the card template, sign-out hook, cache scope and the loading cue
   assert.match(css, /\.lightbox-stage\[data-img="loading"\]::after \{[^}]*content: "Loading…";/);
   assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{ \.lightbox-stage\[data-img="loading"\]::before \{ animation: none; \} \}/);
   assert.match(css, /prefers-reduced-motion: reduce\) \{ \.gallery-slide\[data-img="loading"\] \{ animation: none; \} \}/);
+  assert.match(css, /\.gallery-slide\[data-img="loading"\]::before \{[^}]*border-top-color: var\(--muted\);[^}]*animation: steer-spin/);
+  assert.match(css, /\.gallery-slide\[data-img="loading"\]::after \{[^}]*content: "Loading…";[^}]*color: var\(--muted\)/);
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{ \.gallery-slide\[data-img="loading"\]::before \{ animation: none; \} \}/);
+  const html = read("static/index.html");
+  assert.match(html, /id="lightboxShare"[^\n]*\n\s*<button class="lightbox-btn" id="lightboxHd" type="button" onclick="upgradeLightboxToHd\(\)" hidden>HD<\/button>/);
 });

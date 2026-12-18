@@ -909,6 +909,17 @@ button.pb-tag.is-live:focus-visible { box-shadow: 0 0 0 2px var(--accent-line); 
 .lightbox-stage[data-img="failed"] > .img-retry { color: rgba(255, 255, 255, 0.78); }
 .img-retry:focus-visible { outline: 2px solid currentColor; outline-offset: -6px; }
 @media (prefers-reduced-motion: reduce) { .gallery-slide[data-img="loading"] { animation: none; } }
+/* A card image still loading shows the same calm ring and "Loading…" as the Lightbox, in theme colours. */
+.gallery-slide[data-img="loading"]::before {
+  content: ""; position: absolute; top: calc(50% - 30px); left: calc(50% - 12px); width: 24px; height: 24px;
+  border: 2.5px solid var(--border); border-top-color: var(--muted); border-radius: 50%;
+  animation: steer-spin 0.9s linear infinite; pointer-events: none;
+}
+.gallery-slide[data-img="loading"]::after {
+  content: "Loading…"; position: absolute; top: calc(50% + 6px); left: 0; right: 0; text-align: center;
+  color: var(--muted); font-size: 13px; font-weight: 600; pointer-events: none;
+}
+@media (prefers-reduced-motion: reduce) { .gallery-slide[data-img="loading"]::before { animation: none; } }
 /* A cold or slow Lightbox image shows a calm ring and "Loading…" on the black stage, never a blank screen. */
 .lightbox-stage[data-img="loading"]::before {
   content: ""; position: absolute; top: calc(50% - 32px); left: calc(50% - 14px); width: 28px; height: 28px;

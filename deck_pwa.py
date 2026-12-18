@@ -80,6 +80,7 @@ import balance_deck
 import deck_attachments
 import deck_views
 import demo_mode
+import media_preview
 import mix_photos
 import reading_images
 import static_assets
@@ -2257,13 +2258,13 @@ def make_handler(app: DeckApp):
                 self.end_headers()
                 return
             if path.startswith("/media/"):
-                self._serve_media(path, head_only=True)
+                self._serve_media(path, head_only=True, query=parsed.query)
                 return
             self.send_response(HTTPStatus.METHOD_NOT_ALLOWED)
             self.send_header("Content-Length", "0")
             self.end_headers()
 
-        def _serve_media(self, path: str, *, head_only: bool = False) -> None:
+        def _serve_media(self, path: str, *, head_only: bool = False, query: str = "") -> None:
             parts = [p for p in path[len("/media/"):].split("/") if p]
             if not parts or len(parts) > 2 or not all(p.isdigit() for p in parts):
                 if head_only:
@@ -2303,6 +2304,7 @@ def make_handler(app: DeckApp):
                 ctype = "application/octet-stream"
             is_static_doc = ext in (".html", ".htm", ".svg")
             html_data: Optional[bytes] = None
+            variant = "original"
             fd = -1
             try:
                 open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -2326,6 +2328,13 @@ def make_handler(app: DeckApp):
                     total = len(html_data)
                 else:
                     total = st.st_size
+                    # ?v=preview: a smaller WebP for a large raster; anything else (or any failure) is the original.
+                    if media_preview.wants_preview(query):
+                        preview_fd = media_preview.open_preview(fd, st, ext, app.db_path.parent)
+                        if preview_fd is not None:
+                            os.close(fd)
+                            fd, ctype, variant = preview_fd, "image/webp", "preview"
+                            total = os.fstat(fd).st_size
             except OSError:
                 if fd >= 0:
                     os.close(fd)
@@ -2342,6 +2351,7 @@ def make_handler(app: DeckApp):
                     self.send_header("Accept-Ranges", "bytes")
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("X-Steer-Media-Variant", variant)
                     if is_download:
                         self.send_header("Content-Disposition", "attachment")
                     if is_static_doc:
@@ -2701,7 +2711,7 @@ def make_handler(app: DeckApp):
                 self._send_json(HTTPStatus.OK, {"publicKey": app.vapid_public_key()})
                 return
             if path.startswith("/media/"):
-                self._serve_media(path, head_only=False)
+                self._serve_media(path, head_only=False, query=parsed.query)
                 return
 
             self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
