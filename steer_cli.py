@@ -3616,7 +3616,8 @@ def promotion_role_label(root: Path, role: str) -> str:
     except (role_contract.RoleError, OSError):
         others = []
     if any(_steer_config.role_label(r) == plain for r in others):
-        return f"{plain} ({role})"[:role_contract.ROLE_LABEL_MAX]
+        suffix = f" ({role})"   # the whole id always fits: the friendly part is cut first, never the id
+        return plain[:role_contract.ROLE_LABEL_MAX - len(suffix)].rstrip() + suffix
     return plain
 
 
@@ -3656,14 +3657,19 @@ def _verify_promotion_decision(
     card_sha = str(raw_promo.get("base_sha256") or "").strip().lower()
     if not (card_rule and card_role and card_section and re.fullmatch(r"[0-9a-f]{12,64}", card_sha)):
         raise SteerError(f"role promote refused: {code} does not carry a complete promotion binding")
-    if (card_role != role or card_section != section
-            or role_contract._norm_rule(card_rule) != role_contract._norm_rule(rule)):
+    # Exact: the rule written is the one the operator approved, character for character.
+    if card_role != role or card_section != section or role_contract.canonical_rule(rule) != card_rule:
         raise SteerError(f"role promote refused: {code} is bound to a different role, section or rule")
+    structured = "role_label" in raw_promo   # a hidden binding; prose-parsed legacy cards carry no label
+    if structured and not re.fullmatch(r"[0-9a-f]{64}", card_sha):
+        raise SteerError(f"role promote refused: {code} does not carry a complete promotion binding")
     if "role_label" in raw_promo and str(raw_promo.get("role_label") or "") != str(role_label or ""):
         raise SteerError(f"role promote refused: {code} named the agent as {raw_promo.get('role_label')!r}, which no "
                          f"longer reads as {role}; propose it again")
     if expected_sha is not None:
         want = str(expected_sha).strip().lower()
+        if structured and not re.fullmatch(r"[0-9a-f]{64}", want):
+            raise SteerError("role promote refused: --expected-sha must be the card's full 64-hex digest, or omitted")
         if not re.fullmatch(r"[0-9a-f]{12,64}", want):
             raise SteerError("role promote refused: the expected digest must be 12-64 hex digits")
         if not (want.startswith(card_sha) or card_sha.startswith(want)):
@@ -3700,9 +3706,11 @@ def handle_role_promote(
             card, role=args.role, rule=args.rule, section=args.section, expected_sha=args.expected_sha,
             role_label=promotion_role_label(root, args.role),
         )
+        bound = card["promotion"]
         try:
+            # Write the bound rule and section themselves, not the supplied text (verified equal above).
             promo = role_contract.apply_rule_promotion(
-                root, args.role, args.rule, section=args.section, expected_sha256=bound_sha,
+                root, args.role, bound["rule"], section=bound["section"], expected_sha256=bound_sha,
             )
         except role_contract.RoleError as exc:
             raise SteerError(f"role promote refused: {exc}") from None

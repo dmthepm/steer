@@ -548,6 +548,12 @@ def _norm_rule(text: str) -> str:
     return " ".join(text.split()).casefold().rstrip(".;: ")
 
 
+def canonical_rule(text: Any) -> str:
+    """A supplied rule as it is written into role.md: trimmed, without a leading bullet. Approval compares this
+    exactly (no case, punctuation or spacing folding); _norm_rule is only the duplicate check."""
+    return _BULLET_RE.sub(r"\1", str(text or "").strip()).strip()
+
+
 def _role_text(root: Path, role_id: str, uid: int) -> str:
     """role.md under the same custody checks read_role applies."""
     root_fd = _open_dir(Path(root), uid)
@@ -588,7 +594,7 @@ def plan_rule_promotion(root: Path, role_id: str, rule: str, *, section: str = P
     role = read_role(root, role_id, uid)
     if role["problems"]:
         raise RoleError(f"Check {role_id} handoff: {role['problems'][0]}")
-    rule = _BULLET_RE.sub(r"\1", str(rule or "").strip()).strip()
+    rule = canonical_rule(rule)
     if not rule or _CONTROL_RE.search(rule) or len(rule) > RULE_MAX:
         raise RoleError(f"the rule must be one line of plain text, 1-{RULE_MAX} characters")
     section = str(section or "").strip()
@@ -726,12 +732,12 @@ PROMOTE_OPTIONS = (
     {"key": "B", "label": "Apply across the whole team", "detail": "Promote to the workspace or shared playbook instead"},
     {"key": "C", "label": "Just this once", "detail": "Keep as a one-off and leave standing rules unchanged"},
 )
-_PROMOTE_SHA_HEX_RE = re.compile(r"[0-9a-f]{12,64}")
+_PROMOTE_SHA_HEX_RE = re.compile(r"[0-9a-f]{64}")  # a hidden binding holds the whole digest; prefixes are legacy only
 
 
 def promotion_binding(raw: Any) -> Optional[Dict[str, str]]:
     """The hidden binding of a promotion Decision ({role, role_label, section, rule, base_sha256}), each value a
-    clean single line exactly as the card shows it, or None."""
+    clean single line exactly as the card shows it and the digest the full 64-hex SHA-256, or None."""
     if not isinstance(raw, dict) or set(raw) != PROMOTION_KEYS or not all(isinstance(v, str) for v in raw.values()):
         return None
     out = {k: raw[k] for k in PROMOTION_KEYS}

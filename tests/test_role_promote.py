@@ -246,7 +246,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         sent = json.loads(out)
         code = sent["delivery"]["result"]["code"]
-        sha = sent["promotion"]["base_sha256"][:12]
+        sha = sent["promotion"]["base_sha256"]
         self.d.decide_item(code, "option", "A: Add rule")
         rc, out, err = self.cli("--apply", "--expected-sha", sha, "--closes", code, "--owner", "ops", "--db", str(self.db))
         self.assertEqual(rc, 0, err)

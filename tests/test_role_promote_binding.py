@@ -282,13 +282,72 @@ class ApplyChoiceTests(_Fixture):
         self.d.decide_item(code, "option", "A: Save as a standing rule")
         rc, res = self.apply(code, rule="A different rule than the card")
         self.assertEqual((rc, "different role, section or rule" in res["error"]), (1, True))
-        rc, res = self.apply(code, "--expected-sha", "0" * 12)
+        rc, res = self.apply(code, "--expected-sha", "0" * 64)
         self.assertEqual((rc, "does not match" in res["error"]), (1, True))
+        full = json.loads(self.row(code)["promotion_json"])["base_sha256"]
+        for short in (full[:12], full[:63]):
+            rc, res = self.apply(code, "--expected-sha", short)
+            self.assertEqual((rc, "full 64-hex digest" in res["error"]), (1, True), short)
         self.assertNotIn("## Standing rules", role_text(self.root))
         rc, res = self.apply(code)
         self.assertEqual(rc, 0, res)
         self.assertTrue(res["ok"])
         self.assertTrue(role_text(self.root).endswith(f"## Standing rules\n- {RULE}\n"))
+
+
+class SecurityHoldTests(_Fixture):
+    def test_apply_refuses_any_case_punctuation_or_spacing_variant_and_writes_the_bound_rule(self) -> None:
+        rule = "Run ./deploy.sh --dry-run before every PROD deploy"
+        rc, out, err = self.cli("--send", "--json", "--owner", "ops", "--db", str(self.db), rule=rule)
+        self.assertEqual(rc, 0, err)
+        code = json.loads(out)["delivery"]["result"]["code"]
+        self.d.decide_item(code, "option", "A: Save as a standing rule")
+        before = role_text(self.root)
+        for variant in (rule.lower(), rule.upper(), rule + ".", rule.replace("./deploy.sh", "./Deploy.sh"),
+                        rule.replace(" ", "  "), rule.replace("--dry-run", "--dry-run;"), rule + ":"):
+            with self.subTest(variant=variant):
+                rc, res = self.apply(code, rule=variant)
+                self.assertEqual(rc, 1)
+                self.assertIn("different role, section or rule", res["error"])
+        self.assertEqual(role_text(self.root), before)
+        rc, res = self.apply(code, rule=f"  - {rule} ")   # the same text, as it is written: trimmed, no bullet
+        self.assertEqual(rc, 0, res)
+        self.assertTrue(role_text(self.root).endswith(f"## Standing rules\n- {rule}\n"))
+
+    def test_colliding_long_names_keep_their_whole_role_ids_and_stay_distinct(self) -> None:
+        long_cfg = {"workspaces": [{"id": "ops", "label": "Operations and Platform Reliability Engineering Group West"}]}
+        for role in ("ops-builder", "ops-proj-builder", "ops-proj-builder-two"):
+            write_role(self.root, role)
+        labels = {}
+        with mock.patch.object(steer_config, "get_config", return_value=long_cfg):
+            self.assertEqual(steer_config.role_label("ops-builder"), steer_config.role_label("ops-proj-builder"))
+            for role in ("ops-builder", "ops-proj-builder"):
+                labels[role] = steer_cli.promotion_role_label(self.root, role)
+        for role, label in labels.items():
+            self.assertTrue(label.endswith(f" ({role})"), label)
+            self.assertLessEqual(len(label), role_contract.ROLE_LABEL_MAX)
+            self.assertIsNotNone(role_contract.promotion_binding(binding(role=role, role_label=label)))
+        self.assertNotEqual(labels["ops-builder"], labels["ops-proj-builder"])
+
+    def test_a_new_binding_needs_the_full_digest_while_legacy_prefixes_still_work(self) -> None:
+        for short in ("a" * 12, "a" * 40, "a" * 63):
+            self.assertIsNone(role_contract.promotion_binding(binding(base_sha256=short)))
+        card = self.proposed()
+        short_promo = dict(card["promotion"], base_sha256=card["promotion"]["base_sha256"][:12])
+        with self.assertRaisesRegex(ValueError, "invalid promotion binding"):
+            self.d.create_item(owner="ops", kind="question", subject=card["subject"], body=card["body"],
+                               context=card["context"], options=card["options"], promotion=short_promo)
+        errors, _ = steer_cli.validate_card_payload(dict(card, promotion=short_promo))
+        self.assertTrue(any(e.startswith("invalid-promotion:") for e in errors), errors)
+        code = self.send()
+        self.d.decide_item(code, "option", "A: Save as a standing rule")
+        self.d.conn.execute("UPDATE items SET promotion_json = ? WHERE code = ?",
+                            (json.dumps(short_promo), code))
+        self.d.conn.commit()
+        rc, res = self.apply(code)   # a stored short digest is not a binding on show or in the snapshot
+        self.assertEqual(rc, 1)
+        self.assertIn("not a verified promotion Decision card", res["error"])
+        self.assertNotIn("## Standing rules", role_text(self.root))
 
 
 class LegacyCardTests(_Fixture):
@@ -304,7 +363,7 @@ class LegacyCardTests(_Fixture):
                      {"key": "C", "label": "Keep as one-off only — leave role.md unchanged"}])["code"]
         self.assertIsNone(self.row(legacy)["promotion_json"])
         self.d.decide_item(legacy, "option", "A: Add rule")
-        rc, res = self.apply(legacy)
+        rc, res = self.apply(legacy, "--expected-sha", sha[:12])   # legacy cards keep their 12-hex prefix
         self.assertEqual(rc, 0, res)
         self.assertTrue(role_text(self.root).endswith(f"## Standing rules\n- {RULE}\n"))
 
