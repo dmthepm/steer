@@ -22,8 +22,8 @@ html, body { min-height: 100vh; }
   html, body { min-height: 100vh; }
   /* Cap every fixed sheet (Detail, System, Routine, Reader) to the measured visible viewport so bottom bars
      (.ctx-dock, .reply-dock, .sys-seg-bar) never clip below the screen when standalone 100vh exceeds
-     visualViewport.height or during page zoom. */
-  .detail-page { height: 100vh; max-height: var(--vv-height, 100%); }
+     visualViewport.height or during page zoom. --sheet-max-height ignores a stale reopen height. */
+  .detail-page { height: 100vh; max-height: var(--sheet-max-height, 100%); }
 }
 
 /* Calm, light cold-start skeleton. Never hide the shell into a blank void or expose a

@@ -185,6 +185,7 @@ let userChangedView = false;
 let _bodyScrollLockY = null;
 
 function _syncBodyOverflow() {
+  globalThis.scheduleViewportSync?.();
   const d = document.getElementById("detailPage");
   const rd = document.getElementById("readerPage");
   const s = document.getElementById("sysPage");

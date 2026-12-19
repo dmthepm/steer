@@ -24,7 +24,7 @@ function makeDoc() {
     const cls = new Set(String(attrs.class || "").split(/\s+/).filter(Boolean));
     let html = "";
     const n = {
-      tagName: tag.toUpperCase(), attrs: { ...attrs }, dataset: {}, children: [], parentElement: null,
+      nodeType: 1, tagName: tag.toUpperCase(), attrs: { ...attrs }, dataset: {}, children: [], parentElement: null,
       value: "", hidden: "hidden" in attrs, disabled: "disabled" in attrs, textContent: "", offsetHeight: 132, scrollHeight: 34,
       listeners: {}, clicks: 0, scrolled: 0,
       style: { props: {}, height: "", setProperty(k, v) { this.props[k] = String(v); }, removeProperty(k) { delete this.props[k]; } },

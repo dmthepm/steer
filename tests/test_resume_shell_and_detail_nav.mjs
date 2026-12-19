@@ -939,6 +939,37 @@ test("standalone Home composer and Fleet tabs stay on screen through Send, bell 
   }
 });
 
+// After an app switch iOS can report a keyboard-sized visual viewport with nothing focused, or keep the
+// keyboard's height once the app is reopened. Fleet must still cover the screen and never show Home beneath it.
+test("standalone Fleet keeps the whole screen through a stale reopen height", async t => {
+  const why = skipReason();
+  if (why) return t.skip(why);
+  const { page } = await launch(t, ROOT, { standalone: true });
+  const p = await page();
+  await p.evaluate(`openSystemPage(false, "", "agents")`);
+  const fleet = () => p.evaluate(`(() => {
+    const r = document.getElementById("sysPage").getBoundingClientRect();
+    return { height: r.height, bar: document.getElementById("sysSegBar").getBoundingClientRect().bottom,
+      kb: document.documentElement.classList.contains("kb-open") };
+  })()`);
+  const setVv = height => p.evaluate(`Object.defineProperty(visualViewport, "height", { configurable: true, value: ${height} })`);
+  await setVv(290);
+  await p.evaluate(`visualViewport.dispatchEvent(new Event("resize"))`);
+  assert.deepEqual(await fleet(), { height: 844, bar: 844, kb: false }, "a stale 290px height with nothing focused");
+
+  // A real keyboard on a focused field still caps the sheet; reopening re-measures once it is gone.
+  await p.evaluate(`(() => { const i = document.createElement("input"); i.style.cssText = "position: fixed; top: 0";
+    document.getElementById("sysPage").appendChild(i); i.focus(); visualViewport.dispatchEvent(new Event("resize")); })()`);
+  const typing = await fleet();
+  assert.deepEqual([typing.height, typing.kb], [290, true]);
+  await setVv(844);
+  await p.evaluate(`Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    document.dispatchEvent(new Event("visibilitychange"))`);
+  assert.deepEqual(await fleet(), { height: 844, bar: 844, kb: false }, "reopen re-measures with no resize event");
+  assert.deepEqual(p.errors(), []);
+  await p.close();
+});
+
 // Chrome can't show the native status bar. Check both its theme inputs and the fixed
 // notifications that can paint across the top edge, even for a fraction of the exit transition.
 test("Send, sheets and floating notifications keep the status area on the deck theme", async (t) => {

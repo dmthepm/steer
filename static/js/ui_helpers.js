@@ -952,13 +952,14 @@ function scheduleDockKeyboardSync() {
   for (const ms of [80, 220, 420]) _dockKbTimers.push(setTimeout(() => updateDockKeyboardOffset(), ms));
 }
 
-function _isInlineEditable(el) {
+function _isEditableActive(el) {
   if (!el || el.nodeType !== 1) return false;
-  const tag = el.tagName;
-  if (tag !== "TEXTAREA" && tag !== "INPUT") return false;
-  if (tag === "INPUT" && ["hidden", "checkbox", "radio", "file", "button", "submit"].includes(el.type)) return false;
-  if (el.closest(".composer-dock")) return false;
-  return true;
+  if (el.isContentEditable || el.tagName === "TEXTAREA") return true;
+  return el.tagName === "INPUT" && !["hidden", "checkbox", "radio", "file", "button", "submit"].includes(el.type);
+}
+
+function _isInlineEditable(el) {
+  return _isEditableActive(el) && !el.isContentEditable && !el.closest(".composer-dock");
 }
 
 function ensureInputAboveKeyboard(el, { smooth = false } = {}) {
@@ -1027,14 +1028,17 @@ function updateDockKeyboardOffset(opts) {
   const layoutH = Math.max(innerH, (root && root.clientHeight) || 0);
   const vvTop = Math.max(0, Math.round(vv.offsetTop || 0));
   const vvHeight = Math.max(220, Math.round(vv.height || innerH || 700));
+  // >140px short (a chin is less), no focus, no zoom: a stale iOS reopen height, not a keyboard.
+  const ghost = innerH - vv.height > 140 && (vv.scale || 1) <= 1.02 && !_isEditableActive(document.activeElement);
   const rawKb = Math.max(0, Math.round(innerH - vv.height - vv.offsetTop));
-  const kbOpen = rawKb > 60 || Math.max(0, Math.round(layoutH - vv.height)) > 120;
+  const kbOpen = !ghost && (rawKb > 60 || Math.max(0, Math.round(layoutH - vv.height)) > 120);
   const rootKb = kbOpen ? rawKb : 0;
   const visBottom = vvTop + vvHeight;
   if (root) {
     root.style.setProperty("--kb-offset", rootKb + "px");
     root.style.setProperty("--vv-top", vvTop + "px");
     root.style.setProperty("--vv-height", vvHeight + "px");
+    root.style.setProperty("--sheet-max-height", (ghost ? innerH : vvHeight) + "px");
     root.style.setProperty("--vv-bottom", visBottom + "px");
     root.classList.toggle("kb-open", kbOpen);
   }
@@ -1066,6 +1070,7 @@ function updateDockKeyboardOffset(opts) {
 }
 
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("visibilitychange", () => document.visibilityState === "visible" ? scheduleViewportSync() : cancelViewportSync());
   document.addEventListener("focusin", ev => {
     const t = ev && ev.target;
     if (t && typeof t.closest === "function" && t.closest(".composer-dock")) scheduleDockKeyboardSync();
@@ -1082,7 +1087,22 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
     }
   });
 }
+// An iOS reopen fires only visibilitychange; re-measure until it settles.
+let _vvSync = [], _vvRaf = 0;
+function cancelViewportSync() {
+  if (_vvRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(_vvRaf);
+  for (const t of _vvSync) clearTimeout(t);
+  _vvSync = []; _vvRaf = 0;
+}
+function scheduleViewportSync() {
+  cancelViewportSync();
+  const run = () => updateDockKeyboardOffset({ skipActiveScroll: true });
+  run();
+  if (typeof requestAnimationFrame === "function") _vvRaf = requestAnimationFrame(() => { _vvRaf = 0; run(); });
+  for (const ms of [120, 360]) _vvSync.push(setTimeout(run, ms));
+}
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  for (const ev of ["pageshow", "focus", "resize", "orientationchange"]) window.addEventListener(ev, scheduleViewportSync);
   window.addEventListener("scroll", () => {
     const r = document.documentElement;
     if (r && r.classList && r.classList.contains("kb-open")) updateDockKeyboardOffset({ skipActiveScroll: true });
