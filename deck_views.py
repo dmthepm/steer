@@ -677,6 +677,7 @@ def serialize_item(
     it.pop("options_json", None)
     it.pop("alert_meta_json", None)
     it.pop("action_meta_json", None)
+    it.pop("promotion_json", None)   # a standing-rule card's binding: CLI-only, never sent to a client
     it.pop("revisions_json", None)
     clean_turn_meta(it, it)
     clean_routine_meta(it, it)

@@ -872,6 +872,7 @@ def ingest_business_card_drops(
                 fallback_project_links=cached_projects,
                 options=options,
                 action_meta=raw_action_meta,
+                promotion=card.get("promotion"),   # desk_d stores it only if the visible card is its rendering
                 parent_code=parent_code_norm,
                 closes_codes=card.get("closes_codes") if isinstance(card.get("closes_codes"), list) else None,
                 topic_key=clean_topic_key,
@@ -1115,9 +1116,9 @@ def export_business_card_snapshots(
                     continue
                 rows = daemon.conn.execute(
                     """
-                    SELECT id, code, status, kind, urgency, subject, context, topic_key, parent_code,
+                    SELECT id, code, status, kind, urgency, subject, body, context, topic_key, parent_code,
                            target_agent, revision_count, folded_into, created_at, updated_at,
-                           options_json, reply_text, resolved_at, decision_id
+                           options_json, promotion_json, reply_text, resolved_at, decision_id
                     FROM items
                     WHERE owner = ?
                       AND (status = 'open' OR COALESCE(updated_at, created_at) >= ? OR created_at >= ?)
@@ -1163,8 +1164,11 @@ def export_business_card_snapshots(
                     }
                     if row["kind"] == "question":
                         import role_contract
-                        promo = role_contract.parse_promotion_binding(row["context"])
-                        if promo is not None and role_contract.is_promotion_card_shape(row["subject"], parsed_opts, promo["role"]):
+                        promo = role_contract.card_promotion(
+                            kind=row["kind"], subject=row["subject"], body=row["body"], context=row["context"],
+                            options=parsed_opts, promotion_json=row["promotion_json"],
+                        )
+                        if promo is not None:
                             card_rec["promotion"] = promo
                     cards.append(card_rec)
                 payload = _serialize_business_snapshot(

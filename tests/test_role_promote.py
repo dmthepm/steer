@@ -26,6 +26,19 @@ from test_role_contract import ROLE, role_md, write_role
 RULE = "Run the dry run before every production deploy"
 
 
+JARGON = ("role.md", "--", "expected-sha", "sha256", "digest", ROLE, "lines:", "promote rule", "section:")
+
+
+def assert_plain(test: unittest.TestCase, card: dict) -> None:
+    """Every word the operator reads is plain English: no file name, flag, role id, line count or hex digest."""
+    shown = [str(card.get(k) or "") for k in ("subject", "body", "context", "proof")]
+    shown += [str(o.get(k) or "") for o in card.get("options") or [] for k in ("label", "detail")]
+    for text in shown:
+        for word in JARGON:
+            test.assertNotIn(word, text.lower(), text)
+        test.assertNotRegex(text, r"[0-9a-f]{8,}", text)
+
+
 def role_text(path: Path) -> str:
     return (path / ROLE / "role.md").read_text(encoding="utf-8")
 
@@ -190,17 +203,18 @@ class CliTests(unittest.TestCase):
         res = json.loads(out)
         card = res["card"]
         self.assertTrue(res["dry_run"])
-        self.assertEqual(card["subject"], f"Promote rule to {ROLE} role.md?")
-        self.assertIn("restart", card["body"])
-        self.assertIn(f"> {RULE}", card["context"])
-        self.assertIn("- Section: Standing rules", card["context"])
-        lines = res["promotion"]["before_lines"]
-        self.assertIn(f"- role.md lines: {lines} -> {lines + 3}", card["context"])
-        self.assertIn(f"--expected-sha {res['promotion']['base_sha256'][:12]}", card["context"])
-        self.assertEqual([(o["key"], o.get("recommended", False)) for o in card["options"]],
-                         [("A", True), ("B", False), ("C", False)])
-        self.assertEqual(card["options"][0]["label"], f"Add rule to {ROLE} role.md")
-        self.assertTrue(card["options"][2]["label"].startswith("Keep as one-off only"))
+        self.assertEqual(card["subject"], "Remember this rule for Ops Builder?")
+        self.assertEqual(card["body"], f"\u201c{RULE}\u201d \u2014 Save this so Ops Builder remembers it in every future "
+                                       "session, not just this chat.")
+        self.assertEqual(card["context"], f"## Rule\n> {RULE}\n\n## Applies to\n- Agent: Ops Builder\n"
+                                          "- Category: Standing rules")
+        self.assertEqual([(o["key"], o["label"], o["detail"], o.get("recommended", False)) for o in card["options"]], [
+            ("A", "Save as a standing rule", "Remember this in every future session", True),
+            ("B", "Apply across the whole team", "Promote to the workspace or shared playbook instead", False),
+            ("C", "Just this once", "Keep as a one-off and leave standing rules unchanged", False)])
+        assert_plain(self, card)
+        self.assertEqual(card["promotion"], {"role": ROLE, "role_label": "Ops Builder", "section": "Standing rules",
+                                             "rule": RULE, "base_sha256": res["promotion"]["base_sha256"]})
         self.assertNotIn(str(self.base), json.dumps(card), "no local path on the card")
         self.assertNotIn("updated_text", res["promotion"])
         self.assertEqual((self.items(), role_text(self.root)), ([], before))
@@ -211,7 +225,7 @@ class CliTests(unittest.TestCase):
         rows = self.items()
         self.assertEqual(len(rows), 1)
         self.assertEqual((rows[0]["kind"], rows[0]["status"], rows[0]["subject"]),
-                         ("question", "open", f"Promote rule to {ROLE} role.md?"))
+                         ("question", "open", "Remember this rule for Ops Builder?"))
         self.assertEqual(out.strip(), f"OK sent {rows[0]['code']} (new)")
         self.assertNotIn("## Standing rules", role_text(self.root), "proposing never writes role.md")
 
@@ -247,7 +261,8 @@ class CliTests(unittest.TestCase):
         self.assertNotIn(code, [r.get("code") for r in ledger["owed"]])
         closed = [r for r in ledger["closed_24h"] if r.get("code") == code]
         self.assertEqual(len(closed), 1, ledger["closed_24h"])
-        self.assertIn(f"Added the standing rule to {ROLE} role.md", json.dumps(closed[0]))
+        self.assertIn("Saved the standing rule for Ops Builder under Standing rules", json.dumps(closed[0]))
+        assert_plain(self, {"proof": closed[0]["proof"]})
         self.assertNotIn(str(self.base), json.dumps(closed[0]))
 
     def test_apply_with_a_stale_digest_writes_nothing_and_closes_nothing(self) -> None:
@@ -355,7 +370,7 @@ class CliTests(unittest.TestCase):
 
     def test_unrelated_question_with_crafted_context_and_a_reply_is_refused(self) -> None:
         plan = role_contract.plan_rule_promotion(self.root, ROLE, RULE)
-        promo_card = steer_cli.promotion_card(plan)
+        promo_card = role_contract.promotion_card(steer_cli.promotion_binding_for(plan, "Ops Builder"))
         ask = steer_cli.build_parser().parse_args([
             "ask", "--subject", "Approve deploy to staging?",
             "--body", "Ready to deploy the staged build.",

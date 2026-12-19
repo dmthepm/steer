@@ -633,6 +633,15 @@ def validate_card_payload(
         if cred:
             errors.append(f"credential-detected ({field_name}): {cred}")
 
+    if "promotion" in card:
+        import role_contract
+
+        binding = role_contract.promotion_binding(card.get("promotion"))
+        if card_kind(card.get("kind")) != "question" or binding is None or not role_contract.promotion_card_matches(
+                binding, subject=subject, body=body, context=context, options=card.get("options")):
+            errors.append("invalid-promotion: a standing-rule card must show exactly the rule, agent and choices it is "
+                          "bound to; propose it with steer role promote")
+
     if card_kind(card.get("kind")) == "action" and card.get("action_meta") is not None:
         try:
             validate_action_meta(card.get("action_meta"))
@@ -1581,6 +1590,7 @@ def send_via_local_desk(
             urgency=card.get("urgency") or "normal",
             options=card.get("options") or [],
             action_meta=card.get("action_meta"),
+            promotion=card.get("promotion"),
             links=card.get("links") or [],
             media_paths=raw_media_paths or [],
             target_agent=card.get("target_agent"),
@@ -2256,6 +2266,7 @@ def query_operator_db_cards(
         )
         has_action_meta = "action_meta_json" in cols
         has_links = "links_json" in cols
+        has_promotion = bool(code) and "promotion_json" in cols
 
         params: List[Any] = []
         clauses = [] if code else ["kind != 'dump'"]
@@ -2278,6 +2289,8 @@ def query_operator_db_cards(
             extra_cols.append("links_json")
         if has_action_meta:
             extra_cols.append("action_meta_json")
+        if has_promotion:
+            extra_cols.append("promotion_json")
         if has_meta_table:
             extra_cols.append(f"(SELECT m.value FROM meta m WHERE m.key = {code_meta_key_sql('parked_action:')}) AS parked_at")
         extra_sql = (", " + ", ".join(extra_cols)) if extra_cols else ""
@@ -2331,8 +2344,11 @@ def query_operator_db_cards(
                     rec["attachment_count"] = len(atts)
                 if rec["kind"] == "question":
                     import role_contract
-                    promo = role_contract.parse_promotion_binding(rec["context"])
-                    if promo is not None and role_contract.is_promotion_card_shape(row["subject"], opts, promo["role"]):
+                    promo = role_contract.card_promotion(
+                        kind=rec["kind"], subject=row["subject"], body=rec["body"], context=rec["context"], options=opts,
+                        promotion_json=row["promotion_json"] if has_promotion else None,
+                    )
+                    if promo is not None:
                         rec["promotion"] = promo
                 if has_links:
                     try:
@@ -2519,6 +2535,7 @@ def handle_ask_or_notice(
     runner: Callable[..., Any] = subprocess.run,
     reply_to: Optional[str] = None,
     snapshot_base_dir: Path = DEFAULT_SNAPSHOT_BASE_DIR,
+    promotion: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     if args.owner and caller_biz and args.owner != caller_biz:
         raise SteerError(f"business user {caller_user} cannot target owner {args.owner!r}")
@@ -2576,6 +2593,9 @@ def handle_ask_or_notice(
     }
     if action_meta:
         card["action_meta"] = action_meta
+    if promotion is not None:
+        # Only `steer role promote` sets this: the hidden binding the desk checks against the visible card.
+        card["promotion"] = dict(promotion)
     if context:
         card["context"] = context
     if options:
@@ -3585,30 +3605,25 @@ def _print_owed(res: Dict[str, Any]) -> None:
         print(f"Unrouted messages waiting for a workspace pick: {res['unrouted']}")
 
 
-def promotion_card(plan: Dict[str, Any]) -> Dict[str, Any]:
-    """The one Decision that asks the operator to make a correction a standing rule of a role."""
-    role, section = plan["role"], plan["section"]
-    return {
-        "subject": f"Promote rule to {role} role.md?",
-        "body": (f"You corrected {role} with a rule worth keeping. Adding it to role.md makes every fresh session, "
-                 "restart and post-compaction reload start from it, instead of relying on memory of this chat."),
-        "context": "\n".join([
-            "## Rule",
-            f"> {plan['rule']}",
-            "",
-            "## Change",
-            f"- Role: {role}",
-            f"- Section: {section}",
-            f"- role.md lines: {plan['before_lines']} -> {plan['after_lines']}",
-            f"- Apply: on A, {role} runs steer role promote with --apply, the same rule and section, "
-            f"--expected-sha {plan['base_sha256'][:12]} and --closes with this card's code",
-        ]),
-        "options": [
-            f"A:Add rule to {role} role.md|Every new session of this role reads it first|rec",
-            "B:Promote to workspace or shared skill instead|Every agent in the workspace, or every workspace, follows it",
-            "C:Keep as one-off only — leave role.md unchanged|Nothing is written",
-        ],
-    }
+def promotion_role_label(root: Path, role: str) -> str:
+    """The name a standing-rule card shows for `role` ("Shop Ads"); when another role here reads the same, the id
+    is added so the name still means one role."""
+    import role_contract
+
+    plain = _steer_config.role_label(role)
+    try:
+        others = [r for r in role_contract.list_role_ids(root) if r != role]
+    except (role_contract.RoleError, OSError):
+        others = []
+    if any(_steer_config.role_label(r) == plain for r in others):
+        return f"{plain} ({role})"[:role_contract.ROLE_LABEL_MAX]
+    return plain
+
+
+def promotion_binding_for(plan: Dict[str, Any], role_label: str) -> Dict[str, str]:
+    """The hidden binding a proposed promotion's Decision carries: what the card shows, plus the role.md digest."""
+    return {"role": plan["role"], "role_label": role_label, "section": plan["section"], "rule": plan["rule"],
+            "base_sha256": plan["base_sha256"]}
 
 
 def _verify_promotion_decision(
@@ -3618,8 +3633,10 @@ def _verify_promotion_decision(
     rule: str,
     section: str,
     expected_sha: Optional[str],
+    role_label: Optional[str] = None,
 ) -> str:
-    """Confirm that `card` is an operator-approved A Decision bound to this exact role, rule, section and digest."""
+    """Confirm that `card` is an operator-approved A Decision bound to this exact role, rule, section and digest,
+    and that the agent name it showed still names this role (`role_label`, cards with a hidden binding)."""
     import role_contract
 
     code = str(card.get("code") or "card")
@@ -3642,6 +3659,9 @@ def _verify_promotion_decision(
     if (card_role != role or card_section != section
             or role_contract._norm_rule(card_rule) != role_contract._norm_rule(rule)):
         raise SteerError(f"role promote refused: {code} is bound to a different role, section or rule")
+    if "role_label" in raw_promo and str(raw_promo.get("role_label") or "") != str(role_label or ""):
+        raise SteerError(f"role promote refused: {code} named the agent as {raw_promo.get('role_label')!r}, which no "
+                         f"longer reads as {role}; propose it again")
     if expected_sha is not None:
         want = str(expected_sha).strip().lower()
         if not re.fullmatch(r"[0-9a-f]{12,64}", want):
@@ -3678,6 +3698,7 @@ def handle_role_promote(
         )["card"]
         bound_sha = _verify_promotion_decision(
             card, role=args.role, rule=args.rule, section=args.section, expected_sha=args.expected_sha,
+            role_label=promotion_role_label(root, args.role),
         )
         try:
             promo = role_contract.apply_rule_promotion(
@@ -3687,9 +3708,9 @@ def handle_role_promote(
             raise SteerError(f"role promote refused: {exc}") from None
         except OSError as exc:
             raise SteerError(f"role promote could not write role.md ({type(exc).__name__})") from None
-        proof = (f"Added the standing rule to {promo['role']} role.md under {promo['section']} "
-                 f"({promo['before_lines']} to {promo['after_lines']} lines); the role contract reads clean, "
-                 f"digest {promo['sha256'][:12]}.")
+        label = str(card["promotion"].get("role_label") or _steer_config.role_label(promo["role"]))
+        proof = (f"Saved the standing rule for {label} under {promo['section']}; every new session of it now "
+                 "starts from that rule.")
         done = build_parser().parse_args(["done", args.closes, "--proof", proof, *owner_argv])
         try:
             closed = handle_done(done, caller_user=caller_user, caller_biz=caller_biz,
@@ -3706,15 +3727,17 @@ def handle_role_promote(
         raise SteerError(f"role promote refused: {exc}") from None
     except OSError as exc:
         raise SteerError(f"role promote could not read role.md ({type(exc).__name__})") from None
-    card = promotion_card(plan)
+    binding = promotion_binding_for(plan, promotion_role_label(root, args.role))
+    card = role_contract.promotion_card(binding)
+    opt_flags = [f"{o['key']}:{o['label']}|{o['detail']}" + ("|rec" if o.get("recommended") else "") for o in card["options"]]
     argv = ["ask", "--subject", card["subject"], "--body", card["body"], "--context", card["context"],
-            *(item for opt in card["options"] for item in ("--opt", opt)),
+            *(item for opt in opt_flags for item in ("--opt", opt)),
             *(["--parent", args.parent] if args.parent else []), *(["--topic", args.topic] if args.topic else []),
             *owner_argv, *(["--send"] if args.send else []), *(["--dry-run"] if args.dry_run else [])]
     ask = build_parser().parse_args(argv)
     res = handle_ask_or_notice(ask, kind="question", caller_user=caller_user, caller_biz=caller_biz,
-                               gate_cmd=gate_cmd, runner=runner, snapshot_base_dir=snapshot_base_dir)
-    res["promotion"] = {k: v for k, v in plan.items() if k != "updated_text"}
+                               gate_cmd=gate_cmd, runner=runner, snapshot_base_dir=snapshot_base_dir, promotion=binding)
+    res["promotion"] = {**{k: v for k, v in plan.items() if k != "updated_text"}, "role_label": binding["role_label"]}
     return res
 
 

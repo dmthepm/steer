@@ -158,10 +158,10 @@ Re-running `steer alert` with the same `--key source:id` updates the card in pla
 
 ```bash
 steer role promote ops-builder --rule "Run the dry run before every deploy" --send
-steer role promote ops-builder --rule "Run the dry run before every deploy" --apply --expected-sha 0548050af574 --closes Q12
+steer role promote ops-builder --rule "Run the dry run before every deploy" --apply --closes Q12
 ```
 
-A durable correction becomes a standing rule of a role under the role contract. The first form checks the role reads clean and the rule is one new line (at most 240 characters) that keeps role.md within its line budget, then sends one Decision: A adds it, B promotes it to the workspace or a shared skill instead, C keeps it one-off. Nothing is written. On A, the second form writes it under `--section` (default "Standing rules"; created at the end if absent), refuses if role.md changed since the card (`--expected-sha` from its context), and closes the card with proof.
+A durable correction becomes a standing rule of a role under the role contract. The first form checks the role reads clean and the rule is one new line (at most 240 characters) that keeps role.md within its line budget, then sends one plain Decision, "Remember this rule for <agent>?", with the rule on its front: A saves it as a standing rule, B applies it across the whole team instead, C keeps it to this once. The card shows no file name, digest or flag: the role, section, rule and the role.md digest it was proposed against travel as hidden card data, which the desk stores only when the card shows exactly that rule, agent and those choices, and which never reaches the deck. Nothing is written. On A, the second form checks that binding again, writes the rule under `--section` (default "Standing rules"; created at the end if absent), refuses if role.md changed since the card (`--expected-sha` is optional: the card carries its digest), and closes the card with proof.
 
 ### Lookups (`steer priority`, `steer owed`, `steer actions`, `steer open`, `steer show`, `steer deliveries`)
 ```bash

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import json
 import os
 import re
 import stat
@@ -669,7 +670,9 @@ _PROMOTE_SHA_RE = re.compile(r"--expected-sha\s+([0-9a-f]{12,64})\b", re.IGNOREC
 
 
 def parse_promotion_binding(context: Any) -> Optional[Dict[str, str]]:
-    """Extract the exact (role, section, rule, base_sha256) binding from a promotion Decision's context, or None."""
+    """Legacy cards only ("Promote rule to <role> role.md?", read-only): the exact (role, section, rule,
+    base_sha256) binding those cards spelled out in their visible context, or None. New cards carry a hidden
+    binding instead (card_promotion)."""
     if not isinstance(context, str) or "## Rule" not in context:
         return None
     card_rule: Optional[str] = None
@@ -702,7 +705,7 @@ def parse_promotion_binding(context: Any) -> Optional[Dict[str, str]]:
 
 
 def is_promotion_card_shape(subject: Any, options: Any, role: str) -> bool:
-    """Confirm subject and option A literally offer adding a rule to `role`'s role.md."""
+    """Legacy cards only: confirm subject and option A literally offer adding a rule to `role`'s role.md."""
     if str(subject or "").strip() != f"Promote rule to {role} role.md?":
         return False
     if not isinstance(options, list):
@@ -712,6 +715,89 @@ def is_promotion_card_shape(subject: Any, options: Any, role: str) -> bool:
         if isinstance(opt, dict) and str(opt.get("key") or "").strip().upper() == "A":
             return str(opt.get("label") or "").strip() == want_label
     return False
+
+
+PROMOTION_KEYS = frozenset({"role", "role_label", "section", "rule", "base_sha256"})
+PROMOTE_BODY_MAX = 320
+ROLE_LABEL_MAX = 80
+PROMOTE_OPTIONS = (
+    {"key": "A", "label": "Save as a standing rule", "detail": "Remember this in every future session",
+     "recommended": True},
+    {"key": "B", "label": "Apply across the whole team", "detail": "Promote to the workspace or shared playbook instead"},
+    {"key": "C", "label": "Just this once", "detail": "Keep as a one-off and leave standing rules unchanged"},
+)
+_PROMOTE_SHA_HEX_RE = re.compile(r"[0-9a-f]{12,64}")
+
+
+def promotion_binding(raw: Any) -> Optional[Dict[str, str]]:
+    """The hidden binding of a promotion Decision ({role, role_label, section, rule, base_sha256}), each value a
+    clean single line exactly as the card shows it, or None."""
+    if not isinstance(raw, dict) or set(raw) != PROMOTION_KEYS or not all(isinstance(v, str) for v in raw.values()):
+        return None
+    out = {k: raw[k] for k in PROMOTION_KEYS}
+    limits = {"role_label": ROLE_LABEL_MAX, "section": SECTION_MAX, "rule": RULE_MAX}
+    for key, limit in limits.items():
+        val = out[key]
+        if not val or val != val.strip() or len(val) > limit or _CONTROL_RE.search(val):
+            return None
+    if not ROLE_ID_RE.fullmatch(out["role"]) or not _PROMOTE_SHA_HEX_RE.fullmatch(out["base_sha256"]):
+        return None
+    return out
+
+
+def promotion_card(binding: Dict[str, str]) -> Dict[str, Any]:
+    """The one plain-English Decision for a promotion binding: the rule on the front, no file names, digests or
+    flags. Creation and every later read compare the stored card with this rendering, so the card the operator
+    answered is always the binding that gets written."""
+    rule, label = binding["rule"], binding["role_label"]
+    tail = f"\u201d \u2014 Save this so {label} remembers it in every future session, not just this chat."
+    room = PROMOTE_BODY_MAX - 1 - len(tail)
+    shown = rule if len(rule) <= room else rule[:room - 1].rstrip() + "\u2026"
+    return {
+        "subject": f"Remember this rule for {label}?",
+        "body": f"\u201c{shown}{tail}",
+        "context": "\n".join(["## Rule", f"> {rule}", "", "## Applies to", f"- Agent: {label}",
+                              f"- Category: {binding['section']}"]),
+        "options": [dict(opt) for opt in PROMOTE_OPTIONS],
+    }
+
+
+def _option_signature(options: Any) -> Optional[List[Tuple[str, str, str, bool]]]:
+    if not isinstance(options, list) or not all(isinstance(o, dict) for o in options):
+        return None
+    return [(str(o.get("key") or "").strip().upper(), str(o.get("label") or "").strip(),
+             str(o.get("detail") or "").strip(), o.get("recommended") is True) for o in options]
+
+
+def promotion_card_matches(binding: Dict[str, str], *, subject: Any, body: Any, context: Any, options: Any) -> bool:
+    """True only when the visible card is exactly the rendering of `binding`: subject, body, context and every
+    option. A card that shows one rule, role or choice and binds another never matches."""
+    want = promotion_card(binding)
+    return (str(subject or "").strip() == want["subject"]
+            and str(body or "").strip() == want["body"]
+            and str(context or "").replace("\r\n", "\n").strip() == want["context"]
+            and _option_signature(options) == _option_signature(want["options"]))
+
+
+def card_promotion(*, kind: Any, subject: Any, body: Any, context: Any, options: Any,
+                   promotion_json: Any) -> Optional[Dict[str, str]]:
+    """The promotion a stored Decision card is bound to, or None: its hidden binding when the visible card is
+    exactly that binding's rendering; a card without one is read the legacy way (read-only)."""
+    if kind != "question":
+        return None
+    if promotion_json:
+        try:
+            binding = promotion_binding(json.loads(promotion_json))
+        except (TypeError, ValueError):
+            return None
+        if binding is None or not promotion_card_matches(binding, subject=subject, body=body, context=context,
+                                                         options=options):
+            return None
+        return binding
+    legacy = parse_promotion_binding(context)
+    if legacy is not None and is_promotion_card_shape(subject, options, legacy["role"]):
+        return legacy
+    return None
 
 
 # ---- steer doctor --phase roles ----

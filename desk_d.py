@@ -481,6 +481,7 @@ ITEMS_COLUMNS_SQL = """
     alert_key TEXT,
     alert_meta_json TEXT,
     action_meta_json TEXT,
+    promotion_json TEXT,
     updated_at TEXT,
     topic_key TEXT,
     revision_count INTEGER NOT NULL DEFAULT 1,
@@ -684,6 +685,7 @@ ADDITIVE_COLUMNS: Tuple[Tuple[str, str, str], ...] = (
     ("items", "alert_key", "TEXT"),
     ("items", "alert_meta_json", "TEXT"),
     ("items", "action_meta_json", "TEXT"),
+    ("items", "promotion_json", "TEXT"),
     ("items", "updated_at", "TEXT"),
     ("items", "topic_key", "TEXT"),
     ("items", "revision_count", "INTEGER NOT NULL DEFAULT 1"),
@@ -1386,7 +1388,6 @@ ALERT_HISTORY_ALLOWED_KEYS = frozenset({"at", "event", "label", "severity"})
 ALERT_MAX_HISTORY = 10
 ALERT_MAX_LINKS = 10
 ALERT_MAX_COUNT = 10**15
-_ALERT_ACRONYMS = {"qa": "QA", "cro": "CRO", "seo": "SEO", "pm": "PM", "ops": "Ops", "ui": "UI", "api": "API", "sre": "SRE"}
 
 
 def humanize_alert_role(role: str, owner: str = "") -> str:
@@ -1407,7 +1408,7 @@ def humanize_alert_role(role: str, owner: str = "") -> str:
     parts = [p for p in re.split(r"[-_]+", slug) if p]
     if not parts:
         return biz_label or "Team"
-    words = [_ALERT_ACRONYMS.get(p, p.title()) for p in parts]
+    words = [steer_config.ROLE_ACRONYMS.get(p, p.title()) for p in parts]
     return " ".join(words)[:80]
 
 
@@ -3274,6 +3275,7 @@ class DeskDaemon:
         links: Optional[List[Dict[str, str]]] = None,
         options: Optional[List[Dict[str, str]]] = None,
         action_meta: Optional[Dict[str, Any]] = None,
+        promotion: Optional[Dict[str, Any]] = None,
         code: Optional[str] = None,
         parent_code: Optional[str] = None,
         closes_codes: Optional[List[str]] = None,
@@ -3373,6 +3375,19 @@ class DeskDaemon:
                     if opt.get("recommended"):
                         entry_opt["recommended"] = True
                     clean_options.append(entry_opt)
+        promotion_json: Optional[str] = None
+        if promotion is not None:
+            # A standing-rule Decision (`steer role promote`): its binding stays off every client, so it is only
+            # stored when the card the operator will read is exactly that binding's rendering.
+            import role_contract
+
+            binding = role_contract.promotion_binding(promotion)
+            if kind != "question" or binding is None:
+                raise ValueError("invalid promotion binding")
+            if not role_contract.promotion_card_matches(binding, subject=subject, body=body, context=context,
+                                                        options=clean_options):
+                raise ValueError("promotion card does not show the rule, agent and choices it is bound to")
+            promotion_json = json.dumps(binding, sort_keys=True)
         letter, default_orch, _, _ = OWNERS[owner]
         target = target_agent or default_orch
         now = self.now_fn()
@@ -3474,6 +3489,7 @@ class DeskDaemon:
                         and existing_links == clean_links
                         and existing_media == all_media
                         and str(existing_live["action_meta_json"] or "") == str(clean_action_meta_json or "")
+                        and str(existing_live["promotion_json"] or "") == str(promotion_json or "")
                     )
 
                     new_rev = int(existing_live["revision_count"] or 1) + 1
@@ -3652,15 +3668,15 @@ class DeskDaemon:
                 """
                 INSERT INTO items(code, kind, owner, target_agent, urgency, status, subject, body,
                                   context, media_path, media_paths_json, links_json, options_json,
-                                  action_meta_json, created_at, expires_at, parent_code, topic_key,
+                                  action_meta_json, promotion_json, created_at, expires_at, parent_code, topic_key,
                                   revision_count, revisions_json, updated_at, provider, model, effort, routine_id)
-                VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     assigned_code, kind, owner, target, urgency, subject, body, context,
                     primary_media, json.dumps(all_media), json.dumps(clean_links),
                     json.dumps([] if kind == "action" else clean_options),
-                    clean_action_meta_json, created, expires, resolved_parent, clean_topic_key,
+                    clean_action_meta_json, promotion_json, created, expires, resolved_parent, clean_topic_key,
                     carried_revision_count, carried_revisions_json, created, clean_provider, clean_model, clean_effort, clean_routine_id,
                 ),
             )

@@ -759,6 +759,28 @@ def workspace_label(owner: Any, config: Optional[Dict[str, Any]] = None) -> str:
     return raw.replace("-", " ").title()
 
 
+ROLE_ACRONYMS: Dict[str, str] = {"qa": "QA", "cro": "CRO", "seo": "SEO", "pm": "PM", "ops": "Ops", "ui": "UI",
+                                 "api": "API", "sre": "SRE"}
+
+
+def role_label(role: Any, config: Optional[Dict[str, Any]] = None) -> str:
+    """A role id for people, led by its workspace's label: "brightpath-orchestrator" -> "Bright Path",
+    "shop-proj-ads" -> "Shop Ads", "lab-tools" -> "Lab Tools"."""
+    raw = str(role or "").strip().lower()
+    cfg = config if isinstance(config, dict) else get_config()
+    ids = sorted((str(ws.get("id") or "") for ws in cfg.get("workspaces") or () if isinstance(ws, dict)),
+                 key=len, reverse=True)
+    ws_id = next((w for w in ids if w and (raw == w or raw.startswith(w + "-"))), "")
+    rest = raw[len(ws_id):].lstrip("-") if ws_id else raw
+    if rest.startswith("proj-"):
+        rest = rest[len("proj-"):]
+    if rest == "orchestrator":
+        rest = ""
+    words = [ROLE_ACRONYMS.get(part, part.title()) for part in re.split(r"[-_]+", rest) if part]
+    head = workspace_label(ws_id, cfg) if ws_id else ""
+    return " ".join([head, *words]).strip()[:80] or raw
+
+
 # ---- Operator theme palettes (canonical source: shared/design-tokens.json; identical built-in fallback).
 # One copy shared by desk_d.py and steer_cli.py (both import it from here). HS328: three curated themes; the CSS
 # (static/css/tokens.css + themes.css) carries the same values, pinned by tests/test_theme_tokens.py.
