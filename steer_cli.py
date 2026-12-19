@@ -107,6 +107,7 @@ from steer_validate import (
     risk_block_problem,
     raster_magic_problem,
     screen_link_url,
+    shell_ate_dollars,
     validate_action_meta,
     video_magic_problem,
 )
@@ -3334,8 +3335,9 @@ def handle_reply(
 ) -> Dict[str, Any]:
     """Threaded FYI on an open card ("Waiting on <who>, not you: ..."); never opens, closes or revises the parent."""
     if getattr(args, "remote", False) or getattr(args, "url", None):
-        raise SteerError("steer reply has no remote write path; run it on the desk host: "
-                         "ssh <desk host> steer reply <CODE> '<text>' [--waiting-on <who>]")
+        raise SteerError("steer reply has no remote path. To answer inside an open card as the operator from another "
+                         "machine: steer respond <CODE> '<text>' --remote. An agent's threaded status runs on the "
+                         "desk host: ssh <desk host> steer reply <CODE> '<text>' [--waiting-on <who>]")
     if caller_biz is not None and getattr(args, "db", None):
         raise SteerError("--db is operator-only; workspace users reply through their own snapshot and gate")
     code = args.code.strip().upper()
@@ -3937,6 +3939,128 @@ def handle_done(
     if res.get("note_updated"):
         out_local["note_updated"] = True
     return out_local
+
+
+# One in-card Steer reply holds at most what the PWA's reply dock takes (static/js/reply_dock.js REPLY_MAX).
+RESPOND_MAX_CHARS = 4000
+
+
+def _read_respond_text(args: argparse.Namespace, *, stdin: Any = None) -> str:
+    """The reply from the positional text, --file PATH (regular file, no symlink, bounded) or --file - (stdin),
+    checked as Steer checks a typed reply, plus the shell-ate-dollars guard the card verbs use."""
+    text_arg, file_arg = getattr(args, "text", None), getattr(args, "file", None)
+    if text_arg is not None and file_arg is not None:
+        raise SteerError("pass the reply as text or with --file, not both")
+    if file_arg == "-":
+        raw = (stdin if stdin is not None else sys.stdin).read(RESPOND_MAX_CHARS * 4 + 1)
+        if len(raw) > RESPOND_MAX_CHARS * 4:
+            raise SteerError(f"--file - exceeds {RESPOND_MAX_CHARS} chars")
+    elif file_arg is not None:
+        try:
+            raw = read_regular_file_safe(Path(file_arg), RESPOND_MAX_CHARS * 4, allow_empty=True).decode("utf-8")
+        except UnicodeDecodeError:
+            raise SteerError("--file must be valid UTF-8") from None
+    else:
+        raw = str(text_arg or "")
+    text = str(raw).replace("\r\n", "\n").strip()
+    if not text:
+        raise SteerError("reply text must be non-empty: steer respond <CODE> '<text>' (or --file PATH, --file -)")
+    if "\r" in text or CONTROL_CHAR_RE.search(text):
+        raise SteerError("reply must not contain control characters (line breaks and tabs are fine)")
+    if len(text) > RESPOND_MAX_CHARS:
+        raise SteerError(f"reply exceeds {RESPOND_MAX_CHARS} chars ({len(text)})")
+    if credential_like_with_urls(text):
+        raise SteerError("reply contains credential-like material; nothing was sent")
+    if shell_ate_dollars(text):
+        raise SteerError("reply shows a dollar amount the shell ate ($0.74 in double quotes prints as 'bash.74', "
+                         "$2.58 as '.58'): pass it in single quotes or with --file, and check every amount")
+    return text
+
+
+def _guard_open_for_respond(card: Dict[str, Any], code: str) -> None:
+    """A reply lands only on an open, unfolded card of any kind; anything else is refused, never a new card."""
+    status = str(card.get("status") or "").strip().lower()
+    if status != "open" or card.get("folded_into"):
+        state = f"folded into {card['folded_into']}" if card.get("folded_into") else f"status={status or 'unknown'}"
+        raise SteerError(f"refusing to respond on {code}: it is not open ({state}); nothing was sent and no card "
+                         "was opened")
+
+
+def handle_respond(
+    args: argparse.Namespace,
+    *,
+    caller_user: str,
+    caller_biz: Optional[str],
+    herdr_app_home: Optional[Path] = None,
+    runner: Callable[..., Any] = subprocess.run,
+    stdin: Any = None,
+) -> Dict[str, Any]:
+    """The operator's in-card reply: the PWA's Steer reply on one open card (`decision="steer"` through
+    /api/decide, or decide_item locally). Never A/B/C, yes/no or done, and never a new card. Operator-only, like
+    `steer done`."""
+    if caller_biz is not None:
+        raise SteerError("workspace users cannot respond as the operator; use steer ack or steer ask/notice")
+    code = str(getattr(args, "code", "") or "").strip().upper()
+    if not CARD_CODE_RE.fullmatch(code):
+        raise SteerError(f"invalid card code: {getattr(args, 'code', '')!r}")
+    text = _read_respond_text(args, stdin=stdin)
+    owner = supplied_owner_filter(args)
+    if owner is not None and owner not in ALL_OWNERS:
+        raise SteerError(f"unknown owner: {owner!r}")
+    wrong_owner = f"card {code} is not in workspace {owner!r}; nothing was sent"
+    dry_run = bool(getattr(args, "dry_run", False))
+    out: Dict[str, Any] = {"ok": True, "code": code, "decision": "steer", "text": text, "dry_run": dry_run}
+
+    if _is_remote_requested(args):
+        url_info, token, _tok_src = _resolve_remote_context(args, herdr_app_home=herdr_app_home, runner=runner)
+        bound = f"?owner={quote(owner, safe='')}" if owner is not None else ""
+        card = remote_get_json(url_info, f"/api/item/{quote(code, safe='')}{bound}", token=token)
+        if owner is not None and card.get("owner") != owner:
+            raise SteerError(wrong_owner)
+        _guard_open_for_respond(card, code)
+        rev = card.get("revision_count")
+        if isinstance(rev, bool) or not isinstance(rev, int) or rev < 1:
+            raise SteerError(f"remote card {code} has no revision; nothing was sent")
+        out.update(source="remote", url=url_info["url"], owner=card.get("owner"), kind=card.get("kind"),
+                   expected_revision=rev)
+        if dry_run:
+            return out
+        res = remote_post_json(url_info, "/api/decide",
+                               {"code": code, "decision": "steer", "note": text, "expected_revision": rev}, token=token)
+        out.update(status=res.get("status"), decision_id=res.get("decision_id"))
+        return out
+
+    if getattr(args, "token_file", None):
+        raise SteerError("--token-file requires --remote or --url")
+    if caller_user != OPERATOR_USERNAME:
+        raise SteerError(f"local `steer respond` requires the operator account ({OPERATOR_USERNAME}); use --remote")
+    db_path = Path(args.db) if getattr(args, "db", None) else (steer_paths.state_dir() / "desk.db")
+    desk = _import_local_desk_d()
+    d = desk.DeskDaemon(db_path)
+    try:
+        try:
+            row = desk.resolve_item_row(d.conn, code)  # the one resolver: a shared code is refused, never the first row
+        except ValueError as exc:
+            raise SteerError(str(exc)) from None
+        if row is None:
+            raise SteerError(f"card not found: {code}")
+        if owner is not None and row["owner"] != owner:
+            raise SteerError(wrong_owner)
+        _guard_open_for_respond({"status": row["status"], "folded_into": row["folded_into"]}, code)
+        rev = int(row["revision_count"] or 1)
+        out.update(source="desk.db", owner=row["owner"], kind=row["kind"], expected_revision=rev)
+        if dry_run:
+            return out
+        try:
+            res = d.decide_item(code, "steer", text, expected_revision=rev)
+        except desk.RevisionConflictError:
+            raise SteerError(f"{code} changed while the reply was checked; nothing was sent: read it again") from None
+        except (KeyError, ValueError) as exc:
+            raise SteerError(str(exc).strip("'\"")) from None
+    finally:
+        d.close()
+    out.update(status=res.get("status"), decision_id=res.get("decision_id"))
+    return out
 
 
 def installed_version(*, runner: Callable[..., Any] = subprocess.run) -> str:
@@ -4634,6 +4758,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_reply.add_argument("--remote", action="store_true", help=argparse.SUPPRESS)
     p_reply.add_argument("--url", default=None, help=argparse.SUPPRESS)
 
+    p_respond = sub.add_parser("respond", help="Operator: answer inside an open card (its Steer reply), local or --remote")
+    p_respond.add_argument("code", help="Open card code, e.g. PS14 (any kind)")
+    p_respond.add_argument("text", nargs="?", default=None, help="The reply, plain text (at most 4000 chars)")
+    p_respond.add_argument("--file", default=None, help="Read the reply from a UTF-8 file, or '-' for stdin (not with text)")
+    p_respond.add_argument("--owner", action=OwnerSelector, default=None,
+                           help="Workspace of the card; a code in another workspace is refused")
+    p_respond.add_argument("--business", action=OwnerSelector, default=None, help="Alias for --owner")
+    p_respond.add_argument("--db", default=None, help="SQLite DB path (local operator only)")
+    p_respond.add_argument("--remote", action="store_true", help="Use the remote Steer URL and origin-bound token from ~/.config/herdr-app/steer.json")
+    p_respond.add_argument("--url", default=None, help="Remote Steer HTTPS URL (or loopback http://127.0.0.1:...)")
+    p_respond.add_argument("--token-file", default=None, help="Explicit 0600 bearer token file (never pass tokens in argv)")
+    p_respond.add_argument("--dry-run", action="store_true", help="Check the reply and the card, send nothing")
+    p_respond.add_argument("--json", action="store_true", help="Emit JSON output")
+
     p_fold = sub.add_parser("fold", help="Silently fold open unanswered cards into an active card")
     p_fold.add_argument("--codes", action="append", required=True, help="Comma-separated codes to fold (e.g. CS208,CS209)")
     p_fold.add_argument("--into", required=True, help="Destination card code (e.g. CS212)")
@@ -4975,6 +5113,13 @@ def _print_human(cmd: str, res: Dict[str, Any]) -> None:
         return
     if cmd == "role":
         cmd = "ask"
+    if cmd == "respond":
+        if res.get("dry_run"):
+            print(f"NOT SENT (dry run): would answer {res['code']} ({res.get('kind')}, open) with a Steer reply of "
+                  f"{len(res['text'])} chars")
+        else:
+            print(f"OK answered {res['code']} with a Steer reply ({res.get('status')})")
+        return
     if cmd == "done" and res.get("decision") == "queued":
         print(f"OK queued (gate): {res.get('code')} is closed once the desk accepts it; check `steer owed`")
         return
@@ -5127,7 +5272,7 @@ def main(
     try:
         # A blank --owner / --business is refused for every verb, before any default or "no filter" can replace it.
         supplied_owner_filter(args)
-        is_remote_readonly = args.cmd in ("actions", "open", "show", "done", "priority") and _is_remote_requested(args) and caller_biz is None
+        is_remote_readonly = args.cmd in ("actions", "open", "show", "done", "respond", "priority") and _is_remote_requested(args) and caller_biz is None
         if args.cmd == "done" and caller_biz is not None and getattr(args, "proof", None) is None:
             raise SteerError(
                 "workspace users cannot mark cards done; the operator closes Action cards from Steer or `steer done --remote`"
@@ -5275,6 +5420,9 @@ def main(
         elif args.cmd == "reply":
             res = handle_reply(args, caller_user=caller_user, caller_biz=caller_biz, gate_cmd=gate_cmd,
                                snapshot_base_dir=snapshot_base_dir, runner=runner)
+        elif args.cmd == "respond":
+            res = handle_respond(args, caller_user=caller_user, caller_biz=caller_biz,
+                                 herdr_app_home=herdr_app_home, runner=runner)
         elif args.cmd == "fold":
             res = handle_fold(args, caller_user=caller_user, caller_biz=caller_biz, gate_cmd=gate_cmd, runner=runner)
         elif args.cmd == "focus":

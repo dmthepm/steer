@@ -59,13 +59,14 @@ The `steer-card` skill holds the judgment calls (which card, how to write it). T
 | `steer action` | Steps only human hands can do: it appears on the deck with Done and Save for later, and Save for later parks it in My Actions. |
 | `steer notice` | An FYI with one `Got it` tap. Never a question. |
 | `steer reply` | A threaded "Waiting on <agent>, not you" status on an open card. |
+| `steer respond` | Operator only: a Steer reply inside one open card, local or `--remote`. No new card. |
 | `steer ack` | A progress line on a Working row. No new card. |
 | `steer done` | Closes an owed dump or answered decision with proof. No new card. |
 | `steer fold` | Nothing visible: folds superseded open cards into one active card. |
 | `steer alert` | One living Alert per `--key`, updated or resolved in place. |
 | `steer breakdown` | An update on an existing Alert card, in place. |
 
-Every card verb validates locally and sends only with `--send`. Without `--send`, `--dry-run` or `--out` it prints `NOT SENT - add --send` first. `steer reply` is the exception: it sends at once (preview with `--dry-run`), refuses unknown or closed codes, and is local only. On single-user multi-workspace installs, pass `--owner <workspace>` on cards and acks.
+Every card verb validates locally and sends only with `--send`. Without `--send`, `--dry-run` or `--out` it prints `NOT SENT - add --send` first. `steer reply` and `steer respond` are the exceptions: they send at once (preview with `--dry-run`) and refuse unknown or closed codes; `steer reply` is local only. On single-user multi-workspace installs, pass `--owner <workspace>` on cards and acks.
 
 ### Decision (`steer ask`)
 ```bash
@@ -119,6 +120,9 @@ steer notice \
 
 ### Waiting on an agent (`steer reply`)
 `steer reply <CODE> 'text' --waiting-on <agent>` threads the status onto the open card. The parent stays open.
+
+### Answering inside a card as the operator (`steer respond`)
+`steer respond <CODE> 'text'` (or `--file PATH`, `--file -`) is the operator's Steer reply on one open card of any kind, from the desk host or `--remote`: the card is answered in place and the reply goes to its agent, with no new card and no card-front limits (at most 4000 characters). It never picks an option or marks a card done. Workspace accounts are refused, as are closed or folded cards.
 
 ### Progress on a Working row, and closing it (`steer ack`, `steer done`)
 ```bash

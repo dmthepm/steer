@@ -29,6 +29,21 @@ steer done A12 --url https://steer.example.ts.net --token-file <0600-path> --not
 printf 'Rotated key\nSmoke tests: 14/14 green\n' | steer done A12 --remote --note-file - --json
 ```
 
+## Answer inside an open card (`steer respond`)
+
+`steer respond <CODE> 'text'` is the operator's Steer reply on one open card, the same as typing in the card's Reply in Steer: the card is answered in place and the reply goes to its agent. It works on any kind of open card, from the desk host or with the `--remote` custody above. Never answer a card with `steer notice --parent`: that opens a new FYI card.
+
+- **Steer reply only:** it sends `decision="steer"` to `POST /api/decide` with the card's `expected_revision`, never an option, Yes/No or Done, so a spend, publication or deletion still needs its own tap.
+- **Open cards only:** the CLI reads the card first and refuses a closed, answered or folded one (nothing sent, no card opened); `--owner` binds the code to that workspace.
+- **The text** is at most 4000 characters, with line breaks; control characters, credential-like text and dollar amounts the shell ate are refused. `--dry-run` checks the card and the text and sends nothing.
+- Refused for workspace agent accounts, as `steer done` is.
+
+```bash
+steer respond PS14 --remote 'Use the March invoice; the February one was refunded.'
+steer respond PS14 --remote --file reply.md --dry-run
+printf 'Go with B.\nKeep the old export for a week.\n' | steer respond PS14 --file - --json
+```
+
 ## Provider stamp (`STEER_PROVIDER`)
 
 The `ask`, `notice`, `action` and `ack` verbs stamp the sending agent's family when they send (`--send`): `claude`, `codex` or `gemini`, so Steer can show its mark and rotate `2nd opinion` / `Stress-test` to a different family. Detection needs no setup: a wrapper that knows better can export `STEER_PROVIDER=codex`, and `STEER_PROVIDER=none` turns the stamp off. `--out` and `--dry-run` output never carry it.

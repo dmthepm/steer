@@ -670,16 +670,21 @@ def _has_shell_eaten_dollars(card: Dict[str, Any], subject: str) -> bool:
     meta = card.get("action_meta") if isinstance(card.get("action_meta"), dict) else {}
     steps = meta.get("steps") if isinstance(meta.get("steps"), list) else []
     texts += [str(meta.get("unblocks") or "")] + [str(step) for step in steps]
-    for text in texts:
-        if "." not in text and "," not in text:
+    return any(shell_ate_dollars(text) for text in texts)
+
+
+def shell_ate_dollars(text: str) -> bool:
+    """True when one text shows a dollar amount whose '$N' the shell expanded away (code fences are skipped;
+    copy and text fences hold prose that gets sent, so they are checked)."""
+    if "." not in text and "," not in text:
+        return False
+    lang = None   # None outside a fence, else the open fence's tag
+    for line in text.splitlines():
+        if line.strip().startswith("```"):
+            lang = fenced_block_lang(line) if lang is None else None
             continue
-        lang = None   # None outside a fence, else the open fence's tag
-        for line in text.splitlines():
-            if line.strip().startswith("```"):
-                lang = fenced_block_lang(line) if lang is None else None
-                continue
-            if (lang is None or lang in COPY_PROSE_FENCE_LANGS) and SHELL_EATEN_DOLLAR_RE.search(line):
-                return True
+        if (lang is None or lang in COPY_PROSE_FENCE_LANGS) and SHELL_EATEN_DOLLAR_RE.search(line):
+            return True
     return False
 
 

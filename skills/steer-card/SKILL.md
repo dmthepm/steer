@@ -5,7 +5,7 @@ description: "Create, update, fold, ack and inspect Steer cards and read team pr
 
 # Steer Card
 
-This skill is the judgment: which card to send and how to write it. The syntax lives in the CLI:
+This skill is the judgment; the syntax lives in the CLI:
 
 - `steer --skill` prints the full manual, with an example of every verb and every pre-flight limit.
 - `steer <verb> --help` lists one verb's flags; `steer schema --json` gives the command tree as data.
@@ -77,9 +77,9 @@ A pre-flight bounce names its rule. Limits: `steer --skill`. Fix the card and re
 
 ## 5. Hard security rules
 
-- **Zero credentials or capability URLs:** never include API keys, passwords, bearer tokens, env-file values, raw or encoded backslashes in URLs, or tokenized capability links in any field.
+- **Zero credentials or capability URLs:** never include API keys, passwords, bearer tokens, env-file values, raw or encoded backslashes in URLs, or tokenized capability links.
 - **Zero local filesystem paths:** never put a home-directory path or a private state path in cards or fold reasons.
 - A Steer tap authorizes only the stated work. Spend, messages to other people, deletion, publication, releases, and pricing changes require a separate explicit human approval before execution.
-- **Quiet hours never pause work:** Steer holds FYI pushes itself; never pause overnight work or invent "hold until morning" queues.
+- **Quiet hours never pause work:** Steer holds FYI pushes itself; never invent "hold until morning" queues.
 
-Remote lookups and the operator's own Done on an Action card live in the `steer-setup` skill (`references/operator-cli.md`).
+Operator-only commands (remote lookups, an Action card's Done, `steer respond <CODE> 'text' [--remote]` to answer in an open card, not a `--parent` notice): `steer-setup` (`references/operator-cli.md`).
