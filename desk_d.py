@@ -3347,7 +3347,9 @@ class DeskDaemon:
         for lk in (links or []):
             if isinstance(lk, dict):
                 url = str(lk.get("url") or "").strip()
-                label = str(lk.get("label") or url).strip()
+                label = str(lk.get("label") or "").strip()
+                if not label or label.rstrip("/") == url.rstrip("/"):
+                    label = attached_link_label(url)   # a bare URL reads as its chip ("ENG-214", "PR #12")
                 kind_lk = str(lk.get("kind") or "link").strip().lower()
                 if url.startswith(("https://", "http://")):
                     if screen_link_url(url) or credential_like_with_urls(label):

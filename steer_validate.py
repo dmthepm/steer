@@ -160,6 +160,14 @@ CONTEXT_HEADING_RE = re.compile(r"^#{1,3}[ \t]+")
 CONTEXT_BULLET_RE = re.compile(r"^[•\-*][ \t]+")
 CONTEXT_QUOTE_RE = re.compile(r"^>[ \t]?")
 ESCAPED_NEWLINE_MD_RE = re.compile(r"\\n(?:#{1,3}[ \t]|[•\-*][ \t]|>[ \t]?|\\n)")
+# Money typed inside shell double quotes: "$0.74" prints as "bash.74", "$2.58" as ".58", "$4,000" as ",000"
+# (bash expands $0 to the shell's name and $1-$9 to nothing). Code fences are skipped (CSS ".85" is fine there).
+SHELL_EATEN_DOLLAR_RE = re.compile(
+    r"(?<![\w/.$-])-?(?:bash|zsh|dash|sh)\.\d"
+    r"|(?:^|(?<=[\s~(]))\.\d{2}(?![\d.%])"
+    r"|(?:^|(?<=[\s~(])),\d{3}(?!\d)",
+    re.MULTILINE,
+)
 MILESTONE_REF_RE = re.compile(r"\b(?:milestones?|M[1-9])\b", re.IGNORECASE)
 # Body shape (HS584): the body is 2-3 sentences; lists and sections go in context, big catch-ups get a picture.
 # Counted forms are the union of what the deck renderers draw as list items or headings (deck_views.py,
@@ -191,6 +199,9 @@ PREFLIGHT_FIXES = {
     "pass >=2 structured options=[{'key':'A','label':'...','recommended':true},{'key':'B','label':'...'}]",
     "escaped-newlines-context": "context/body contains literal '\\n' characters instead of real line breaks: "
     "pass --context-file /tmp/ctx.md or bash $'...\\n...' so headings and bullets render cleanly",
+    "shell-ate-dollars": "a dollar amount lost its '$N' to the shell ($0.74 in double quotes prints as 'bash.74', "
+    "$2.58 as '.58', $4,000 as ',000'): put money in --context-file, or in single quotes / $'...', never in "
+    "double quotes, and check every amount before you resend",
     "wall-of-text-context": "break up long unbroken lines in 'context': use ## Headings (<=160 chars), - Key: Value bullets, "
     "> quote blocks for draft replies, and blank lines between short paragraphs "
     "(<=320 chars per paragraph line; <=420 chars per bullet/quote)",
@@ -647,6 +658,28 @@ def _has_escaped_newlines(card: Dict[str, Any]) -> bool:
             literal_nl_count += trimmed.count("\\n")
         if not has_real_nl and literal_nl_count >= 2:
             return True
+    return False
+
+
+def _has_shell_eaten_dollars(card: Dict[str, Any], subject: str) -> bool:
+    """True when operator-facing text shows a dollar amount whose '$N' the shell expanded away."""
+    texts = [subject, str(card.get("body") or ""), str(card.get("context") or "")]
+    for opt in card.get("options") if isinstance(card.get("options"), list) else []:
+        if isinstance(opt, dict):
+            texts += [str(opt.get("label") or ""), str(opt.get("detail") or "")]
+    meta = card.get("action_meta") if isinstance(card.get("action_meta"), dict) else {}
+    steps = meta.get("steps") if isinstance(meta.get("steps"), list) else []
+    texts += [str(meta.get("unblocks") or "")] + [str(step) for step in steps]
+    for text in texts:
+        if "." not in text and "," not in text:
+            continue
+        lang = None   # None outside a fence, else the open fence's tag
+        for line in text.splitlines():
+            if line.strip().startswith("```"):
+                lang = fenced_block_lang(line) if lang is None else None
+                continue
+            if (lang is None or lang in COPY_PROSE_FENCE_LANGS) and SHELL_EATEN_DOLLAR_RE.search(line):
+                return True
     return False
 
 
@@ -1230,6 +1263,8 @@ def preflight_card_problem(card: Dict[str, Any], subject: str, options: List[Dic
             return "missing-context"
     if _has_escaped_newlines(card):
         return "escaped-newlines-context"
+    if _has_shell_eaten_dollars(card, subject):
+        return "shell-ate-dollars"
     if _has_wall_of_text_context(card):
         return "wall-of-text-context"
     if _body_holds_sections(card):
