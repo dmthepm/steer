@@ -82,6 +82,7 @@ from steer_validate import (
     CONTROL_CHAR_RE,
     COPY_PROSE_FENCE_LANGS,
     FORBIDDEN_ATTACHMENT_EXTS,
+    FS_PATH_RE,
     LINK_AUTHORITY_RE,
     LOCAL_PATH_RE,
     MAX_CLOSES_CODES,
@@ -98,6 +99,7 @@ from steer_validate import (
     done_in_progress_problems,
     fenced_block_lang,
     fenced_block_limit,
+    has_filesystem_path,
     is_project_link,
     missing_linear_project_link,
     notice_close_error,
@@ -2962,7 +2964,7 @@ class DeskDaemon:
         if CONTROL_CHAR_RE.search(raw_proof.replace("\n", " ").replace("\t", " ")):
             raise ValueError("ack proof invalid")
         clean_proof = " ".join(raw_proof.split())
-        if clean_proof and LOCAL_PATH_RE.search(clean_proof):
+        if has_filesystem_path(clean_proof):  # the same check the owed view reads it back with
             raise ValueError("ack proof contains local path")
         if clean_proof and credential_like_with_urls(clean_proof):
             raise ValueError("ack proof contains credential-like material")

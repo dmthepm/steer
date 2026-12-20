@@ -249,6 +249,94 @@ class CloseTests(OwedFixture):
                 self.d.ack_item(owner="ops", code=code, proof=bad)
         self.assertEqual(self.waiting(), [code])
 
+    # `steer done --proof` was written with one path check and read back with a stricter one, so a proof
+    # naming a web route ("/api/state 200") closed with "OK" and then showed as a close without proof.
+    PROOF_ROUTES = ("Live and verified: /api/state 200.", "Checked https://example.com/start/ on the phone",
+                    "Rewrote /help/no-show/ and /blog/foo/", "Linked /dms-to-bookings/ from the menu",
+                    "Plan is ~5-5/mo, about ~10/mo at peak", "Picked A/B/C; Yes/No; scored 10/10")
+    # Home paths are built at run time: the repo's leak guard forbids a literal one.
+    PROOF_PATHS = ("/tmp/x", "/var/log/a", "/etc/passwd", "/scratch/foo", "/home" + "/someone/x",
+                   "/Users" + "/someone/x", "~/notes", "~someone/x", "~/.local/notes.txt", "./local", "../secret",
+                   "file:///etc/hosts", "C:\\Users\\x", "\\\\server\\share", "dir\\file",
+                   "host:" + "/home" + "/someone/x")
+    PROOF_SECRET = "token sk-ant-api03-" + "a" * 40
+
+    def close_with(self, proof):
+        code = self.ask(f"Ship {proof[:20]}?")
+        self.tap(code)
+        return code, self.d.ack_item(owner="ops", code=code, proof=proof)
+
+    def read_proof(self, code):
+        rows = [c for c in deck_views.load_owed(self.d.conn, now_dt=self.now)["closed_24h"] if c["code"] == code]
+        return rows[0]["how"], rows[0].get("proof"), deck_views.load_item_waiting_ack(self.d.conn, code).get("proof")
+
+    def test_a_proof_naming_web_routes_reads_back_word_for_word(self) -> None:
+        for proof in self.PROOF_ROUTES:
+            code, res = self.close_with(proof)
+            self.assertEqual(res["proof"], proof)
+            self.assertEqual(self.read_proof(code), ("proof", proof, proof), proof)
+
+    def test_proof_refuses_every_filesystem_path_shape(self) -> None:
+        code = self.ask()
+        self.tap(code)
+        for path in self.PROOF_PATHS:
+            for proof in (path, f"Wrote it to {path} and checked it"):
+                with self.assertRaisesRegex(ValueError, "local path", msg=proof):
+                    self.d.ack_item(owner="ops", code=code, proof=proof)
+        with self.assertRaisesRegex(ValueError, "credential"):
+            self.d.ack_item(owner="ops", code=code, proof=self.PROOF_SECRET)
+        self.assertEqual(self.waiting(), [code])
+
+    def test_a_stored_proof_with_a_path_or_secret_is_dropped_on_read(self) -> None:
+        # A row written before the write check matched it: the close stays, its words never leave the desk.
+        for bad in self.PROOF_PATHS + (self.PROOF_SECRET,):
+            code, _res = self.close_with("Deployed 3f2a1c9")
+            raw = json.loads(self.meta(f"waiting_ack:{code}"))
+            raw["proof"] = raw["history"][0]["proof"] = f"Wrote it to {bad} and checked it"
+            with self.d.conn:
+                self.d.conn.execute("UPDATE meta SET value = ? WHERE key = ?", (json.dumps(raw), f"waiting_ack:{code}"))
+            self.assertEqual(self.read_proof(code), ("done", None, None), bad)
+            ack = deck_views.load_item_waiting_ack(self.d.conn, code)
+            self.assertEqual([h.get("proof") for h in ack["history"]], [None], bad)
+        self.assertNotIn("Wrote it to", json.dumps(deck_views.load_owed(self.d.conn, now_dt=self.now)))
+        code, _res = self.close_with("Deployed 3f2a1c9")
+        raw = json.loads(self.meta(f"waiting_ack:{code}"))
+        raw["proof"] = "Deployed\x07 3f2a1c9;\n\t smoke  green"
+        with self.d.conn:
+            self.d.conn.execute("UPDATE meta SET value = ? WHERE key = ?", (json.dumps(raw), f"waiting_ack:{code}"))
+        self.assertEqual(self.read_proof(code)[:2], ("proof", "Deployed 3f2a1c9; smoke green"))
+
+    def test_proof_write_and_read_back_agree(self) -> None:
+        # The golden rule: a proof is kept on read exactly when the desk accepted it on write.
+        samples = self.PROOF_ROUTES + self.PROOF_PATHS + (self.PROOF_SECRET, "Merged in 4be1d02; live",
+                                                          "x" * (desk_d.ACK_MAX_PROOF_CHARS + 1))
+        for i, proof in enumerate(samples):
+            code = self.ask(f"Parity {i}?")
+            self.tap(code)
+            try:
+                self.d.ack_item(owner="ops", code=code, proof=proof)
+                accepted = True
+            except ValueError:
+                accepted = False
+                self.d.ack_item(owner="ops", code=code, proof="Deployed 3f2a1c9")
+                raw = json.loads(self.meta(f"waiting_ack:{code}"))
+                raw["proof"] = proof
+                with self.d.conn:
+                    self.d.conn.execute("UPDATE meta SET value = ? WHERE key = ?", (json.dumps(raw), f"waiting_ack:{code}"))
+            how, shown, _ack = self.read_proof(code)
+            if accepted:
+                self.assertEqual((how, shown), ("proof", proof), proof)
+            elif len(proof) > desk_d.ACK_MAX_PROOF_CHARS:
+                self.assertEqual((how, len(shown)), ("proof", desk_d.ACK_MAX_PROOF_CHARS), "an overlong row is cut")
+            else:
+                self.assertEqual((how, shown), ("done", None), proof)
+
+    def test_thread_subjects_still_hide_routes_proofs_do_not(self) -> None:
+        # Thread text keeps its stricter D72 rule on purpose; only proofs read with the write check.
+        for text in ("Live: /api/state 200.", "Plan is ~5-5/mo", "/tmp/x"):
+            self.assertEqual(deck_views._history_clean_text(text), "[redacted]", text)
+        self.assertFalse(desk_d.has_filesystem_path("Live: /api/state 200. Plan is ~5-5/mo"))
+
     def test_closes_card_closes_and_parent_notice_does_not(self) -> None:
         code = self.ask()
         self.tap(code)
@@ -1164,6 +1252,20 @@ class OwedViewTests(OwedFixture):
         with self.assertRaises(SystemExit) as two:
             self._cli(["owed", "--workspace", "ops", "--owner", "product", "--db", str(self.db_path)])
         self.assertEqual(two.exception.code, 2, "the workspace is named once")
+
+    def test_cli_done_proof_uses_the_desk_path_check(self) -> None:
+        open_q, owed_q, *_ = self.seed()
+        for bad in ("Notes in /tmp/x", "See ./local", "Kept at ~someone/x"):
+            rc, _out, err = self._cli(["done", owed_q, "--proof", bad, "--owner", "ops", "--db", str(self.db_path)])
+            self.assertEqual(rc, 1, bad)
+            self.assertIn("must not contain local filesystem paths", err)
+        proof = "Live and verified: /api/state 200."
+        rc, out, err = self._cli(["done", owed_q, "--proof", proof, "--owner", "ops", "--db", str(self.db_path)])
+        self.assertEqual((rc, out.strip()), (0, f"OK {owed_q} closed with proof"), err)
+        rc, out, err = self._cli(["owed", "--workspace", "ops", "--db", str(self.db_path), "--json"])
+        self.assertEqual(rc, 0, err)
+        row = [c for c in json.loads(out)["closed_24h"] if c["code"] == owed_q]
+        self.assertEqual([(c["how"], c["proof"]) for c in row], [("proof", proof)])
 
     def test_cli_done_proof_closes_through_the_local_desk(self) -> None:
         open_q, owed_q, *_ = self.seed()

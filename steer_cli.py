@@ -89,6 +89,7 @@ from steer_validate import (
     code_meta_key_sql,
     context_budget_problem,
     credential_like_with_urls,
+    has_filesystem_path,
     MAX_INLINE_MEDIA_ITEMS,
     MAX_INLINE_MEDIA_TOTAL_BYTES,
     MAX_INLINE_VIDEO_BYTES,
@@ -3783,7 +3784,7 @@ def handle_done_proof(
         raise SteerError("--proof needs the evidence: what shipped and where to check it")
     if len(proof) > MAX_DONE_PROOF_CHARS:
         raise SteerError(f"proof exceeds {MAX_DONE_PROOF_CHARS} chars; link the detail instead")
-    if LOCAL_PATH_RE.search(proof):
+    if has_filesystem_path(proof):
         raise SteerError("proof must not contain local filesystem paths")
     cred = credential_like_with_urls(proof)
     if cred:

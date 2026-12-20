@@ -416,20 +416,10 @@ def compute_item_view_model(it: Dict[str, Any]) -> Dict[str, Any]:
         out["reply_receipt"] = receipt
     return out
 
-# Thread timeline subjects hide real filesystem locations only (D72): absolute paths with two or more
-# segments, home-relative (~/, ~user/) and dot-relative (./, ../) paths, file: URLs, Windows drive and UNC
-# paths. Ordinary slash phrases such as "A/B/C", "Yes/No", "10/10" or "Workers/DO" stay readable.
-THREAD_PATH_RE = re.compile(
-    r"(?<![\w/~.:-])/[\w.@+-]+/"
-    r"|(?<![\w/~.:-])/(?:home|Users|root|etc|var|tmp|scratch|opt|srv|mnt|run|usr|private|proc|dev|sys|"
-    r"Volumes|media|bin|sbin|lib|boot|nix)\b"
-    r"|(?<![\w/~])~[\w.-]*/"
-    r"|(?<![\w/.])\.{1,2}/"
-    r"|\bfile:/"
-    r"|\b[A-Za-z]:[\\/]"
-    r"|\\\\[\w.$-]+"
-    r"|(?<![\w\\])[\w.-]+\\[\w.-]"
-)
+# Thread timeline subjects hide real filesystem locations only (D72): the shared FS_PATH_RE shapes, plus any
+# absolute path with two or more segments and any ~word/ (stricter than a proof, which keeps web routes).
+# Ordinary slash phrases such as "A/B/C", "Yes/No", "10/10" or "Workers/DO" stay readable.
+THREAD_PATH_RE = re.compile(r"(?<![\w/~.:-])/[\w.@+-]+/|(?<![\w/~])~[\w.-]*/|" + desk_d.FS_PATH_RE.pattern)
 
 
 def item_media_slots(item: Dict[str, Any]) -> list[Optional[Path]]:
@@ -1429,9 +1419,11 @@ def _sanitize_ack_entry(raw: Any) -> Optional[Dict[str, Any]]:
     out: Dict[str, Any] = {"status": status, "at": at_val or None, "sender": sender_val or None}
     if isinstance(raw.get("done"), bool):
         out["done"] = raw["done"]
-    proof = _history_clean_text(raw.get("proof"), limit=desk_d.ACK_MAX_PROOF_CHARS)
-    if proof and proof != "[redacted]":
-        out["proof"] = proof  # `steer done <CODE> --proof`: the evidence the agent closed with
+    # `steer done <CODE> --proof`: the evidence the agent closed with, read back with the check it was written
+    # with: web routes stay, and a legacy row naming a path or secret is dropped.
+    proof, cap = " ".join(desk_d.CONTROL_CHAR_RE.sub(" ", str(raw.get("proof") or "")).split()), desk_d.ACK_MAX_PROOF_CHARS
+    if proof and not desk_d.has_filesystem_path(proof) and not desk_d.credential_like_with_urls(proof):
+        out["proof"] = proof if len(proof) <= cap else proof[: cap - 1].rstrip() + "…"
     until = raw.get("until")
     if isinstance(until, str) and desk_d.ALERT_ISO_RE.fullmatch(until):
         out["until"] = until  # `steer ack <CODE> "..." --until <time>`: a wait, due then

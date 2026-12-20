@@ -9,7 +9,8 @@ on, so the CLI can never pass a card the gate bounces (or the reverse) because o
     wall-of-text context, unrendered media) with PREFLIGHT_FIXES one-line fixes;
   - the 4-axis Risk Strip block (parse_risk_flags, render_risk_block, risk_block_problem);
   - the context budget (CONTEXT_WARN_CHARS soft tip, MAX_CONTEXT_TEXT hard cap matching the deck render cap);
-  - credential and URL screening (credential_like, credential_like_with_urls, screen_link_url, LOCAL_PATH_RE);
+  - credential and URL screening (credential_like, credential_like_with_urls, screen_link_url, LOCAL_PATH_RE,
+    FS_PATH_RE / has_filesystem_path);
   - action_meta limits and validate_action_meta;
   - card code / topic key shapes and the outbound text cap;
   - native raster magic-byte validation (PNG / JPEG / WebP) and the Linear project-link rule.
@@ -46,10 +47,30 @@ COPY_PROSE_FENCE_LANGS = frozenset({"copy", "text", "txt", "plain", "email", "dr
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 FORBIDDEN_ATTACHMENT_EXTS = frozenset({".txt", ".md", ".csv"})
 LOCAL_PATH_RE = re.compile(r"(?:/home/[A-Za-z0-9._-]+/|/Users/[A-Za-z0-9._-]+/|~/\.local/|/etc/(?:passwd|shadow|sudoers)\b)")
+# Real filesystem locations (D72): an absolute path under an OS root, a home-relative (~/, ~user/) or
+# dot-relative (./, ../) path, a file: URL, a Windows drive, UNC or backslash path. A web route such as
+# "/api/state" or "/start/" and a figure such as "~5/mo" are not paths.
+FS_PATH_RE = re.compile(
+    r"(?<![\w/~.:-])/(?:home|Users|root|etc|var|tmp|scratch|opt|srv|mnt|run|usr|private|proc|dev|sys|"
+    r"Volumes|media|bin|sbin|lib|boot|nix)\b"
+    r"|(?<![\w/~])~(?:[A-Za-z_][\w.-]*)?/"
+    r"|(?<![\w/.])\.{1,2}/"
+    r"|\bfile:/"
+    r"|\b[A-Za-z]:[\\/]"
+    r"|\\\\[\w.$-]+"
+    r"|(?<![\w\\])[\w.-]+\\[\w.-]"
+)
+
 TOPIC_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9:._-]{0,63}$")
 ROUTINE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 CARD_CODE_RE = re.compile(r"^[A-Z]{1,3}[1-9][0-9]{0,4}$")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def has_filesystem_path(text: str) -> bool:
+    """True when TEXT names a local filesystem location: the one path check `steer done --proof` is written and
+    read back with, so a proof the desk accepts is never hidden on read."""
+    return bool(text) and bool(LOCAL_PATH_RE.search(text) or FS_PATH_RE.search(text))
 
 
 def notice_close_error(code: str) -> str:
