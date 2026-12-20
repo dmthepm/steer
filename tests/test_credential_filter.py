@@ -192,5 +192,74 @@ class CredentialFilterTests(unittest.TestCase):
             )
 
 
+
+# Mixed-case runs that read as random to the entropy check (built here, never real values).
+RAND24 = "1AbCdEfGhIjKlMnOpQrStUvW"
+RAND32 = "3Qx7Lm2Np9Rt4Vw6Yz8Bc1Df5Gh0Jk2M"
+# Every allowlisted shape is a non-secret Stripe object ID: one underscore, 14..32 letters and digits.
+STRIPE_OBJECT_IDS = tuple(f"{prefix}_{RAND24}" for prefix in (
+    "pmd", "pm", "pi", "seti", "cus", "ch", "in", "sub", "si", "price", "prod", "acct", "we", "evt", "po", "tr", "dp",
+    "plink")) + (f"pi_{RAND32}",)
+STRIPE_SECRETS = (
+    f"pi_{RAND24}_secret_{RAND24}",
+    "pi_" + "a" * 16 + "_secret_" + "b" * 16,  # low entropy: only the explicit client-secret pattern sees it
+    f"seti_{RAND24}_secret_{RAND24}",
+    "seti_" + "a" * 16 + "_secret_" + "b" * 16,
+    "vs_" + "a" * 16 + "_secret_" + "b" * 16,
+    f"sk_live_{RAND24}", f"rk_live_{RAND24}", f"pk_live_{RAND24}", f"whsec_{RAND24}",
+    f"ek_live_{RAND24}", f"tok_{RAND24}", f"cs_live_{RAND24}", f"re_{RAND24}",
+    f"bps_{RAND24}", f"ac_{RAND24}", f"rt_{RAND24}",
+    f"api_key=pmd_{RAND24}", f"STRIPE_SECRET_KEY=pi_{RAND24}",
+    f"pmd_{RAND32}{RAND24[:8]}",  # 40 characters: longer than any object ID
+    f"pmd_{RAND32}X",  # one past the 32-character bound
+    f"pmd_{RAND24[:12]}_{RAND24[12:]}",  # a second underscore
+    f"pmd_{RAND24[:12]}-{RAND24[12:]}",  # a hyphen
+)
+STRIPE_SECRET_LINKS = (
+    f"https://example.com/?token=pmd_{RAND24}",
+    f"https://example.com/?x=pi_{RAND24}_secret_{RAND24}",
+    "https://example.com/?x=pi_" + "a" * 16 + "_secret_" + "b" * 16,
+    "https://example.com/pay/seti_" + "a" * 16 + "_secret_" + "b" * 16,
+    "https://example.com/#vs_" + "a" * 16 + "_secret_" + "b" * 16,
+)
+
+
+class StripeObjectIdTests(unittest.TestCase):
+    def test_non_secret_object_ids_pass_every_screen(self) -> None:
+        for oid in STRIPE_OBJECT_IDS:
+            self.assertTrue(steer_validate.STRIPE_OBJECT_ID_RE.fullmatch(oid), oid)
+            for text in (oid, f"Payment domain {oid} verified", f"Checked https://dashboard.stripe.com/test/x/{oid}"):
+                self.assertIsNone(steer_validate.credential_like_with_urls(text), text)
+            card = {"kind": "notice", "subject": "Stripe check", "body": f"Created {oid} in test mode.",
+                    "context": f"## Objects\n- Id: {oid}"}
+            errs, _ = steer_cli.validate_card_payload(card)
+            self.assertEqual(errs, [], oid)
+        self.assertIsNone(steer_validate.screen_link_url(f"https://example.com/?id=pi_{RAND32}"))
+
+    def test_secrets_and_lookalikes_stay_blocked(self) -> None:
+        for text in STRIPE_SECRETS:
+            self.assertIsNotNone(steer_validate.credential_like_with_urls(text), text)
+            self.assertIsNotNone(steer_validate.credential_like_with_urls(f"Proof: {text} done"), text)
+            card = {"kind": "notice", "subject": "Stripe check", "body": f"Created {text} in test mode.", "context": ""}
+            errs, _ = steer_cli.validate_card_payload(card)
+            self.assertTrue(any(e.startswith("credential-detected (body):") for e in errs), (text, errs))
+        for link in STRIPE_SECRET_LINKS:
+            self.assertIsNotNone(steer_validate.screen_link_url(link), link)
+            self.assertIsNotNone(steer_validate.credential_like_with_urls(f"See {link}"), link)
+
+    def test_client_secret_pattern_is_explicit(self) -> None:
+        low = "pi_" + "a" * 16 + "_secret_" + "b" * 16
+        self.assertFalse(steer_validate._looks_like_random_secret(low), "only the explicit pattern holds this one")
+        self.assertTrue(steer_validate.CREDENTIAL_KEYWORD_RE.search(low))
+        self.assertTrue(steer_validate.LINK_SECRET_PREFIX_RE.search(low))
+        for prefix in ("pi", "seti", "vs"):
+            self.assertTrue(steer_validate.CREDENTIAL_KEYWORD_RE.search(f"{prefix}_{'a' * 10}_secret_{'b' * 10}"), prefix)
+            self.assertTrue(steer_validate.LINK_SECRET_PREFIX_RE.search(f"{prefix}_{'a' * 10}_secret_{'b' * 10}"), prefix)
+        # The object-ID allowlist never reaches a client secret, a secret prefix or a lookalike.
+        secret_prefixes = ("sk", "rk", "pk", "whsec", "ek", "tok", "cs", "bps", "ac", "rt", "re", "vs")
+        for text in STRIPE_SECRETS + tuple(f"{prefix}_{RAND24}" for prefix in secret_prefixes):
+            self.assertIsNone(steer_validate.STRIPE_OBJECT_ID_RE.fullmatch(text), text)
+
+
 if __name__ == "__main__":
     unittest.main()

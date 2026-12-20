@@ -10,7 +10,7 @@ on, so the CLI can never pass a card the gate bounces (or the reverse) because o
   - the 4-axis Risk Strip block (parse_risk_flags, render_risk_block, risk_block_problem);
   - the context budget (CONTEXT_WARN_CHARS soft tip, MAX_CONTEXT_TEXT hard cap matching the deck render cap);
   - credential and URL screening (credential_like, credential_like_with_urls, screen_link_url, LOCAL_PATH_RE,
-    FS_PATH_RE / has_filesystem_path);
+    FS_PATH_RE / has_filesystem_path, STRIPE_OBJECT_ID_RE for non-secret Stripe object IDs);
   - action_meta limits and validate_action_meta;
   - card code / topic key shapes and the outbound text cap;
   - native raster magic-byte validation (PNG / JPEG / WebP) and the Linear project-link rule.
@@ -65,6 +65,11 @@ TOPIC_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9:._-]{0,63}$")
 ROUTINE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 CARD_CODE_RE = re.compile(r"^[A-Z]{1,3}[1-9][0-9]{0,4}$")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+# Stripe object IDs that are not secrets (payment method domain, payment method, payment intent, setup intent,
+# customer, charge, invoice, subscription and item, price, product, account, webhook endpoint, event, payout,
+# transfer, dispute, payment link): one underscore, then 14..32 letters and digits. Secrets and capabilities
+# (sk_, rk_, pk_, whsec_, ek_, tok_, cs_, bps_, ac_, rt_, re_, and any *_secret_* client secret) are not listed.
+STRIPE_OBJECT_ID_RE = re.compile(r"^(?:pmd|pm|pi|seti|cus|ch|in|sub|si|price|prod|acct|we|evt|po|tr|dp|plink)_[A-Za-z0-9]{14,32}$")
 
 
 def has_filesystem_path(text: str) -> bool:
@@ -275,6 +280,7 @@ CREDENTIAL_KEYWORD_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:"
     r"sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|"
     r"(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{12,}|"
+    r"(?:pi|seti|vs)_[A-Za-z0-9]{10,}_secret_[A-Za-z0-9]{10,}|"
     r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
     r"xox[abposr]-[A-Za-z0-9\-]{16,}|xapp-[A-Za-z0-9\-]{16,}|"
     r"AIza[0-9A-Za-z\-_]{25,}|(?:AKIA|ASIA)[0-9A-Z]{16}|"
@@ -288,6 +294,7 @@ TOKEN_RUN_RE = re.compile(r"(?<![A-Za-z0-9/._-])([A-Za-z0-9_\-]{24,})(?![A-Za-z0
 LINK_SECRET_PREFIX_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:"
     r"(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|"
+    r"(?:pi|seti|vs)_[A-Za-z0-9]{10,}_secret_[A-Za-z0-9]{10,}|"
     r"gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|"
     r"lin_(?:api|oauth)_[A-Za-z0-9]{16,}|xox[abposr]-[A-Za-z0-9-]{8,}|xapp-[A-Za-z0-9-]{8,}|"
     r"AIza[0-9A-Za-z_-]{20,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|"
@@ -324,7 +331,7 @@ def _char_class(ch: str) -> str:
 
 
 def _looks_like_random_secret(token: str) -> bool:
-    if UUID_RE.fullmatch(token):
+    if UUID_RE.fullmatch(token) or STRIPE_OBJECT_ID_RE.fullmatch(token):
         return False
     classes = {_char_class(c) for c in token if c.isalnum()}
     if len(classes) < 3:

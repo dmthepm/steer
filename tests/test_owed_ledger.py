@@ -260,6 +260,11 @@ class CloseTests(OwedFixture):
                    "file:///etc/hosts", "C:\\Users\\x", "\\\\server\\share", "dir\\file",
                    "host:" + "/home" + "/someone/x")
     PROOF_SECRET = "token sk-ant-api03-" + "a" * 40
+    # Stripe object IDs are not secrets; a client secret built on one is.
+    PROOF_STRIPE = ("Verified pmd_1AbCdEfGhIjKlMnOpQrStUvW on the live account",
+                    "Webhook we_1AbCdEfGhIjKlMnOpQrStUvW got evt_1AbCdEfGhIjKlMnOpQrStUvW for pi_1AbCdEfGhIjKlMnOpQrStUvW")
+    PROOF_STRIPE_SECRETS = ("Paid with pi_1AbCdEfGhIjKlMnOpQrStUvW_secret_1AbCdEfGhIjKlMnOpQrStUvW",
+                            "Paid with pi_" + "a" * 16 + "_secret_" + "b" * 16)
 
     def close_with(self, proof):
         code = self.ask(f"Ship {proof[:20]}?")
@@ -275,6 +280,17 @@ class CloseTests(OwedFixture):
             code, res = self.close_with(proof)
             self.assertEqual(res["proof"], proof)
             self.assertEqual(self.read_proof(code), ("proof", proof, proof), proof)
+
+    def test_a_proof_naming_stripe_object_ids_reads_back_word_for_word(self) -> None:
+        for proof in self.PROOF_STRIPE:
+            code, res = self.close_with(proof)
+            self.assertEqual(res["proof"], proof)
+            self.assertEqual(self.read_proof(code), ("proof", proof, proof), proof)
+        code = self.ask()
+        self.tap(code)
+        for proof in self.PROOF_STRIPE_SECRETS:
+            with self.assertRaisesRegex(ValueError, "credential", msg=proof):
+                self.d.ack_item(owner="ops", code=code, proof=proof)
 
     def test_proof_refuses_every_filesystem_path_shape(self) -> None:
         code = self.ask()
@@ -308,8 +324,8 @@ class CloseTests(OwedFixture):
 
     def test_proof_write_and_read_back_agree(self) -> None:
         # The golden rule: a proof is kept on read exactly when the desk accepted it on write.
-        samples = self.PROOF_ROUTES + self.PROOF_PATHS + (self.PROOF_SECRET, "Merged in 4be1d02; live",
-                                                          "x" * (desk_d.ACK_MAX_PROOF_CHARS + 1))
+        samples = self.PROOF_ROUTES + self.PROOF_PATHS + self.PROOF_STRIPE + self.PROOF_STRIPE_SECRETS + (
+            self.PROOF_SECRET, "Merged in 4be1d02; live", "x" * (desk_d.ACK_MAX_PROOF_CHARS + 1))
         for i, proof in enumerate(samples):
             code = self.ask(f"Parity {i}?")
             self.tap(code)
