@@ -330,7 +330,7 @@ class IndexAssetTests(unittest.TestCase):
 # Rule 5: bytes at the HS226 baseline, rounded up. Growth past +25% (or a new file past the default cap)
 # fails until someone reviews it and moves the baseline on purpose.
 JS_SIZE_BASELINE_BYTES = {
-    "activity.js": 22_000,  # D454 R2: visible-only paging, foreground resume and local Retry
+    "activity.js": 23_200,  # moved on review for v0.16.0: a nudge stops at 10s, retries a dropped connection once, says why
     "api.js": 54_000,  # moved on review for v0.14.1: feed_rev/deck_rev unchanged-poll caching + platform-aware push toast
     "app.js": 20_100,  # moved on review for v0.13: one line that places the catalog's Team Status sample (teams.js draws it)
     "context_composer.js": 20_000,  # moved on review for D477: Undo-recovered ask text kept per team + context

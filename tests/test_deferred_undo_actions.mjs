@@ -543,7 +543,7 @@ test("Round 3: an HTML 200 is never taken as success by any deferred action", as
   assert.equal(await v.ctx.postBalanceVote({ card_id: "bal-7", vote: "down" }), "ok", "balance: the real acknowledgement");
 
   const n = harness([], { nudgePendingCodes: new Set(["PS1"]), loadState: async () => {} }, () => HTML);
-  vm.runInContext(read("static/js/activity.js").match(/\n\/\/ live\(\): the tap's sign-in[\s\S]*?\nasync function commitNudgeWaiting\([\s\S]*?\n}\n/)[0], n.ctx);
+  vm.runInContext(read("static/js/activity.js").match(/\n\/\* D213: Nudge goes through[\s\S]*?\nasync function commitNudgeWaiting\([\s\S]*?\n}\n/)[0], n.ctx);
   await n.ctx.commitNudgeWaiting("PS1", "Product");
   assert.equal(n.toasts.at(-1), "Nudge error: no confirmation", "nudge");
 });
@@ -724,4 +724,193 @@ test("Security D496 r6: same sign-in, a newer live list decides: one that omits 
   assert.equal(await d2, false);
   assert.deepEqual([kept.ids(), only(kept, "DELETE").length], [[A, B], 0], "a valid same-session Undo restores it");
   assert.match(settingsHtml(kept), new RegExp(A));
+});
+
+// ---- A nudge on a phone whose connection drops (iOS 5G, a resume) ------------------------------------
+
+const NUDGE_SRC = read("static/js/activity.js").match(/\n\/\* D213: Nudge goes through[\s\S]*?\nasync function commitNudgeWaiting\([\s\S]*?\n}\n/)[0];
+const LOAD_FAILED = () => new TypeError("Load failed");
+const RAW = /Load failed|TypeError|AbortError|aborted|Failed to fetch/;
+
+// replies: one per try: an Error to throw, "hang" (answers only by aborting), or { status, body, html }.
+function nudgeHarness(replies, { reloadFails = false } = {}) {
+  const btn = { disabled: false, textContent: "Nudge", classList: classList() };
+  const h = harness([], {
+    nudgePendingCodes: new Set(),
+    AbortController,
+    loadState: async () => { h.reloads += 1; if (reloadFails) throw LOAD_FAILED(); },
+  });
+  Object.assign(h, { btn, reloads: 0, tries: [], timers: [] });
+  h.ctx.document.querySelectorAll = (sel) => (sel === '[data-nudge-code="PS1"]' ? [btn] : []);
+  h.ctx.setTimeout = (fn, ms) => { h.timers.push({ fn, ms, cleared: false }); return h.timers.length; };
+  h.ctx.clearTimeout = (id) => { if (h.timers[id - 1]) h.timers[id - 1].cleared = true; };
+  h.ctx.fetch = (url, opts) => {
+    h.tries.push({ url, body: JSON.parse(opts.body), keepalive: opts.keepalive, signal: opts.signal });
+    const r = replies.shift();
+    if (r instanceof Error) return Promise.reject(r);
+    if (r === "hang") {
+      return new Promise((_, reject) => opts.signal.addEventListener("abort", () => reject(new DOMException("The operation was aborted.", "AbortError"))));
+    }
+    return Promise.resolve({ ok: r.status < 300, status: r.status, json: async () => { if (r.html) throw new SyntaxError("Unexpected token <"); return r.body; } });
+  };
+  vm.runInContext(NUDGE_SRC, h.ctx);
+  h.fire = async (ms) => {
+    const t = h.timers.find((x) => x.ms === ms && !x.cleared && !x.fired);
+    assert.ok(t, `a pending ${ms}ms timer`);
+    t.fired = true;
+    t.fn();
+    await flush();
+  };
+  h.live = () => h.timers.filter((t) => !t.cleared && !t.fired);
+  h.nudged = () => [btn.disabled, btn.textContent];
+  h.paintNudged = () => { btn.disabled = true; btn.textContent = "Nudged"; vm.runInContext("nudgePendingCodes.add('PS1')", h.ctx); };
+  return h;
+}
+
+const ack = (body = { code: "PS1" }) => ({ status: 200, body });
+
+test("Nudge retry: an offline tap says so at once and schedules, paints and sends nothing", async () => {
+  const h = nudgeHarness([ack()]);
+  h.ctx.navigator.onLine = false;
+  h.ctx.nudgeWaiting(null, "PS1", "Product");
+  assert.deepEqual(h.toasts, ["Offline — couldn't nudge Product"]);
+  assert.equal(h.pending(), 0, "no Undo window");
+  assert.deepEqual(h.nudged(), [false, "Nudge"]);
+  assert.equal(vm.runInContext("nudgePendingCodes.size", h.ctx), 0);
+  assert.deepEqual(h.live(), [], "nothing waits to send");
+  assert.equal(h.tries.length, 0);
+});
+
+test("Nudge retry: a dropped connection is tried once more after a short wait, and the retry's success is silent", async () => {
+  const h = nudgeHarness([LOAD_FAILED(), ack()]);
+  h.ctx.nudgeWaiting(null, "PS1", "Product");
+  assert.deepEqual(h.nudged(), [true, "Nudged"]);
+  await h.fire(6000);  // the Undo window closes
+  assert.equal(h.tries.length, 1);
+  assert.equal(h.tries[0].keepalive, true);
+  assert.ok(h.tries[0].signal, "each try can be stopped");
+  assert.deepEqual(h.live().map((t) => t.ms), [1200], "the 10s cap is cleared before the wait");
+  await h.fire(1200);
+  assert.equal(h.tries.length, 2);
+  assert.deepEqual(h.tries.map((t) => t.body), [{ code: "PS1" }, { code: "PS1" }]);
+  assert.deepEqual(h.toasts, [], "nothing to say");
+  assert.deepEqual(h.nudged(), [true, "Nudged"], "the reload repaints it");
+  assert.equal(h.reloads, 1);
+  assert.deepEqual(h.live(), [], "no timer left");
+  assert.equal(vm.runInContext("nudgePendingCodes.size", h.ctx), 0);
+});
+
+test("Nudge retry: a cooldown heard on the retry is the first try landing; on the first try it is still said", async () => {
+  const cooldown = ack({ code: "PS1", coalesced: true, reason: "cooldown" });
+  const retry = nudgeHarness([LOAD_FAILED(), cooldown]);
+  const p = retry.ctx.commitNudgeWaiting("PS1", "Product");
+  await flush();
+  await retry.fire(1200);
+  await p;
+  assert.deepEqual(retry.toasts, [], "no confusing 'Already nudged' after a retry");
+
+  const first = nudgeHarness([cooldown]);
+  await first.ctx.commitNudgeWaiting("PS1", "Product");
+  assert.deepEqual(first.toasts, ["Already nudged Product · coalesced"]);
+
+  const replied = nudgeHarness([LOAD_FAILED(), ack({ code: "PS1", coalesced: true, reason: "already_replied" })]);
+  const q = replied.ctx.commitNudgeWaiting("PS1", "Product");
+  await flush();
+  await replied.fire(1200);
+  await q;
+  assert.deepEqual(replied.toasts, ["Update already arrived"]);
+});
+
+test("Nudge retry: two dropped tries say so plainly and put the button back, even when the reload fails too", async () => {
+  const h = nudgeHarness([LOAD_FAILED(), LOAD_FAILED()], { reloadFails: true });
+  h.paintNudged();
+  const p = h.ctx.commitNudgeWaiting("PS1", "Product");
+  await flush();
+  await h.fire(1200);
+  await p;
+  assert.equal(h.tries.length, 2, "one retry only");
+  assert.deepEqual(h.toasts, ["Couldn't reach Steer — nudge to Product not confirmed. Try again."]);
+  assert.doesNotMatch(h.toasts.join(" "), RAW);
+  assert.deepEqual(h.nudged(), [false, "Nudge"], "never stuck on Nudged with nothing confirmed");
+  assert.equal(h.reloads, 1);
+  assert.equal(vm.runInContext("nudgePendingCodes.size", h.ctx), 0);
+  assert.deepEqual(h.live(), []);
+
+  // Gone offline after the first try: no retry, and the note says why.
+  const off = nudgeHarness([LOAD_FAILED(), ack()]);
+  off.paintNudged();
+  off.ctx.fetch = ((f) => (url, opts) => { off.ctx.navigator.onLine = false; return f(url, opts); })(off.ctx.fetch);
+  await off.ctx.commitNudgeWaiting("PS1", "Product");
+  assert.equal(off.tries.length, 1);
+  assert.deepEqual(off.toasts, ["Offline — nudge to Product not confirmed. Try again."]);
+  assert.deepEqual(off.nudged(), [false, "Nudge"]);
+
+  // Offline when the wait ends: the retry is not sent.
+  const later = nudgeHarness([LOAD_FAILED(), ack()]);
+  const q = later.ctx.commitNudgeWaiting("PS1", "Product");
+  await flush();
+  later.ctx.navigator.onLine = false;
+  await later.fire(1200);
+  await q;
+  assert.equal(later.tries.length, 1);
+  assert.deepEqual(later.toasts, ["Offline — nudge to Product not confirmed. Try again."]);
+});
+
+test("Nudge retry: a sign-in change before or during the wait sends no retry and touches nothing", async () => {
+  for (const when of ["before", "during"]) {
+    const h = nudgeHarness([LOAD_FAILED(), ack()]);
+    h.paintNudged();
+    let live = when === "during";
+    const p = h.ctx.commitNudgeWaiting("PS1", "Product", () => live);
+    await flush();
+    if (when === "during") {
+      assert.deepEqual(h.live().map((t) => t.ms), [1200]);
+      live = false;
+      await h.fire(1200);
+    } else {
+      assert.deepEqual(h.live(), [], "no wait is started");
+    }
+    await p;
+    assert.equal(h.tries.length, 1, when);
+    assert.deepEqual(h.toasts, [], when);
+    assert.deepEqual(h.nudged(), [true, "Nudged"], `${when}: the button is the new sign-in's to paint`);
+    assert.equal(h.reloads, 0, when);
+    assert.equal(vm.runInContext("nudgePendingCodes.size", h.ctx), 0, when);
+  }
+});
+
+test("Nudge retry: a try that hangs is stopped at 10s and counts as a dropped connection", async () => {
+  const h = nudgeHarness(["hang", "hang"]);
+  h.paintNudged();
+  const p = h.ctx.commitNudgeWaiting("PS1", "Product");
+  await flush();
+  assert.deepEqual(h.live().map((t) => t.ms), [10000]);
+  await h.fire(10000);
+  assert.equal(h.tries[0].signal.aborted, true);
+  await h.fire(1200);
+  await h.fire(10000);
+  await p;
+  assert.equal(h.tries.length, 2);
+  assert.deepEqual(h.toasts, ["Couldn't reach Steer — nudge to Product not confirmed. Try again."]);
+  assert.doesNotMatch(h.toasts.join(" "), RAW);
+  assert.deepEqual(h.nudged(), [false, "Nudge"]);
+});
+
+test("Nudge retry: a server's own refusal is never retried and keeps its words", async () => {
+  for (const [reply, said] of [
+    [{ status: 500, html: true }, "Nudge error: HTTP 500"],
+    [{ status: 409, body: { error: "card is closed" } }, "Nudge error: card is closed"],
+    // A refusal that names a network word is still the server's answer, not a dropped connection.
+    [{ status: 409, body: { error: "agent is offline" } }, "Nudge error: agent is offline"],
+    [ack({}), "Nudge error: no confirmation"],
+    [{ status: 200, html: true }, "Nudge error: no confirmation"],
+  ]) {
+    const h = nudgeHarness([reply, ack()]);
+    h.paintNudged();
+    await h.ctx.commitNudgeWaiting("PS1", "Product");
+    assert.equal(h.tries.length, 1, said);
+    assert.deepEqual(h.toasts, [said]);
+    assert.deepEqual(h.nudged(), [false, "Nudge"], said);
+    assert.deepEqual(h.live(), [], said);
+  }
 });

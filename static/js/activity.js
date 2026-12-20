@@ -179,6 +179,7 @@ function nudgeWaiting(ev, code, ownerLbl = "owner") {
   if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
   if (!code || nudgePendingCodes.has(code)) return;
   triggerHaptic();
+  if (isDeviceOffline()) { toast(`Offline — couldn't nudge ${ownerLbl}`, null, 3400); return; }
   nudgePendingCodes.add(code);
   _paintNudgeButtons(code, true);
   scheduleUndoable(`Nudged ${ownerLbl}`, {
@@ -192,24 +193,49 @@ function nudgeWaiting(ev, code, ownerLbl = "owner") {
 }
 
 // live(): the tap's sign-in (undo.js): an answer heard after a change says and reloads nothing.
-async function commitNudgeWaiting(code, ownerLbl, live = () => true) {
-  let note = "";
+// Each try stops at 10s, and a dropped connection gets one more try: the server keeps one nudge per
+// card for 10 minutes, so a repeat never nudges twice. Nothing ever shows a raw "Load failed".
+async function commitNudgeWaiting(code, ownerLbl, live = () => true, retryMs = 1200) {
+  let note = "", ok = false;
   try {
-    const res = await fetch("/api/waiting/nudge", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ code }),
-      keepalive: true,
-    });
-    const data = (await res.json().catch(() => null)) || {};
-    if (!res.ok || data.code !== code) throw new Error(data.error || (res.ok ? "no confirmation" : `HTTP ${res.status}`));
-    if (data.coalesced) note = data.reason === "already_replied" ? "Update already arrived" : `Already nudged ${ownerLbl} · coalesced`;
-  } catch (e) {
-    note = "Nudge error: " + e.message;
+    for (let n = 1; ; n++) {
+      const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+      const timer = ctrl && setTimeout(() => ctrl.abort(), 10000);
+      let err = null;
+      try {
+        const res = await fetch("/api/waiting/nudge", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code }),
+          keepalive: true,
+          signal: ctrl?.signal,
+        });
+        const data = (await res.json().catch(() => null)) || {};
+        if (!res.ok || data.code !== code) {
+          throw Object.assign(new Error(data.error || (res.ok ? "no confirmation" : `HTTP ${res.status}`)), { httpStatus: res.status });
+        }
+        ok = true;
+        // A cooldown heard on the retry is most likely the first try landing unheard: a plain success.
+        if (data.coalesced && (n === 1 || data.reason !== "cooldown")) note = data.reason === "already_replied" ? "Update already arrived" : `Already nudged ${ownerLbl} · coalesced`;
+      } catch (e) {
+        err = e;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      if (!err) break;
+      const net = !err.httpStatus && isFetchNetworkError(err);
+      if (net && n === 1 && !isDeviceOffline() && live()) {
+        await new Promise(r => setTimeout(r, retryMs));
+        if (live() && !isDeviceOffline()) continue;
+      }
+      note = net ? `${isDeviceOffline() ? "Offline" : "Couldn't reach Steer"} — nudge to ${ownerLbl} not confirmed. Try again.` : "Nudge error: " + err.message;
+      break;
+    }
   } finally {
     nudgePendingCodes.delete(code);
   }
   if (!live()) return;
+  if (!ok) _paintNudgeButtons(code, false);  // even when the reload below fails too
   if (note) undoNote(note);  // never over a newer Undo bar
   await loadState(true).catch(() => {});
 }
