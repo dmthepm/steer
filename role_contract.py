@@ -111,6 +111,20 @@ def wake_prompt(role_id: str, role_dir: Any = None, *, home: Optional[Path] = No
     return f"You are {role_id}. Resume from {where}. Verify the next action or record when to check again."
 
 
+def playbook_receipt_prompt(role_id: Any, roles_dir: Any = None, *, home: Optional[Path] = None) -> str:
+    """The one write a Playbook wake allows before approval, in the terms desk_d.reconcile_playbook_receipt checks:
+    a run that ends with no card replaces the woken role's checkpoint.md after the wake, and the file must still pass
+    read_role (every field present, times ISO-8601 with a zone) to count. With ROLES_DIR (and a safe shown_dir) it
+    names the exact file; without, it says where to look in words."""
+    shown = None
+    if roles_dir is not None and isinstance(role_id, str) and ROLE_ID_RE.fullmatch(role_id):
+        shown = shown_dir(Path(roles_dir) / role_id, home)
+    where = f"{shown}/{CHECKPOINT_FILE}" if shown is not None else f"{CHECKPOINT_FILE} in your Steer role directory"
+    return (f"One write needs no approval: if this run ends with no card, replace {where}, keeping every field and "
+            "setting Progress to the current time (ISO-8601 with a zone). Steer counts that replaced checkpoint as "
+            "the run's receipt; with neither it nor a --routine card, it reports that the Playbook left no receipt.")
+
+
 def parse_fields(text: str) -> Dict[str, str]:
     """Fields of a contract file, lowercased by name. A field is a `- Name: value` line above the first `##`
     heading, or a `## Name` heading whose value is the text under it. The first one of a name wins."""

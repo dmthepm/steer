@@ -103,9 +103,11 @@ def preflight(pid, conn, db_path, now):
 def wake(spec, config, priorities=None):
     """The wake request for tick() to queue with its claim. The delivery queue sends it over the same-UID,
     foreground-process-verified local path (desk_d.DeskDaemon._scheduled_wake_transport). The card it asks for
-    carries the Playbook as its routine, which is the run's completion receipt; the workspace's team priority
-    rides along like a role wake's."""
+    carries the Playbook as its routine, which is the run's completion receipt; a run that sends none replaces the
+    woken role's checkpoint.md instead (role_contract.playbook_receipt_prompt). The workspace's team priority rides
+    along like a role wake's."""
     import focus_state
+    import role_contract
 
     owner = config.get("system_owner") or config.get("local_owner")
     ws = next((w for w in config.get("workspaces", []) if w["id"] == owner), None)
@@ -116,7 +118,8 @@ def wake(spec, config, priorities=None):
         return "error"
     prompt = (f"Run the Steer {spec['id']} Playbook. Its read-only preflight found work. "
               f"Read {skill}. Send at most one approval card for this run, with --routine {spec['id']}. "
-              "Propose changes only; do not mutate settings, files or close cards before operator approval.")
+              "Propose changes only; do not mutate settings, files or close cards before operator approval. "
+              + role_contract.playbook_receipt_prompt(ws["orchestrator"], role_contract.roles_root()))
     prompt += focus_state.priority_suffix((priorities or {}).get(owner))
     return {"owner": owner, "target": ws["orchestrator"], "prompt": prompt}
 

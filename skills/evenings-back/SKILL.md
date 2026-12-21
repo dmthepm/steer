@@ -18,6 +18,8 @@ python3 desk_d.py evening-stats --days 7 --preflight
 
 The command opens `desk.db` strictly read-only (`?mode=ro`). Its JSON carries `timezone`, `start_hour`, `end_hour` (the operator's live Quiet FYIs window), `scope`, `total_pushes`, `evening_pushes`, `evening_fyi_pushes`, `evening_urgent_pushes`, `quiet_held` and `by_workspace`. Counts are notification events, not devices. If `evening_pushes == 0`, stop: send nothing.
 
+A woken run that ends without a card still leaves a receipt: replace your role's `checkpoint.md`, keeping every field and setting Progress to the current time (ISO-8601 with a zone). Otherwise Steer reports that the Playbook left no receipt.
+
 Under `scope: non_urgent` only urgent pushes should ring after hours, so read `evening_urgent_pushes` per workspace: a workspace that rings urgent most evenings is overusing `urgent`, and that is the finding.
 
 ## 1. Read What Rang (Read-Only)

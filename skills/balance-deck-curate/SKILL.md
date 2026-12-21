@@ -20,6 +20,8 @@ python3 desk_d.py balance-deck-stats --days 7 --preflight
 
 The preflight opens `desk.db` strictly read-only (`?mode=ro`) and exits `10` only when **all** of these hold: `votes_7d == 0`, `visible_cards >= 12`, and `deck_age_days < 30` (a missing or invalid deck counts as stale). Its JSON carries `votes_7d`, `up_7d`, `down_7d`, `hidden_7d`, `hidden_total`, `total_cards`, `visible_cards`, `deck_age_days` and `needs_curate`. Run it yourself first when invoked by hand; if it exits `10`, stop.
 
+A woken run that ends without a card still leaves a receipt: replace your role's `checkpoint.md`, keeping every field and setting Progress to the current time (ISO-8601 with a zone). Otherwise Steer reports that the Playbook left no receipt.
+
 ## 1. Read Current Deck & Vote Signals
 
 Read both inputs before drafting anything:

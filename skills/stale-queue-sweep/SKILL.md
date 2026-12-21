@@ -23,6 +23,8 @@ The command opens `desk.db` strictly read-only (`?mode=ro`). A card is stale whe
 
 If `stale_count == 0`, stop: send nothing.
 
+A woken run that ends without a card still leaves a receipt: replace your role's `checkpoint.md`, keeping every field and setting Progress to the current time (ISO-8601 with a zone). Otherwise Steer reports that the Playbook left no receipt.
+
 ## 1. Check Before You Bundle
 
 For each item, confirm it is still what the stats say with `steer show <CODE>` (read-only). Drop anything that changed since the preflight ran. Keep `parked` My Actions in a separate "You saved these" group: the operator chose to keep them, so they are listed but not cleared by option A.

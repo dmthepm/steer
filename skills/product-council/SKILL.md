@@ -43,6 +43,8 @@ Propose a removal only when **all** of these hold:
 
 If any of these fails, **stop and send nothing**. Do not send a summary, a "nothing to remove" notice, a list of ideas or an addition dressed as a removal. A better week is not a card.
 
+A woken run that ends without a card still leaves a receipt: replace your role's `checkpoint.md`, keeping every field and setting Progress to the current time (ISO-8601 with a zone). Otherwise Steer reports that the Playbook left no receipt.
+
 ## 3. One Removal Card
 
 Write the context in a private temp dir that is always removed:

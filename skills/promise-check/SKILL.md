@@ -20,3 +20,5 @@ Audit only the requested workspace and the preceding 24 hours. Requests and repl
 5. Check existing open cards before proposing follow-up. Send at most one workspace-scoped triage card via the installed steer-card skill, with the unresolved requests, their codes/times, evidence gaps and one recommended next action. If all requests are satisfied, stay quiet. If the source cannot be read, report that limitation instead of claiming a clean audit.
 
 Do not reopen or close cards, mutate the database, reassign agents, or retry possible sends. Finish with one evidence-backed triage card or a quiet, recorded clean review. Keep the audit out of public logs.
+
+A woken run that ends without a card still leaves a receipt: replace your role's `checkpoint.md`, keeping every field and setting Progress to the current time (ISO-8601 with a zone). Otherwise Steer reports that the Playbook left no receipt.

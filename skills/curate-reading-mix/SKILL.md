@@ -66,6 +66,7 @@ Run on a quiet schedule (or top up whenever unseen items drop below `5`):
 3. **Atomic stash write:**
    - Drop downvoted items, prune oldest seen items past `200`, validate every URL is `http://` or `https://` and every field fits the schema, and write `~/.local/state/desk/feed_items.json` atomically (`0600` temp file in the same directory + rename).
    - Stay silent on normal top-ups — do not send routine FYI cards just for refilling the stash.
+   - A woken run that ends without a card still leaves a receipt: replace your role's `checkpoint.md`, keeping every field and setting Progress to the current time (ISO-8601 with a zone). Otherwise Steer reports that the Playbook left no receipt.
 
 ## 4. Feedback & Source Promotion
 

@@ -388,13 +388,16 @@ def preflight(spec):
 def wake(spec, skill, config, priorities=None):
     """The wake request for tick() to queue with its claim. The delivery queue sends it over the same-UID,
     foreground-process-verified local path (desk_d.DeskDaemon._scheduled_wake_transport). The card it asks for
-    carries the Playbook as its routine (the run's completion receipt), with the workspace's team priority."""
+    carries the Playbook as its routine (the run's completion receipt); a run that sends none replaces the woken
+    role's checkpoint.md instead (role_contract.playbook_receipt_prompt). The workspace's team priority rides along."""
     import focus_state
+    import role_contract
 
     workspace = next(w for w in config["workspaces"] if w["id"] == spec["workspace"])
     prompt = (f"Run the Steer Playbook {spec['id']}. Read SKILL.md at {json.dumps(str(skill))}. "
               f"Send at most one card, with --routine {spec['id']}. "
-              "Propose changes only; obtain operator approval before mutations.")
+              "Propose changes only; obtain operator approval before mutations. "
+              + role_contract.playbook_receipt_prompt(workspace["orchestrator"], role_contract.roles_root()))
     prompt += focus_state.priority_suffix((priorities or {}).get(workspace["id"]))
     return {"owner": workspace["id"], "target": workspace["orchestrator"], "prompt": prompt}
 
