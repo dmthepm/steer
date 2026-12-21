@@ -77,6 +77,8 @@ class RunnerTests(unittest.TestCase):
     def test_stale_and_balance_preflights(self):
         for pid, func, quiet, items in (
             ("stale-queue-sweep", "stale_queue_stats", {"stale_count": 0}, {"stale_count": 2}),
+            ("stale-queue-sweep", "stale_queue_stats", {"stale_count": 1, "actionable_count": 0, "parked_count": 1},
+             {"stale_count": 2, "actionable_count": 1, "parked_count": 1}),
             ("balance-deck-curate", "balance_deck_stats", {"needs_curate": False}, {"needs_curate": True}),
         ):
             with mock.patch.object(desk_d, func, return_value=quiet):

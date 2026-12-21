@@ -83,7 +83,9 @@ def preflight(pid, conn, db_path, now):
     if pid == "evenings-back":
         return 0 if desk_d.evening_push_stats(conn, days=7, now_ts=now)["evening_pushes"] > 0 else 10
     if pid == "stale-queue-sweep":
-        return 0 if desk_d.stale_queue_stats(conn, days=7, now_ts=now)["stale_count"] > 0 else 10
+        stats = desk_d.stale_queue_stats(conn, days=7, now_ts=now)
+        # Saved My Actions are kept by the sweep, so a queue of only those is quiet.
+        return 0 if stats.get("actionable_count", stats["stale_count"]) > 0 else 10
     if pid == "product-council":
         return 0 if desk_d.product_council_stats(conn, days=7, now_ts=now)["has_signal"] else 10
     if pid == "balance-deck-curate":

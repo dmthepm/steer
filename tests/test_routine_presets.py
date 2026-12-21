@@ -262,7 +262,30 @@ class EveningPreflightTests(StatsBase):
 
 
 class StaleQueueStatsTests(StatsBase):
+    def ledger_since(self, days_ago: float) -> None:
+        """When the owed ledger began (meta['owed_since']); a fresh database starts it at creation."""
+        self.d.conn.execute("UPDATE meta SET value = ? WHERE key = 'owed_since'", (iso_days_ago(days_ago),))
+        self.d.conn.commit()
+
+    def resolve(self, code: str, days_ago: float, *, reply: str = "", ack_at: float = None, status: str = "answered") -> None:
+        self.d.conn.execute("UPDATE items SET status = ?, resolved_at = ?, reply_text = ? WHERE code = ?",
+                            (status, iso_days_ago(days_ago), reply or None, code))
+        if ack_at is not None:
+            self.d.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (
+                f"waiting_ack:{code}", json.dumps({"status": "on it", "at": iso_days_ago(ack_at), "done": False})))
+        self.d.conn.commit()
+
+    def working(self) -> set:
+        import deck_views
+        cutoff = desk_d.iso_utc(dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=6))
+        return {(w["owner"], w["code"]) for w in
+                deck_views.load_waiting_items(self.d.conn, cutoff=cutoff, working_starts_provider=None, limit=500)}
+
+    def stale_waiting(self, out: dict) -> set:
+        return {(i["owner"], i["code"]) for i in out["items"] if i["state"] == "waiting"}
+
     def test_counts_open_snoozed_and_waiting_items_untouched_for_days(self) -> None:
+        self.ledger_since(30)
         self.card(touched_days_ago=1)
         self.assertEqual(self.cli("stale-queue-stats", "--days", "7", "--preflight")[0], 10)
         old_q = self.card(touched_days_ago=9)
@@ -293,6 +316,7 @@ class StaleQueueStatsTests(StatsBase):
         self.assertEqual(desk_d.stale_queue_stats(self.d.conn, days=14)["stale_count"], 0)
 
     def test_stale_waiting_excludes_cards_taken_over_by_non_notice_child_or_topic(self) -> None:
+        self.ledger_since(30)
         taken_child = self.card(touched_days_ago=11)
         taken_topic = self.card(touched_days_ago=11)
         notice_only = self.card(touched_days_ago=11)
@@ -321,6 +345,105 @@ class StaleQueueStatsTests(StatsBase):
         self.assertNotIn(taken_child, codes)
         self.assertNotIn(taken_topic, codes)
         self.assertIn(notice_only, codes)
+        self.assertEqual(self.stale_waiting(out), {("product", notice_only)})
+        self.assertLessEqual(self.stale_waiting(out), self.working(), "Working applies the same takeover rule")
+
+    def test_waiting_is_the_live_working_ledger_and_skips_rows_resolved_before_it_began(self) -> None:
+        # The ledger began 10 days ago. A row an agent last acked 10.5 days ago but resolved before that is not owed:
+        # Working and `steer owed` never list it, so the sweep must not offer it either.
+        self.ledger_since(10)
+        ghost = self.card(touched_days_ago=12)
+        self.resolve(ghost, 11, ack_at=10.5)
+        acked = self.card(touched_days_ago=9.5)
+        self.resolve(acked, 9, ack_at=8.5)
+        steered = self.card(touched_days_ago=9.5)  # owed by its steer: reply, with no ack at all
+        self.resolve(steered, 9, reply="steer: ship it")
+        dump = self.card(kind="dump", touched_days_ago=9.5)
+        self.resolve(dump, 9, status="delivered")
+        fresh = self.card(touched_days_ago=3)
+        self.resolve(fresh, 2, reply="steer: go")
+        acked_recently = self.card(touched_days_ago=9.5)
+        self.resolve(acked_recently, 9, ack_at=1)
+        closed = []
+        for prefix in ("dismissed_waiting:", "waiting_closed_by:"):
+            code = self.card(touched_days_ago=9.5)
+            self.resolve(code, 9, reply="steer: go")
+            self.d.conn.execute("INSERT INTO meta(key, value) VALUES (?, ?)", (prefix + code, "1"))
+            self.d.conn.commit()
+            closed.append(code)
+        folded = self.card(touched_days_ago=9.5)
+        self.resolve(folded, 9, reply="steer: go")
+        self.d.conn.execute("UPDATE items SET folded_into = ? WHERE code = ?", (acked, folded))
+        self.d.conn.commit()
+        alert = self.card(touched_days_ago=9.5)  # owed in Working, but left to its incident watcher here
+        self.resolve(alert, 9, reply="steer: go")
+        self.d.conn.execute("UPDATE items SET alert_key = 'disk:root' WHERE code = ?", (alert,))
+        self.d.conn.commit()
+        garbled = self.card(touched_days_ago=9.2)  # an unreadable ack reads as no ack, as it does in Working
+        self.resolve(garbled, 9, reply="steer: go")
+        self.d.conn.execute("INSERT INTO meta(key, value) VALUES (?, 'not json')", (f"waiting_ack:{garbled}",))
+        self.d.conn.commit()
+        working = self.working()
+        out = desk_d.stale_queue_stats(self.d.conn, days=7)
+        self.assertEqual(self.stale_waiting(out),
+                         {("product", acked), ("product", steered), ("product", dump), ("product", garbled)})
+        self.assertLessEqual(self.stale_waiting(out), working, "every stale waiting row is one Working lists")
+        self.assertNotIn(("product", ghost), working)
+        self.assertEqual(working - self.stale_waiting(out),
+                         {("product", fresh), ("product", acked_recently), ("product", alert)},
+                         "Working rows touched inside the week, and living alerts, are not stale")
+        self.assertEqual(out["by_state"]["waiting"], 4)
+        self.assertEqual([(i["code"], i["age_days"]) for i in out["items"]],
+                         [(steered, 9), (dump, 9), (garbled, 9), (acked, 8)],
+                         "oldest first; an acked row is dated by the agent's last ack")
+        rc, cli = self.cli("stale-queue-stats", "--days", "7", "--preflight")
+        self.assertEqual((rc, self.stale_waiting(cli)), (0, self.stale_waiting(out)))
+        # A database whose ledger began today lists none of these old rows as owed.
+        self.ledger_since(0)
+        self.assertEqual(self.stale_waiting(desk_d.stale_queue_stats(self.d.conn, days=7)), set())
+
+    def test_a_code_two_rows_share_reads_its_ack_as_no_ack_like_working(self) -> None:
+        self.ledger_since(30)
+        a = self.card(touched_days_ago=9.5)
+        b = self.card(touched_days_ago=9.5)
+        for code in (a, b):
+            self.resolve(code, 9, ack_at=8.5)
+        dump = self.card(kind="dump", touched_days_ago=9.5)
+        self.resolve(dump, 9, status="delivered")
+        dump_twin = self.card(kind="dump", touched_days_ago=9.5)
+        self.resolve(dump_twin, 9, status="delivered")
+        # A legacy import: b and dump_twin now carry the codes of a and dump in another case.
+        self.d.conn.execute("UPDATE items SET code = ?, owner = 'ops' WHERE code = ?", (a.lower(), b))
+        self.d.conn.execute("UPDATE items SET code = ?, owner = 'ops' WHERE code = ?", (dump.lower(), dump_twin))
+        self.d.conn.execute("INSERT INTO meta(key, value) VALUES (?, '1')", (f"dismissed_waiting:{dump}",))
+        self.d.conn.commit()
+        out = desk_d.stale_queue_stats(self.d.conn, days=7)
+        # The shared ack owes neither question; the shared dismissal closes neither dump.
+        self.assertEqual(self.stale_waiting(out), {("product", dump), ("ops", dump.lower())})
+        self.assertEqual(self.stale_waiting(out), self.working())
+
+    def test_only_saved_actions_left_is_quiet_for_preflight_runner_and_status(self) -> None:
+        import preset_runner
+        action = self.card(kind="action", touched_days_ago=9)
+        self.d.conn.execute("INSERT INTO meta(key, value) VALUES (?, ?)", (f"parked_action:{action}", iso_days_ago(9)))
+        self.d.conn.commit()
+        now = dt.datetime.now(dt.timezone.utc).timestamp()
+
+        def status() -> tuple:
+            row = next(v for v in steer_presets.build_preset_views(self.d.conn, now_ts=now) if v["id"] == "stale-queue-sweep")
+            return row["status_line"], row["would_skip"]
+
+        rc, out = self.cli("stale-queue-stats", "--days", "7", "--preflight")
+        self.assertEqual((rc, out["stale_count"], out["actionable_count"], out["parked_count"]), (10, 1, 0, 1))
+        self.assertEqual([(i["code"], i["parked"]) for i in out["items"]], [(action, True)], "still listed, flagged")
+        self.assertEqual(preset_runner.preflight("stale-queue-sweep", self.d.conn, self.db, now), 10)
+        self.assertEqual(status(), ("Nothing to clear (1 saved action kept), so it would skip", True))
+        self.card(touched_days_ago=8)
+        rc, out = self.cli("stale-queue-stats", "--days", "7", "--preflight")
+        self.assertEqual((rc, out["stale_count"], out["actionable_count"], out["parked_count"]), (0, 2, 1, 1))
+        self.assertEqual(preset_runner.preflight("stale-queue-sweep", self.d.conn, self.db, now), 0)
+        self.assertEqual(status(), ("1 item untouched 7+ days", False))
+        self.assertEqual(self.cli("stale-queue-stats", "--days", "7")[0], 0, "without --preflight the exit is always 0")
 
 
 class MetaPersistenceTests(StatsBase):

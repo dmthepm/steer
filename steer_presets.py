@@ -367,8 +367,11 @@ def _council_status(s: Dict[str, Any]) -> tuple:
 
 
 def _stale_status(s: Dict[str, Any]) -> tuple:
-    n = s["stale_count"]
+    n = s.get("actionable_count", s["stale_count"])
     if not n:
+        kept = s.get("parked_count", 0)
+        if kept:
+            return f"Nothing to clear ({_plural(kept, 'saved action')} kept), so it would skip", True
         return f"Nothing older than {s['days']} days today, so it would skip", True
     return f"{_plural(n, 'item')} untouched {s['days']}+ days", False
 

@@ -1,7 +1,7 @@
 ---
 name: stale-queue-sweep
 kind: routine
-description: "Weekly read-only sweep of Steer cards nobody has touched for 7+ days (open, snoozed, or waiting on an agent ack). Reads `desk_d.py stale-queue-stats --days 7` (0-token preflight exits 10 when nothing is stale) and bundles every stale card into ONE 1-tap cleanup approval card. Never closes, folds or archives anything until the operator taps approve."
+description: "Weekly read-only sweep of Steer cards nobody has touched for 7+ days (open, snoozed, or waiting on an agent ack). Reads `desk_d.py stale-queue-stats --days 7` (0-token preflight exits 10 when nothing is clearable) and bundles every stale card into ONE 1-tap cleanup approval card. Never closes, folds or archives anything until the operator taps approve."
 ---
 
 # Stale Queue Sweep
@@ -12,16 +12,17 @@ Cards that sit untouched for a week stop being decisions and start being noise. 
 
 ```bash
 python3 desk_d.py stale-queue-stats --days 7 --preflight
-# exit 10 -> nothing untouched for 7+ days: stop (no model, no card, 0 tokens)
-# exit 0  -> stale cards exist: the JSON on stdout feeds step 1
+# exit 10 -> nothing to clear (none stale, or only saved My Actions): stop (no model, no card, 0 tokens)
+# exit 0  -> clearable stale cards exist: the JSON on stdout feeds step 1
 ```
 
-The command opens `desk.db` strictly read-only (`?mode=ro`). A card is stale when its last touch (`updated_at`, else `created_at`; for waiting cards the agent's last ack) is at least 7 days old. Living Alert cards are left to their incident watchers and never counted. The JSON carries:
+The command opens `desk.db` strictly read-only (`?mode=ro`). A card is stale when its last touch (`updated_at`, else `created_at`; for waiting cards the agent's last ack) is at least 7 days old. Living Alert cards are left to their incident watchers and never counted. `waiting` counts only the rows the live Working queue (and `steer owed`) lists as owed, by the same rules: a row resolved before the owed ledger began (`meta['owed_since']`) is not owed and never counted. The JSON carries:
 
 - `stale_count`, `by_state` (`open`, `snoozed`, `waiting`) and `by_workspace`.
+- `actionable_count` (what option A could clear) and `parked_count` (saved My Actions, kept); `stale_count` is their sum.
 - `items[]` (oldest first, at most 50): `code`, `owner`, `kind`, `state`, `parked` (saved to My Actions), `subject` (trimmed) and `age_days`.
 
-If `stale_count == 0`, stop: send nothing.
+If `actionable_count == 0`, stop: send nothing. Saved My Actions alone never earn a card.
 
 A woken run that ends without a card still leaves a receipt: replace your role's `checkpoint.md`, keeping every field and setting Progress to the current time (ISO-8601 with a zone). Otherwise Steer reports that the Playbook left no receipt.
 

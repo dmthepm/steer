@@ -8857,9 +8857,11 @@ def stale_queue_stats(
     Counts cards nobody has touched for `days` days (updated_at, else created_at):
     - open: open cards on the deck (parked My Actions included, flagged `parked`).
     - snoozed: open cards snoozed past now.
-    - waiting: answered cards whose agent ack is still not done (and not dismissed), by the ack's last update.
+    - waiting: the rows Working lists as owed since the ledger began (meta['owed_since']), by the same
+      WAITING_*_SQL fragments, dated by the agent's last ack. A row resolved before the ledger began is not owed.
     Living Alert cards are left to their incident watchers and never counted. `items` lists the oldest first,
-    capped at 50; subjects are trimmed to 80 characters.
+    capped at 50; subjects are trimmed to 80 characters. `actionable_count` is what a sweep could clear;
+    `parked_count` is the saved My Actions it keeps, so a queue of only those is quiet.
     """
     days = _stats_days(days)
     now = dt.datetime.now(dt.timezone.utc).timestamp() if now_ts is None else float(now_ts)
@@ -8876,16 +8878,14 @@ def stale_queue_stats(
             WHERE touched <= ?
             UNION ALL
             SELECT i.code, i.owner, i.kind, SUBSTR(i.subject, 1, 80),
-                   COALESCE(json_extract(m.value, '$.at'), i.updated_at, i.resolved_at, i.created_at) AS touched,
+                   COALESCE(json_extract(ack.value, '$.at'), i.updated_at, i.resolved_at, i.created_at) AS touched,
                    'waiting', 0
-            FROM items i
-            JOIN meta m ON m.key = {code_meta_key_sql('waiting_ack:', 'i.code')}
-            WHERE i.status IN ('answered', 'delivered') AND i.folded_into IS NULL AND i.alert_key IS NULL
-              AND json_valid(m.value) AND COALESCE(json_extract(m.value, '$.done'), 0) = 0
-              AND NOT EXISTS (SELECT 1 FROM meta d WHERE d.key IN
-                    ({code_meta_key_sql('dismissed_waiting:', 'i.code')}, {code_meta_key_sql('waiting_closed_by:', 'i.code')}))
+            FROM {WAITING_FROM_SQL}
+            LEFT JOIN meta ack ON ack.key = {code_meta_key_sql('waiting_ack:', 'i.code')} AND json_valid(ack.value)
+            WHERE {WAITING_OWED_SQL} AND i.resolved_at >= owed.since AND i.alert_key IS NULL
+              AND NOT {WAITING_CLOSED_SQL}
               AND NOT EXISTS (SELECT 1 FROM items child WHERE {WAITING_TAKEOVER_SQL})
-              AND COALESCE(json_extract(m.value, '$.at'), i.updated_at, i.resolved_at, i.created_at) <= ?
+              AND COALESCE(json_extract(ack.value, '$.at'), i.updated_at, i.resolved_at, i.created_at) <= ?
             ORDER BY touched ASC
             """,
             (now_iso, cutoff, cutoff),
@@ -8895,7 +8895,9 @@ def stale_queue_stats(
     by_state = {"open": 0, "snoozed": 0, "waiting": 0}
     by_workspace: Dict[str, int] = {}
     items: List[Dict[str, Any]] = []
+    parked_count = 0
     for code, owner, kind, subject, touched, state, parked in rows:
+        parked_count += bool(parked)
         by_state[state] += 1
         by_workspace[str(owner)] = by_workspace.get(str(owner), 0) + 1
         if len(items) < STALE_QUEUE_ITEM_LIMIT:
@@ -8909,6 +8911,8 @@ def stale_queue_stats(
         "days": days,
         "cutoff": cutoff,
         "stale_count": len(rows),
+        "actionable_count": len(rows) - parked_count,
+        "parked_count": parked_count,
         "by_state": by_state,
         "by_workspace": dict(sorted(by_workspace.items())),
         "items": items,
@@ -9009,7 +9013,7 @@ def build_cli() -> argparse.ArgumentParser:
     p_bd.add_argument("--preflight", action="store_true", help="Exit 10 when the deck needs no curation")
     p_sq = sub.add_parser("stale-queue-stats", help="Read-only count of open, snoozed and waiting cards untouched N days")
     p_sq.add_argument("--days", type=int, default=7)
-    p_sq.add_argument("--preflight", action="store_true", help="Exit 10 when nothing is stale")
+    p_sq.add_argument("--preflight", action="store_true", help="Exit 10 when nothing stale is clearable (none, or only saved My Actions)")
     p_pc = sub.add_parser("product-council-stats", help="Read-only week of operator dumps and silent-wake failures")
     p_pc.add_argument("--days", type=int, default=7)
     p_pc.add_argument("--preflight", action="store_true", help="Exit 10 when the week has neither")
@@ -9057,7 +9061,7 @@ def _stats_cli(args: argparse.Namespace) -> int:
             args, lambda conn: product_council_stats(conn, days=args.days), lambda res: not res["has_signal"],
         )
     return _read_only_stats_cli(
-        args, lambda conn: stale_queue_stats(conn, days=args.days), lambda res: res["stale_count"] == 0,
+        args, lambda conn: stale_queue_stats(conn, days=args.days), lambda res: res.get("actionable_count", res["stale_count"]) == 0,
     )
 
 
