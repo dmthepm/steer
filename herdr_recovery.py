@@ -556,21 +556,27 @@ def _exe_name(proc_root: Path, pid: int) -> Optional[str]:
 
 def exe_program(proc_root: Path, pid: int) -> Optional[str]:
     """The CLI a live process actually runs, from its executable: claude, codex, agy/antigravity (native builds,
-    including Claude's versions/<n> layout), or a node/bun executable whose first argument is the npm entry file of
-    Claude Code or Codex, resolved against that process's own cwd. A process that hides its executable (EACCES) is
-    named by _hidden_name instead, and then only as a native CLI: a launcher's script cannot be resolved without
-    its cwd, which the kernel hides too."""
+    including Claude's versions/<n> layout and an Antigravity binary its updater renamed aside while it ran), or a
+    node/bun executable whose first argument is the npm entry file of Claude Code or Codex, resolved against that
+    process's own cwd. A process that hides its executable (EACCES) is named by _hidden_name instead, and then only
+    as a native CLI: a launcher's script cannot be resolved without its cwd, which the kernel hides too."""
     try:
         exe = os.readlink(proc_root / str(pid) / "exe")
     except PermissionError:
         return PROGRAMS.get(_hidden_name(proc_root, pid) or "")
-    if exe.endswith(" (deleted)"):  # upgraded in place while running: still that program
+    deleted = exe.endswith(" (deleted)")
+    if deleted:  # upgraded in place while running: still that program
         exe = exe[: -len(" (deleted)")]
     path = Path(exe)
     if path.name in PROGRAMS:
         return PROGRAMS[path.name]
     if path.parent.name == "versions" and path.parent.parent.name == "claude":
         return "claude"
+    # Antigravity's updater renames the running binary to antigravity.<digits>.old in its versioned install dir
+    # (antigravity-cli/<version>/); only that live, deleted file counts, never an .old file still on disk.
+    if (deleted and re.fullmatch(r"antigravity\.[0-9]{10,20}\.old", path.name)
+            and path.parent.parent.name == "antigravity-cli"):
+        return "agy"
     if path.name in LAUNCHERS:
         words = _proc_words(proc_root, pid, "cmdline")
         if len(words) < 2 or words[1].startswith("-"):

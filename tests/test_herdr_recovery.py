@@ -495,6 +495,52 @@ class DoctorTests(_Umask022, SetupTestBase):
                 self.assertEqual(herdr_recovery._exe_name(root, pid), name)
                 self.assertEqual(herdr_recovery.exe_program(root, pid), program)
 
+    def test_an_antigravity_binary_its_updater_renamed_aside_is_still_antigravity(self):
+        """Antigravity's in-place updater renames the running binary to antigravity.<digits>.old inside its versioned
+        install dir, so the kernel shows that name with " (deleted)". Only that exact live shape is Antigravity."""
+        root, digits = self.bindir / "proc", "1797492656587443905"
+        install = "/opt/mise/installs/antigravity-cli/1.5.31"
+        cases = [
+            (f"{install}/antigravity.{digits}.old (deleted)", "agy"),
+            (f"{install}/antigravity.1797492656.old (deleted)", "agy"),  # a seconds stamp
+            (f"{install}/antigravity (deleted)", "agy"),
+            (f"{install}/antigravity.{digits}.old", None),  # a leftover file on disk is not a running upgrade
+            (f"{install}/antigravity.foo.old (deleted)", None),
+            (f"{install}/antigravity..old (deleted)", None),
+            (f"{install}/antigravity.123.old (deleted)", None),
+            (f"{install}/antigravity.{digits}00.old (deleted)", None),
+            (f"{install}/antigravity.{digits} (deleted)", None),
+            (f"{install}/evil.{digits}.old (deleted)", None),
+            (f"{install}/antigravity-fake.{digits}.old (deleted)", None),
+            (f"{install}/xantigravity.{digits}.old (deleted)", None),
+            (f"{install}/antigravity.{digits}.old.bak (deleted)", None),
+            (f"/tmp/antigravity.{digits}.old (deleted)", None),
+            (f"/opt/antigravity-cli/antigravity.{digits}.old (deleted)", None),
+            (f"/opt/mise/installs/other-cli/1.5.31/antigravity.{digits}.old (deleted)", None),
+        ]
+        for pid, (exe, program) in enumerate(cases, 100):
+            (root / str(pid)).mkdir(parents=True)
+            (root / str(pid) / "exe").symlink_to(exe)
+            with self.subTest(exe=exe):
+                self.assertEqual(herdr_recovery.exe_program(root, pid), program)
+        # Live: the renamed binary counts only once it is gone from disk, and then passes identity and doctor.
+        kind = f"antigravity-cli/1.5.31/antigravity.{digits}.old"
+        (self.bindir / kind).parent.mkdir(parents=True, mode=0o700)
+        owner = self.owner(kind)
+        proc, pid, uid = Path("/proc"), owner["pid"], os.getuid()
+        self.assertIsNone(herdr_recovery.exe_program(proc, pid))
+        (self.bindir / kind).unlink()
+        self.assertTrue(os.readlink(proc / str(pid) / "exe").endswith(f"antigravity.{digits}.old (deleted)"))
+        self.assertEqual(herdr_recovery.exe_program(proc, pid), "agy")
+        self.assertEqual(herdr_recovery.process_identity(proc, pid, uid, self.home, pid), ("agy", None))
+        self.ready()
+        record = ["agy", "--resume", SESSION]
+        term = self.term("ops-agy", [(record, owner)], launch=["agy"])
+        self.assertEqual(herdr_recovery.registered(term, self.accept(), self.home, uid, proc), record)
+        self.registry(term)
+        row = _by_id(herdr_recovery.doctor_checks(self.env), "hc.recovery.ops-agy")
+        self.assertEqual(row["detail"], "unverified: agy readiness is not modelled")  # identity proven, not readiness
+
     def test_the_hook_reports_from_a_cli_that_hides_its_fd_links(self):
         """F529 end to end: the real hook, run as the child of a PR_SET_DUMPABLE=0 `codex` with no controlling
         terminal of its own, still writes its signed resume frame to that CLI's PTY."""
