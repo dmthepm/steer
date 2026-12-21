@@ -922,10 +922,15 @@ OPERATOR_THEME_SURFACES: Tuple[str, ...] = ("phone", "desktop")
 # HS327: FYI quiet hours. Plain FYI notices (kind 'notice', no options, no alert, not urgent) created inside the
 # operator's local quiet window never buzz the phone; the card still waits on the deck. Questions, approvals,
 # actions, alerts and anything urgent always ring. The window is whole local hours and may wrap past midnight.
+# The scope widens what quiet hours hold: "fyi" (the default, and what a stored value without a scope means) holds
+# plain FYIs only; "non_urgent" holds every push that is not urgent. Cards always land on the deck at once, and an
+# urgent push always rings.
 FYI_QUIET_META_KEY = "fyi_quiet_hours"
 FYI_QUIET_DEFAULT_START_HOUR = 18
 FYI_QUIET_DEFAULT_END_HOUR = 7
-FYI_QUIET_FIELDS = frozenset({"enabled", "start_hour", "end_hour", "timezone"})
+FYI_QUIET_SCOPES: Tuple[str, ...] = ("fyi", "non_urgent")
+FYI_QUIET_DEFAULT_SCOPE = "fyi"
+FYI_QUIET_FIELDS = frozenset({"enabled", "start_hour", "end_hour", "timezone", "scope"})
 _TZ_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_+\-]*(?:/[A-Za-z0-9_+\-]+){0,2}$")
 
 
@@ -965,15 +970,17 @@ def _quiet_hour(value: Any, field: str) -> int:
 
 
 def resolve_fyi_quiet_hours(patch: Any = None, base: Any = None) -> Dict[str, Any]:
-    """Strictly merge a partial {enabled, start_hour, end_hour, timezone} patch over base (or the defaults).
+    """Strictly merge a partial {enabled, start_hour, end_hour, timezone, scope} patch over base (or the defaults).
 
-    Default: enabled, 18 -> 7 in the operator's local timezone. Raises ValueError on unknown fields or bad values.
+    Default: enabled, 18 -> 7 in the operator's local timezone, scope "fyi". Raises ValueError on unknown fields or
+    bad values.
     """
     out: Dict[str, Any] = {
         "enabled": True,
         "start_hour": FYI_QUIET_DEFAULT_START_HOUR,
         "end_hour": FYI_QUIET_DEFAULT_END_HOUR,
         "timezone": "",
+        "scope": FYI_QUIET_DEFAULT_SCOPE,
     }
     for layer in (base, patch):
         if layer is None:
@@ -991,6 +998,10 @@ def resolve_fyi_quiet_hours(patch: Any = None, base: Any = None) -> Dict[str, An
             if not valid_timezone_name(layer["timezone"]):
                 raise ValueError("timezone must be a known IANA name such as America/New_York")
             out["timezone"] = layer["timezone"]
+        if "scope" in layer:
+            if layer["scope"] not in FYI_QUIET_SCOPES:  # non-strings, bools and empty strings included
+                raise ValueError(f"scope must be one of {', '.join(FYI_QUIET_SCOPES)}")
+            out["scope"] = layer["scope"]
     if out["start_hour"] == out["end_hour"]:
         raise ValueError("start_hour and end_hour must differ")
     out["timezone"] = out["timezone"] or system_timezone_name()
@@ -1005,7 +1016,7 @@ def load_fyi_quiet_hours(stored_json: Any) -> Dict[str, Any]:
     except (TypeError, ValueError):
         stored = None
     if isinstance(stored, dict):
-        for field in ("enabled", "start_hour", "end_hour", "timezone"):
+        for field in ("enabled", "start_hour", "end_hour", "timezone", "scope"):
             if field in stored:
                 try:
                     out = resolve_fyi_quiet_hours({field: stored[field]}, out)
@@ -1029,3 +1040,20 @@ def is_plain_fyi(kind: Any, options: Any, urgency: Any, alert_key: Any = None) -
         and not alert_key
         and str(urgency or "").lower() != "urgent"
     )
+
+
+def should_hold_for_quiet_hours(
+    kind: Any, options: Any, urgency: Any, alert_key: Any = None, *, scope: Any = FYI_QUIET_DEFAULT_SCOPE
+) -> bool:
+    """Whether quiet hours keep this card's push off the phone (the caller checks the window and the switch).
+
+    Urgent never holds. Scope "non_urgent" holds everything else; scope "fyi" holds plain FYIs only. Any other
+    scope holds nothing, so a bad value rings instead of going silent.
+    """
+    if str(urgency or "").strip().lower() == "urgent":
+        return False
+    if scope == "non_urgent":
+        return True
+    if scope == "fyi":
+        return is_plain_fyi(kind, options, urgency, alert_key)
+    return False

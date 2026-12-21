@@ -8665,10 +8665,13 @@ def evening_push_stats(
     Counts notification events (distinct event_key), not devices: one card buzzing two phones is one push.
     - evening_pushes: events that buzzed a phone ('pushed') at a local hour inside the quiet window.
     - evening_fyi_pushes: the subset that were plain FYI notices (what quiet hours exists to stop).
-    - quiet_held: FYI events quiet hours kept off the phone ('quiet_held' on every device).
+    - evening_urgent_pushes: the subset that were urgent (the push, the card or an alert's severity), which
+      quiet hours never hold; under scope "non_urgent" these are the only evening pushes expected.
+    - quiet_held: events quiet hours kept off the phone ('quiet_held' on every device).
     - total_pushes: every event that buzzed a phone in the range, for scale.
-    The window defaults to the stored FYI quiet-hours preference; arguments override it. Workspace is the card's
-    owner ('unknown' once the card row is gone). push_deliveries keeps 7 days, so days > 7 under-counts.
+    The window defaults to the stored FYI quiet-hours preference; arguments override it. scope is the stored
+    quiet-hours scope ("fyi" or "non_urgent"). Workspace is the card's owner ('unknown' once the card row is
+    gone). push_deliveries keeps 7 days, so days > 7 under-counts.
     """
     if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 90:
         raise ValueError("days must be an integer 1-90")
@@ -8685,8 +8688,8 @@ def evening_push_stats(
     try:
         rows = conn.execute(
             """
-            SELECT d.event_key, d.state, COALESCE(d.pushed_at, d.created_at),
-                   i.kind, i.urgency, i.options_json, i.alert_key, i.owner
+            SELECT d.event_key, d.state, COALESCE(d.pushed_at, d.created_at), d.urgency,
+                   i.kind, i.urgency, i.options_json, i.alert_key, i.owner, i.alert_meta_json
             FROM push_deliveries d
             LEFT JOIN items i ON i.code = d.code
             WHERE d.state IN ('pushed', 'quiet_held') AND COALESCE(d.pushed_at, d.created_at) BETWEEN ? AND ?
@@ -8697,8 +8700,8 @@ def evening_push_stats(
         rows = []
     # One record per event: pushed if any device buzzed (at its earliest push), held only if no device did.
     events: Dict[str, Dict[str, Any]] = {}
-    for evk, state, ts, kind, urgency, options_json, alert_key, owner in rows:
-        ev = events.setdefault(evk, {"pushed_at": None, "held": False})
+    for evk, state, ts, push_urgency, kind, urgency, options_json, alert_key, owner, alert_meta_json in rows:
+        ev = events.setdefault(evk, {"pushed_at": None, "held": False, "urgent": False})
         if state == "pushed":
             ev["pushed_at"] = ts if ev["pushed_at"] is None else min(ev["pushed_at"], ts)
         else:
@@ -8708,8 +8711,15 @@ def evening_push_stats(
         except (TypeError, ValueError):
             options = ["?"]
         ev["fyi"] = kind is not None and steer_config.is_plain_fyi(kind, options, urgency, alert_key)
+        try:
+            alert_meta = json.loads(alert_meta_json or "{}")
+        except (TypeError, ValueError):
+            alert_meta = {}
+        severity = alert_meta.get("severity") if isinstance(alert_meta, dict) else None
+        if any(str(v or "").strip().lower() == "urgent" for v in (push_urgency, urgency, severity)):
+            ev["urgent"] = True
         ev["owner"] = str(owner or "unknown")
-    totals = {"evening_pushes": 0, "evening_fyi_pushes": 0, "quiet_held": 0}
+    totals = {"evening_pushes": 0, "evening_fyi_pushes": 0, "evening_urgent_pushes": 0, "quiet_held": 0}
     by_workspace: Dict[str, Dict[str, int]] = {}
     total_pushes = 0
     for ev in events.values():
@@ -8722,6 +8732,8 @@ def evening_push_stats(
                 hits.append("evening_pushes")
                 if ev["fyi"]:
                     hits.append("evening_fyi_pushes")
+                if ev["urgent"]:
+                    hits.append("evening_urgent_pushes")
         elif ev["held"]:
             hits.append("quiet_held")
         for key in hits:
@@ -8734,6 +8746,7 @@ def evening_push_stats(
         "timezone": window["timezone"],
         "start_hour": window["start_hour"],
         "end_hour": window["end_hour"],
+        "scope": prefs["scope"],
         "total_pushes": total_pushes,
         **totals,
         "by_workspace": {k: by_workspace[k] for k in sorted(by_workspace) if any(by_workspace[k].values())},
@@ -8984,7 +8997,7 @@ def build_cli() -> argparse.ArgumentParser:
 
     sub.add_parser("drain", help="Drain queued deliveries to hc orchestrators")
     sub.add_parser("status", help="Show SQLite queue counts and cursor")
-    p_ev = sub.add_parser("evening-stats", help="Read-only count of evening phone pushes and quiet-held FYIs")
+    p_ev = sub.add_parser("evening-stats", help="Read-only count of evening phone pushes and quiet-held pushes")
     p_ev.add_argument("--days", type=int, default=7)
     p_ev.add_argument("--tz", default=None, help="IANA timezone (default: the stored FYI quiet-hours zone)")
     p_ev.add_argument("--start-hour", type=int, default=None)

@@ -340,7 +340,7 @@ JS_SIZE_BASELINE_BYTES = {
     "offline.js": 23_000,
     "primitives.js": 15_000,  # moved on review for HS825: the one shared Escape router and dialog focus hand-off
     "routines.js": 26_000,  # D279: Steer presets (switch rows, Undo, inspector slot select) joined the routine rows
-    "settings.js": 15_500,  # moved on review for D721: OS scheme reports settle before they are sent
+    "settings.js": 17_500,  # moved on review: the quiet-hours scope select (FYIs only / everything except urgent)
     "state.js": 17_000,
     "system.js": 49_000,
     "theme_boot.js": 3_000,

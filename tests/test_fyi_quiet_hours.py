@@ -261,7 +261,7 @@ class PushTableMigrationTests(unittest.TestCase):
 class QuietHoursConfigTests(unittest.TestCase):
     def test_defaults_and_strict_validation(self) -> None:
         prefs = steer_config.resolve_fyi_quiet_hours({"timezone": LA})
-        self.assertEqual(prefs, {"enabled": True, "start_hour": 18, "end_hour": 7, "timezone": LA})
+        self.assertEqual(prefs, {"enabled": True, "start_hour": 18, "end_hour": 7, "timezone": LA, "scope": "fyi"})
         self.assertTrue(steer_config.valid_timezone_name(steer_config.resolve_fyi_quiet_hours()["timezone"]))
         for bad in (
             {"enabled": "no"},
@@ -327,8 +327,8 @@ class EveningPushStatsTests(QuietHoursBase):
         self.assertEqual(stats["evening_fyi_pushes"], 2)
         self.assertEqual(stats["quiet_held"], 1)
         self.assertEqual(stats["by_workspace"], {
-            "ops": {"evening_pushes": 3, "evening_fyi_pushes": 2, "quiet_held": 0},
-            "product": {"evening_pushes": 0, "evening_fyi_pushes": 0, "quiet_held": 1},
+            "ops": {"evening_pushes": 3, "evening_fyi_pushes": 2, "evening_urgent_pushes": 0, "quiet_held": 0},
+            "product": {"evening_pushes": 0, "evening_fyi_pushes": 0, "evening_urgent_pushes": 0, "quiet_held": 1},
         })
 
     def test_spring_forward_and_timezone_override(self) -> None:
@@ -416,7 +416,7 @@ class QuietHoursPreferencesApiTests(unittest.TestCase):
         self.assertEqual((q["enabled"], q["start_hour"], q["end_hour"]), (True, 18, 7))
         status, body = self._req("PUT", {"fyi_quiet_hours": {"enabled": False, "timezone": "Asia/Tokyo"}})
         self.assertEqual(status, 200, body)
-        self.assertEqual(body["fyi_quiet_hours"], {"enabled": False, "start_hour": 18, "end_hour": 7, "timezone": "Asia/Tokyo"})
+        self.assertEqual(body["fyi_quiet_hours"], {"enabled": False, "start_hour": 18, "end_hour": 7, "timezone": "Asia/Tokyo", "scope": "fyi"})
         self.assertEqual(body["theme"]["resolved"], "dither-dark")
         self.assertFalse(self._req("GET")[1]["fyi_quiet_hours"]["enabled"])
         status, body = self._req("PUT", {"theme": "kyoto", "fyi_quiet_hours": {"enabled": True}})
@@ -440,18 +440,18 @@ class QuietHoursPreferencesApiTests(unittest.TestCase):
             self.assertEqual(status, 400, (bad, body))
         _, body = self._req("GET")
         self.assertEqual(body["theme"]["resolved"], "dither-dark")
-        self.assertEqual(body["fyi_quiet_hours"], {"enabled": False, "start_hour": 18, "end_hour": 7, "timezone": LA})
+        self.assertEqual(body["fyi_quiet_hours"], {"enabled": False, "start_hour": 18, "end_hour": 7, "timezone": LA, "scope": "fyi"})
 
     def test_put_round_trips_custom_hours_and_rejects_equal_hours(self) -> None:
         for start, end in ((20, 8), (9, 17), (0, 23)):
             status, body = self._req("PUT", {"fyi_quiet_hours": {"start_hour": start, "end_hour": end, "timezone": LA}})
             self.assertEqual(status, 200, body)
-            self.assertEqual(body["fyi_quiet_hours"], {"enabled": True, "start_hour": start, "end_hour": end, "timezone": LA})
+            self.assertEqual(body["fyi_quiet_hours"], {"enabled": True, "start_hour": start, "end_hour": end, "timezone": LA, "scope": "fyi"})
             self.assertEqual(self._req("GET")[1]["fyi_quiet_hours"]["start_hour"], start)
         for bad in ({"start_hour": 12, "end_hour": 12}, {"start_hour": 23}, {"start_hour": -1, "end_hour": 7}, {"end_hour": 24}):
             status, body = self._req("PUT", {"fyi_quiet_hours": bad})
             self.assertEqual(status, 400, (bad, body))
-        self.assertEqual(self._req("GET")[1]["fyi_quiet_hours"], {"enabled": True, "start_hour": 0, "end_hour": 23, "timezone": LA})
+        self.assertEqual(self._req("GET")[1]["fyi_quiet_hours"], {"enabled": True, "start_hour": 0, "end_hour": 23, "timezone": LA, "scope": "fyi"})
 
 
 class QuietFyiSettingsContractTests(unittest.TestCase):
@@ -482,6 +482,281 @@ class QuietFyiSettingsContractTests(unittest.TestCase):
         css = (ROOT / "static/css/components.css").read_text(encoding="utf-8")
         self.assertIn("#setQuietStart:focus-visible, #setQuietEnd:focus-visible", css)
         self.assertIn(".set-hours[hidden] { display: none; }", css)
+
+
+class QuietScopeConfigTests(unittest.TestCase):
+    def test_scope_defaults_to_fyi_and_accepts_both_values(self) -> None:
+        self.assertEqual(steer_config.FYI_QUIET_SCOPES, ("fyi", "non_urgent"))
+        self.assertIn("scope", steer_config.FYI_QUIET_FIELDS)
+        self.assertEqual(steer_config.resolve_fyi_quiet_hours({"timezone": LA})["scope"], "fyi")
+        for scope in ("fyi", "non_urgent"):
+            self.assertEqual(steer_config.resolve_fyi_quiet_hours({"scope": scope, "timezone": LA})["scope"], scope)
+        base = steer_config.resolve_fyi_quiet_hours({"scope": "non_urgent", "timezone": LA})
+        self.assertEqual(steer_config.resolve_fyi_quiet_hours({"enabled": False}, base)["scope"], "non_urgent")
+        self.assertEqual(steer_config.resolve_fyi_quiet_hours({"scope": "fyi"}, base)["scope"], "fyi")
+
+    def test_scope_is_validated_strictly(self) -> None:
+        for bad in ("", "all", "urgent", "NON_URGENT", "Fyi", " fyi", "non-urgent", 1, 0, True, False, None, [], {}):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                steer_config.resolve_fyi_quiet_hours({"scope": bad, "timezone": LA})
+
+    def test_stored_scope_loads_leniently(self) -> None:
+        legacy = json.dumps({"enabled": True, "start_hour": 20, "end_hour": 6, "timezone": LA, "updated_at": "x"})
+        got = steer_config.load_fyi_quiet_hours(legacy)
+        self.assertEqual(got, {"enabled": True, "start_hour": 20, "end_hour": 6, "timezone": LA, "scope": "fyi"})
+        stored = json.dumps({"timezone": LA, "scope": "non_urgent"})
+        self.assertEqual(steer_config.load_fyi_quiet_hours(stored)["scope"], "non_urgent")
+        for bad in ("everything", True, 3, None, ""):
+            got = steer_config.load_fyi_quiet_hours(json.dumps({"timezone": LA, "start_hour": 21, "scope": bad}))
+            self.assertEqual((got["scope"], got["start_hour"]), ("fyi", 21), bad)
+        self.assertEqual(steer_config.load_fyi_quiet_hours(None)["scope"], "fyi")
+
+    def test_should_hold_matrix(self) -> None:
+        cards = {
+            "question": ("question", [{"key": "A", "label": "Yes"}], None),
+            "action": ("action", [], None),
+            "notice": ("notice", [], None),
+            "alert": ("notice", [], "disk:root"),
+        }
+        for name, (kind, options, alert_key) in cards.items():
+            for urgency in ("normal", "routine", "urgent", "URGENT", " urgent "):
+                for scope in ("fyi", "non_urgent"):
+                    urgent = urgency.strip().lower() == "urgent"
+                    want = not urgent and (scope == "non_urgent" or name == "notice")
+                    got = steer_config.should_hold_for_quiet_hours(kind, options, urgency, alert_key, scope=scope)
+                    self.assertIs(got, want, (name, urgency, scope))
+        self.assertFalse(steer_config.should_hold_for_quiet_hours("question", [{"key": "A"}], "normal"), "default scope is fyi")
+        self.assertTrue(steer_config.should_hold_for_quiet_hours("notice", [], None))
+        self.assertTrue(steer_config.should_hold_for_quiet_hours("notice", [], "normal", scope="fyi"))
+        for scope in ("", "all", None, True, "NON_URGENT"):
+            self.assertFalse(steer_config.should_hold_for_quiet_hours("question", [{"key": "A"}], "normal", scope=scope), scope)
+            self.assertFalse(steer_config.should_hold_for_quiet_hours("notice", [], "normal", scope=scope), scope)
+
+
+class NonUrgentScopeTests(QuietHoursBase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.d.set_fyi_quiet_hours({"scope": "non_urgent"})
+
+    def alert(self, key: str, severity: str, urgency: str = "normal") -> str:
+        return self.d.upsert_alert_item(
+            owner="ops", alert_key=key, subject="Disk almost full", body="Root is at 92%.", urgency=urgency,
+            alert_meta={"alert_key": key, "severity": severity},
+        )["code"]
+
+    def non_urgent_cards(self) -> dict:
+        return {
+            "question": self.card("question", options=[{"key": "A", "label": "Yes"}]),
+            "routine_question": self.card("question", urgency="routine", options=[{"key": "A", "label": "Yes"}]),
+            "approval": self.card("approval"),
+            "action": self.card("action", action_meta={"steps": ["Restart the worker"]}),
+            "notice": self.card(),
+            "notice_with_options": self.card("notice", options=[{"key": "A", "label": "Got it"}]),
+            "watch_alert": self.alert("disk:root", "watch"),
+        }
+
+    def test_inside_window_holds_every_non_urgent_card_and_keeps_it_on_deck(self) -> None:
+        at = local_ts(2026, 12, 7, 21, 0)
+        for label, code in self.non_urgent_cards().items():
+            res = self.notify(code, at)
+            self.assertEqual((res["sent"], res["quiet_held"]), (0, 2), label)
+            self.assertEqual(self.states(code), ["quiet_held", "quiet_held"], label)
+            row = self.d.conn.execute("SELECT status FROM items WHERE code = ?", (code,)).fetchone()
+            self.assertEqual(row["status"], "open", label)
+        self.assertEqual(self.sender.calls, [])
+
+    def test_outside_window_pushes_every_card(self) -> None:
+        at = local_ts(2026, 12, 7, 12, 0)
+        for label, code in self.non_urgent_cards().items():
+            res = self.notify(code, at)
+            self.assertEqual((res["sent"], res["quiet_held"]), (2, 0), label)
+
+    def test_urgent_always_rings(self) -> None:
+        at = local_ts(2026, 12, 7, 21, 0)
+        urgent_notice = self.card(urgency="urgent")
+        urgent_question = self.card("question", urgency="urgent", options=[{"key": "A", "label": "Yes"}])
+        for label, code in (("urgent_notice", urgent_notice), ("urgent_question", urgent_question)):
+            res = self.notify(code, at, urgency="urgent")
+            self.assertEqual((res["sent"], res["quiet_held"]), (2, 0), label)
+        # The card says urgent although the caller does not (a stale or careless caller).
+        res = self.notify(urgent_question, at, event_key=f"{urgent_question}:rev:2")
+        self.assertEqual((res["sent"], res["quiet_held"]), (2, 0))
+        # The caller says urgent although the card row does not (yet).
+        plain = self.card("question", options=[{"key": "A", "label": "Yes"}])
+        res = self.notify(plain, at, urgency="urgent", event_key=f"{plain}:urgent")
+        self.assertEqual((res["sent"], res["quiet_held"]), (2, 0))
+        # An alert whose severity is urgent rings even if its card urgency says normal.
+        res = self.notify(self.alert("backup:nightly", "urgent"), at)
+        self.assertEqual((res["sent"], res["quiet_held"]), (2, 0))
+        self.assertEqual(len(self.sender.calls), 10)
+
+    def test_urgent_is_read_case_and_space_blind(self) -> None:
+        at = local_ts(2026, 12, 7, 21, 0)
+        plain = self.card("question", options=[{"key": "A", "label": "Yes"}])
+        self.assertTrue(webpush.fyi_quiet_hold(self.d.conn, plain, "normal", now_ts=at))
+        for urgency in ("URGENT", " urgent", "Urgent "):
+            self.assertFalse(webpush.fyi_quiet_hold(self.d.conn, plain, urgency, now_ts=at), urgency)
+        alert = self.alert("backup:nightly", "watch")
+        self.assertTrue(webpush.fyi_quiet_hold(self.d.conn, alert, now_ts=at))
+        self.d.conn.execute(
+            "UPDATE items SET alert_meta_json = ? WHERE code = ?", (json.dumps({"severity": " Urgent "}), alert)
+        )
+        self.assertFalse(webpush.fyi_quiet_hold(self.d.conn, alert, now_ts=at))
+
+    def test_urgent_topic_revision_rings_after_a_held_first_push(self) -> None:
+        at = local_ts(2026, 12, 7, 21, 0)
+        code = self.card("question", options=[{"key": "A", "label": "Yes"}])
+        self.assertEqual(self.notify(code, at, event_key=f"{code}:new")["quiet_held"], 2)
+        self.d.conn.execute("UPDATE items SET urgency = 'urgent' WHERE code = ?", (code,))
+        self.d.conn.commit()
+        res = self.notify(code, at + 600, urgency="urgent", event_key=f"{code}:rev:2")
+        self.assertEqual((res["sent"], res["quiet_held"]), (2, 0))
+
+    def test_toggle_off_pushes_everything(self) -> None:
+        self.d.set_fyi_quiet_hours({"enabled": False})
+        code = self.card("question", options=[{"key": "A", "label": "Yes"}])
+        res = self.notify(code, local_ts(2026, 12, 7, 21, 0))
+        self.assertEqual((res["sent"], res["quiet_held"]), (2, 0))
+
+    def test_switching_back_to_fyi_rings_questions_again(self) -> None:
+        at = local_ts(2026, 12, 7, 21, 0)
+        held = self.card("question", options=[{"key": "A", "label": "Yes"}])
+        self.assertEqual(self.notify(held, at)["quiet_held"], 2)
+        self.d.set_fyi_quiet_hours({"scope": "fyi"})
+        rings = self.card("question", options=[{"key": "A", "label": "Yes"}])
+        self.assertEqual(self.notify(rings, at)["sent"], 2)
+        self.assertEqual(self.notify(self.card(), at)["quiet_held"], 2)
+
+    def test_flush_due_fallbacks_holds_deferred_and_failed_non_urgent_cards(self) -> None:
+        before = local_ts(2026, 12, 7, 17, 58)
+        after = local_ts(2026, 12, 7, 18, 2)
+        for ep in ("https://push.example/phone", "https://push.example/tablet"):
+            webpush.update_presence(self.d.conn, ep, visible=True, now_ts=before)
+        deferred_question = self.card("question", options=[{"key": "A", "label": "Ship"}])
+        deferred_action = self.card("action", action_meta={"steps": ["Rotate the key"]})
+        self.assertEqual(self.notify(deferred_question, before)["deferred"], 2)
+        self.assertEqual(self.notify(deferred_action, before)["deferred"], 2)
+        for ep in ("https://push.example/phone", "https://push.example/tablet"):
+            webpush.update_presence(self.d.conn, ep, visible=False, now_ts=before + 60)
+        fail_sender = lambda sub, payload, vapid, urgency="normal": (500, "upstream 500")
+        failed_alert = self.alert("disk:root", "watch")
+        failed_urgent = self.card("question", urgency="urgent", options=[{"key": "A", "label": "Yes"}])
+        for code, urg in ((failed_alert, "normal"), (failed_urgent, "urgent")):
+            res = webpush.notify_all(
+                self.d.conn, "t", "b", code=code, urgency=urg, vapid_path=self.vapid, sender_fn=fail_sender,
+                now_ts=before + 60,
+            )
+            self.assertEqual(res["failed"], 2, code)
+        self.d.conn.execute("UPDATE push_deliveries SET fallback_after = ?", (after - 1,))
+        self.d.conn.commit()
+        fb = webpush.flush_due_fallbacks(self.d.conn, vapid_path=self.vapid, sender_fn=self.sender, now_ts=after)
+        self.assertEqual((fb["sent"], fb["quiet_held"]), (2, 6))
+        self.assertEqual(sorted(code for _ep, code, _u in self.sender.calls), [failed_urgent, failed_urgent])
+        for code in (deferred_question, deferred_action, failed_alert):
+            self.assertEqual(self.states(code), ["quiet_held", "quiet_held"], code)
+        self.assertEqual(self.states(failed_urgent), ["pushed", "pushed"])
+
+
+class EveningScopeStatsTests(QuietHoursBase):
+    def add_delivery(self, code: str, at: float, urgency: str = "normal", state: str = "pushed", evk: str = "") -> None:
+        for ep in ("https://push.example/phone", "https://push.example/tablet"):
+            self.d.conn.execute(
+                "INSERT INTO push_deliveries(event_key, code, endpoint, title, body, urgency, state, created_at, pushed_at)"
+                " VALUES (?, ?, ?, 't', 'b', ?, ?, ?, ?)",
+                (evk or f"{code}:new", code, ep, urgency, state, at, at if state == "pushed" else None),
+            )
+        self.d.conn.commit()
+
+    def test_reports_scope(self) -> None:
+        now = local_ts(2026, 12, 9, 9, 0)
+        self.assertEqual(desk_d.evening_push_stats(self.d.conn, now_ts=now)["scope"], "fyi")
+        self.d.set_fyi_quiet_hours({"scope": "non_urgent"})
+        self.assertEqual(desk_d.evening_push_stats(self.d.conn, now_ts=now)["scope"], "non_urgent")
+        self.d.set_fyi_quiet_hours({"enabled": False})
+        self.assertEqual(desk_d.evening_push_stats(self.d.conn, now_ts=now)["scope"], "non_urgent")
+
+    def test_counts_evening_urgent_pushes_overall_and_per_workspace(self) -> None:
+        self.d.set_fyi_quiet_hours({"scope": "non_urgent"})
+        evening = local_ts(2026, 12, 7, 21, 0)
+        urgent_card = self.card("question", urgency="urgent", options=[{"key": "A", "label": "Yes"}])
+        urgent_push = self.card("question", options=[{"key": "A", "label": "Yes"}])
+        alert = self.d.upsert_alert_item(
+            owner="product", alert_key="backup:nightly", subject="Backup failed", body="Last night's backup failed.",
+            alert_meta={"alert_key": "backup:nightly", "severity": "urgent"},
+        )["code"]
+        normal = self.card("question", options=[{"key": "A", "label": "Yes"}])
+        daytime_urgent = self.card(urgency="urgent")
+        held = self.card()
+        self.add_delivery(urgent_card, evening)  # the card is urgent
+        self.add_delivery(urgent_push, evening, urgency="urgent", evk=f"{urgent_push}:urgent")  # the push was
+        self.add_delivery(alert, evening + 60)  # the alert's severity is urgent
+        self.add_delivery(normal, evening + 120)
+        self.add_delivery(daytime_urgent, local_ts(2026, 12, 7, 12, 0), urgency="urgent")
+        self.add_delivery(held, evening, state="quiet_held")
+        stats = desk_d.evening_push_stats(self.d.conn, days=7, now_ts=local_ts(2026, 12, 8, 9, 0))
+        self.assertEqual(stats["scope"], "non_urgent")
+        self.assertEqual(
+            (stats["total_pushes"], stats["evening_pushes"], stats["evening_urgent_pushes"], stats["quiet_held"]),
+            (5, 4, 3, 1),
+        )
+        self.assertEqual(stats["by_workspace"], {
+            "ops": {"evening_pushes": 3, "evening_fyi_pushes": 0, "evening_urgent_pushes": 2, "quiet_held": 1},
+            "product": {"evening_pushes": 1, "evening_fyi_pushes": 0, "evening_urgent_pushes": 1, "quiet_held": 0},
+        })
+
+    def test_cli_prints_scope_and_urgent_count(self) -> None:
+        self.d.set_fyi_quiet_hours({"scope": "non_urgent"})
+        code = self.card(urgency="urgent")
+        now = dt.datetime.now(dt.timezone.utc).timestamp()
+        evening = now - 86400
+        while not steer_config.in_quiet_window(dt.datetime.fromtimestamp(evening, ZoneInfo(LA)).hour, 18, 7):
+            evening -= 3600
+        self.add_delivery(code, evening, urgency="urgent")
+        self.d.close()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = desk_d.main(["--db", str(self.root / "desk.db"), "evening-stats", "--days", "3"])
+        self.assertEqual(rc, 0)
+        stats = json.loads(out.getvalue())
+        self.assertEqual((stats["scope"], stats["evening_urgent_pushes"]), ("non_urgent", 1))
+        self.d = desk_d.DeskDaemon(self.root / "desk.db")
+
+
+class QuietScopePreferencesApiTests(QuietHoursPreferencesApiTests):
+    # Reuses the parent's HTTP fixture (its tests run again here).
+    def test_put_round_trips_scope_and_survives_reload(self) -> None:
+        status, body = self._req("PUT", {"fyi_quiet_hours": {"scope": "non_urgent", "timezone": LA}})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["fyi_quiet_hours"], {"enabled": True, "start_hour": 18, "end_hour": 7, "timezone": LA, "scope": "non_urgent"})
+        self.assertEqual(self._req("GET")[1]["fyi_quiet_hours"]["scope"], "non_urgent")
+        status, body = self._req("PUT", {"fyi_quiet_hours": {"start_hour": 21, "end_hour": 6}})
+        self.assertEqual((status, body["fyi_quiet_hours"]["scope"]), (200, "non_urgent"))
+        status, body = self._req("PUT", {"fyi_quiet_hours": {"scope": "fyi"}})
+        self.assertEqual((status, body["fyi_quiet_hours"]["scope"]), (200, "fyi"))
+        self.assertEqual(self._req("GET")[1]["fyi_quiet_hours"]["start_hour"], 21)
+
+    def test_put_rejects_bad_scope_without_partial_writes(self) -> None:
+        self._req("PUT", {"fyi_quiet_hours": {"scope": "non_urgent", "timezone": LA}})
+        before = self._req("GET")[1]
+        for bad in ("everything", "", "NON_URGENT", 1, True, None, ["fyi"]):
+            for payload in ({"fyi_quiet_hours": {"scope": bad}},
+                            {"theme": "kyoto", "fyi_quiet_hours": {"enabled": False, "scope": bad}}):
+                status, body = self._req("PUT", payload)
+                self.assertEqual(status, 400, (payload, body))
+                self.assertIn("scope must be one of fyi, non_urgent", body.get("error", ""))
+        self.assertEqual(self._req("GET")[1], before)
+
+
+class QuietScopeSettingsContractTests(unittest.TestCase):
+    def test_settings_sheet_wires_the_scope_select(self) -> None:
+        js = (ROOT / "static/js/settings.js").read_text(encoding="utf-8")
+        row = js.split("function renderQuietFyiRowHtml() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(row.index('id="setQuietHoursRow"'), row.index('id="setQuietScopeRow"'))
+        self.assertIn('onchange="updateQuietFyiScope()"', js)
+        self.assertIn('["non_urgent", "Everything except urgent"]', js)
+        self.assertIn('["fyi", "FYIs only"]', js)
+        css = (ROOT / "static/css/components.css").read_text(encoding="utf-8")
+        self.assertIn("#setQuietScope:focus-visible", css)
 
 
 if __name__ == "__main__":

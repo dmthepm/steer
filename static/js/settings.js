@@ -1,5 +1,5 @@
 // Issue #4: Settings bottom sheet behind the header gear. One rare job, one place:
-//   Notifications (push toggle + status, Quiet FYIs + hours) · Appearance (3 themes) · About.
+//   Notifications (push toggle + status, Quiet FYIs + hours + scope) · Appearance (3 themes) · About.
 // The header bell only reappears as a quiet nudge while push is off or failing (syncPushUi).
 
 // HS72 (D93): Appearance switcher. Every key and label is a fixed literal; storage only picks among them.
@@ -22,15 +22,23 @@ function themeChoiceKey(value) {
 // "unsupported" (no service worker / PushManager here) · "off" · "on" · "failed" (last attempt errored).
 let pushUiState = "unsupported";
 
-// HS327: Quiet FYIs. Server-owned {enabled, start_hour, end_hour, timezone}; null (controls disabled) until loaded.
+// HS327: Quiet FYIs. Server-owned {enabled, start_hour, end_hour, timezone, scope}; null (controls disabled) until
+// loaded. scope "fyi" holds plain FYIs only; "non_urgent" holds every push except urgent. Cards land on the deck either way.
 let quietFyiPrefs = null;
 let quietFyiSaving = false;
-const QUIET_FYI_DEFAULT = { enabled: true, start_hour: 18, end_hour: 7, timezone: "America/Los_Angeles" };
+const QUIET_FYI_DEFAULT = { enabled: true, start_hour: 18, end_hour: 7, timezone: "America/Los_Angeles", scope: "fyi" };
+const QUIET_SCOPE_CHOICES = [
+  ["fyi", "FYIs only"],
+  ["non_urgent", "Everything except urgent"],
+];
 const quietHourLabel = n => `${n % 12 || 12} ${n < 12 ? "AM" : "PM"}`;
+const quietAll = p => (p || QUIET_FYI_DEFAULT).scope === "non_urgent";
+const quietName = () => (quietAll(quietFyiPrefs) ? "Quiet hours" : "Quiet FYIs");
 
 function quietFyiTitle() {
   const p = quietFyiPrefs || QUIET_FYI_DEFAULT;
-  return `Quiet FYIs (${quietHourLabel(p.start_hour)} – ${quietHourLabel(p.end_hour)})`;
+  const hours = `${quietHourLabel(p.start_hour)} – ${quietHourLabel(p.end_hour)}`;
+  return quietAll(p) ? `Quiet hours (${hours})` : `Quiet FYIs (${hours})`;
 }
 
 // Native selects: iOS opens its wheel picker, no custom widget.
@@ -39,33 +47,49 @@ function quietHourSelectHtml(id, label) {
   return `<select class="set-hour" id="${id}" aria-label="${label}" onchange="updateQuietFyiHours()">${opts}</select>`;
 }
 
+function quietScopeSelectHtml() {
+  const opts = QUIET_SCOPE_CHOICES.map(([k, label]) => `<option value="${k}">${label}</option>`).join("");
+  return `<select class="set-hour" id="setQuietScope" aria-label="What quiet hours hold" onchange="updateQuietFyiScope()">${opts}</select>`;
+}
+
 function renderQuietFyiRowHtml() {
   return `<div class="set-row" id="setQuietRow">
       <div class="set-row-main">
         <span class="set-row-title" id="setQuietTitle"></span>
-        <span class="set-row-sub">FYIs wait on the deck · urgent still rings</span>
+        <span class="set-row-sub" id="setQuietSub">FYIs wait on the deck · urgent still rings</span>
       </div>
       <button class="set-switch" type="button" role="switch" onclick="toggleQuietFyis()"><span class="set-switch-knob"></span></button>
     </div>
     <div class="set-hours" id="setQuietHoursRow" role="group" aria-label="Quiet FYIs hours">
       ${quietHourSelectHtml("setQuietStart", "Quiet FYIs start hour")}<span class="set-hours-sep">to</span>${quietHourSelectHtml("setQuietEnd", "Quiet FYIs end hour")}
-    </div>`;
+    </div>
+    <div class="set-hours" id="setQuietScopeRow">${quietScopeSelectHtml()}</div>`;
 }
 
 // Fills the rows in place, so keyboard focus and the knob transition survive a save.
-// The hours row hides only once the switch is known to be off; each select greys out the other's hour.
+// The hours and scope rows hide only once the switch is known to be off; each hour select greys out the other's hour.
 function syncQuietFyiRow() {
   const sw = document.querySelector("#setQuietRow .set-switch");
   const t = document.getElementById("setQuietTitle");
   if (!sw || !t) return;
+  const p = quietFyiPrefs || QUIET_FYI_DEFAULT;
+  const off = !!quietFyiPrefs && !quietFyiPrefs.enabled;
   t.textContent = quietFyiTitle();
   sw.setAttribute("aria-label", t.textContent);
   sw.setAttribute("aria-checked", String(!quietFyiPrefs || quietFyiPrefs.enabled));
   sw.disabled = !quietFyiPrefs;
+  const sub = document.getElementById("setQuietSub");
+  if (sub) sub.textContent = quietAll(p) ? "Only urgent rings · cards wait on the deck" : "FYIs wait on the deck · urgent still rings";
+  const scopeRow = document.getElementById("setQuietScopeRow");
+  if (scopeRow) scopeRow.hidden = off;
+  const scope = document.getElementById("setQuietScope");
+  if (scope) {
+    scope.value = quietAll(p) ? "non_urgent" : "fyi";
+    scope.disabled = !quietFyiPrefs || quietFyiSaving || off;
+  }
   const row = document.getElementById("setQuietHoursRow");
   if (!row) return;
-  const p = quietFyiPrefs || QUIET_FYI_DEFAULT;
-  row.hidden = !!quietFyiPrefs && !quietFyiPrefs.enabled;
+  row.hidden = off;
   for (const [id, own, other] of [["setQuietStart", "start_hour", "end_hour"], ["setQuietEnd", "end_hour", "start_hour"]]) {
     const sel = document.getElementById(id);
     if (!sel) continue;
@@ -101,7 +125,7 @@ async function saveQuietFyis(patch, okMsg) {
     toast(okMsg);
   } catch (e) {
     quietFyiPrefs = prev;
-    toast("Quiet FYIs not saved: " + e.message, null, 4000);
+    toast(`${quietName()} not saved: ` + e.message, null, 4000);
   } finally {
     quietFyiSaving = false;
     syncQuietFyiRow();
@@ -112,7 +136,23 @@ async function toggleQuietFyis() {
   if (!quietFyiPrefs || quietFyiSaving) return;
   triggerHaptic();
   const enabled = !quietFyiPrefs.enabled;
-  await saveQuietFyis({ enabled }, enabled ? "Evening FYIs will wait on the deck" : "FYIs will ring any time");
+  const what = quietAll(quietFyiPrefs) ? ["Non-urgent evening pushes", "Every push"] : ["Evening FYIs", "FYIs"];
+  await saveQuietFyis({ enabled }, enabled ? `${what[0]} will wait on the deck` : `${what[1]} will ring any time`);
+}
+
+// The scope select: hold plain FYIs only, or every push except urgent. Disabled while quiet hours are off.
+async function updateQuietFyiScope() {
+  const sel = document.getElementById("setQuietScope");
+  if (!sel || !quietFyiPrefs || quietFyiSaving || !quietFyiPrefs.enabled) return;
+  const scope = QUIET_SCOPE_CHOICES.some(([k]) => k === sel.value) ? sel.value : "fyi";
+  if (scope === quietFyiPrefs.scope) return;
+  const focused = document.activeElement;
+  await saveQuietFyis(
+    { scope },
+    scope === "non_urgent" ? "In quiet hours only urgent pushes ring" : "In quiet hours only FYIs wait",
+  );
+  const now = document.activeElement;
+  if (focused && focused !== now && focused.isConnected && (!now || now === document.body)) focused.focus();
 }
 
 // Either hour select. Matching hours are disabled in the UI and rejected by the server; guard anyway.
@@ -127,7 +167,7 @@ async function updateQuietFyiHours() {
     return;
   }
   const focused = document.activeElement;
-  await saveQuietFyis(patch, `Quiet FYIs set to ${quietHourLabel(patch.start_hour)} – ${quietHourLabel(patch.end_hour)}`);
+  await saveQuietFyis(patch, `${quietName()} set to ${quietHourLabel(patch.start_hour)} – ${quietHourLabel(patch.end_hour)}`);
   // Disabling the select mid-save drops keyboard focus; hand it back unless it moved on.
   const now = document.activeElement;
   if (focused && focused !== now && focused.isConnected && (!now || now === document.body)) focused.focus();

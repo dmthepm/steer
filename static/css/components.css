@@ -1294,7 +1294,7 @@ button.pb-tag.is-live:focus-visible { box-shadow: 0 0 0 2px var(--accent-line); 
 .btn-snooze:focus-visible, .qsteer-chip:focus-visible, .chip:focus-visible,
 .tile:focus-visible, .tile-steer-btn:focus-visible,
 .routine-row:focus-visible, .preset-switch:focus-visible, .preset-slot:focus-visible,
-#setQuietStart:focus-visible, #setQuietEnd:focus-visible { outline: 2px solid var(--approve); outline-offset: 2px; }
+#setQuietStart:focus-visible, #setQuietEnd:focus-visible, #setQuietScope:focus-visible { outline: 2px solid var(--approve); outline-offset: 2px; }
 
 /* Full-Page Slide-In Detail View (iOS push navigation) */
 /* Pure inset: 0 (no 100dvh) so iOS standalone PWAs span full height without bottom clipping. */
@@ -3425,7 +3425,7 @@ div.vitals-col:active { background: transparent; }
 /* The checked knob takes the on-fill ink so it reads against every theme's --approve (Dither dark fills near-white). */
 .set-switch[aria-checked="true"] .set-switch-knob { transform: translateX(20px); background: var(--on-approve); }
 .set-switch:disabled { opacity: 0.45; cursor: default; }
-/* Quiet FYIs hours: two native selects under the switch row. 16px text keeps iOS from zooming on focus. */
+/* Quiet FYIs hours and scope: native selects under the switch row. 16px text keeps iOS from zooming on focus. */
 .set-hours { display: flex; align-items: center; gap: var(--space-2); margin-top: var(--space-2); }
 .set-hours[hidden] { display: none; }
 .set-hours-sep { font-size: 13.5px; color: var(--muted); }

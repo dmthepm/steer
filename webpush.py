@@ -212,7 +212,7 @@ def send_push(
         return 0, str(exc)[:160]
 
 
-# 'quiet_held' (HS327) is terminal: a plain FYI created inside the operator's quiet hours is recorded and never pushed.
+# 'quiet_held' (HS327) is terminal: a push quiet hours hold (see fyi_quiet_hold) is recorded and never sent.
 PUSH_DELIVERY_STATES = (
     "deferred_in_app", "in_app_acked", "sending", "sending_fallback", "pushed", "failed", "uncertain", "quiet_held",
 )
@@ -659,18 +659,24 @@ def flush_due_fallbacks(
     }
 
 
-def fyi_quiet_hold(conn: sqlite3.Connection, code: str, urgency: str = "normal", *, now_ts: Optional[float] = None) -> bool:
-    """HS327: True when this card is a plain FYI notice and now falls inside the operator's FYI quiet hours.
+def _is_urgent(value: Any) -> bool:
+    return str(value or "").strip().lower() == "urgent"
 
-    Fails open: an unknown card, a missing items/meta table, or a bad timezone means push normally, so
-    questions, approvals, actions, alerts and urgent cards can never be held by this rule.
+
+def fyi_quiet_hold(conn: sqlite3.Connection, code: str, urgency: str = "normal", *, now_ts: Optional[float] = None) -> bool:
+    """HS327: True when quiet hours hold this card's push: now is inside the window and the card is in scope.
+
+    Scope "fyi" holds plain FYI notices only; scope "non_urgent" holds every card that is not urgent. The push is
+    urgent, and never held, when the caller's urgency, the card's urgency or an alert card's severity says so.
+    Fails open: an unknown card, a missing items/meta table, unreadable options or a bad timezone means push
+    normally.
     """
     norm_code = str(code or "").strip().upper()
-    if not norm_code or str(urgency or "").lower() == "urgent":
+    if not norm_code or _is_urgent(urgency):
         return False
     try:
         row = conn.execute(
-            "SELECT kind, urgency, options_json, alert_key FROM items WHERE code = ?", (norm_code,)
+            "SELECT kind, urgency, options_json, alert_key, alert_meta_json FROM items WHERE code = ?", (norm_code,)
         ).fetchone()
         meta = conn.execute("SELECT value FROM meta WHERE key = ?", (steer_config.FYI_QUIET_META_KEY,)).fetchone()
     except sqlite3.Error:
@@ -679,12 +685,15 @@ def fyi_quiet_hold(conn: sqlite3.Connection, code: str, urgency: str = "normal",
         return False
     try:
         options = json.loads(row[2] or "[]")
+        alert_meta = json.loads(row[4] or "{}")
     except (TypeError, ValueError):
         return False
-    if not steer_config.is_plain_fyi(row[0], options, row[1], row[3]):
+    if not isinstance(alert_meta, dict) or _is_urgent(alert_meta.get("severity")):
         return False
     prefs = steer_config.load_fyi_quiet_hours(meta[0] if meta else None)
     if not prefs["enabled"]:
+        return False
+    if not steer_config.should_hold_for_quiet_hours(row[0], options, row[1], row[3], scope=prefs["scope"]):
         return False
     try:
         from zoneinfo import ZoneInfo
@@ -716,8 +725,9 @@ def notify_all(
       network I/O so concurrent callers cannot double-send.
     - Completed deliveries ('pushed', 'in_app_acked'), active/in-flight rows, and 'uncertain' rows
       dedupe for that event_key; retryable 'failed' rows retry up to max_attempts.
-    - HS327: a plain FYI notice inside the operator's quiet hours records a terminal 'quiet_held' row per
-      device and sends nothing, now or later; the card itself stays on the deck (see fyi_quiet_hold).
+    - HS327: a card quiet hours hold (a plain FYI, or anything not urgent under scope "non_urgent") records a
+      terminal 'quiet_held' row per device and sends nothing, now or later; the card itself stays on the deck
+      (see fyi_quiet_hold).
     """
     ensure_push_table(conn)
     if not CRYPTO_AVAILABLE and sender_fn is send_push:

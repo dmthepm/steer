@@ -6,7 +6,7 @@ description: "Weekly read-only audit of phone pushes that rang after the operato
 
 # Evenings Back
 
-Steer's **Quiet FYIs** hold plain FYI notices off the phone in the evening, but questions, approvals, actions and anything urgent still ring. This skill shows the operator, once a week, which evening pushes still got through and offers one calm fix. It ships as the **Evenings Back** built-in playbook (System › Playbooks › Built-in playbooks; weekly, default Sunday 5:30 PM in the quiet-hours timezone).
+Steer's **Quiet FYIs** hold phone pushes in the evening; the cards still land on the deck at once. The scope is the operator's choice: `fyi` (the default) holds plain FYI notices only, so questions, approvals, actions and alerts still ring; `non_urgent` holds everything except urgent. Urgent always rings. This skill shows the operator, once a week, which evening pushes still got through and offers one calm fix. It ships as the **Evenings Back** built-in playbook (System › Playbooks › Built-in playbooks; weekly, default Sunday 5:30 PM in the quiet-hours timezone).
 
 ## 0. Zero-Token Preflight
 
@@ -16,7 +16,9 @@ python3 desk_d.py evening-stats --days 7 --preflight
 # exit 0  -> at least one did: the JSON on stdout feeds step 1
 ```
 
-The command opens `desk.db` strictly read-only (`?mode=ro`). Its JSON carries `timezone`, `start_hour`, `end_hour` (the operator's live Quiet FYIs window), `total_pushes`, `evening_pushes`, `evening_fyi_pushes`, `quiet_held` and `by_workspace`. Counts are notification events, not devices. If `evening_pushes == 0`, stop: send nothing.
+The command opens `desk.db` strictly read-only (`?mode=ro`). Its JSON carries `timezone`, `start_hour`, `end_hour` (the operator's live Quiet FYIs window), `scope`, `total_pushes`, `evening_pushes`, `evening_fyi_pushes`, `evening_urgent_pushes`, `quiet_held` and `by_workspace`. Counts are notification events, not devices. If `evening_pushes == 0`, stop: send nothing.
+
+Under `scope: non_urgent` only urgent pushes should ring after hours, so read `evening_urgent_pushes` per workspace: a workspace that rings urgent most evenings is overusing `urgent`, and that is the finding.
 
 ## 1. Read What Rang (Read-Only)
 
@@ -88,8 +90,8 @@ steer ask \
 
 ## 5. After Approval Only
 
-- **A:** send the named workspace's orchestrator one plain request through your normal agent channel: send non-urgent evening updates as `steer notice` (Quiet FYIs keep them off the phone) and queue non-urgent questions until the quiet window ends. Then send a short `steer notice` confirming it went out.
-- **B:** do nothing yourself. Quiet FYIs hours are the operator's own setting in Steer (Settings › Quiet FYIs).
+- **A:** send the named workspace's orchestrator one plain request through your normal agent channel: send non-urgent evening updates as `steer notice` (Quiet FYIs keep them off the phone) and queue non-urgent questions until the quiet window ends. Under `non_urgent`, ask instead that `urgent` be kept for what cannot wait until the window ends. Then send a short `steer notice` confirming it went out.
+- **B:** do nothing yourself. Quiet FYIs hours and scope are the operator's own setting in Steer (Settings › Quiet FYIs).
 - **C:** do nothing.
 
 Never edit Steer's database, quiet-hours preference, or another workspace's configuration directly.
