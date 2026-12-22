@@ -97,8 +97,18 @@ def preflight(pid, conn, db_path, now):
         return reading_mix_fetch.preflight_status(Path(db_path).parent,
                    now=dt.datetime.fromtimestamp(now, dt.timezone.utc))[0]
     if pid == "patch-check":
+        import boxes_state
         import host_updates
-        return host_updates.preflight(Path(db_path).parent, now)
+        evidence = host_updates.local_evidence(boxes_state.load_boxes_state(Path(db_path).parent), now)
+        if not evidence["fresh"]:
+            # No recent sample: measure now, in memory only, so a clean box stays quiet without its own timer. This
+            # can take seconds, so it lives here (after the claim is committed) and not in host_updates.preflight,
+            # which the System view calls while rendering.
+            try:
+                evidence = host_updates.local_evidence({"boxes": [host_updates.collect(now=now)]}, now)
+            except Exception:
+                return 0  # a failed measurement is a reason to look, never a reason to stay quiet
+        return 10 if evidence["clean"] else 0
     raise ValueError("unknown preflight")
 
 

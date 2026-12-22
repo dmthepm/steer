@@ -884,7 +884,7 @@ class MoreReadinessTests(PrivateFixture):
         daemon.set_routine_preset("patch-check", {"enabled": True, "slot": "mon_0800"})
         monday = dt.datetime(2026, 12, 7, 8, tzinfo=dt.timezone.utc).timestamp()
         with mock.patch.object(steer_presets, "preset_timezone", return_value="UTC"), \
-             mock.patch.object(host_updates, "preflight", return_value=0), \
+             mock.patch.object(host_updates, "collect", return_value=clean_row(security_upgradable_count=None)), \
              mock.patch.object(preset_runner, "wake", return_value="woken") as wake:
             result = preset_runner.tick(self.db, CONFIG, now=monday, only="patch-check")
             self.assertEqual(result["runs"][0]["last_result"], "woken")
@@ -892,10 +892,57 @@ class MoreReadinessTests(PrivateFixture):
             preset_runner.tick(self.db, CONFIG, now=monday + 60, only="patch-check")
             wake.assert_called_once()
         with mock.patch.object(steer_presets, "preset_timezone", return_value="UTC"), \
-             mock.patch.object(host_updates, "preflight", return_value=10), mock.patch.object(preset_runner, "wake") as wake:
+             mock.patch.object(host_updates, "collect", side_effect=self.live()), mock.patch.object(preset_runner, "wake") as wake:
             result = preset_runner.tick(self.db, CONFIG, now=monday + 7*86400, only="patch-check")
             self.assertEqual(result["runs"][0]["last_result"], "quiet")
             wake.assert_not_called()
+
+    def live(self, **changes):
+        """host_updates.collect as it stamps a sample, asserting that the runner holds no write lock meanwhile."""
+        def collect(*, now):
+            with closing(sqlite3.connect(self.db, timeout=0)) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.rollback()
+            return clean_row(probed_at=dt.datetime.fromtimestamp(now, dt.timezone.utc).isoformat(), **changes)
+        return collect
+
+    def test_patch_preflight_trusts_a_fresh_stored_sample_without_measuring(self):
+        self.daemon()
+        for row, rc in ((clean_row(), 10), (clean_row(reboot_required=True), 0), (clean_row(failed_units=None), 0)):
+            with self.subTest(row=row), mock.patch.object(host_updates, "collect") as collect:
+                boxes_state.write_local_box(self.root, row)
+                self.assertEqual(preset_runner.preflight("patch-check", None, self.db, NOW + 1800), rc)
+                collect.assert_not_called()
+
+    def test_patch_preflight_measures_in_memory_when_the_sample_is_missing_or_stale(self):
+        self.daemon()
+        stale = clean_row(security_upgradable_count=9)
+        for stored in (None, stale):
+            if stored:
+                boxes_state.write_local_box(self.root, stored)
+            before = {p.name: p.read_bytes() for p in self.root.glob("*boxes*")}
+            self.assertEqual(len(before) > 0, stored is not None)
+            for collect, rc in ((self.live(), 10),
+                                (self.live(security_upgradable_count=1), 0),
+                                (self.live(failed_units=1), 0),
+                                (self.live(reboot_required=True), 0),
+                                (self.live(security_upgradable_count=None), 0),  # incomplete
+                                (self.live(reboot_required=None), 0),
+                                (OSError("probe failed"), 0)):
+                with self.subTest(stored=stored is not None, rc=rc), \
+                     mock.patch.object(boxes_state, "write_local_box") as write, \
+                     mock.patch.object(host_updates, "collect", side_effect=collect) as probe:
+                    self.assertEqual(preset_runner.preflight("patch-check", None, self.db, NOW + 1801), rc)
+                    probe.assert_called_once_with(now=NOW + 1801)
+                    write.assert_not_called()
+                    self.assertEqual({p.name: p.read_bytes() for p in self.root.glob("*boxes*")}, before)
+
+    def test_the_system_view_preflight_never_measures(self):
+        with mock.patch.object(host_updates, "collect") as collect:
+            self.assertEqual(host_updates.preflight(self.root, NOW), 0)
+            boxes_state.write_local_box(self.root, clean_row())
+            self.assertEqual(host_updates.preflight(self.root, NOW), 10)
+            collect.assert_not_called()
 
     def test_doctor_json_contains_optional_readiness_without_sending(self):
         from contextlib import redirect_stdout

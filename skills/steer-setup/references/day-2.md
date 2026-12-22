@@ -12,10 +12,11 @@ merges the local row into boxes.json, preserving peers. It never refreshes packa
 indexes, upgrades or reboots. Cached package indexes can themselves be old; index
 refresh policy belongs to the OS. Unsupported platforms report null measurements.
 
-Schedule the write every 15 minutes using a user timer or LaunchAgent as below,
-substituting the host-updates command. Enable the opt-in patch-check Playbook for
-weekly review. Its preflight skips with zero tokens only when evidence is at most
-30 minutes old, security updates and failed units are zero, and reboot is false.
+Enable the opt-in patch-check Playbook for weekly review. Its preflight uses a stored
+sample at most 30 minutes old, else it measures once in memory and saves nothing. It
+skips with zero tokens only when security updates and failed units are zero and reboot
+is false. For the System view and `steer doctor`, also schedule the write every 15
+minutes using a user timer or LaunchAgent as below, substituting the host-updates command.
 Peer reachability never proves remote patch status. Choose one scheduler owner for
 built-in Playbooks; external runners with independent claims can duplicate wakes.
 
