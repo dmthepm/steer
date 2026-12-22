@@ -669,6 +669,35 @@ class DoctorTests(_Umask022, SetupTestBase):
         self.assertIn("resumes claude (CLAUDE_CONFIG_DIR)", row["detail"])
         self.assertNotIn(backup, json.dumps(checks))
 
+    def test_a_role_name_is_recorded_with_the_account_and_an_unsafe_one_refuses_the_record(self):
+        hook = herdr_recovery.hook_validator(herdr_recovery.hook_bytes())
+        home, backup, role = str(self.home), self.backup, "MB_ROLE=ops-lead"
+        env, tail = herdr_recovery.ENV, ["claude", "--resume", SESSION]
+        both = [env, "CLAUDE_CONFIG_DIR=" + backup, role, *tail]
+        self.assertEqual(hook["record_argv"](["claude"], "claude", SESSION, {}, home), tail)
+        self.assertEqual(hook["record_argv"](["claude"], "claude", SESSION, {"MB_ROLE": "ops-lead"}, home), [env, role, *tail])
+        self.assertEqual(hook["record_argv"](["claude"], "claude", SESSION,
+                                             {"MB_ROLE": "ops-lead", "CLAUDE_CONFIG_DIR": backup}, home), both)
+        for value in ("ops lead", "ops;id", "$(id)", "../ops", "/tmp/ops", "Ops", "ops\n", "a" * 65, "sk-ant-abc123",
+                      "deploy-0123456789abcdef01234567"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                hook["account_prefix"]("claude", {"MB_ROLE": value}, home)
+            self.assertFalse(hook["accepted_record"]([env, "MB_ROLE=" + value, *tail], home))
+        for argv in ([env, role, "CLAUDE_CONFIG_DIR=" + backup, *tail], [env, role, "LD_PRELOAD=/tmp/x.so", *tail]):
+            self.assertFalse(hook["accepted_record"](argv, home))
+        # Doctor still reads the CLI and account behind the longer prefix, and never prints the role.
+        self.assertEqual(herdr_recovery.record_identity([env, role, *tail], self.home), ("claude", None))
+        self.assertEqual(herdr_recovery.record_identity(both, self.home), ("claude", backup))
+        self.ready()
+        self.trust(self.work, claude=[backup])
+        self.registry(self.term("ops-one", [([env, role, *tail], self.owner("claude"))], launch=[env, role, "claude"]),
+                      self.term("ops-two", [(both, self.owner("claude", backup))], launch=both[:3] + ["claude"]),
+                      self.term("ops-three", [(both, self.owner("claude"))], launch=["claude"]))
+        checks = herdr_recovery.doctor_checks(self.env)
+        self.assertEqual([_by_id(checks, f"hc.recovery.ops-{n}")["status"] for n in ("one", "two", "three")],
+                         ["pass", "pass", "warn"])
+        self.assertNotIn("ops-lead", json.dumps(checks))
+
     def test_doctor_fails_on_a_stale_clear_or_an_unusable_helper(self):
         """Security HOLD (HS625, 21fc2e49): init kept a stale SessionEnd --clear and a 0600 helper, yet doctor passed."""
         herdr_recovery.install(self.env)

@@ -69,6 +69,10 @@ def trusted_role_card(value, root=None):
 # variable: its config follows HOME only (1.5.29 ignores GEMINI_HOME; checked in scratch 11 Dec 2026).
 ENV = '/usr/bin/env'
 ACCOUNT_VARS = {'claude': 'CLAUDE_CONFIG_DIR', 'codex': 'CODEX_HOME'}
+# The one other launch variable a record carries: the agent's role name, for every CLI. A plain slug, never a path, shell
+# text or anything shaped like a token (a known key prefix, or an unbroken run over 20 characters).
+ROLE_VAR = 'MB_ROLE'
+ROLE_SLUG = re.compile(r"(?!(?:sk|pk|rk|gh[opsur]|glpat|xox[a-z])[-_]|github_pat_|.*[a-z0-9]{21})[a-z][a-z0-9_-]{0,63}\Z")
 ACCOUNT_NAMES = {'claude': re.compile(r'\.claude(-[a-z0-9]{1,32})?\Z'), 'codex': re.compile(r'\.codex(-[a-z0-9]{1,32})?\Z')}
 
 
@@ -97,18 +101,23 @@ def account_dir(kind, value, home=None):
 
 
 def account_prefix(kind, environ=None, home=None):
-    """The `/usr/bin/env VAR=dir` prefix for this hook's own account, or [] for the default account.
-    A set but non-allowlisted value raises: a record without it would resume the wrong account.
-    The account is read from this hook's own environment, inherited from the CLI that started it, never from
+    """The `/usr/bin/env [VAR=dir] [MB_ROLE=name]` prefix for this hook's own account and role, or [] for the default
+    account with no role. A set but unsafe value raises: a record without it would resume the wrong account or role.
+    Both are read from this hook's own environment, inherited from the CLI that started it, never from
     /proc/<pid>/environ: a CLI that sets PR_SET_DUMPABLE=0 hides that file even from its own user."""
-    var = ACCOUNT_VARS.get(kind)
-    value = (os.environ if environ is None else environ).get(var) if var else None
-    if not value:
-        return []
+    environ = os.environ if environ is None else environ
     home = pwd.getpwuid(os.getuid()).pw_dir if home is None else str(home)
-    if value.rstrip('/') == os.path.join(home, '.' + kind):
-        return []
-    return [ENV, var + '=' + account_dir(kind, value, home)]
+    words = []
+    var = ACCOUNT_VARS.get(kind)
+    value = environ.get(var) if var else None
+    if value and value.rstrip('/') != os.path.join(home, '.' + kind):
+        words.append(var + '=' + account_dir(kind, value, home))
+    role = environ.get(ROLE_VAR)
+    if role:
+        if not ROLE_SLUG.match(role):
+            raise ValueError('unsafe role name')
+        words.append(ROLE_VAR + '=' + role)
+    return [ENV, *words] if words else []
 
 
 def record_argv(words, kind, session, environ=None, home=None):
@@ -116,21 +125,18 @@ def record_argv(words, kind, session, environ=None, home=None):
 
 
 def accepted_record(argv, home=None):
-    """True only for exactly what record_argv emits: [kind, ...] or [/usr/bin/env, VAR=allowlisted dir, kind, ...]."""
+    """True only for exactly what record_argv emits: [kind, ...] or
+    [/usr/bin/env, VAR=allowlisted dir and/or MB_ROLE=slug, kind, ...]."""
     try:
         if not isinstance(argv, list) or not all(isinstance(word, str) for word in argv):
             return False
         environ = {}
         rest = argv
         if argv[:1] == [ENV]:
-            if len(argv) < 5:
-                return False
-            var, equal, value = argv[1].partition('=')
-            kind = argv[2]
-            if not equal or ACCOUNT_VARS.get(kind) != var:
-                return False
-            environ = {var: value}
-            rest = argv[2:]
+            rest = argv[1:]
+            while rest and '=' in rest[0]:  # any other variable, order or repeat fails the equality below
+                key, _, environ[key] = rest[0].partition('=')
+                rest = rest[1:]
         if len(rest) < 3 or rest[0] not in ('claude', 'codex', 'agy'):
             return False
         kind = rest[0]

@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 _HERE = Path(__file__).resolve().parent
 HOOK_NAME = "hc-osc7577"
 # The reviewed hook (pinned like --herdr-skill). A different file is never installed or run.
-HOOK_SHA256 = "17064aa943a2e7b32e3182ddd22e3277f6766a1f41633ed6934aca434cf1a84f"
+HOOK_SHA256 = "43d8da1dd2e8e0ac7eb4ced0697aae3137c425000fcc3295449b32a59ab4ec51"
 MAX_CONFIG_BYTES = 256 * 1024
 MAX_REGISTRY_BYTES = 8 * 1024 * 1024
 ACCOUNT_DIR = {"claude": re.compile(r"\.claude(-[a-z0-9]{1,32})?\Z"), "codex": re.compile(r"\.codex(-[a-z0-9]{1,32})?\Z")}
@@ -511,9 +511,9 @@ def _launch(words: Any, environ: Optional[Dict[str, str]], home: Path) -> Option
 
 
 def record_identity(argv: List[str], home: Path) -> Tuple[str, Optional[str]]:
-    if argv[0] == ENV:
-        return argv[2], _normalize_account(argv[2], argv[1].partition("=")[2], home)
-    return argv[0], None
+    """(cli, account) of an accepted record, whatever its env prefix also carries (a role name)."""
+    kind, account, _ = _launch(argv, {}, home)
+    return kind, account
 
 
 def _proc_words(proc_root: Path, pid: int, name: str) -> List[str]:
