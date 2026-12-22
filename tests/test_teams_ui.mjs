@@ -811,3 +811,49 @@ test("quiet team with active in-flight work promotes header mark to working (vio
   assert.equal(atlasCard.team.status.key, "quiet", "paused waits must not promote a quiet team header");
   assert.ok(cards.indexOf(gardenCard) < cards.indexOf(atlasCard), "in-flight team sorts ahead of quiet teams");
 });
+
+test("unknown team with in-flight work or prior seen_ts stays above quiet teams; quiet ties sort by priority then recency", () => {
+  const nowMs = Date.parse("2026-12-15T12:00:00Z");
+  const nowSec = nowMs / 1000;
+  const ws = [
+    { id: "zeta", label: "Zeta", pulse: true },
+    { id: "alpha", label: "Alpha", pulse: false },
+    { id: "beta", label: "Beta", pulse: false },
+    { id: "gamma", label: "Gamma", pulse: false },
+    { id: "never", label: "Never", pulse: false },
+  ];
+  const fleet = [
+    role("alpha", "alpha-orchestrator", "done", { role_kind: "orchestrator", state_since_ts: nowSec - 3600 }),
+    role("beta", "beta-orchestrator", "done", { role_kind: "orchestrator", state_since_ts: nowSec - 420 }),
+    role("gamma", "gamma-orchestrator", "done", { role_kind: "orchestrator", state_since_ts: nowSec - 900 }),
+  ];
+  // zeta is unreachable (status null, seen_ts known) and has an active in-flight item; never has never reported.
+  const pulse = [
+    { owner: "zeta", status: null, active_count: 0, roster_count: 4, seen_ts: nowSec - 180 },
+    team("alpha", "quiet", 0, 1, { seen_ts: nowSec }),
+    team("beta", "quiet", 0, 1, { seen_ts: nowSec }),
+    team("gamma", "quiet", 0, 1, { seen_ts: nowSec }),
+  ];
+  const { teams } = core.fleetByTeam(fleet, pulse, { workspaces: ws, nowSec });
+  assert.deepEqual(teams.map((t) => t.owner), ["zeta", "beta", "gamma", "alpha", "never"],
+    "previously-seen unknown sorts above quiet; quiet sorts by recency (7m, 15m, 1h); never-seen unknown stays last");
+
+  const waiting = [{ code: "Z1", owner: "zeta", waiting_since: "2026-12-15T11:55:00Z" }];
+  const { cards } = core.agentsCards(teams, waiting, { nowMs, workspaces: ws });
+  assert.equal(cards[0].owner, "zeta");
+  assert.equal(cards[0].team.status.key, "unknown", "never fakes agent observation");
+  assert.match(cards[0].team.line, /1 in flight/);
+
+  // When zeta is quiet (healthy), priority workspace (pulse: true) leads quiet teams even if older than non-priority.
+  const fleetQuiet = [
+    role("zeta", "zeta-orchestrator", "done", { role_kind: "orchestrator", state_since_ts: nowSec - 1800 }),
+    ...fleet,
+  ];
+  const pulseQuiet = [
+    team("zeta", "quiet", 0, 1, { seen_ts: nowSec }),
+    ...pulse.slice(1),
+  ];
+  const quietOrder = core.fleetByTeam(fleetQuiet, pulseQuiet, { workspaces: ws, nowSec }).teams.map((t) => t.owner);
+  assert.deepEqual(quietOrder, ["zeta", "beta", "gamma", "alpha", "never"],
+    "priority workspace leads quiet ties, then most recently active, then never-seen last");
+});

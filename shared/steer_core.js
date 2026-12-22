@@ -2736,11 +2736,18 @@ export function fleetByTeam(fleet, pulse = [], { teamOrder = [], workspaces = []
     const own = teamOwner(ownValue(row, "owner"));
     if (own && !pulseBy.has(own)) pulseBy.set(own, row);
   }
+  const pulsePriority = new Set(
+    (Array.isArray(workspaces) ? workspaces : [])
+      .filter((w) => w && typeof w === "object" && ownValue(w, "pulse") === true)
+      .map((w) => teamOwner(ownValue(w, "id")))
+      .filter(Boolean)
+  );
   const configured = [
     ...(Array.isArray(teamOrder) ? teamOrder : []),
     ...(Array.isArray(workspaces) ? workspaces : []).map((w) => (w && typeof w === "object" ? ownValue(w, "id") : "")),
   ].map(teamOwner).filter(Boolean);
   const owners = [...new Set([...configured, ...groups.keys(), ...pulseBy.keys()])];
+  const metaByOwner = new Map();
   const teams = owners.map((owner) => {
     const list = sortFleet(groups.get(owner) || []);
     const p = pulseBy.get(owner) || null;
@@ -2752,7 +2759,8 @@ export function fleetByTeam(fleet, pulse = [], { teamOrder = [], workspaces = []
     const working = counted("active_count", list.filter((a) => fleetState(a) === "working" || fleetState(a) === "running").length);
     const roster = Math.max(working, counted("roster_count", list.length));
     const seen = p ? ownValue(p, "seen_ts") : null;
-    const seenAge = stale ? staleAgeSec : (typeof seen === "number" && Number.isFinite(seen) && seen > 0 ? Math.max(0, nowSec - seen) : NaN);
+    const seenKnown = typeof seen === "number" && Number.isFinite(seen) && seen > 0;
+    const seenAge = stale ? staleAgeSec : (seenKnown ? Math.max(0, nowSec - seen) : NaN);
     const waiting = stale ? { cards: [], total: 0 } : teamWaitingCards(p);
     // A stale snapshot says nothing about a role either: no status words and no "N quiet" from old readings.
     const rows = stale ? [] : list.map((a) => roleRowModel(a, nowSec));
@@ -2766,6 +2774,14 @@ export function fleetByTeam(fleet, pulse = [], { teamOrder = [], workspaces = []
     const line = status.key === "unknown"
       ? ["—", lastSeenText(seenAge)].filter(Boolean).join(" · ")
       : [roster ? `${working} of ${plural(roster, "agent")}` : "", status.label, quietAgeText].filter(Boolean).join(" · ");
+    // A team with known roster that stopped answering (!stale && roster > 0) sorts above quiet teams (3.5)
+    // so an unreachable busy team never sinks behind idle workspaces; unobserved 0-roster teams stay 5.
+    const sortRank = status.key === "unknown" && !stale && roster > 0 ? 3.5 : status.rank;
+    metaByOwner.set(owner, {
+      sortRank,
+      pri: pulsePriority.has(owner) ? 0 : 1,
+      quietAge: latest ? latest.idleAgeSec : Infinity,
+    });
     return {
       owner, teamName: teamLabel(owner, { row: p, agents: list, workspaces }), letter: teamLetter(owner, workspaces),
       isSystem: Boolean(sysId) && owner === sysId, pulse: p, size: list.length, status, working, roster, line,
@@ -2774,7 +2790,15 @@ export function fleetByTeam(fleet, pulse = [], { teamOrder = [], workspaces = []
       incident: stale ? null : teamIncident(p),
     };
   });
-  teams.sort((a, b) => (a.status.rank - b.status.rank) || a.teamName.localeCompare(b.teamName) || a.owner.localeCompare(b.owner));
+  teams.sort((a, b) => {
+    const ma = metaByOwner.get(a.owner);
+    const mb = metaByOwner.get(b.owner);
+    return (ma.sortRank - mb.sortRank)
+      || (ma.pri - mb.pri)
+      || (ma.quietAge - mb.quietAge)
+      || a.teamName.localeCompare(b.teamName)
+      || a.owner.localeCompare(b.owner);
+  });
   return {
     teams,
     activeCount: stale ? 0 : teams.filter((t) => t.working > 0).length,
@@ -3077,6 +3101,7 @@ export function agentsCards(teams, waiting, { nowMs = Date.now(), workspaces = [
   const cards = list.map((team, idx) => {
     const ownWorking = byOwner.get(team.owner) || [];
     let shown = team;
+    let sortRank = team.status?.rank;
     // A quiet team with active In Flight work directly inside the same card shows the working (violet) mark
     // and an honest "N in flight" line instead of contradicting the In Flight block with a grey "quiet" head.
     if (ownWorking.length > 0 && team.status && team.status.key === "quiet") {
@@ -3086,12 +3111,21 @@ export function agentsCards(teams, waiting, { nowMs = Date.now(), workspaces = [
         ? `${workingCount} of ${plural(rosterCount, "agent")} · ${ownWorking.length} in flight`
         : `${ownWorking.length} in flight`;
       shown = { ...team, status: TEAM_STATUS_BY_KEY.working, line, quietTier: "", quietAgeText: "" };
+      sortRank = TEAM_STATUS_BY_KEY.working.rank;
+    } else if (ownWorking.length > 0 && team.status && team.status.key === "unknown") {
+      // An unreachable/unknown team with active In Flight work keeps its honest unknown mark (never faking
+      // agent observation) while sorting in the working tier ahead of quiet teams.
+      const baseLine = typeof team.line === "string" && team.line ? team.line : "—";
+      shown = { ...team, line: `${baseLine} · ${ownWorking.length} in flight` };
+      sortRank = TEAM_STATUS_BY_KEY.working.rank;
+    } else if (team.status && team.status.key === "unknown" && typeof team.roster === "number" && team.roster > 0) {
+      sortRank = 3.5;
     }
-    return { owner: team.owner, team: shown, working: ownWorking, _idx: idx };
+    return { owner: team.owner, team: shown, working: ownWorking, _idx: idx, _sortRank: sortRank };
   });
   cards.sort((a, b) => {
-    const ra = a.team?.status?.rank;
-    const rb = b.team?.status?.rank;
+    const ra = a._sortRank;
+    const rb = b._sortRank;
     if (typeof ra === "number" && typeof rb === "number" && ra !== rb) return ra - rb;
     return a._idx - b._idx;
   });
