@@ -282,3 +282,116 @@ class PressureTests(unittest.TestCase):
                 steer_guards.tick(path, {}, now=36060)
                 update.assert_called_once()
                 self.assertEqual(update.call_args.kwargs["db_path"], path.resolve())
+
+    def test_business_slice_sampling_and_fail_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            policy = root / "gate-policy.json"
+            policy.write_text(json.dumps({
+                "defaults": {"orchestrator_name": "<biz>-orchestrator"},
+                "businesses": {
+                    "alpha": {"agent_uid": 2101},
+                    "bravo": {"agent_uid": 2102},
+                    "gamma": {"agent_uid": 2103},
+                },
+            }))
+            cg = root / "cgroup"
+            # alpha: 85% of 10 GiB
+            (cg / "user-2101.slice").mkdir(parents=True)
+            (cg / "user-2101.slice/memory.high").write_text(str(10 * 2**30))
+            (cg / "user-2101.slice/memory.current").write_text(str(int(8.5 * 2**30)))
+            # bravo: memory.high=max (must skip fail-closed)
+            (cg / "user-2102.slice").mkdir(parents=True)
+            (cg / "user-2102.slice/memory.high").write_text("max")
+            (cg / "user-2102.slice/memory.current").write_text(str(5 * 2**30))
+            # gamma: missing cgroup dir (must skip)
+            cfg = {
+                "local_owner": "ops",
+                "system_owner": "ops",
+                "runtime": {"single_user": False, "gate_policy_path": str(policy)},
+                "workspaces": [
+                    {"id": "ops", "kind": "system", "orchestrator": "ops-orchestrator"},
+                    {"id": "alpha", "kind": "workspace", "orchestrator": "alpha-orchestrator"},
+                    {"id": "bravo", "kind": "workspace"},
+                    {"id": "gamma", "kind": "workspace"},
+                ],
+            }
+            got = hp.sample_business_slices(cfg, cgroup_root=cg)
+            self.assertEqual(list(got.keys()), ["alpha"])
+            self.assertEqual(got["alpha"]["used_pct"], 85.0)
+            self.assertEqual(got["alpha"]["orchestrator"], "alpha-orchestrator")
+            # single_user must always skip
+            cfg_single = copy.deepcopy(cfg)
+            cfg_single["runtime"]["single_user"] = True
+            self.assertEqual(hp.sample_business_slices(cfg_single, cgroup_root=cg), {})
+
+    def test_business_slice_warning_routes_to_business_orchestrator_not_operator(self):
+        import hc_transport
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"STEER_STATE_DIR": td}):
+            root = Path(td)
+            db_path = root / "desk.db"
+            policy = root / "gate-policy.json"
+            policy.write_text(json.dumps({
+                "defaults": {"orchestrator_name": "<biz>-orchestrator"},
+                "businesses": {"alpha": {"agent_uid": 2101}, "bravo": {"agent_uid": 2102}},
+            }))
+            cg = root / "cgroup"
+            for uid, cur_gib in ((2101, 8.4), (2102, 4.0)):
+                d = cg / f"user-{uid}.slice"
+                d.mkdir(parents=True)
+                (d / "memory.high").write_text(str(10 * 2**30))
+                (d / "memory.current").write_text(str(int(cur_gib * 2**30)))
+            cfg = {
+                "local_owner": "ops",
+                "system_owner": "ops",
+                "runtime": {"single_user": False, "gate_policy_path": str(policy), "host_pressure_profile": "workstation"},
+                "workspaces": [
+                    {"id": "ops", "kind": "system", "orchestrator": "ops-orchestrator"},
+                    {"id": "alpha", "kind": "workspace", "orchestrator": "alpha-orchestrator"},
+                    {"id": "bravo", "kind": "workspace", "orchestrator": "bravo-orchestrator"},
+                ],
+            }
+            calm_host = {"ram_free_pct": 40.0, "swap_used_pct": 10.0, "memory_full_psi_pct": 0.1,
+                         "disk_used_pct": 50.0, "load_per_core": 0.5, "thermal_limit": False}
+            sent = []
+
+            def fake_deliver(_self, owner, target_agent, prompt_text, **_kw):
+                sent.append((owner, target_agent, prompt_text))
+                return hc_transport.Delivery("delivered", "")
+
+            with mock.patch.object(hp, "sample", return_value=calm_host), \
+                    mock.patch.object(hp, "deliver") as host_deliver, \
+                    mock.patch.object(hc_transport.HCTransport, "deliver", fake_deliver):
+                # Sample 1: single breach must not warn yet
+                r1 = hp.run(cfg, db_path=db_path, wake=True, now=1000, cgroup_root=cg)
+                self.assertEqual(r1["slice_warnings_due"], [])
+                self.assertEqual(sent, [])
+                # Sample 2 (+60s): sustained >=80% warns ONLY alpha-orchestrator, never operator
+                r2 = hp.run(cfg, db_path=db_path, wake=True, now=1060, cgroup_root=cg)
+                self.assertEqual(r2["slice_warnings_due"], ["alpha"])
+                self.assertEqual(r2["slice_warnings_delivered"], ["alpha"])
+                self.assertEqual(len(sent), 1)
+                self.assertEqual(sent[0][0], "alpha")
+                self.assertEqual(sent[0][1], "alpha-orchestrator")
+                self.assertIn("84%", sent[0][2])
+                host_deliver.assert_not_called()
+                # Sample 3 (+120s): inside 30-min cooldown must not resend
+                r3 = hp.run(cfg, db_path=db_path, wake=True, now=1120, cgroup_root=cg)
+                self.assertEqual(r3["slice_warnings_due"], [])
+                self.assertEqual(len(sent), 1)
+
+    def test_business_slice_busy_retries_and_corrupt_slices_state_resets(self):
+        import hc_transport
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "sample.json"
+            path.write_text(json.dumps({"sampled_at": 1000, "slices": {"alpha": {"breached": "yes"}}}))
+            self.assertEqual(hp.read_state(path), {})
+
+        slices = {"alpha": {"uid": 2101, "orchestrator": "alpha-orchestrator",
+                            "current_bytes": 9 * 2**30, "high_bytes": 10 * 2**30, "used_pct": 90.0}}
+        fake_busy = mock.Mock()
+        fake_busy.deliver.return_value = hc_transport.Delivery("busy", "working")
+        self.assertEqual(hp.deliver_slice_warnings(["alpha"], slices, config={}, transport=fake_busy), [])
+        fake_unc = mock.Mock()
+        fake_unc.deliver.return_value = hc_transport.Delivery("uncertain", "timeout")
+        self.assertEqual(hp.deliver_slice_warnings(["alpha"], slices, config={}, transport=fake_unc), ["alpha"])

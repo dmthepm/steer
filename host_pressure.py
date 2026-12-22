@@ -4,6 +4,10 @@ from __future__ import annotations
 from contextlib import closing
 import json
 import os
+try:
+    import pwd
+except ImportError:  # pragma: no cover - non-POSIX
+    pwd = None
 import re
 import shutil
 import time
@@ -20,6 +24,8 @@ PROFILES = {
 SAMPLE_SECONDS = 60
 COOLDOWN_SECONDS = 1800
 SWAP_PSI_THRESHOLD = 5.0
+SLICE_WARN_PCT = 80.0
+CGROUP_USER_SLICE_ROOT = Path("/sys/fs/cgroup/user.slice")
 METRIC_TEXT = {
     "ram_free_pct": ("RAM free", "free RAM was {value}"),
     "memory_full_psi_pct": ("Memory stall (PSI)", "memory stall reached {value}"),
@@ -192,6 +198,17 @@ def read_state(path):
                 return {}
         if not isinstance(value.get("breached_signals", []), list) or not all(isinstance(s, str) for s in value.get("breached_signals", [])):
             return {}
+        slices = value.get("slices", {})
+        if not isinstance(slices, dict):
+            return {}
+        for owner, entry in slices.items():
+            if not isinstance(owner, str) or not isinstance(entry, dict):
+                return {}
+            if type(entry.get("breached")) is not bool:
+                return {}
+            sent_at = entry.get("last_sent_at", 0)
+            if type(sent_at) not in (int, float) or not 0 <= sent_at < 1e12:
+                return {}
         return value
     except (ValueError, TypeError):
         return {}
@@ -305,7 +322,123 @@ def deliver(result, *, config, db_path):
         steer_setup.send_local_alert(daemon, owner=owner, alert=alert)
 
 
-def run(config, *, db_path, wake=False, send=False, now=None):
+def sample_business_slices(config, *, cgroup_root=CGROUP_USER_SLICE_ROOT):
+    """Read each non-local workspace's cgroup v2 user slice memory.current/memory.high.
+
+    Fail-closed: single-user setups, missing gate policy, unknown OS users, and slices without a
+    positive numeric memory.high (e.g. 'max' or unreadable) are omitted cleanly.
+    """
+    rt = (config or {}).get("runtime") or {}
+    if rt.get("single_user"):
+        return {}
+    policy_raw = rt.get("gate_policy_path")
+    if not policy_raw:
+        return {}
+    policy_path = Path(policy_raw).expanduser()
+    if not policy_path.is_file():
+        return {}
+
+    import hc_transport
+
+    local_owners = {str(x) for x in ((config or {}).get("local_owner"), (config or {}).get("system_owner")) if x}
+    out = {}
+    for ws in (config or {}).get("workspaces") or []:
+        if not isinstance(ws, dict):
+            continue
+        owner = str(ws.get("id") or "").strip()
+        if not owner or owner in local_owners or ws.get("kind") == "system":
+            continue
+        biz_cfg = hc_transport._load_gate_business_cfg(owner, policy_path)
+        if not isinstance(biz_cfg, dict):
+            continue
+        uid = None
+        raw_uid = biz_cfg.get("agent_uid")
+        if type(raw_uid) is int and raw_uid > 0:
+            uid = raw_uid
+        elif isinstance(biz_cfg.get("agent_user"), str) and biz_cfg["agent_user"] and pwd is not None:
+            try:
+                uid = pwd.getpwnam(biz_cfg["agent_user"]).pw_uid
+            except KeyError:
+                uid = None
+        if uid is None or uid <= 0:
+            continue
+        sdir = Path(cgroup_root) / f"user-{uid}.slice"
+        cur_raw = read_text(sdir / "memory.current")
+        high_raw = read_text(sdir / "memory.high")
+        if not (cur_raw.isascii() and cur_raw.isdigit() and high_raw.isascii() and high_raw.isdigit()):
+            continue
+        high = int(high_raw)
+        if high <= 0:
+            continue
+        cur = int(cur_raw)
+        orchestrator = str(ws.get("orchestrator") or biz_cfg.get("orchestrator_name") or f"{owner}-orchestrator")
+        out[owner] = {
+            "uid": uid,
+            "orchestrator": orchestrator,
+            "current_bytes": cur,
+            "high_bytes": high,
+            "used_pct": round(100.0 * cur / high, 1),
+        }
+    return out
+
+
+def advance_slices(previous_slices, slices, now, *, continuous, threshold=SLICE_WARN_PCT):
+    """Per-business sustained >=threshold check across two continuous samples with per-business cooldown."""
+    prev_map = previous_slices if isinstance(previous_slices, dict) else {}
+    next_state = {}
+    due_owners = []
+    for owner, info in slices.items():
+        prev = prev_map.get(owner) if isinstance(prev_map.get(owner), dict) else {}
+        breached = info["used_pct"] >= threshold
+        sustained = bool(continuous and breached and prev.get("breached") is True)
+        last_sent = prev.get("last_sent_at", 0)
+        if sustained and (not last_sent or now - last_sent >= COOLDOWN_SECONDS):
+            due_owners.append(owner)
+        next_state[owner] = {"breached": breached, "last_sent_at": last_sent}
+    # Preserve cooldown timestamps for recently warned slices even if transiently absent.
+    for owner, prev in prev_map.items():
+        if owner not in next_state and isinstance(prev, dict):
+            last_sent = prev.get("last_sent_at", 0)
+            if last_sent and now - last_sent < COOLDOWN_SECONDS:
+                next_state[owner] = {"breached": False, "last_sent_at": last_sent}
+    return next_state, sorted(due_owners)
+
+
+def slice_warning_text(owner, info):
+    cur_gib = info["current_bytes"] / 2**30
+    high_gib = info["high_bytes"] / 2**30
+    return (
+        f"Workspace memory warning: {owner} is at {info['used_pct']:.0f}% of its soft limit "
+        f"({cur_gib:.1f} GiB of {high_gib:.1f} GiB) across two samples. Confirm which open lanes are "
+        f"finished and close them, and hold new heavy builds until usage drops below {SLICE_WARN_PCT:g}%."
+    )
+
+
+def deliver_slice_warnings(due_owners, slices, *, config, transport=None):
+    """Warn each affected workspace's orchestrator directly via its gate; never alert the operator."""
+    if not due_owners:
+        return []
+    if transport is None:
+        import hc_transport
+        rt = (config or {}).get("runtime") or {}
+        policy_raw = rt.get("gate_policy_path")
+        transport = hc_transport.HCTransport(
+            local_owner=(config or {}).get("local_owner"),
+            single_user=bool(rt.get("single_user")),
+            gate_policy_path=Path(policy_raw).expanduser() if policy_raw else None,
+        )
+    sent = []
+    for owner in due_owners:
+        info = slices.get(owner)
+        if not info:
+            continue
+        delivery = transport.deliver(owner, info["orchestrator"], slice_warning_text(owner, info))
+        if getattr(delivery, "status", None) in ("delivered", "uncertain"):
+            sent.append(owner)
+    return sent
+
+
+def run(config, *, db_path, wake=False, send=False, now=None, cgroup_root=CGROUP_USER_SLICE_ROOT):
     import watchdog_heartbeat as private_state
 
     now = time.time() if now is None else now
@@ -316,18 +449,39 @@ def run(config, *, db_path, wake=False, send=False, now=None):
         old = read_state(path)
         profile = active_profile(config)
         metrics = sample()
+        slices = sample_business_slices(config, cgroup_root=cgroup_root)
         state, due = advance(old, metrics, profile, now)
-        result = {"ok": True, "sampled_at": now, "profile": profile, "thresholds": PROFILES[profile], "metrics": metrics,
-                  "breached_signals": breaches(metrics, profile), "sustained_signals": state.get("sustained_signals", []),
-                  "notification_due": due, "delivered": False}
+        slice_due = []
+        slice_delivered = []
         if state is not old:
+            last = old.get("sampled_at", 0)
+            continuous = SAMPLE_SECONDS <= now - last <= SAMPLE_SECONDS * 3 and old.get("profile") == profile
+            slice_state, slice_due = advance_slices(old.get("slices", {}), slices, now, continuous=continuous)
             counters = process_counters()
             if due:
-                result["top_processes"] = top_processes(counters, old.get("processes", {}), now - old.get("sampled_at", now))
+                result_top = top_processes(counters, old.get("processes", {}), now - old.get("sampled_at", now))
+            else:
+                result_top = None
+            result = {"ok": True, "sampled_at": now, "profile": profile, "thresholds": PROFILES[profile], "metrics": metrics,
+                      "breached_signals": breaches(metrics, profile), "sustained_signals": state.get("sustained_signals", []),
+                      "notification_due": due, "delivered": False,
+                      "slices": slices, "slice_warnings_due": slice_due, "slice_warnings_delivered": slice_delivered}
+            if due:
+                result["top_processes"] = result_top
                 if wake or send:
                     deliver(result, config=config, db_path=db_path)
                     state["last_sent_at"] = now
                     result["delivered"] = True
+            if slice_due and (wake or send):
+                slice_delivered = deliver_slice_warnings(slice_due, slices, config=config)
+                for owner in slice_delivered:
+                    slice_state[owner]["last_sent_at"] = now
+                result["slice_warnings_delivered"] = slice_delivered
+            state["slices"] = slice_state
             state["processes"] = counters
             private_state.write_private_json(path, state)
-        return result
+            return result
+        return {"ok": True, "sampled_at": now, "profile": profile, "thresholds": PROFILES[profile], "metrics": metrics,
+                "breached_signals": breaches(metrics, profile), "sustained_signals": state.get("sustained_signals", []),
+                "notification_due": due, "delivered": False,
+                "slices": slices, "slice_warnings_due": [], "slice_warnings_delivered": []}
