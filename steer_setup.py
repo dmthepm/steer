@@ -1826,18 +1826,20 @@ def check_shared_release(env: Env) -> Optional[Dict[str, str]]:
     return check("shared.release", "pass", f"{label} matches this install ({compared} files compared)")
 
 
-def _parse_proc_net(text: str, v6: bool, port: int) -> List[str]:
-    """Return local addresses LISTENing on port from /proc/net/tcp{,6}."""
+def _parse_proc_net(text: str, v6: bool, port: int) -> Tuple[List[str], bool]:
+    """Local addresses LISTENing on port from /proc/net/tcp{,6}, and whether every row could be read."""
     addrs: List[str] = []
-    for line in text.splitlines()[1:]:
+    lines = text.splitlines()
+    complete = bool(lines)  # the kernel always writes a header line
+    local_re = re.compile(r"([0-9A-Fa-f]{%d}):([0-9A-Fa-f]{4})" % (32 if v6 else 8))
+    for line in lines[1:]:
         parts = line.split()
-        if len(parts) < 4 or parts[3] != "0A":
+        local = local_re.fullmatch(parts[1]) if len(parts) >= 4 else None
+        if local is None or not re.fullmatch(r"[0-9A-Fa-f]{2}", parts[3]):
+            complete = False
             continue
-        try:
-            hexaddr, hexport = parts[1].split(":")
-        except ValueError:
-            continue
-        if int(hexport, 16) != port:
+        hexaddr, hexport = local.groups()
+        if parts[3].upper() != "0A" or int(hexport, 16) != port:
             continue
         if not v6:
             b = bytes.fromhex(hexaddr)[::-1]
@@ -1848,30 +1850,42 @@ def _parse_proc_net(text: str, v6: bool, port: int) -> List[str]:
             import ipaddress
 
             addrs.append(str(ipaddress.IPv6Address(words)))
-    return addrs
+    return addrs, complete
 
 
-def listening_addresses(env: Env, port: int) -> Optional[List[str]]:
-    """Addresses bound to port, or None if they cannot be read on this OS."""
-    if env.system == "Linux" and (env.proc_root / "net/tcp").exists():
+def listening_addresses(env: Env, port: int) -> Tuple[Optional[List[str]], List[str]]:
+    """Addresses bound to port (None if they cannot be listed on this OS), and the /proc/net tables that exist but
+    could not be read in full. A table that is absent (IPv6 turned off) has no listeners to miss."""
+    if env.system == "Linux":
         addrs: List[str] = []
+        unread: List[str] = []
         for name, v6 in (("net/tcp", False), ("net/tcp6", True)):
             try:
-                addrs += _parse_proc_net((env.proc_root / name).read_text(), v6, port)
-            except OSError:
+                text = (env.proc_root / name).read_text(encoding="utf-8", errors="replace")
+            except FileNotFoundError:
+                if not v6:
+                    break  # no /proc/net here: list the listeners with lsof instead
                 continue
-        return addrs
+            except OSError:
+                unread.append(name)
+                continue
+            found, complete = _parse_proc_net(text, v6, port)
+            addrs += found
+            if not complete:
+                unread.append(name)
+        else:
+            return addrs, unread
     if env.which("lsof"):
         rc, outp = env.run_quiet(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN"])
         if rc not in (0, 1):
-            return None
+            return None, []
         addrs = []
         for line in outp.splitlines()[1:]:
             m = re.search(r"\s(\S+):(\d+)\s+\(LISTEN\)", line)
             if m and int(m.group(2)) == port:
                 addrs.append(m.group(1).strip("[]").replace("*", "0.0.0.0"))
-        return addrs
-    return None
+        return addrs, []
+    return None, []
 
 
 def is_loopback_addr(addr: str) -> bool:
@@ -1912,6 +1926,21 @@ def deck_processes(env: Env) -> List[Tuple[int, List[str], Optional[Dict[str, st
     return procs
 
 
+def check_linger(env: Env) -> Optional[Dict[str, str]]:
+    """Does this account's systemd manager, and so Steer's user units, start at boot and outlive a logout? Asks about
+    the current account only; None without loginctl. Never prints loginctl's output or the account name."""
+    if not env.which("loginctl"):
+        return None
+    rc, outp = env.run_quiet(["loginctl", "show-user", str(env.uid), "-p", "Linger", "--value"], timeout=5)
+    linger = outp.strip() if rc == 0 else ""
+    if linger == "yes":
+        return check("service.linger", "pass", "linger on: user services start at boot and survive logout")
+    fix = "sudo loginctl enable-linger <user>, for the account that runs Steer (docs/HOME-LAB.md)"
+    if linger == "no":
+        return check("service.linger", "warn", "linger off: Steer stops at logout and does not start at boot", fix)
+    return check("service.linger", "warn", "linger unknown: loginctl gave no usable answer for this account", fix)
+
+
 def phase_service(env: Env, port: int, target: Optional[DeckTarget] = None) -> List[Dict[str, str]]:
     out: List[Dict[str, str]] = []
     target = target or deck_target(env, port)
@@ -1937,6 +1966,9 @@ def phase_service(env: Env, port: int, target: Optional[DeckTarget] = None) -> L
         else:
             state = f"{deck_unit}: {en.strip() or 'unknown'}/{ac.strip() or 'unknown'}; {sync_timer} {'active' if rc_t == 0 else 'inactive'}"
             out.append(check("service.unit", "fail", state, f"systemctl --user daemon-reload && systemctl --user enable --now {deck_unit} {sync_timer}"))
+        linger = check_linger(env)
+        if linger is not None:
+            out.append(linger)
 
     # argv/env hygiene: token only via --token-file
     leaks: List[str] = []
@@ -1959,9 +1991,13 @@ def phase_service(env: Env, port: int, target: Optional[DeckTarget] = None) -> L
         out.append(check("service.argv", "pass", f"no --token or DESK_DECK_TOKEN in: {files}; argv of {len(procs)} "
                          f"deck_pwa.py process(es); environment of {envs}"))
 
-    addrs = listening_addresses(env, port)
+    addrs, unread = listening_addresses(env, port)
     if addrs is None:
         out.append(check("service.listen", "warn", f"cannot list listeners on port {port} here", "check the server binds 127.0.0.1 only"))
+    elif unread and all(is_loopback_addr(a) for a in addrs):
+        seen = f"only loopback seen ({', '.join(sorted(set(addrs)))})" if addrs else "no listener seen"
+        out.append(check("service.listen", "warn", f"port {port} unverified: {seen}, but /proc/{' and /proc/'.join(unread)} "
+                         "could not be read in full", f"check the server binds 127.0.0.1 only: ss -Hltn 'sport = :{port}'"))
     elif not addrs:
         out.append(check("service.listen", "fail", f"nothing listening on port {port}", "start the service (see service.unit)"))
     elif all(is_loopback_addr(a) for a in addrs):
@@ -2201,6 +2237,33 @@ def phase_phone(env: Env) -> List[Dict[str, str]]:
     return out
 
 
+def check_hc_boot(env: Env) -> Optional[Dict[str, str]]:
+    """Is the operator's own hc-boot.service (references/multi-user.md) set to start Herdr at boot? Reads its settings
+    and last result only, which never proves a cold boot. None without systemctl."""
+    if not env.which("systemctl"):
+        return None
+    rc, outp = env.run_quiet(["systemctl", "--user", "show", "hc-boot.service",
+                              "-p", "LoadState", "-p", "UnitFileState", "-p", "Result"])
+    props = dict(line.split("=", 1) for line in outp.splitlines() if "=" in line) if rc == 0 else {}
+    load, enabled, result = (props.get(k, "").strip() for k in ("LoadState", "UnitFileState", "Result"))
+    # LoadState first: systemd reports Result=success for a unit that does not exist.
+    if not load:
+        detail = "hc-boot.service could not be read"
+    elif load == "not-found":
+        detail = "no hc-boot.service: after a reboot nothing here starts Herdr before you open it"
+    elif load != "loaded":
+        detail = "hc-boot.service exists but systemd cannot load it"
+    elif enabled != "enabled":  # enabled-runtime is gone after a reboot
+        detail = "hc-boot.service is not enabled, so it does not run at boot"
+    elif result != "success":
+        detail = "hc-boot.service failed the last time it ran" if result else "hc-boot.service has no readable result"
+    else:
+        return check("hc.boot", "pass", "hc-boot.service enabled, no failure recorded (only a real reboot, checked "
+                                        "before any hc command, proves a cold boot)")
+    return check("hc.boot", "warn", detail, "ignore if your own unit starts hc; otherwise follow "
+                                            "references/multi-user.md section 2 (checklist: docs/HOME-LAB.md)")
+
+
 def phase_herdr(env: Env) -> List[Dict[str, str]]:
     out: List[Dict[str, str]] = []
     if not env.which("hc"):
@@ -2231,7 +2294,13 @@ def phase_herdr(env: Env) -> List[Dict[str, str]]:
         elif keeps_after_logout is True:
             out.append(check("hc.server", "pass", "hc server running (survives logout; cold-boot startup is managed by the host)"))
         else:
-            out.append(check("hc.server", "pass", "hc server running (logout persistence unknown)"))
+            out.append(check("hc.server", "warn",
+                             "hc server running, but whether it survives logout could not be confirmed",
+                             "update hc, then check keeps_running_after_logout in hc server status --json"))
+    if env.system == "Linux":
+        boot = check_hc_boot(env)
+        if boot is not None:
+            out.append(boot)
     cfg, err = load_config_for_doctor(env)
     if cfg is None:
         out.append(check("hc.orchestrators", "fail", f"no readable config ({err})", "steer init"))
@@ -3216,6 +3285,12 @@ def check_optional_readiness(env, cfg, *, now=None, expect=None):
             detail=("local patch evidence fresh and complete" if r.verified
                     else "local patch evidence stale, missing or unknown") + f" ({r.state})",
             fix="schedule steer host-updates --write every 15 minutes"))
+    # What a fresh sample says, apart from how fresh it is. A stale or incomplete one is never called clean.
+    if evidence["fresh"] and evidence["attention"]:
+        out.append(check("host-updates.attention", "warn", "; ".join(evidence["attention"]),
+                         "review with steer host-updates --json, then patch or reboot in a window you choose"))
+    elif evidence["clean"]:
+        out.append(check("host-updates.attention", "pass", "no reboot pending, security updates or failed units"))
     unreadable_fix = "restore read access to the Steer database (desk.db) and rerun steer doctor"
     db_present = os.path.lexists(env.paths.db)
     conn = _db_ro(env.paths.db)

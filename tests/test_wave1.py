@@ -778,6 +778,39 @@ class DoctorReadinessTests(PrivateFixture):
         path.write_text(json.dumps({"taken_at": now, "auth_state": "signed_out", "stale": True}))
         self.assertEqual(self.checks(env)["quota.codex"]["status"], "warn")
 
+    def test_fresh_host_sample_content_warns_apart_from_its_freshness(self):
+        env = self.env()
+        now = dt.datetime.now(dt.timezone.utc)
+
+        def rows(expect=None, age=0, **changes):
+            boxes_state.write_local_box(self.root, clean_row(probed_at=(now - dt.timedelta(seconds=age)).isoformat(), **changes))
+            with mock.patch.object(steer_setup, "check_routes", return_value=[]):
+                found = steer_setup.check_optional_readiness(env, CONFIG, now=now.timestamp(), expect=expect)
+            by_id = {row["id"]: row for row in found}
+            return by_id["host-updates.freshness"], by_id.get("host-updates.attention")
+
+        self.assertNotIn("host-updates.attention", self.checks(env), "no sample is not a clean box")
+        fresh, attention = rows()
+        self.assertEqual((fresh["status"], attention["status"]), ("pass", "pass"))
+        for changes, want in (({"reboot_required": True}, "reboot pending"),
+                              ({"security_upgradable_count": 1}, "1 security update"),
+                              ({"failed_units": 3}, "3 failed units"),
+                              ({"reboot_required": True, "security_upgradable_count": 2, "failed_units": 1},
+                               "reboot pending; 2 security updates; 1 failed unit")):
+            for expect in (None, ["host-updates.freshness"]):
+                with self.subTest(changes=changes, expect=expect):
+                    dirty, attention = rows(expect, **changes)
+                    self.assertEqual((attention["status"], attention["detail"]), ("warn", want))
+                    self.assertEqual((dirty["status"], dirty["state"], dirty["detail"]),
+                                     ("pass", "verified", fresh["detail"]), "freshness judges age and completeness only")
+        # Stale evidence says nothing either way; incomplete evidence reports what it knows and is never clean.
+        self.assertIsNone(rows(age=1801)[1])
+        self.assertIsNone(rows(age=1801, reboot_required=True)[1])
+        self.assertIsNone(rows(security_upgradable_count=None)[1])
+        self.assertEqual(rows(security_upgradable_count=None, reboot_required=True)[1]["detail"], "reboot pending")
+        with self.assertRaises(argparse.ArgumentTypeError):
+            steer_setup.expect_check_id("host-updates.attention")
+
     def test_interrupted_running_never_replayed_and_last_useful_outcome(self):
         daemon = self.daemon()
         for pid in steer_presets.PRESET_IDS:

@@ -25,7 +25,7 @@ For an unattended Linux box that must bring agents back after a reboot before an
    ```bash
    sudo loginctl enable-linger <operator-user> <workspace-user>
    ```
-   Verify `steer doctor --phase herdr` reports `hc.server` passing with logout survival (`keeps_running_after_logout=true` from `hc server status --json`).
+   Verify `steer doctor --phase herdr` reports `hc.server` passing with logout survival (`keeps_running_after_logout=true` from `hc server status --json`), and `steer doctor --phase service` reports `service.linger` passing.
 2. **Add a minimal persistent user boot unit** in each account at `~/.config/systemd/user/hc-boot.service`:
    ```ini
    # Omit After=default.target to avoid an ordering cycle with WantedBy=default.target.
@@ -46,6 +46,7 @@ For an unattended Linux box that must bring agents back after a reboot before an
    ```bash
    systemctl --user daemon-reload && systemctl --user enable hc-boot.service
    ```
+   `steer doctor --phase herdr` then reports `hc.boot` passing. It reads the unit's settings and last result, which is not proof of a cold boot: step 4 is.
    (If you also keep a manifest launcher for missing roles such as Codex or Antigravity terminals that cannot be proven read-only, point `ExecStart` at that launcher instead; leave existing terminals alone and never kill a live shell.)
 3. **Opt into the resume hook once per account** (for Claude Code and Codex `--keep` terminals):
    ```bash

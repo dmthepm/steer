@@ -409,12 +409,118 @@ class DoctorServiceTests(SetupTestBase):
 
     def test_proc_net_parsing(self) -> None:
         self.assertEqual(steer_setup._parse_proc_net("h\n 0: 0100007F:2253 0:0 0A\n 1: 00000000:2253 0:0 0A\n 2: 0100007F:2253 0:0 01\n", False, 8787),
-                         ["127.0.0.1", "0.0.0.0"])
+                         (["127.0.0.1", "0.0.0.0"], True))
         v6 = "h\n 0: 00000000000000000000000001000000:2253 0:0 0A\n 1: 00000000000000000000000000000000:2253 0:0 0A\n"
-        self.assertEqual(steer_setup._parse_proc_net(v6, True, 8787), ["::1", "::"])
+        self.assertEqual(steer_setup._parse_proc_net(v6, True, 8787), (["::1", "::"], True))
         self.assertTrue(steer_setup.is_loopback_addr("::1"))
         self.assertFalse(steer_setup.is_loopback_addr("0.0.0.0"))
         self.assertFalse(steer_setup.is_loopback_addr("100.64.1.2"))
+
+    def test_proc_net_malformed_rows_are_reported_and_good_rows_kept(self) -> None:
+        good = " 0: 00000000:2253 0:0 0A\n"
+        for bad in (" 1: 0100007F:2253\n", " 1: 0100007F-2253 0:0 0A\n", " 1: 0100007F:XYZW 0:0 0A\n",
+                    " 1: 01:2253 0:0 0A\n", " 1: 0100007F:2253 0:0 LISTEN\n", "\n"):
+            with self.subTest(row=bad):
+                self.assertEqual(steer_setup._parse_proc_net("h\n" + bad + good, False, 8787), (["0.0.0.0"], False))
+        self.assertEqual(steer_setup._parse_proc_net("", False, 8787), ([], False))
+
+    LOOP4 = ("0100007F", 8787, "0A")
+    LOOP6 = ("00000000000000000000000001000000", 8787, "0A")
+
+    def _listen_row(self, unreadable=(), **kw):
+        """The service.listen row, with some /proc/net tables raising the given error on read."""
+        real = Path.read_text
+
+        def read_text(path, *a, **k):
+            if path.parent == self.proc_root / "net" and path.name in unreadable:
+                raise unreadable[path.name]
+            return real(path, *a, **k)
+
+        with mock.patch.object(Path, "read_text", read_text):
+            return _by_id(steer_setup.phase_service(self.make_env(run=self._systemctl_ok, **kw), 8787), "service.listen")
+
+    def test_listen_passes_only_when_every_present_table_was_read(self) -> None:
+        self._listen(v4=[self.LOOP4], v6=[self.LOOP6])
+        row = self._listen_row()
+        self.assertEqual((row["status"], row["detail"]), ("pass", "port 8787 on loopback only (127.0.0.1, ::1)"))
+        # IPv6 turned off: the table does not exist, so there is nothing to miss.
+        (self.proc_root / "net/tcp6").unlink()
+        row = self._listen_row()
+        self.assertEqual((row["status"], row["detail"]), ("pass", "port 8787 on loopback only (127.0.0.1)"))
+
+    def test_listen_warns_when_a_present_table_cannot_be_read(self) -> None:
+        self._listen(v4=[self.LOOP4])
+        for name, error in (("tcp6", PermissionError(13, "SECRET-PATH")), ("tcp6", OSError(5, "SECRET-PATH")),
+                            ("tcp", PermissionError(13, "SECRET-PATH"))):
+            with self.subTest(table=name, error=type(error).__name__):
+                row = self._listen_row({name: error})
+                self.assertEqual(row["status"], "warn")
+                self.assertIn(f"/proc/net/{name} could not be read in full", row["detail"])
+                self.assertNotIn("SECRET-PATH", json.dumps(row))
+        self.assertIn("no listener seen", row["detail"], "an unread table is not proof that nothing listens")
+        (self.proc_root / "net/tcp6").write_text("  sl  local_address rem_address   st\n   0: garbage\n")
+        row = self._listen_row()
+        self.assertEqual(row["status"], "warn")
+        self.assertIn("only loopback seen (127.0.0.1)", row["detail"])
+
+    def test_listen_still_fails_on_a_public_listener_beside_an_unread_table(self) -> None:
+        self._listen(v4=[("00000000", 8787, "0A")])
+        row = self._listen_row({"tcp6": PermissionError()})
+        self.assertEqual(row["status"], "fail")
+        self.assertIn("0.0.0.0", row["detail"])
+        # A public row beside a malformed one in the same table counts too.
+        (self.proc_root / "net/tcp").write_text("h\n 0: garbage\n 1: 00000000:2253 0:0 0A\n")
+        self.assertEqual(self._listen_row()["status"], "fail")
+
+    def test_listen_falls_back_to_lsof_without_proc_net(self) -> None:
+        listing = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\npython 1 me 3u IPv4 0 0t0 TCP {}:8787 (LISTEN)\n"
+        for system in ("Darwin", "Linux"):
+            if system == "Linux":
+                (self.proc_root / "net/tcp").unlink()
+            for address, status in (("127.0.0.1", "pass"), ("*", "fail")):
+                with self.subTest(system=system, address=address):
+                    env = self.make_env(system=system, tools=("lsof",), run=lambda argv, **_k: _proc(0, listing.format(address)))
+                    self.assertEqual(_by_id(steer_setup.phase_service(env, 8787), "service.listen")["status"], status)
+        self.assertEqual(steer_setup.listening_addresses(self.make_env(tools=()), 8787), (None, []))
+
+    def _linger_rows(self, reply, *, tools=("loginctl",), system="Linux"):
+        seen = []
+
+        def run(argv, **kw):
+            if argv[0] != "loginctl":
+                return self._systemctl_ok(argv)
+            seen.append((list(argv), kw.get("timeout")))
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        checks = steer_setup.phase_service(self.make_env(run=run, tools=tools, system=system, uid=4321), 8787)
+        return [c for c in checks if c["id"] == "service.linger"], seen
+
+    def test_service_linger_yes_no_and_unknown(self) -> None:
+        self._write_unit("steer.service", "[Service]\nExecStart=/bin/true\n")
+        (row,), seen = self._linger_rows(_proc(0, "yes\n"))
+        self.assertEqual(row["status"], "pass")
+        self.assertEqual(seen, [(["loginctl", "show-user", "4321", "-p", "Linger", "--value"], 5)])
+        (row,), _ = self._linger_rows(_proc(0, "no\n"))
+        self.assertEqual(row["status"], "warn")
+        self.assertIn("linger off", row["detail"])
+        self.assertIn("sudo loginctl enable-linger <user>", row["fix"])
+        self.assertIn("docs/HOME-LAB.md", row["fix"])
+        for reply in (_proc(1, "yes\n"), _proc(0, ""), _proc(0, "alice-private maybe\n"),
+                      subprocess.TimeoutExpired("loginctl alice-private", 5), OSError("alice-private")):
+            with self.subTest(reply=reply):
+                (row,), _ = self._linger_rows(reply)
+                self.assertEqual(row["status"], "warn")
+                self.assertIn("linger unknown", row["detail"])
+                self.assertNotIn("alice-private", json.dumps(row))
+
+    def test_service_linger_is_skipped_where_it_does_not_apply(self) -> None:
+        # No systemd user unit, then no loginctl, then macOS: no row and no probe.
+        self.assertEqual(self._linger_rows(_proc(0, "no\n")), ([], []))
+        self._write_unit("steer.service", "[Service]\nExecStart=/bin/true\n")
+        self.assertEqual(self._linger_rows(_proc(0, "no\n"), tools=()), ([], []))
+        self.assertEqual(self._linger_rows(_proc(0, "no\n"), system="Darwin"), ([], []))
 
     def test_service_passes_against_live_loopback_server(self) -> None:
         self.init(service=True, port=18002)
@@ -882,7 +988,7 @@ class DoctorExposePhoneHerdrTests(SetupTestBase):
         def run(argv, **_k):
             if argv[:2] == ["hc", "get"]:
                 return _proc(0 if argv[2] == "ops-orchestrator" else 1)
-            return _proc(0)
+            return _proc(0, json.dumps({"keeps_running_after_logout": True}))
 
         checks = steer_setup.phase_herdr(self.make_env(run=run))
         self.assertEqual(_by_id(checks, "hc.server")["status"], "pass")
@@ -955,8 +1061,9 @@ class DoctorExposePhoneHerdrTests(SetupTestBase):
         for payload, want_status, want_substr in (
             (json.dumps({"keeps_running_after_logout": True, "logout_linger_user": "alice"}), "pass", "survives logout"),
             (json.dumps({"keeps_running_after_logout": False, "logout_linger_user": "alice"}), "warn", "stops after logout"),
-            (json.dumps({"keeps_running_after_logout": None}), "pass", "logout persistence unknown"),
-            ("running", "pass", "logout persistence unknown"),
+            (json.dumps({"keeps_running_after_logout": None}), "warn", "could not be confirmed"),
+            (json.dumps({"version": "0.0.1"}), "warn", "could not be confirmed"),
+            ("running", "warn", "could not be confirmed"),
         ):
             with self.subTest(payload=payload):
                 def run(argv, _p=payload, **_k):
@@ -966,8 +1073,57 @@ class DoctorExposePhoneHerdrTests(SetupTestBase):
                 row = _by_id(steer_setup.phase_herdr(self.make_env(run=run)), "hc.server")
                 self.assertEqual(row["status"], want_status)
                 self.assertIn(want_substr, row["detail"])
-                if want_status == "warn":
+                if "stops after logout" in want_substr:
                     self.assertIn("loginctl enable-linger alice", row["fix"])
+
+    def _boot_rows(self, reply, *, tools=("hc", "systemctl"), system="Linux"):
+        seen = []
+
+        def run(argv, **_k):
+            if argv[0] != "systemctl":
+                return _proc(0, json.dumps({"keeps_running_after_logout": True}))
+            seen.append(list(argv))
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        checks = steer_setup.phase_herdr(self.make_env(run=run, tools=tools, system=system))
+        return [c for c in checks if c["id"] == "hc.boot"], seen
+
+    def test_hc_boot_unit_is_judged_by_load_state_before_result(self) -> None:
+        self.init(workspace=["ops:Ops:ops-orchestrator"])
+
+        def show(load, enabled, result):
+            return _proc(0, f"LoadState={load}\nUnitFileState={enabled}\nResult={result}\n")
+
+        (row,), seen = self._boot_rows(show("loaded", "enabled", "success"))
+        self.assertEqual(row["status"], "pass")
+        self.assertIn("only a real reboot", row["detail"])
+        self.assertEqual(seen, [["systemctl", "--user", "show", "hc-boot.service",
+                                 "-p", "LoadState", "-p", "UnitFileState", "-p", "Result"]])
+        for reply, want in ((show("not-found", "", "success"), "no hc-boot.service"),  # what systemd says when missing
+                            (show("not-found", "enabled", "success"), "no hc-boot.service"),
+                            (show("masked", "masked", "success"), "cannot load"),
+                            (show("loaded", "disabled", "success"), "not enabled"),
+                            (show("loaded", "enabled-runtime", "success"), "not enabled"),
+                            (show("loaded", "enabled", "exit-code"), "failed the last time"),
+                            (_proc(0, "LoadState=loaded\nUnitFileState=enabled\n"), "no readable result"),
+                            (_proc(0, "garbage"), "could not be read"),
+                            (_proc(1, "LoadState=loaded\nUnitFileState=enabled\nResult=success\n"), "could not be read"),
+                            (subprocess.TimeoutExpired("SECRET", 10), "could not be read")):
+            with self.subTest(want=want, reply=reply):
+                (row,), _ = self._boot_rows(reply)
+                self.assertEqual(row["status"], "warn")
+                self.assertIn(want, row["detail"])
+                self.assertIn("ignore if your own unit starts hc", row["fix"])
+                self.assertIn("references/multi-user.md", row["fix"])
+                self.assertNotIn("SECRET", json.dumps(row))
+
+    def test_hc_boot_is_skipped_without_systemd(self) -> None:
+        self.init(workspace=["ops:Ops:ops-orchestrator"])
+        bad = _proc(0, "LoadState=not-found\nUnitFileState=\nResult=success\n")
+        self.assertEqual(self._boot_rows(bad, system="Darwin"), ([], []))
+        self.assertEqual(self._boot_rows(bad, tools=("hc",)), ([], []))
 
     def test_multi_user_reference_doc_exists_and_is_linked(self) -> None:
         ref = ROOT / "skills/steer-setup/references/multi-user.md"

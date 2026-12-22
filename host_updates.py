@@ -73,7 +73,17 @@ def local_evidence(state, now):
     fresh = age is not None and -300 <= age <= MAX_AGE
     complete = all(type(row.get(k)) is int for k in ("upgradable_count", "security_upgradable_count", "failed_units")) and type(row.get("reboot_required")) is bool
     clean = fresh and complete and row["security_upgradable_count"] == 0 and row["failed_units"] == 0 and row["reboot_required"] is False
-    return {"fresh": fresh, "age_seconds": age, "clean": clean, "complete": complete}
+    return {"fresh": fresh, "age_seconds": age, "clean": clean, "complete": complete, "attention": attention(row)}
+
+
+def attention(row):
+    """What a sample says needs the operator, as short phrases. Unknown values say nothing; they are not clean."""
+    items = ["reboot pending"] if row.get("reboot_required") is True else []
+    for key, noun in (("security_upgradable_count", "security update"), ("failed_units", "failed unit")):
+        count = row.get(key)
+        if type(count) is int and count > 0:
+            items.append(f"{count} {noun}{'' if count == 1 else 's'}")
+    return items
 
 
 def preflight(directory, now):
