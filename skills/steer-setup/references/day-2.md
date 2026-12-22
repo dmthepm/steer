@@ -112,11 +112,12 @@ its Watch the same `STEER_STATE_DIR` setting, including when both use the defaul
 
 ```sh
 state_dir="${STEER_STATE_DIR:-$HOME/.local/state/desk}"
-WATCH_STATE="$state_dir/backup-age.active" python3 /absolute/path/to/watch-age.py backup-age "$state_dir/backup-success" 86400
+WATCH_STATE="$state_dir/backup-age.active" python3 /absolute/path/to/watch-age.py backup-age "$state_dir/backup-success" 129600
 WATCH_STATE="$HOME/.local/state/desk/timer-overdue.active" python3 /absolute/path/to/watch-age.py timer-overdue "$HOME/.local/state/desk/reading-fetch-success" 43200
 ```
 
-The second Watch alerts after two 12-hour periods without useful work. Update the
+The first Watch allows a daily backup 36 hours, so it does not trip while the next
+backup is still running. The second alerts after two 12-hour periods without useful work. Update the
 marker only after success; use separate keys/state files for additional jobs.
 Run the Watch independently of the job it monitors. Linux timer inspection with
 `systemctl --user show UNIT.timer -p LastTriggerUSec -p NextElapseUSecRealtime`
@@ -177,6 +178,17 @@ lanes in separate systemd scopes with operator-chosen MemoryHigh/MemoryMax; insp
 actual ControlGroup and effective limits. A standing role's OOM preference alone
 cannot protect it when every agent shares one killable cgroup. Keep admission and
 heavy-build serialization outside Steer core. Host pressure alerts are advisory.
+
+An OOM drop-in (`ManagedOOMPreference=avoid` in
+`~/.config/systemd/user/hc-hold-.service.d/10-oom.conf`) helps only when all three hold:
+
+- `systemctl is-active systemd-oomd` prints `active`. A default Ubuntu Server does not
+  install it.
+- Heavy jobs run under their own memory caps. The setting is a preference, so the only
+  candidate left can still be killed.
+- Herdr was recreated after the change, with `hc server stop` then `hc server start`, or a
+  reboot. `hc server restart` keeps the old unit. Stopping ends running programs, so
+  drain agents first.
 
 Choose disk-backed private scratch for large tests/builds/browser profiles. Check
 `findmnt -T PATH`, `df -h PATH`, `df -i PATH` and applicable quotas. Set TMPDIR only

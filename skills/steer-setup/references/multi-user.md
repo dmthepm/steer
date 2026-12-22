@@ -34,12 +34,14 @@ For an unattended Linux box that must bring agents back after a reboot before an
 
    [Service]
    Type=oneshot
-   ExecStart=/usr/bin/env hc server status
+   ExecStart=%h/.local/bin/hc server status
    RemainAfterExit=yes
 
    [Install]
    WantedBy=default.target
    ```
+   `%h/.local/bin/hc` is the per-user install. For a shared install, use the absolute path you verified (for example `/usr/local/bin/hc`). Do not use `/usr/bin/env hc`: a boot service does not search `~/.local/bin`, so it exits 127.
+
    Enable it as that user:
    ```bash
    systemctl --user daemon-reload && systemctl --user enable hc-boot.service
@@ -49,10 +51,12 @@ For an unattended Linux box that must bring agents back after a reboot before an
    ```bash
    steer init --herdr-recovery
    ```
-   Then start a fresh agent session once (`claude --continue` or `codex resume --last`) so the hook emits an OSC 7577 resume record. Antigravity readiness is not modelled in Steer yet, and Codex effective hooks cannot be proven read-only — ignore those informational warnings rather than re-running `steer init --herdr-recovery`.
+   Then restart each agent once (`claude --resume <session-id>` or `codex resume --last`) so the hook emits an OSC 7577 resume record. Name the Claude session: in a folder several agents share, `--continue` can pick the wrong conversation. Antigravity readiness is not modelled in Steer yet, and Codex effective hooks cannot be proven read-only — ignore those informational warnings rather than re-running `steer init --herdr-recovery`.
 4. **Verify cold boot passively:** On Unix, running `hc server status` or opening Herdr Desktop auto-starts a stopped Core. After a planned reboot, inspect `systemctl --user status hc-boot.service` and `systemctl --user list-units 'hc-serve-*'` **before** running any `hc` command or opening Desktop, then confirm a disposable kept role resumed with the same account and conversation.
 
 ## 3. Cross-user Steer delivery (peer-checked Unix-socket gate)
+
+> **Steer does not ship a gate listener.** The public repo has the gate client and the protocol below, not a program that answers it. Running Steer in the same account as its agents is the working default. Choose separate accounts only if you will build and review your own Unix-socket listener that verifies the peer's UID; until it runs, replies to the other accounts wait in the queue.
 
 When `steer.service` runs under the operator's Linux account (`runtime.single_user: false`), Steer never delivers directly to another user's `hc`. Instead, each isolated workspace user runs a small Unix-socket listener (its platform gate) that accepts JSON-RPC calls only from the operator's UID (`SO_PEERCRED`), and Steer verifies the socket's peer UID matches that workspace's Linux user before every call.
 

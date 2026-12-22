@@ -533,7 +533,7 @@ def service_enable_commands(env: Env) -> List[str]:
     return [
         "systemctl --user daemon-reload",
         f"systemctl --user enable --now {SYSTEMD_DECK_UNIT} {SYSTEMD_SYNC_TIMER}",
-        "loginctl enable-linger \"$USER\"   # keeps Steer running after logout; skip if it asks for a password",
+        "loginctl enable-linger \"$USER\"   # keeps Steer running after logout; needed to start at boot; use sudo if asked",
     ]
 
 
