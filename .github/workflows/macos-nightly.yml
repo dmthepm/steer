@@ -1,0 +1,74 @@
+name: macOS nightly
+
+# Runs the full macOS test matrix (including libproc reply-delivery process checks) on a nightly schedule
+# and on manual dispatch, keeping push/PR status independent of hosted macOS runner capacity.
+
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: macos-latest, Python ${{ matrix.python }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.14"]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+
+      - name: Install the optional packages the tests exercise
+        run: python3 -m pip install cryptography==46.0.5 Pillow==13.0.0
+
+      - name: Python tests
+        run: python3 -W error::SyntaxWarning -m unittest discover -s tests -p "test_*.py"
+
+      # Reply delivery proves the receiving process through libproc on macOS. These suites start real agent
+      # processes, so a skip here (no libproc, no C compiler) would hide a broken macOS path: fail instead.
+      - name: macOS reply-delivery process checks ran
+        shell: bash
+        run: |
+          python3 -W error::SyntaxWarning -m unittest -v tests.test_hc_transport tests.test_native_claude_install \
+            tests.test_local_delivery_wave1 2>&1 | tee "$RUNNER_TEMP/delivery.log"
+          if grep -E "skipped .*(libproc|C compiler)" "$RUNNER_TEMP/delivery.log"; then
+            echo "::error::the macOS delivery process checks were skipped"
+            exit 1
+          fi
+
+      - name: PWA tests
+        env:
+          STEER_CHROME: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+        run: node --test tests/*.mjs
+
+      - name: Herdr Desktop mod tests
+        run: node --test herdr/steer/tests/*.mjs
+
+      - name: Outage watchdog tests (all but the CPU-budget benchmark)
+        run: node --test --test-skip-pattern="CPU budget" edge/watchdog/test_watchdog.mjs
+
+      - name: JavaScript syntax
+        run: find static/js shared herdr/steer edge -name '*.js' -o -name '*.mjs' | xargs -n1 node --check

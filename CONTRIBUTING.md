@@ -63,10 +63,11 @@ Things to know about the test environment:
 
 ## What CI checks
 
-The workflow in `.github/workflows/test.yml` runs the commands above.
+The workflow in `.github/workflows/test.yml` runs the commands above on every push and pull request.
 
 - **Required for the workflow to succeed:** the two Ubuntu rows (Python 3.11 and 3.14). They run every check except the CPU-budget benchmark.
-- **Advisory:** the two macOS rows, until they have passed on a hosted runner, and the "Watchdog CPU budget" job, which runs the benchmark on its own and publishes the measured CPU time in its job summary. A failure shows on the job, and the workflow still succeeds.
+- **Advisory:** the "Watchdog CPU budget" job, which runs the benchmark on its own and publishes the measured CPU time in its job summary. A failure shows on the job, and the workflow still succeeds.
+- **Nightly macOS:** `.github/workflows/macos-nightly.yml` runs the two macOS rows (Python 3.11 and 3.14, including `libproc` reply-delivery checks) nightly and on manual dispatch.
 
 A failed workflow is a signal for the reviewer. Whether it blocks a merge is decided by the repository's branch rules, not by the workflow file.
 

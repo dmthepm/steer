@@ -4,8 +4,9 @@ name: tests
 # synthetic state inside the runner's throwaway home directory.
 #
 # Required for this workflow to succeed: the two ubuntu rows of the "test" job.
-# Advisory (a failure shows on the job, the workflow still succeeds): the two macos rows, until they have
-# passed on a hosted runner, and the watchdog CPU-budget benchmark job.
+# Advisory (a failure shows on the job, the workflow still succeeds): the watchdog CPU-budget benchmark job.
+# macOS checks run nightly (and on manual dispatch) in .github/workflows/macos-nightly.yml so hosted macOS
+# runner availability does not mark ordinary main pushes red.
 # Whether a failed workflow blocks a merge is decided by the repository's branch rules, not by this file.
 
 on:
@@ -26,12 +27,10 @@ jobs:
     name: ${{ matrix.os }}, Python ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    # Keep both macOS rows advisory until both pass on a hosted runner.
-    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
         python: ["3.11", "3.14"]
     steps:
       - name: Check out
@@ -59,22 +58,7 @@ jobs:
       - name: Python tests
         run: python3 -W error::SyntaxWarning -m unittest discover -s tests -p "test_*.py"
 
-      # Reply delivery proves the receiving process through libproc on macOS. These suites start real agent
-      # processes, so a skip here (no libproc, no C compiler) would hide a broken macOS path: fail instead.
-      - name: macOS reply-delivery process checks ran
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          python3 -W error::SyntaxWarning -m unittest -v tests.test_hc_transport tests.test_native_claude_install \
-            tests.test_local_delivery_wave1 2>&1 | tee "$RUNNER_TEMP/delivery.log"
-          if grep -E "skipped .*(libproc|C compiler)" "$RUNNER_TEMP/delivery.log"; then
-            echo "::error::the macOS delivery process checks were skipped"
-            exit 1
-          fi
-
       - name: PWA tests
-        env:
-          STEER_CHROME: ${{ runner.os == 'macOS' && '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' || '' }}
         run: node --test tests/*.mjs
 
       - name: Herdr Desktop mod tests
