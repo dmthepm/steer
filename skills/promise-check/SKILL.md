@@ -13,9 +13,9 @@ Audit only the requested workspace and the preceding 24 hours. Requests and repl
 3. Read individual cards with `steer show CODE --json` only where the list leaves a request unclear. Use `steer deliveries --owner ops --json` only as delivery evidence, not completion evidence. Respect the installed checkout and configured database.
 4. For each row, record the requested result and classify it:
    - SHIPPED: in `closed_24h` with a proof or closing card that names a concrete artifact or verified result satisfying the request.
-   - IN-FLIGHT: in `owed` with a recent `last_update` that shows work continuing with a named owner.
+   - IN-FLIGHT: in `owed`, delivered, with an `until` still ahead, or no `until` and a `last_update_at` in the last 24 hours.
    - HALF-DONE: closed with `how: done` and no proof, or with a proof that covers only part of the request.
-   - DROPPED: in `owed` with no `last_update`, an undelivered `delivery`, or an update older than the work plausibly takes.
+   - DROPPED: any other `owed` row: undelivered, never updated, past its `until`, or silent for over 24 hours. A request under an hour old with no update yet is IN-FLIGHT.
    Missing proof remains unknown. An acknowledgement, delivered prompt or closed card alone is not proof of shipment. Quote only the minimum text needed to identify the request.
 5. Check existing open cards before proposing follow-up. Send at most one workspace-scoped triage card via the installed steer-card skill, with the unresolved requests, their codes/times, evidence gaps and one recommended next action. If all requests are satisfied, stay quiet. If the source cannot be read, report that limitation instead of claiming a clean audit.
 

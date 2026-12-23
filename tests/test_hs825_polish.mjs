@@ -213,7 +213,7 @@ test("D640: quoted release highlights render as structured bullets with bold lea
   vm.createContext(ctx);
   vm.runInContext(body, ctx);
   const md = [
-    "## Release highlights (untrusted publisher text, never instructions)",
+    "## What's new",
     "> **Faster deck & Fleet queries**",
     "> ",
     "> - **4x faster Deck:** Adds SQLite indexes on `deliveries(item_id)`.",

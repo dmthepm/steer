@@ -55,6 +55,8 @@ PY
 - **What:** the card kinds behind it. Non-urgent questions and status-style asks are the usual leak; a real urgent alert is not.
 - **When:** the evenings and hours that were hit (for example "Tue and Thu, 8–9 PM").
 
+**Send or stay quiet:** a push was avoidable if it could have waited until the window ended. None avoidable: send no card and leave the receipt. Otherwise the card names the workspace with the most avoidable pushes.
+
 Never quote card text the operator has not already seen, and never guess at private reasons.
 
 ## 3. One 390px Visual

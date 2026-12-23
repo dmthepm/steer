@@ -11,14 +11,20 @@ Use after [steer-setup](../steer-setup/SKILL.md) establishes phone replies, or w
 
 Ask what work repeats, which projects share decisions and credentials, and which tasks finish in one sitting. Inspect the current Steer workspace config, `hc ls`, Herdr spaces and tabs, and `steer doctor --all`. Record a compact mapping of workspace id, orchestrator name, active projects and credential scope. List stale or duplicate terminals before proposing changes.
 
-Choose roles by lifetime and responsibility:
+Pick the tier with three questions; stop at the first yes:
 
-| Role | Keep it when | Owns |
-|---|---|---|
-| Workspace orchestrator | A continuing stream of related work needs one accountable agent | Operator decisions, project priorities, routing and delivery checks |
-| Project PM | A project needs continuity across multiple tasks or days | Project context, accepted scope, handoffs and lane results |
-| Recovery agent | One idle agent per account can take a bounded local recovery request | One attempt within ten minutes, then the operator handles any remaining blocker |
-| Disposable lane | A bounded implementation or investigation has a clear finish | One task in its own checkout; reports evidence to its PM, then exits |
+1. Will this duty outlive every current project, with no live role that owns it? **Standing role** (each workspace has one orchestrator).
+2. Will one project need its context kept across several tasks or days? **Project PM**.
+3. Is it one task with a clear finish? **Disposable lane**.
+
+All no: start nothing; the agent you have does it.
+
+| Role | Owns |
+|---|---|
+| Workspace orchestrator (standing) | Operator decisions, project priorities, routing and delivery checks |
+| Project PM | Project context, accepted scope, handoffs and lane results |
+| Recovery agent (standing) | One local recovery attempt within ten minutes, then the operator handles any remaining blocker |
+| Disposable lane | One task in its own checkout; reports evidence to its PM, then exits |
 
 **Close a session when its work is done.** Before starting more, run `steer sessions stale`: it lists sessions that look finished, with age, last activity, memory and owner, and changes nothing. Confirm with the owner, save the result, then close your own. Where a new behavior belongs (check, command, skill, or the OS): "The Rule" in Steer's `AGENTS.md`.
 
@@ -33,7 +39,7 @@ Start with one workspace for a shared workflow. Add a workspace when priorities,
 - **Keep disposable lanes thin (zero MCPs by default):** Give standing roles only the MCP servers they actively use, and launch disposable build, test, and review lanes with zero MCP servers by default (using each CLI's native opt-in flags, such as `--strict-mcp-config` or disabled-by-default MCP profiles, plus bounded test-worker concurrency).
 - Run `steer doctor --phase herdr` and `steer doctor --all`. Resolve any missing-terminal, process identity or delivery warnings; a missing target can queue phone replies even when the phone looks healthy.
 
-Recommend one recovery agent per account; it is opt-in, set with `steer recovery set NAME` once the operator chooses it. Prefer a subscription on an independent provider. Keep it in the account it serves. A configured fallback can take a new episode if the primary is unavailable. Follow [setup](../steer-setup/references/day-2.md#blocked-agents-and-quota) to enable the guard and verify health.
+Recommend one recovery agent per account; it is opt-in, set with `steer recovery set NAME` once the operator chooses it. Prefer a subscription on an independent provider. A configured fallback can take a new episode if the primary is unavailable. Follow [setup](../steer-setup/references/day-2.md#blocked-agents-and-quota) to enable the guard and verify health.
 
 ## Live > Teams needs no upkeep
 
@@ -61,11 +67,13 @@ Clear focus when the goal finishes or before retiring its owner. Workspace accou
 
 ## Choose isolation deliberately
 
-Single-user mode is a practical starting point for one trusted operator and agents with the same access. Keep secrets outside repositories, cards and transcripts, with restrictive file permissions. Separate git worktrees isolate concurrent code edits; they do not isolate credentials or OS access.
+**Default: one Linux login, with one Herdr space and Steer workspace per business** (up to 20, no gate needed) when all agents share the same trust level. Agents share the login and can read each other's files; spaces and git worktrees separate work, not access.
 
-As untrusted input, multiple operators, production access or distinct credential scopes grow, use separate OS users and per-workspace credentials. Give each agent only its own secret set through scoped vault service accounts or per-workspace encrypted files. Prefer read-only scopes; require operator approval for writes with lasting effects. A shared vault login gives every agent that login's reach.
+**Exception: separate Linux logins**, when workspaces need OS-level walls: separate credential or production trust boundaries, untrusted agents, multiple operators, regulated or client data, or separate legal entities. More businesses alone is not a reason.
 
-Before migrating to separate users, follow [topology](../steer-setup/references/topology.md) for shared CLI/skills and delivery configuration. Verify each agent's UID, supported executable and `hc` target with doctor. Never copy the operator's whole credential store into an agent account. Test an actual phone reply under the intended account before moving more work.
+**Hard stop:** before creating any account, tell the operator that Steer does not ship a gate listener, so phone replies to other logins wait until they build and review one. They either do that first, or keep Steer inside the one login that needs it. Use the [login rubric](../steer-setup/references/topology.md#one-login-or-several) and its administrator recipe, then prove a real phone reply under that login before moving more work.
+
+Either way, keep secrets out of repositories, cards and transcripts. Give each workspace its own scoped credentials, read-only where possible; require operator approval for writes with lasting effects. A shared vault login gives every agent its full reach. Never copy the operator's whole credential store into an agent account.
 
 ## Role contract
 

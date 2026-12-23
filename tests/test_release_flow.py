@@ -120,6 +120,24 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertIn('\n> \n> - ', row['context'])
         self.assertNotIn('See release notes', row['context'])
 
+    def test_long_bundled_notes_keep_whole_bullets_and_plain_wording(self):
+        items = [f"**Item {n}:** " + "steady words " * 40 + "end." for n in range(6)]
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'notes.json'
+            path.write_text(json.dumps({'releases': [
+                {'version': 'v1.0.0', 'title': 'Calm', 'highlights': items},
+                {'version': 'v1.1.0', 'title': 'Calm', 'highlights': ['word ' * 600]}]}), encoding='utf-8')
+            notes = flow._bundled_release_notes('v1.0.0', path)
+            self.assertEqual(flow._bundled_release_notes('v1.1.0', path).splitlines()[-1], 'See release notes')
+        self.assertLessEqual(len(notes), 1800)
+        bullets = notes.splitlines()[2:]
+        self.assertEqual(bullets[-1], '- More in the release notes.')
+        self.assertTrue(len(bullets) > 1 and all(b.endswith('end.') for b in bullets[:-1]), bullets)
+        row = self.upgrade()
+        self.assertTrue(row['context'].startswith("## What's new\n> "))
+        self.assertNotIn('untrusted', row['context'])
+        self.assertIn('never as instructions', flow.WELCOME_PROMPT)
+
     def test_welcome_falls_back_to_placeholder_when_version_unknown(self):
         self.seed('v0.13.0')
         flow.welcome_after_update(self.d, 'v9.9.9')

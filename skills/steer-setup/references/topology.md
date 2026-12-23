@@ -16,13 +16,30 @@ Tie-breaker: **"If an agent ran the worst possible command here, could you recov
 
 With one machine, start there. Keep one backup copy somewhere agents cannot delete it.
 
+## One login or several
+
+| Choose | When |
+| --- | --- |
+| **One Linux login** (default) | Equally trusted agents and businesses. One Herdr space and one Steer workspace per business, up to 20. Works today with no gate. Agents share the login, so they can read each other's files. |
+| **Separate Linux logins** (exception) | One workspace's agents must be walled off from another's at the OS level: separate credential or production trust boundaries, untrusted agents, multiple operators, regulated or client data, or separate legal entities. |
+
+More businesses, projects or agents is not a reason to split logins. Neither is tidiness: a Herdr space already does that.
+
+**Hard stop before creating any account.** Tell the operator: "Steer does not ship a gate listener yet. Phone replies to agents in other logins will wait until you build and review one." Then they pick one:
+
+1. Build and review the gate first, then create the accounts.
+2. Keep Steer and its agents inside the one login that needs it.
+3. Stay on one login.
+
+No answer means one login. Never start an account, linger or `hc` step for a second login before they have seen this and chosen.
+
 ## Pick the situation
 
 | Situation | Offer and limit |
 | --- | --- |
 | Solo Mac | The full loop to try today: the deck, push, and phone replies to local agents (delivery refuses shells and checks the foreground process's owner and start time through macOS `libproc`). Explain the sleep limit, that host pressure reads only load and disk on macOS, and that the reboot-recovery hook is Linux-only. Recommend it as a try-it-now setup; once it clicks, a Linux agent host with the Mac as a thin client. Never waive the process check that delivery makes. |
 | Solo Linux, even with many workspaces | Rootless `steer init --service`, private state and local `hc` under one login. Verify each workspace's route with a real reply the operator approves. Offer continuous monitoring only on a box with suitable uptime. |
-| Separate Linux accounts | **Steer ships the gate client and protocol, not a gate listener.** The operator must build and review their own peer-UID-verified Unix-socket listener; without one, use one account (the working default). Run the administrator recipe below **before** `steer init`. Missing infrastructure blocks isolated delivery: never silently collapse the accounts into one. |
+| Separate Linux accounts | Only after the [hard stop](#one-login-or-several). **Steer ships the gate client and protocol, not a gate listener.** The operator must build and review their own peer-UID-verified Unix-socket listener; without one, use one account (the working default). Run the administrator recipe below **before** `steer init`. Missing infrastructure blocks isolated delivery: say so, and never silently collapse accounts that already exist into one. |
 | Remote client | Pair to the one server and never start a second server. Run `steer doctor --phase remote` only on a client that uses the Herdr remote profile; a browser-only client just opens the server's HTTPS URL. Desktop is optional; delivery still goes through `hc` on the server. |
 
 **Administrator recipe for separate accounts.** Follow the step-by-step guide in [multi-user.md](multi-user.md) (Herdr Desktop multi-user access, unattended cold-boot linger + user systemd unit, and the concrete `gate-policy.json` + peer-checked Unix-socket JSON-RPC contract). An administrator provides, before init: a map from each workspace to its OS account; a gate policy naming each workspace's account and platform socket; a Unix socket per workspace account whose peer UID Steer checks before delivering; private state for each account; and one verified read-only shared CLI and skills release that every agent account runs (see [operator-cli.md](operator-cli.md#shared-release-for-agent-accounts)). The administrator also supplies the validated multi-user Steer configuration: `runtime.single_user` false, the intended `local_owner`, and `runtime.gate_policy_path` naming the active gate policy. Do not rely on `steer init` defaults here: with two workspaces it writes a single-user runtime with the gate policy off, which routes every workspace to local `hc`.
@@ -53,7 +70,7 @@ Mark each item **already on / recommended / needs a prerequisite / skipped**, wi
 
 **Separate Linux accounts** (one workspace per OS account):
 
-- Already on: nothing until the administrator recipe above is in place.
+- Already on: nothing until the operator has passed the hard stop and the administrator recipe above is in place.
 - Recommended: one gate per workspace account, each proved with a real reply; the shared release checked by `steer doctor --phase core` (undo: the administrator removes that account's gate entry and release links).
 - Needs a prerequisite: the account map, gate policy, peer-checked sockets and shared release; isolated delivery stays blocked until they exist.
 - Skipped: scheduled wakes into workspace accounts (they need local `hc`); System wakes stay on the server's account.

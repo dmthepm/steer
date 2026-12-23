@@ -2,7 +2,9 @@
 
 Use this guide when an operator isolates workspaces into separate Linux accounts (for example, `ops` under their main login and `shop` under `shop-agent`), or wants agents to start automatically after a cold reboot without opening Herdr Desktop.
 
-For single-user setups where every workspace runs under one OS account, skip this file and follow [topology.md](topology.md).
+> **Stop before creating any account.** Steer does not ship a gate listener, so phone replies to agents in other logins wait in the queue until you build and review one (section 3). One login with a Herdr space per business is the default and works today. Continue only if the operator passed the [login rubric](topology.md#one-login-or-several) and chose to build the gate. Section 2 is safe on its own for one login.
+
+For single-user setups where every workspace runs under one OS account, use only section 2 (reboot startup) and follow [topology.md](topology.md).
 
 ## 1. Reaching an isolated workspace user in Herdr Desktop
 
@@ -57,7 +59,7 @@ For an unattended Linux box that must bring agents back after a reboot before an
 
 ## 3. Cross-user Steer delivery (peer-checked Unix-socket gate)
 
-> **Steer does not ship a gate listener.** The public repo has the gate client and the protocol below, not a program that answers it. Running Steer in the same account as its agents is the working default. Choose separate accounts only if you will build and review your own Unix-socket listener that verifies the peer's UID; until it runs, replies to the other accounts wait in the queue.
+> **You build this part.** The public repo has the gate client and the protocol below, not a program that answers it. Your own Unix-socket listener must verify the peer's UID and be reviewed before you rely on it; until it runs, replies to the other accounts wait in the queue.
 
 When `steer.service` runs under the operator's Linux account (`runtime.single_user: false`), Steer never delivers directly to another user's `hc`. Instead, each isolated workspace user runs a small Unix-socket listener (its platform gate) that accepts JSON-RPC calls only from the operator's UID (`SO_PEERCRED`), and Steer verifies the socket's peer UID matches that workspace's Linux user before every call.
 

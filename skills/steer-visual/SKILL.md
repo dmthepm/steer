@@ -5,7 +5,16 @@ description: "Build, lint, and render useful native 390px @3x visuals for Steer 
 
 # Steer Visual
 
-A visual earns its place when the operator can decide from it on a phone without rereading the card. It is evidence, not a prettier summary. Pass the usefulness bar first, then the craft rules; ship nothing that fails `steer visual check` or your own look at the rendered PNG.
+A visual earns its place when the operator can decide from it on a phone without rereading the card. It is evidence, not a prettier summary. Ship nothing that fails `steer visual check` or your own look at the rendered PNG.
+
+**Skip it** when words already settle the card (a plain Yes/No, one number, a step to do) or you have nothing real to show. Always draw when the operator taps `Show visual`. Pick the form by the question:
+
+| Question | Form |
+|---|---|
+| What does it look like, or what changed on screen? | Real screenshot, `Today` above `Proposed` |
+| Which is bigger, or how far from the limit? (3+ values) | Bars on one scale |
+| Which option wins on 2+ criteria, or what are the exact values? | Table, short cells |
+| What connects to what, or in which order? | Diagram, only if no screenshot can show it |
 
 ## 1. Usefulness Bar (Pass Before You Draw)
 
@@ -30,7 +39,7 @@ Render natively at **390 CSS px @3x (`1170px` wide PNG)** in headless offline Ch
 steer visual check visual.html
 steer visual render visual.html --out visual.png
 ```
-The height fits the content, up to 4,000. A `--height` that would cut it off is refused with the height it needs. A visual over budget loses its weakest section, not its type size.
+The height fits the content, up to 4,000. A `--height` that would cut it off is refused with the height it needs.
 
 ## 3. Native Steer Palette Tokens
 

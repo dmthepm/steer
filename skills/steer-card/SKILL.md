@@ -15,27 +15,28 @@ For inbound replies, catch-up, nudges, Fix & resend, batches or rejections, read
 
 ## 1. Which card
 
+In the first five rows, first match wins.
+
 | Verb | Use it when |
 |---|---|
-| `steer ask` | The operator must decide or approve: 2–4 options or a genuine Yes/No. |
+| No card | Routine progress, a check that passed, or a reversible choice within your authority: make it and move on. If a card is owed, `steer ack` or `steer done` it. |
+| `steer alert` | A monitor found a problem: one living Alert per `--key`; `steer breakdown` updates it in place. |
 | `steer action` | Only human hands can do it: a token, secret or webhook saved to a password manager, OAuth sign-in, dashboard, billing or DNS setting, `sudo`. |
-| `steer notice` | FYI only. A notice never closes an owed card. |
+| `steer ask` | The operator must decide or approve: 2–4 options or a genuine Yes/No. |
+| `steer notice` | FYI: news they want, nothing to do. Never closes an owed card. |
 | `steer reply` | You are blocked on an agent, not the operator: thread "Waiting on <agent>, not you" onto the open card. |
-| `steer ack` | Use `--until <time>` at kickoff and for progress updates. |
+| `steer ack` | At kickoff and for progress, with `--until <time>`. |
 | `steer done` | The work a dump or an answered decision asked for is finished: close it with `--proof`. |
 | `steer fold` | Older open, unanswered cards are superseded by one active card. |
-| `steer alert` | A monitor found a problem: one living Alert per `--key`; `steer breakdown` updates it in place. |
 | `steer focus` | The workspace's goal or queue changed: `steer focus set`, and `steer focus clear` when work ends. |
-| `steer priority --owner ops --json` | Read the operator’s priority for your workspace (`ops` is its ID). Only the operator edits it, in Live → Teams. |
-| `steer owed` | The owed list: what waits on the operator and what no agent has closed, with ages. |
+| `steer priority --owner ops --json` | The operator's priority for your workspace (`ops` is its ID). Only they edit it. |
+| `steer owed` | The owed list: what waits on the operator and what no agent has closed, with ages. Print it instead of hand-writing "Waiting on" lists. |
 | `steer actions`, `steer open`, `steer show` | Read open cards, parked My Actions, or one card with its reply and delivery state. |
 | `steer role promote` | The operator gave a lasting correction: propose it for your role.md; `--apply` it on A. |
 
 - Nothing sends without `--send`; a bare run prints `NOT SENT` first. `steer reply` and `steer done` are the exceptions and send at once.
-- Never fake A/B/C choices with `steer ask`. Never bury a required hands-on step in an ask or notice body or context: send a `steer action` with `--unblocks` and numbered `--step` items. It appears on the deck; its Save for later parks it in My Actions.
-- Never send a status update as `steer ask` unless something in it needs the operator.
+- Never fake A/B/C choices with `steer ask`. Never bury a required hands-on step in an ask or notice body or context: send a `steer action` with `--unblocks` and numbered `--step` items. Save for later parks it in My Actions.
 - One topic shows one card: a follow-up `steer ask` or `steer action` with `--parent` (or the same `--topic`) takes the thread over. Fold what a new card supersedes.
-- Print `steer owed` at checkpoints instead of hand-writing "Waiting on" lists.
 - Use `steer deliveries --stuck --json` before claiming an agent got a reply.
 
 ## 2. Catch-up and status cards
@@ -52,8 +53,6 @@ Send **one** card (never one per item) on the workspace's `--topic`, using `--pa
 A decision on the operator → `steer ask` with A/B/C options (`rec` on the first), or the open decision's code. A hands-on step → `steer action`, or the open Action card's code. Nothing on them → `steer notice` whose body starts `Nothing needs you.` Parts 1–2 go in the body as two sentences; 3–4 in context under `## Shipped`, `## Moving`, `## Next`, `## Waiting on others`, each item in words, codes last. Attach a `steer-visual` **Status rollup** (required from four items).
 
 ## 3. Acks and closing
-
-At kickoff, ack the card so Working shows progress.
 
 **Close rule:** Finish owed work with `steer done <CODE> --proof "<what shipped, where to check>"` or a follow-up ask/action with `--closes <CODE>`. A notice never closes it. For progress, use `steer ack <CODE> "<next step> by <time>" --until <time> --send`. A missed deadline triggers one nudge.
 

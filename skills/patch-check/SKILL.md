@@ -13,6 +13,10 @@ description: Review local patch evidence and request one maintenance decision wh
    - Automatic patching: `apt-config dump APT::Periodic::Unattended-Upgrade Unattended-Upgrade::Automatic-Reboot Unattended-Upgrade::Allowed-Origins`
    - Its timer: `systemctl is-enabled apt-daily-upgrade.timer`
    - Ubuntu Pro, only if `pro` is installed: from `pro status`, report `esm-infra`, `esm-apps` and `livepatch` as enabled, disabled or unknown, and nothing else it prints. Pro is optional: absent or not entitled is information, not a problem.
-4. Send at most one `steer ask` approval card describing the evidence and a proposed maintenance window. For unknown evidence, ask to repair collection first. Group patches, a reboot and policy changes into that one card.
+4. Nothing pending, failed or unknown: send no card. Otherwise send one `steer ask` approval card with the evidence and one recommendation, from the first match. List the rest in the same card.
+   - Evidence unknown: repair collection first.
+   - A failed unit: find its cause before patching.
+   - Security updates or a pending reboot: patch, then reboot if needed, in the next quiet window.
+   - Policy only: propose the setting change; no window needed.
 5. Wait for approval. Never refresh package indexes, upgrade packages, reboot, change settings or close other cards during this review.
 6. A woken run that ends without a card still leaves a receipt: replace your role's `checkpoint.md`, keeping every field and setting Progress to the current time (ISO-8601 with a zone). Otherwise Steer reports that the Playbook left no receipt.

@@ -45,7 +45,8 @@ Read both inputs before drafting anything:
 Summarize the signal in 3–5 bullet points:
 - **Keep & echo:** Which pillars and phrasings earned thumbs-ups?
 - **Prune & retire:** Which cards were downvoted, and what pattern drove the downvotes (`Too generic`, `Wrong tone`, `Not my season`, or specific notes)?
-- **Gaps:** Is the active (non-hidden) pool running low (`< 10` visible cards) or skewed toward one pillar?
+- **Gaps:** Is the active (non-hidden) pool under 12 visible cards (the preflight line) or skewed toward one pillar?
+- **How many:** one replacement per retired card, plus enough to reach 12 visible.
 
 ## 3. Writing Rules for Replacement Cards
 
