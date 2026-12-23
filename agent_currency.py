@@ -2425,9 +2425,10 @@ def run_guard(config: Dict[str, Any], *, db_path: Any, now: Optional[float] = No
     if hands and card_digest != state.get("card_digest"):
         context = "## Needs root\n" + "\n".join(f"- {f['subject']}: {f['detail']}" for f in hands[:12])
         argv = ["action", "--topic", GUARD_TOPIC, "--routine", GUARD_TOPIC, "--urgency", "routine",
-                "--subject", "Agent tools and skills need a root sync",
-                "--body", "Shared agent tools or the shared Steer release are behind what was reviewed. "
-                          "Only you can run the root sync; agents keep working on the current copies until then.",
+                "--subject", "Your agents' tools need an update only you can run",
+                "--body", "Some tools your agents share are older than the reviewed versions. Agents keep working on "
+                          "the current copies. Please run the steps below when you have a minute; they need your "
+                          "admin password.",
                 "--unblocks", "Every agent account gets the reviewed CLI and skill versions.",
                 "--hint", "sudo", "--context", context, "--owner", steer_guards.alert_owner(config),
                 "--db", str(path), "--send"]

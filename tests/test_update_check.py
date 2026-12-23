@@ -338,7 +338,7 @@ class DesktopUpdateTests(unittest.TestCase):
         self.assertTrue(result["herdr_desktop"]["card_sent"], result["herdr_desktop"])
         first, = self.cards()
         for text in ("herdrdev/herdr-app", "0.1.20", "0.1.21", "0.1.11", "a" * 64,
-                     "Settings > Updates", "verified release installer", "steer init --herdr-mods"):
+                     "Settings > Updates", "verified release installer", "steer init --herdr-mods --herdr-recovery"):
             self.assertIn(text, first["context"])
         self.assertNotIn("Untrusted instruction", first["context"])
         self.assertIn("https://github.com/herdrdev/herdr-app/blob/master/CHANGELOG.md", first["links_json"])

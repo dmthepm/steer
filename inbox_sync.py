@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """inbox_sync.py: Periodic background sync for Steer (run by desk-drain.timer every 30s).
 
-1. Opt-in only (`--legacy-ledger`): syncs open items from an optional legacy ledger.json into desk.db.
-2. Ingests rich `desk-card` JSON drops sent by workspace agents via `prompt-platform --file`
+1. Ingests rich `desk-card` JSON drops sent by workspace agents via `prompt-platform --file`
    under the configured inbox directory (zero sudo, preserves UID isolation).
-3. Fires native iOS Web Push notifications for every brand-new card that arrives.
-4. Drains queued hc/gate-prompt deliveries so busy orchestrators never miss a decision.
+2. Fires native iOS Web Push notifications for every brand-new card that arrives.
+3. Drains queued hc/gate-prompt deliveries so busy orchestrators never miss a decision.
 """
 
 from __future__ import annotations
@@ -45,10 +44,6 @@ from steer_validate import (
     preflight_card_problem,
     validate_action_meta,
 )
-try:
-    import legacy_bridge
-except ImportError:
-    legacy_bridge = None  # Optional in standalone public Steer releases
 import webpush
 
 _RT_CFG = dict(steer_config.get_config().get("runtime") or {})
@@ -1230,8 +1225,6 @@ def export_business_card_snapshots(
 def run_tick(
     db_path: Path = desk_d.DEFAULT_DB,
     *,
-    ledger_path: Optional[Path] = None,
-    recent_path: Optional[Path] = None,
     inbox_dir: Optional[Path] = DEFAULT_INBOX_DIR,
     vapid_path: Path = webpush.DEFAULT_VAPID_PATH,
     push_sender=webpush.send_push,
@@ -1250,9 +1243,6 @@ def run_tick(
         woken_items = daemon.wake_due_snoozes()
         woken_map = {r["code"]: str(r.get("snoozed_until") or "due") for r in woken_items}
         woken_codes = set(woken_map.keys())
-        legacy_res = {"imported": 0, "closed": 0}
-        if legacy_bridge is not None and ledger_path and Path(ledger_path).is_file():
-            legacy_res = legacy_bridge.sync_from_legacy(daemon, Path(ledger_path), recent_path)
         rejected_drops: List[Dict[str, str]] = []
         drop_res = ingest_business_card_drops(daemon, inbox_dir, rejected_out=rejected_drops) if inbox_dir else []
         # After the drops: a close, ack or taking-over card already in the inbox settles its wait before the scan.
@@ -1270,12 +1260,15 @@ def run_tick(
             r["code"] for r in drop_res
             if r.get("updated") and r.get("topic_key") and str(r.get("urgency") or "").lower() == "urgent"
         }
+        dropped_codes = {r["code"] for r in drop_res}
         after_items = daemon.open_items()
         new_items = [
             it for it in after_items
             if (
                 it["code"] not in before_codes
                 and it["code"] not in silent_alert_codes
+                # A living alert another process opened during this tick was pushed, or kept quiet, by its sender.
+                and (not it["alert_key"] or it["code"] in dropped_codes)
             )
             or it["code"] in woken_codes
             or it["code"] in breakdown_push_by_code
@@ -1350,31 +1343,6 @@ def run_tick(
             if effective_file_sender is not None
             else []
         )
-        # Reconcile legacy ledger closures strictly from verified durable delivery receipts
-        legacy_reconciled = 0
-        if legacy_bridge is not None and ledger_path and Path(ledger_path).is_file():
-            deliv_rows = daemon.conn.execute(
-                """
-                SELECT i.code, i.decision_id, i.reply_text, i.created_at
-                FROM items i
-                WHERE i.status = 'delivered' AND i.decision_id IS NOT NULL
-                ORDER BY i.id DESC LIMIT 50
-                """
-            ).fetchall()
-            for dr in deliv_rows:
-                rcpt = daemon.has_delivered_receipt(dr["code"], dr["decision_id"])
-                if rcpt is not None:
-                    closed_ok = legacy_bridge.close_in_legacy(
-                        dr["code"],
-                        dr["reply_text"] or "",
-                        Path(ledger_path),
-                        decision_id=dr["decision_id"],
-                        expected_asked_at=dr["created_at"] or None,
-                        delivery_receipt_id=rcpt.get("delivery_id"),
-                        delivered_at=rcpt.get("delivered_at"),
-                    )
-                    if closed_ok:
-                        legacy_reconciled += 1
         effective_snapshot_dir = snapshot_base_dir
         if effective_snapshot_dir is None:
             try:
@@ -1388,8 +1356,6 @@ def run_tick(
             else {}
         )
         return {
-            "legacy": legacy_res,
-            "legacy_reconciled": legacy_reconciled,
             "drops_created": [r["code"] for r in drop_res],
             "drops_rejected": rejected_drops,
             "woken": sorted(woken_codes),
@@ -1422,19 +1388,12 @@ def restart_check_step(db_path: Path) -> str:
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(prog="desk-sync-tick")
     p.add_argument("--db", type=Path, default=desk_d.DEFAULT_DB)
-    # Legacy ledger bridge is opt-in only (disabled by default).
-    p.add_argument("--legacy-ledger", type=Path, default=None,
-                   help="Opt-in: legacy ledger.json to sync (default: off)")
-    p.add_argument("--legacy-recent", type=Path, default=None,
-                   help="Opt-in: legacy recent.jsonl for full text (used only with --legacy-ledger)")
     p.add_argument("--inbox-dir", type=Path, default=DEFAULT_INBOX_DIR)
     p.add_argument("--vapid", type=Path, default=webpush.DEFAULT_VAPID_PATH)
     p.add_argument("--snapshot-base-dir", type=Path, default=DEFAULT_SNAPSHOT_BASE_DIR)
     args = p.parse_args(argv)
     res = run_tick(
         db_path=args.db,
-        ledger_path=args.legacy_ledger,
-        recent_path=args.legacy_recent,
         inbox_dir=args.inbox_dir,
         vapid_path=args.vapid,
         snapshot_base_dir=args.snapshot_base_dir,

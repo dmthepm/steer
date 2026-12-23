@@ -29,7 +29,7 @@ It exits nonzero, and says why, on a failed download, a hash mismatch, an unsafe
 
 ## Reboot recovery for agent terminals
 
-Linux only: the hook finds the agent's terminal through `/proc`. On macOS skip this section (`steer init --herdr-recovery` refuses there and writes nothing); `steer doctor --phase herdr` shows `PASS herdr.recovery` as not used, and a kept terminal that comes back as a shell needs its agent restarted by hand (`claude --continue`, `codex resume --last`, `agy --continue`).
+Linux only: the hook finds the agent's terminal through `/proc`. On macOS skip this section (`steer init --herdr-recovery` alone refuses there and writes nothing; with `--herdr-mods` it is skipped); `steer doctor --phase herdr` shows `PASS herdr.recovery` as not used, and a kept terminal that comes back as a shell needs its agent restarted by hand (`claude --continue`, `codex resume --last`, `agy --continue`).
 
 `hc keep <name>` (or `hc run --keep`) brings a terminal back in place **once Herdr Core is running**, and restarts the agent only if the agent reported how to resume itself (Herdr's OSC 7577 record). Neither Herdr Core nor Herdr Desktop installs a persistent boot unit on Linux or macOS: for unattended cold-boot startup (without opening Herdr Desktop), add a small host boot unit alongside systemd linger as documented in [multi-user.md](multi-user.md#2-unattended-cold-boot-startup-without-opening-herdr-desktop). Claude Code, Codex and Antigravity do not emit OSC 7577 on their own, so without a hook a kept orchestrator comes back as a bare shell. Install the reviewed hook with:
 
@@ -47,7 +47,7 @@ It restarts nothing. A running agent registers at its next session start: restar
 
 Follow `herdr/steer/RECIPE.md` in this repo. It has two install modes (the right-docked mod, or the full `steer` layout) and its own "Done when" list. The one-command install (or refresh when `steer doctor --phase herdr` warns `herdr-app.mods stale`):
 ```bash
-steer init --herdr-mods
+steer init --herdr-mods --herdr-recovery   # the one update step on every machine, remote laptops included
 ```
 This idempotently copies `herdr/steer/mods/{steer,steer-tabs}`, `herdr/steer/themes/*.json`, and `herdr/steer/layouts/steer.{json,svg}` into `~/.config/herdr-app/` and runs `herdr-app check` when `herdr-app` is on PATH.
 
@@ -59,6 +59,7 @@ A laptop on the same tailnet can run Herdr Desktop against the Steer server.
 
 1. Clone this repo on the laptop.
 2. Human: Herdr Desktop → Steer → Setup → Server URL + token → Save & connect.
-3. Agent: `steer doctor --phase remote`, then `steer actions --remote`.
+3. Agent: `steer init --herdr-mods --herdr-recovery`, `steer doctor --phase remote`, then `steer actions --remote`. `steer doctor --phase herdr` passes there without a local `hc` server: the agents run on the server.
+4. After each Steer release, check out the same tag here and rerun that one `steer init` line.
 
 Remote reads are origin-bound: the token comes from the OS keyring or a 0600 per-origin file, `STEER_TOKEN` is ignored, proxies and redirects are refused, and the only write is `steer done`.

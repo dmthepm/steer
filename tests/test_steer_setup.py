@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
+import contextlib
 import json
 import os
 import re
@@ -61,6 +62,7 @@ class SetupTestBase(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name) / "home"
         self.home.mkdir()
+        self.home.chmod(0o755)
         self.paths = steer_setup.Paths.default(home=self.home)
         self.proc_root = Path(self.tmp.name) / "proc"
         (self.proc_root / "net").mkdir(parents=True)
@@ -177,7 +179,7 @@ class InitTests(SetupTestBase):
         env = self.make_env(interactive=True)
         with mock.patch("builtins.input", return_value="") as ask:
             self.init(env)  # fresh install: the starter contact is the legacy default, so it asks
-        self.assertEqual(ask.call_count, 1)
+        self.assertEqual(ask.call_count, 2)  # the contact, then Host pressure watch; both are asked once
         self.init(vapid_contact="mailto:ops@example.com")
         with mock.patch("builtins.input", side_effect=AssertionError("prompted")) as ask:
             self.init(env)
@@ -880,6 +882,108 @@ class DoctorServiceTests(SetupTestBase):
         checks = steer_setup.phase_service(env, 8787)
         self.assertEqual(_by_id(checks, "service.listen")["status"], "fail")
         self.assertEqual(_by_id(checks, "service.auth")["status"], "fail")
+
+
+class HostPressureOfferTests(SetupTestBase):
+    def watch(self):
+        import desk_d
+        with contextlib.closing(desk_d.DeskDaemon(self.paths.db)) as daemon:
+            return daemon.get_routine_presets()["host-pressure"]["enabled"]
+
+    def answer(self, reply, **kw):
+        self.init(vapid_contact="mailto:ops@example.com")
+        with mock.patch("builtins.input", side_effect=[reply]) as ask:
+            self.init(self.make_env(interactive=True), **kw)
+        return ask
+
+    def test_a_script_is_never_asked_and_changes_nothing(self) -> None:
+        with mock.patch("builtins.input", side_effect=AssertionError("prompted")):
+            res = self.init()
+            self.init(self.make_env(interactive=True), json=True)
+        self.assertFalse(self.paths.db.exists())
+        self.assertTrue(any("steer init --host-pressure" in n for n in res["next"]))
+
+    def test_enter_turns_it_on_and_the_choice_is_asked_once(self) -> None:
+        self.assertIn("[Y/n]", self.answer("").call_args.args[0])
+        self.assertTrue(self.watch())
+        with mock.patch("builtins.input", side_effect=AssertionError("prompted")):
+            res = self.init(self.make_env(interactive=True))
+        self.assertFalse(any("--host-pressure" in n for n in res["next"]))
+
+    def test_no_is_remembered_and_the_flag_still_turns_it_on(self) -> None:
+        self.answer("n")
+        self.assertFalse(self.watch())
+        with mock.patch("builtins.input", side_effect=AssertionError("prompted")):
+            self.init(self.make_env(interactive=True))
+            self.init(host_pressure=True)
+        self.assertTrue(self.watch())
+
+    def test_a_closed_terminal_leaves_it_undecided(self) -> None:
+        self.init(vapid_contact="mailto:ops@example.com")
+        with mock.patch("builtins.input", side_effect=EOFError):
+            self.init(self.make_env(interactive=True))
+        self.assertFalse(self.paths.db.exists())
+
+
+class RemoteClientAndOneStepUpdateTests(SetupTestBase):
+    """A laptop whose Herdr app points at a Steer on another machine, and the one update command for every machine."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.addCleanup(os.umask, os.umask(0o022))  # a group-writable ~/.local is its own, separate finding
+
+    def client_env(self, *, url="https://steer.example.com", hc_rc=1, **kw):
+        app = self.home / ".config/herdr-app"
+        app.mkdir(parents=True, exist_ok=True)
+        app.chmod(0o700)
+        (app / "steer.json").write_text(json.dumps({"url": url}))
+        (app / "steer.json").chmod(0o600)
+        return self.make_env(run=lambda argv, **_k: _proc(hc_rc, ""), herdr_app_home=app, **kw)
+
+    def test_a_remote_laptop_does_not_fail_for_agents_that_live_elsewhere(self) -> None:
+        self.init(workspace=["ops:Ops:ops-orchestrator"])  # the update command leaves a config behind here too
+        for system in ("Linux", "Darwin"):
+            for tools in (("hc", "steer"), ("steer",)):
+                with self.subTest(system=system, tools=tools):
+                    checks = steer_setup.phase_herdr(self.client_env(system=system, tools=tools))
+                    self.assertEqual([c for c in checks if c["status"] == "fail"], [])
+                    ids = {c["id"] for c in checks}
+                    self.assertEqual(ids & {"hc", "hc.server", "hc.boot", "hc.ops", "hc.orchestrators", "hc.recovery"}, set())
+                    self.assertEqual(_by_id(checks, "herdr.client")["status"], "pass")
+
+    def test_a_local_server_on_the_laptop_is_still_reported(self) -> None:
+        checks = steer_setup.phase_herdr(self.client_env(hc_rc=0))
+        self.assertIn("hc.server", {c["id"] for c in checks})
+
+    def test_a_machine_that_serves_steer_still_fails_when_its_agents_are_down(self) -> None:
+        self.init(workspace=["ops:Ops:ops-orchestrator"])
+        unit = self.paths.systemd_dir / steer_setup.SYSTEMD_DECK_UNIT
+        plist = self.paths.launchd_dir / f"{steer_setup.LAUNCHD_DECK_LABEL}.plist"
+        for marker in (self.paths.db, unit, plist):
+            with self.subTest(marker=marker.name):
+                env = self.client_env()
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_text("")
+                checks = steer_setup.phase_herdr(env)
+                self.assertEqual(_by_id(checks, "hc.server")["status"], "fail")
+                self.assertEqual(_by_id(checks, "hc.ops")["status"], "fail")
+                marker.unlink()
+        for url in ("http://127.0.0.1:8769", "not a url", ""):
+            with self.subTest(url=url):
+                self.assertFalse(steer_setup.is_remote_client(self.client_env(url=url)))
+        self.assertFalse(steer_setup.is_remote_client(self.make_env(herdr_app_home=self.home / "none")))
+
+    def test_one_update_command_works_on_linux_and_on_a_mac_laptop(self) -> None:
+        with mock.patch.object(steer_setup, "install_herdr_mods", return_value=[]) as mods:
+            mac = self.init(self.client_env(system="Darwin"), herdr_mods=True, herdr_recovery=True)
+            self.assertEqual(_by_id(mac["steps"], "herdr.recovery")["action"], "skipped")
+            self.assertIn("steer doctor --phase remote", mac["next"])
+            self.assertNotIn("steer doctor --phase core", mac["next"])
+            first = self.init(herdr_mods=True, herdr_recovery=True)
+            again = self.init(herdr_mods=True, herdr_recovery=True)
+        self.assertEqual(mods.call_count, 3)
+        self.assertTrue(any("restart each running agent" in n for n in first["next"]))
+        self.assertFalse(any("restart each running agent" in n for n in again["next"]))  # nothing changed, nothing to do
 
 
 class DoctorExposePhoneHerdrTests(SetupTestBase):

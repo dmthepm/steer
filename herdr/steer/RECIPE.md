@@ -122,7 +122,7 @@ Only **2 mods** (`steer` + `steer-tabs`) are needed — the left sidebar (`sheet
   - `mods/steer/mod.json` — right dock `360`, `focusable`, window overlay `420×680`, link rule `[?&]card=[A-Z]{1,3}[1-9][0-9]{0,4}`, palette entries.
   - `mods/steer/main.js` — the `View`: roles, lifecycle, handlers, purge triggers, Setup / Sign out.
   - `mods/steer/cards.js` — the four primitives, Detail, shelves, composers, Setup.
-  - `mods/steer/media.js` — `PY_MEDIA` helper, `MediaCache` (in-flight dedupe, handler-driven), gallery strip and attachment cards, `purgeOriginCache` / `purgeAllMediaCaches`.
+  - `mods/steer/media.js` — `PY_MEDIA` helper, `MediaCache` (in-flight dedupe, handler-driven), gallery strip and attachment cards, `purgeOriginCache`.
   - `mods/steer/lightbox.js` — prop sanitizer, overlay spec, `LightboxState` (zoom ladder, stepping, double-click), integer px dialog size, raster-only external open, renderer.
   - `mods/steer/modal.js` — modal lease (`shared("steer.modal")`) for Quick Dump and the Lightbox.
   - `mods/steer/attachments.js` — `PY_READ_ATTACHMENT`, `AttachmentSet`, picker / drop wiring, chip row.

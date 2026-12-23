@@ -417,11 +417,6 @@ def _hook_state_detail(home_fd: int, home: Path, kind: str, rel: str, uid: int) 
         return "unsafe", note, chmod_target
 
 
-def _hook_state(home_fd: int, home: Path, kind: str, rel: str, uid: int) -> str:
-    """yes, no, stale-clear, absent (that CLI is not set up under this account) or unsafe."""
-    return _hook_state_detail(home_fd, home, kind, rel, uid)[0]
-
-
 def _helper_state_detail(home_fd: int, uid: int, body: bytes) -> Tuple[str, str, Optional[str]]:
     """(state, unsafe_note, chmod_target) for ~/.local/bin/hc-osc7577."""
     scope = "~/.local/bin/" + HOOK_NAME

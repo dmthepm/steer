@@ -27,28 +27,24 @@ function maybeResetWaitingDrawerOnResume(forceIfUnknown = false) {
   }
 }
 
-// D455: a page that stays open across an install keeps the CSS and JS it loaded, so a shipped fix never
-// reached a phone that only ever resumed Steer. The server stamps the shell it serves (<html data-shell>) and
-// every live state answer names the one on disk now. If they differ the page reloads itself, only on
-// the first answer after a return to the app, with the plain deck at rest and untouched, and once per
-// LOADED shell (the mark names the shell this page runs), so later advertisements (B, C, B, C over a cache
-// still serving A) cannot buy a second reload. It re-arms only when a different shell has loaded.
+// D455: a page open across an install keeps the CSS and JS it loaded, so a shipped fix never reaches a phone that
+// only resumes Steer. The server stamps the shell (<html data-shell>) and every live state names the one on disk.
+// If they differ the page reloads once per LOADED shell, only on the first answer after a return, with the plain
+// deck at rest; later advertisements cannot buy a second reload. A different loaded shell re-arms it.
 const SHELL_REV_RE = /^[0-9a-f]{16}$/;
 const SHELL_TRIED_FROM_KEY = "steer_shell_tried_from";
-// D441: an open is a return too (the worker may have served an older shell from its store), and a
-// reload is an open. So a return buys one automatic reload: this mark (the shell it asked for) outlives the
-// reload in sessionStorage, and only a real foreground return lifts it.
+// D441: a reload is an open, so a return buys one automatic reload: this mark (the shell it asked for) outlives
+// it in sessionStorage, and only a real foreground return lifts it.
 const SHELL_AUTO_KEY = "steer_shell_auto";
 let shellReturnQuiet = true;
-// Anything over the plain deck. Detail, System and Activity (with History search), the Routine
-// Inspector and the Reader are all .detail-page; the four sheets are .bal-sheet-wrap; a reply or contextual
-// dock is .ctx-dock; Home's own dock counts while it is expanded.
+// Anything over the plain deck: .detail-page (Detail, System, Activity, Inspector, Reader), the four
+// .bal-sheet-wrap sheets, a .ctx-dock, or Home's own dock while it is expanded.
 const STEER_OPEN_SURFACES = [
   ["page", ".detail-page.open"], ["lightbox", ".lightbox.open"], ["snooze", ".snooze-backdrop.open"],
   ["sheet", ".bal-sheet-wrap:not([hidden])"], ["dock", ".composer-dock.ctx-dock, .composer-dock.is-expanded"],
   ["undo", "#toast.show.has-undo"], ["pulse", "#quietStrip[open]"],
 ];
-// A field that takes the keyboard (not the hidden haptic switch, which keeps focus after a tap in Chrome).
+// A field that takes the keyboard (not the hidden haptic switch, which keeps focus in Chrome).
 const STEER_TYPING_FIELDS = "textarea, select, [contenteditable], input:not([type=checkbox], [type=radio], [type=button], [type=submit], [type=file], [type=range], [type=hidden])";
 /**
  * The one guard for anything that would throw this page away (the shell reload; D441 reuses it). "" is the
@@ -83,9 +79,8 @@ function steerBusyReason() {
   }
 }
 function steerAtRest() { return !steerBusyReason(); }
-// D441: a worker controlling this page answers "/" from its store, so a reload would land on the same shell.
-// It is asked to store the new shell whole first and names the shell it stored ("" if unfinished). The attempt
-// is spent only if that is the advertised shell, with every check made afresh.
+// D441: a worker answers "/" from its store, so it first stores the new shell whole and names it ("" if
+// unfinished). The attempt is spent only if that is the advertised shell, with every check made afresh.
 function askWorkerForShell(worker) {
   return new Promise(resolve => {
     setTimeout(() => resolve(""), 8000);
@@ -125,8 +120,8 @@ function spendShellReload(mine, rev) {
   } catch (_) { return; }
   location.reload();
 }
-// D441: the worker refused a file of this page (a deploy mid-load) and holds the current shell whole.
-// It only says so; the page reloads by the same rule (at rest, one per return), else on its next return.
+// D441: the worker refused a file of this page (a deploy mid-load) and holds the current shell; the page
+// reloads by the same rule (at rest, one per return).
 let shellStaleRev = "";
 function noteStaleShell(rev) {
   try {
@@ -153,7 +148,7 @@ async function handleForegroundResume({ persisted = false } = {}) {
   try { sessionStorage.removeItem(SHELL_AUTO_KEY); } catch (_) {}
   if (shellStaleRev) noteStaleShell(shellStaleRev);
   const resumeEpoch = viewEpoch;
-  // What is on screen is from before the pause: it reads as syncing until the live answer lands.
+  // The screen is from before the pause: it reads as syncing until the live answer lands.
   if (typeof activityFreshness !== "undefined" && activityFreshness === "live") activityFreshness = "cached";
   maybeResetWaitingDrawerOnResume(persisted);
   hideLiveBanner();
@@ -220,7 +215,7 @@ async function undoServerDecision(code, savedItem, decisionId = null, restoreDra
 async function undoServerDump(codes, undoToken, restoreDraft = null) {
   const list = Array.isArray(codes) ? codes.filter(Boolean) : (codes ? [codes] : []);
   if (!list.length) return;
-  // Every answer belongs to the sign-in that sent this Undo; after a change nothing shows or restores.
+  // Every answer belongs to the sign-in that sent this Undo.
   const authGen = () => (typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0);
   const gen = authGen();
   try {
@@ -287,7 +282,7 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
   const rev = Number(extra.rev === undefined || extra.rev === null ? item && item.revision_count : extra.rev);
   const expRev = Number.isInteger(rev) && rev >= 1 ? rev : null;
   const idempotencyKey = typeof makeIdempotencyKey === "function" ? makeIdempotencyKey() : "";
-  // A typed steer's draft is restorable (pinned to expRev, keyed by its submission); a Quick-Steer chip's is not.
+  // A typed steer's draft is restorable (pinned to expRev); a Quick-Steer chip's is not.
   const restoreDraft = (decision === "steer" || decision === "note") && (!extra.intent || extra.intent === "steer")
     ? { note: String(note || ""), attachments: Array.isArray(attachments) ? attachments.slice() : [], links: linkPayload.slice(), rev: expRev, key: idempotencyKey }
     : null;
@@ -306,7 +301,7 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
   const reqGuard = captureSessionGuard();
   const reqAuthGen = reqGuard.authGen, reqSession = reqGuard.session, reqEpoch = reqGuard.epoch;
   const ticket = typeof decidedTicket === "function" ? decidedTicket() : null; // D509 (decided.js)
-  // A late callback after sign-out, a 401, or a direct A->B session switch gives nothing back: no queue, card, draft or toast.
+  // After a sign-out, a 401 or an A->B session switch a late callback gives nothing back.
   const authLive = () => sessionGuardLive(reqGuard);
   const restoreCardLocal = () => {
     if (!authLive()) return;
@@ -320,7 +315,7 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
     if (linkPayload.length) steerLinks[code] = linkPayload.slice();
   };
 
-  // tried: this reply was sent and nothing came back, so it may be on the desk: retried under its key, with no Undo.
+  // tried: sent with no answer, so it may be on the desk: retried under its key, with no Undo.
   const enqueueOfflineDecide = async (tried = false) => {
     inFlightCodes.delete(code);
     if (!authLive()) {
@@ -362,7 +357,7 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
   }
 
   try {
-    // Persist in SQLite at once (<10ms) with a 6s delivery delay, so Undo survives iOS app switches
+    // Persist in SQLite at once with a 6s delivery delay, so Undo survives iOS app switches
     const reqHeaders = { "Content-Type": "application/json" };
     if (idempotencyKey) reqHeaders["X-Idempotency-Key"] = idempotencyKey;
     const fetchOpts = {
@@ -391,8 +386,7 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
       const draftKey = (data.folded_into && CARD_CODE_RE.test(String(data.folded_into).toUpperCase()))
         ? String(data.folded_into).toUpperCase() : code;
       const kept = authLive() && restoreDraft && typeof restoreReplyDraft === "function";
-      // A refused reply is kept once as the card's draft, pinned to the revision it was typed against until the
-      // refresh shows the revised card. Resending is the operator's own ↑.
+      // A refused reply is kept once as the card's draft, pinned to the revision it was typed against.
       if (kept) restoreReplyDraft(draftKey, data.folded_into ? { ...restoreDraft, rev: null } : restoreDraft, true);
       else if (authLive()) {
         if (hasAtts) steerAttachments[draftKey] = attachments.slice();
@@ -443,7 +437,7 @@ function showLiveBanner(newItems) {
   const el = document.getElementById("liveBanner");
   const txt = document.getElementById("liveBannerText");
   if (!newItems.length) { hideLiveBanner(); return; }
-  // Skip the floating pill if the user is already at the top of the main feed for the matching owner
+  // No floating pill when already at the top of the matching owner's feed
   const inOverlay = !!activeDetailCode || document.getElementById("sysPage").classList.contains("open")
     || (typeof isYouPageOpen === "function" && isYouPageOpen());
   const ownerHidden = activeOwner !== "all" && newItems.every(i => i.owner !== activeOwner);
@@ -633,7 +627,7 @@ function restoreReplyDraft(code, draft, hold) {
   const cur = live ? _rdTa(live).value : _rdDraft(code);
   const both = cur.trim() ? `${cur.trimEnd()}\n\n${note}` : note;
   if (note && !cur.includes(note) && both.length > REPLY_MAX) {
-    // One entry per submission (idempotency key): one reply restored twice is one; two sends of one text are two.
+    // One entry per submission (idempotency key), however often it is restored.
     const id = draft.key || note;
     if (!getCancelledFollowUpDrafts(code).some(x => (x.key || x.text) === id)) {
       _pushCancelledFollowUpDraft(code, { text: note, attachments: atts.slice(), links: links.slice(), rev: draft.rev, key: draft.key, why: "Not sent" });
@@ -681,7 +675,7 @@ function bindFixResend(item) {
     triggerHaptic();
     if (open) note.focus();
   };
-  // D496: the flag reaches the team and Tools at once, so it waits in the shared 6s Undo window (undo.js).
+  // D496: the flag waits in the shared 6s Undo window (undo.js).
   form.addEventListener("submit", event => {
     event.preventDefault();
     if (send.disabled) return;
@@ -901,7 +895,7 @@ async function _applyStatePayload(data, { fromCache = false, photoRead = 0, seq 
   if (typeof renderActivityFromState === "function") renderActivityFromState(data);
 
   const toastedCodes = fromCache ? [] : await handlePendingInApp(data.pending_in_app || []);
-  // That await may outlast a newer read's paint or a reply: the newest read paints, and never a replied card.
+  // The await may outlast a newer read or a reply: the newest read paints, never a replied card.
   if (steerSignedOut || (seq && seq < stateReadTop)) return;
   incoming = incoming.filter(i => !held(i));
   parkedActionItems = parkedActionItems.filter(i => !held(i));
@@ -924,7 +918,7 @@ async function _applyStatePayload(data, { fromCache = false, photoRead = 0, seq 
     b.textContent = data.banner;
     b.style.display = "block";
   }
-  // A card's reply dock lives outside #deck, so the feed can re-render under it (syncReplyDock keeps it honest).
+  // A card's reply dock lives outside #deck, so the feed can re-render under it.
   renderFilters();
   renderDeck();
   if (typeof renderOfflineStrip === "function") renderOfflineStrip();
@@ -934,7 +928,7 @@ async function _applyStatePayload(data, { fromCache = false, photoRead = 0, seq 
   rememberBootFrame();
 }
 
-// D441: the shared core loads by the stamped URL the shell preloads, so both name one cached file.
+// D441: loaded by the stamped URL the shell preloads, so both name one cached file.
 function steerCoreUrl() {
   const link = typeof document !== "undefined" ? document.getElementById("steerCoreLink") : null;
   return (link && link.getAttribute("href")) || "/shared/steer_core.js";
@@ -960,8 +954,7 @@ function setDeckRefreshing(on) {
   else paintDeckRefreshing();
 }
 
-// Release the boot frame and remember the one the deck settled into (filter row height, owner tags open)
-// for the next open to reserve before any script runs. Two small numbers, never card content.
+// Release the boot frame and remember the settled one (two small numbers, never card content) for the next open.
 function rememberBootFrame() {
   try {
     document.documentElement.removeAttribute("data-boot");
@@ -971,10 +964,9 @@ function rememberBootFrame() {
   } catch (_) {}
 }
 
-// D441: the shell opens from the device before the server is asked, so nothing private paints on the
-// device's word alone. The stored deck is bound to the sign-in that fetched it (X-Steer-Session) and
-// paints only for that session: online, once this open's own /api/state answer names it; with no
-// network, for the session this device last confirmed. Until then an open shows only the shell.
+// D441: the shell opens before the server is asked, so nothing private paints on the device's word alone. The
+// stored deck paints only for the sign-in that fetched it (X-Steer-Session): online, once this open's /api/state
+// names it; offline, for the session last confirmed. Until then an open shows only the shell.
 const STEER_SESSION_KEY = "steer_session_v1";
 let steerSession = "";
 let steerSignedOut = false;
@@ -1002,9 +994,8 @@ function rememberSession(session) {
   try { localStorage.setItem(STEER_SESSION_KEY, session); } catch (_) {}
 }
 
-// Every 401 and every sign-out heard from another tab or the worker ends here, before the purge awaits:
-// private views go blank, the boot request is dropped, and the shared epoch moves so other tabs discard
-// what they have in flight.
+// Every 401 and every sign-out from another tab or the worker ends here, before the purge awaits: private views
+// go blank, the boot request is dropped, and the shared epoch moves so other tabs drop what is in flight.
 function onAuthRevoked() {
   if (typeof clearLightboxMediaCache === "function") clearLightboxMediaCache();
   if (steerSignedOut) return;
@@ -1039,7 +1030,7 @@ function blankPrivateViews() {
   setDeckRefreshing(false);
 }
 
-// Then the sign-in page (the worker has already dropped the cached shell); at most once a minute.
+// Then the sign-in page, at most once a minute.
 function leaveForSignIn() {
   try {
     const last = Number(sessionStorage.getItem("steer_signin_at")) || 0;
@@ -1049,7 +1040,7 @@ function leaveForSignIn() {
   } catch (_) {}
 }
 
-// Another tab saw a 401: the epoch it moved reaches this one as a storage event, worker or no worker.
+// Another tab saw a 401: its moved epoch arrives as a storage event.
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   window.addEventListener("storage", ev => {
     if (ev.key !== STEER_AUTH_EPOCH_KEY || !ev.newValue || steerSignedOut) return;
@@ -1058,8 +1049,8 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
   });
 }
 
-// An answer whose agent probes were stale asks once more after 3.5 s instead of the 10 s tick. One
-// recheck per stale run (a fresh answer re-arms it), and any live answer first cancels a pending one.
+// An answer with stale agent probes asks once more after 3.5 s, once per stale run (a fresh answer re-arms it);
+// any live answer first cancels a pending recheck.
 const WAITING_RECHECK_MS = 3500;
 let waitingRecheckTimer = null;
 let waitingRecheckUsed = false;
@@ -1180,7 +1171,7 @@ async function loadState(silent = false) {
   if (await saveOfflineSnapshot(data, reqAuthGen, session, askedAt) === false) return;
   if (!current() || confirmedSession() !== session) return;
   await _applyStatePayload(data, { fromCache: false, photoRead: photoOk ? photoRead : null, seq, askedAt, session });
-  // Queued work replays here, or in linkBack() (link.js): either way the server has just named this sign-in.
+  // Queued work replays here or in linkBack() (link.js): the server has just named this sign-in.
   if (!current() || confirmedSession() !== session || offlineDraining) return;
   if (offlineOutboxCache.some(r => isPendingAction(r) && dumpInSession(r))) drainOfflineOutbox().catch(() => {});
   else if (!light) prefetchCardImages(data.items, reqAuthGen); // images last, once the feed is in too
@@ -1196,7 +1187,7 @@ function _pushUi(state) {
   if (typeof setPushUiState === "function") setPushUiState(state);
 }
 
-// D441: the worker also keeps the shell on the device, so it registers even without push support.
+// D441: the worker also keeps the shell, so it registers even without push support.
 // A page the worker did not serve (first install or a new worker) asks it to store the shell.
 function warmShellCache() {
   navigator.serviceWorker.ready.then(reg => {
@@ -1227,7 +1218,7 @@ async function initPushUi() {
   }
 }
 
-// Issue #4: the toggle lives in Settings › Notifications; the header bell only nudges while off/failing.
+// Issue #4: the toggle is in Settings; the header bell only nudges while off/failing.
 async function togglePush() {
   if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
     toast("Add Steer to Home Screen to enable iOS push");
@@ -1329,7 +1320,7 @@ async function focusCard(rawCode, expectedEpoch = null) {
   const reqEpoch = expectedEpoch !== null ? expectedEpoch : ++viewEpoch;
   if (reqEpoch !== viewEpoch) return false;
   userChangedView = true;
-  // Clear the persisted System view and overlays so a notification click always lands on the item
+  // Clear overlays so a notification click always lands on the item
   _hideSystemPage(true);
   _syncBodyOverflow();
   closeLightbox();
@@ -1340,7 +1331,7 @@ async function focusCard(rawCode, expectedEpoch = null) {
   const fresh = Promise.resolve(loadState(true)).catch(() => {});
   if (!pageHoldsCard(code)) await fresh;
   if (reqEpoch !== viewEpoch) return false;
-  // 1. Open card -> land on main feed scrolled right to the compact card so A/B/C is 1-tap ready
+  // 1. Open card -> the main feed, scrolled to the card so A/B/C is 1-tap ready
   if (allItems.some(i => i.code === code)) {
     _hideDetailPage();
     _hideYouPage(true);
@@ -1372,7 +1363,7 @@ async function focusCard(rawCode, expectedEpoch = null) {
     toast("Currently snoozed");
     return true;
   }
-  // 3. Closed / answered / delivered -> read-only receipt from SQLite (or a safe missing-item fallback)
+  // 3. Closed / answered / delivered -> read-only receipt (or a missing-item fallback)
   return await openArchivedCard(code, reqEpoch);
 }
 
@@ -1423,14 +1414,14 @@ async function parkActionCard(code, parked) {
   }
 }
 
-// Catch me up lives in catchup.js; this set (a workspace waiting in its Undo window or being sent) keeps the page busy.
+// Catch me up (catchup.js): a workspace in its Undo window or being sent keeps the page busy.
 const _catchupInFlight = new Map();  // workspace → the token of the one request that holds it
 
 function canHideWaiting(code) {
   return waitingItems.some(item => item.code === code && item.delivery_status !== "queued");
 }
 
-// D496: the hide waits in the shared 6s Undo window (undo.js); Undo keeps the item with nothing sent.
+// D496: the hide waits in the shared 6s Undo window (undo.js).
 function dismissWaiting(btn, code) {
   if (!canHideWaiting(code)) {
     btn.hidden = true;

@@ -3224,19 +3224,6 @@ def collect_verified_waiting_meta(
     return result
 
 
-def collect_verified_working_starts(
-    targets: List[tuple[str, str]],
-    *,
-    probe_agents: bool = True,
-) -> Dict[tuple[str, str], str]:
-    """Return {(owner, target_agent): ISO_UTC} ONLY when live probe proves state=='working' AND provides a verified start timestamp.
-
-    Never infers active working time from queue age or delivery timestamps.
-    """
-    meta = collect_verified_waiting_meta(targets, probe_agents=probe_agents)
-    return {k: str(v["working_since"]) for k, v in meta.items() if v.get("working_since")}
-
-
 def _collect_system_snapshot(
     cache_key: tuple[Optional[Path], bool, Path],
     *,

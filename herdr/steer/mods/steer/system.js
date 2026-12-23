@@ -1595,8 +1595,3 @@ export function renderSystemSegment(v, t, { surface = "drawer", nowSec = Date.no
   const tileColumns = surface === "mission" && colW > 0 ? Math.min(2, tileGridColumns("mission", colW)) : tileGridColumns(surface, width);
   return renderMachineView(v, t, { columns, tileColumns, playbookColumns: tileColumns, nowSec });
 }
-
-/** Pre-#4 entry point, kept for callers: columns >= 2 means Mission Control. */
-export function renderSystemView(v, t, { columns = 1, nowSec = Date.now() / 1000 } = {}) {
-  return renderSystemSegment(v, t, { surface: columns >= 2 ? "mission" : "drawer", nowSec });
-}

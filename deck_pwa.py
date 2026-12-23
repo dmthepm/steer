@@ -52,10 +52,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import app_icons
 import desk_d
 import steer_config
-try:
-    import legacy_bridge
-except ImportError:
-    legacy_bridge = None  # Optional in standalone public Steer releases
 import system_status
 import system_tiles
 # webpush imports without `cryptography` (push signing is the only part that needs it). When it is missing the
@@ -209,8 +205,6 @@ class DeckApp:
         brain_dump_router: Optional[Any] = None,
         file_sender: Optional[Any] = None,
         working_starts_provider: Optional[Any] = None,
-        legacy_ledger: Optional[Path] = None,
-        legacy_recent: Optional[Path] = None,
         vapid_path: Optional[Path] = None,
         incident_watch_db: Optional[Path] = None,
         closeout_db: Optional[Path] = None,
@@ -275,8 +269,6 @@ class DeckApp:
         else:
             self.working_starts_provider = lambda targets: {}
         self.brain_dump_router = brain_dump_router
-        self.legacy_ledger = Path(legacy_ledger) if legacy_ledger else None
-        self.legacy_recent = Path(legacy_recent) if legacy_recent else None
         self.vapid_path = None if self.demo_mode else (Path(vapid_path) if vapid_path else webpush.DEFAULT_VAPID_PATH)
         self.lock = threading.Lock()
         self._preferences_export_lock = threading.Lock()
@@ -307,8 +299,6 @@ class DeckApp:
                 welcome_after_update(d)
             # Operator messages stuck with no team become "Which workspace?" cards (idempotent).
             d.backfill_clarify_cards()
-            if self.legacy_ledger and legacy_bridge is not None:
-                legacy_bridge.sync_from_legacy(d, self.legacy_ledger, self.legacy_recent)
         finally:
             d.close()
         if self.demo_mode:
@@ -841,10 +831,6 @@ class DeckApp:
         finally:
             d.close()
 
-    @staticmethod
-    def _local_today_start_iso(now_dt: dt.datetime) -> str:
-        return deck_views.local_today_start_iso(now_dt, tz_name=LOCAL_TZ_NAME)
-
     def _recent_stats(self, d: desk_d.DeskDaemon) -> Dict[str, int]:
         return deck_views.recent_stats(d, tz_name=LOCAL_TZ_NAME)
 
@@ -1099,13 +1085,6 @@ class DeckApp:
         self, *, endpoint: Optional[str] = None, deck_rev: Optional[str] = None, feed_rev: Optional[str] = None,
         with_feed: bool = True,
     ) -> Dict[str, Any]:
-        if self.legacy_ledger and legacy_bridge is not None:
-            with self.lock:
-                d = self._open()
-                try:
-                    legacy_bridge.sync_from_legacy(d, self.legacy_ledger, self.legacy_recent)
-                finally:
-                    d.close()
         # WAL snapshot read: no self.lock, no write lock, so a writer can never stall the deck.
         d = self._open(read_only=True)
         try:
@@ -1493,8 +1472,6 @@ class DeckApp:
         self,
         code: str,
         decision_id: str,
-        reply: str,
-        created_at: str,
     ) -> None:
         drained_any = False
         with self.lock:
@@ -1511,18 +1488,6 @@ class DeckApp:
                     drain_res = d.drain_deliveries()
                     drained_any = bool(drain_res.get("delivered"))
                     d.recover_abandoned_attachment_claims()
-                    if self.legacy_ledger and legacy_bridge is not None:
-                        rcpt = d.has_delivered_receipt(code, decision_id)
-                        if rcpt is not None:
-                            legacy_bridge.close_in_legacy(
-                                code,
-                                reply,
-                                self.legacy_ledger,
-                                decision_id=decision_id,
-                                expected_asked_at=created_at or None,
-                                delivery_receipt_id=rcpt.get("delivery_id"),
-                                delivered_at=rcpt.get("delivered_at"),
-                            )
             finally:
                 d.close()
         if drained_any:
@@ -1607,7 +1572,6 @@ class DeckApp:
         # A review tap's workspace playbook is resolved here from the card's own owner: never from the request.
         hook_skill = self._resolve_review_hook_skill(code, clean_intent)
 
-        created_at = ""
         saved_files: List[Dict[str, Any]] = []
         att_to_send: List[Dict[str, Any]] = []
         att_receipts: List[Dict[str, Any]] = []
@@ -1641,7 +1605,7 @@ class DeckApp:
                 replayed = bool(res.pop("_idempotent_replay", False))
                 if replayed:
                     return res
-                created_at = str(res.pop("created_at", "") or "")
+                res.pop("created_at", None)
                 saved_files = res.pop("staged_attachments", [])
                 dec_id = res.get("decision_id") or ""
                 tracked = res.pop("tracked_attachments", [])
@@ -1665,22 +1629,6 @@ class DeckApp:
                         })
                 if delay == 0 and not self.dry_run_deliveries:
                     res["drain"] = d.drain_deliveries()
-                    if self.legacy_ledger and legacy_bridge is None:
-                        res["legacy_closed"] = False  # Retired bridge absent: nothing to close, delivery stands.
-                    elif self.legacy_ledger:
-                        rcpt = d.has_delivered_receipt(res["code"], dec_id)
-                        if rcpt is not None:
-                            res["legacy_closed"] = legacy_bridge.close_in_legacy(
-                                res["code"],
-                                res["reply"],
-                                self.legacy_ledger,
-                                decision_id=dec_id,
-                                expected_asked_at=created_at or None,
-                                delivery_receipt_id=rcpt.get("delivery_id"),
-                                delivered_at=rcpt.get("delivered_at"),
-                            )
-                        else:
-                            res["legacy_closed"] = False
             finally:
                 d.close()
         if delay == 0 and isinstance(res.get("drain"), dict) and res["drain"].get("delivered"):
@@ -1701,7 +1649,7 @@ class DeckApp:
             t = threading.Timer(
                 delay + 0.5,
                 self._background_finalize_decision,
-                args=(res["code"], res.get("decision_id") or "", res["reply"], created_at),
+                args=(res["code"], res.get("decision_id") or ""),
             )
             t.daemon = True
             t.start()
@@ -3226,8 +3174,6 @@ def run_server(
     token: Optional[str] = None,
     dry_run_deliveries: bool = False,
     banner: str = "",
-    legacy_ledger: Optional[Path] = None,
-    legacy_recent: Optional[Path] = None,
     demo_mode: bool = False,
     config: Optional[Dict[str, Any]] = None,
     trusted_origin: Optional[str] = None,
@@ -3241,8 +3187,6 @@ def run_server(
         token=token,
         dry_run_deliveries=dry_run_deliveries,
         banner=banner,
-        legacy_ledger=legacy_ledger,
-        legacy_recent=legacy_recent,
         demo_mode=demo_mode,
         config=config,
         trusted_origin=trusted_origin,
@@ -3259,8 +3203,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--db", type=Path, default=desk_d.DEFAULT_DB)
     p.add_argument("--token", default=None, help="Optional auth token (also reads DESK_DECK_TOKEN)")
     p.add_argument("--token-file", type=Path, default=None, help="Read auth token from a 0600 file (never in argv)")
-    p.add_argument("--legacy-ledger", type=Path, default=None, help="Opt-in: legacy ledger.json to sync (default: off)")
-    p.add_argument("--legacy-recent", type=Path, default=None, help="Optional legacy recent.jsonl for full text")
     p.add_argument("--dry-run-deliveries", action="store_true", help="Do not dispatch to live agents (preview mode)")
     p.add_argument("--demo", action="store_true", help="Zero-setup loopback-only interactive demo with ephemeral DB")
     p.add_argument("--banner", default="", help="Optional subtle banner line")
@@ -3292,8 +3234,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         token=token,
         dry_run_deliveries=args.dry_run_deliveries,
         banner=args.banner,
-        legacy_ledger=args.legacy_ledger,
-        legacy_recent=args.legacy_recent,
         trusted_origin=args.trusted_origin,
     )
     stop_sweeper = threading.Event()

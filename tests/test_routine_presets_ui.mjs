@@ -247,13 +247,13 @@ test("Host pressure Inspector discloses its duty profile and watchdog remains re
   const { ctx } = loadPwa();
   const guard = { id: "host-pressure", owner: "steer", preset: true, kind: "watch", mode: "watch",
     title: "Host pressure watch", profile: "workstation", enabled: true, cadence: "Every minute", schedule: "* * * * *",
-    status_line: "2 samples in a row · 30 min cooldown · wakes System",
+    status_line: "2 samples in a row · 30 min cooldown · asks an agent first",
     guard_details: "RAM available < 12% · memory full PSI > 20%", script_name: "steer host-pressure", on_change: true };
   const inspector = ctx.presetInspectorBodyHtml(guard);
   assert.match(inspector, /workstation/);
   assert.match(inspector, /12%/);
   assert.match(inspector, /2 samples in a row/);
-  assert.match(inspector, /wake System/);
+  assert.match(inspector, /ask an agent/);
   assert.doesNotMatch(inspector, /<select/);
   assert.match(core.presetWhenLine(guard), /Every minute · workstation/);
   const watchdog = { ...guard, id: "off-host-watchdog", title: "Off-host outage watchdog", read_only: true,

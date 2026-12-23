@@ -6,9 +6,9 @@ stop, the Worker sends a Web Push notification straight to your phone.
 
 | Notification | When |
 |---|---|
-| **Home heartbeat missing** | no heartbeat for `OUTAGE_THRESHOLD_SEC` (default 300s) |
-| **Steer not answering** | heartbeats arrive, but Steer's readiness check (`/api/health`) has failed on 2+ timer runs over `UNHEALTHY_THRESHOLD_SEC` (default 120s) |
-| **Home back online** / **Steer answering again** | the next healthy beat after either alert |
+| **Your Steer computer is not answering** | no heartbeat for `OUTAGE_THRESHOLD_SEC` (default 300s) |
+| **Steer has stopped answering** | heartbeats arrive, but Steer's readiness check (`/api/health`) has failed on 2+ timer runs over `UNHEALTHY_THRESHOLD_SEC` (default 120s) |
+| **Your Steer computer is back** / **Steer is working again** | the next healthy beat after either alert |
 
 It is watchdog-only. **No card content ever leaves home.** The Worker sees six fields per beat
 (`host_id`, `boot_id`, `seq`, `deck_ok`, `sent_at`, `nonce`) and stores your phone's push subscription.
@@ -109,7 +109,7 @@ python3 watchdog_heartbeat.py --status                # fingerprints, last beat,
 ```
 
 The test notification arrives within about a minute (the next cron tick). Then drill the real thing:
-stop the heartbeat timer, wait for **Home heartbeat missing**, start it again, wait for **Home back online**.
+stop the heartbeat timer, wait for **Your Steer computer is not answering**, start it again, wait for **Your Steer computer is back**.
 
 ## Security model
 
@@ -164,7 +164,7 @@ a 4s timeout and read at most 2 KB of the response. Max 4 subscriptions.
   `Topic`, so the phone shows one notification per incident and retries replace rather than stack.
 - State always reflects the truth; notifications are throttled separately. Recovery retires unsent
   offline alerts, and "back online" is sent only to devices that may have seen the offline alert.
-- Push TTL is 300s for alerts and 600s for recovery, so a delayed "Home heartbeat missing" cannot surface long after
+- Push TTL is 300s for alerts and 600s for recovery, so a delayed "Your Steer computer is not answering" cannot surface long after
   you are back.
 - Push-service acceptance is not proof the phone displayed it. Cron triggers can take up to 15 minutes to
   propagate after a deploy, and the default eligibility threshold is 300s. Keep an independent

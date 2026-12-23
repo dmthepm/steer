@@ -603,63 +603,36 @@ class PwaCookieAndCsrfTests(unittest.TestCase):
             t.join(timeout=2)
 
 
-class LegacyBridgeAbsentTests(unittest.TestCase):
-    """A configured legacy ledger without the retired bridge module never crashes a delivered decision."""
+class BackgroundFinalizeTests(unittest.TestCase):
+    """The undo-window timer delivers the decision it was armed for."""
 
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
-        self.biz = next(k for k in desk_d.OWNERS if k != steer_config.get_config()["local_owner"])
-        patcher = mock.patch.object(deck_pwa, "legacy_bridge", None)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        # Count every delivery as receipted so both paths reach the legacy close branch.
-        receipt = mock.patch.object(
-            desk_d.DeskDaemon, "has_delivered_receipt",
-            return_value={"delivery_id": "dlv-1", "delivered_at": "2026-01-01T00:00:00Z"},
-        )
-        self.receipt = receipt.start()
-        self.addCleanup(receipt.stop)
-
+    def test_the_timer_delivers_the_queued_decision(self) -> None:
         class FakeTransport:
             def deliver(self, owner, target, prompt):
                 return ("delivered", "ok")
 
-        self.app = deck_pwa.DeckApp(
-            db_path=self.root / "legacy.db", token=TOKEN, dry_run_deliveries=False, transport=FakeTransport(),
-            config=steer_config.load_steer_config(use_starter_only=True), legacy_ledger=self.root / "ledger.json",
-        )
-
-    def _question(self) -> str:
-        d = self.app._open()
-        try:
-            return d.create_item(
-                owner=self.biz, kind="question", subject="Keep the rule?", body="Approve the rule.",
-                options=[{"key": "A", "label": "Keep"}, {"key": "B", "label": "Drop"}],
-            )["code"]
-        finally:
-            d.close()
-
-    def test_immediate_decision_reports_legacy_not_closed(self) -> None:
-        res = self.app.decide(self._question(), decision="option", note="A: Keep", idempotency_key="legacy-now", delay_seconds=0)
-        self.assertEqual(res["drain"]["delivered"], 1)
-        self.assertIs(res["legacy_closed"], False)
-        self.receipt.assert_not_called()
-
-    def test_background_finalize_skips_the_absent_bridge(self) -> None:
-        with mock.patch.object(deck_pwa.threading, "Timer") as timer:
-            res = self.app.decide(self._question(), decision="option", note="A: Keep", idempotency_key="legacy-later", delay_seconds=1)
-        args = timer.call_args.kwargs["args"]
-        self.assertEqual(args[:2], (res["code"], res["decision_id"]))
-        self.app._background_finalize_decision(*args)
-        self.receipt.assert_not_called()
-        d = self.app._open()
-        try:
-            status = d.conn.execute("SELECT status FROM items WHERE code = ?", (res["code"],)).fetchone()["status"]
-        finally:
-            d.close()
-        self.assertNotEqual(status, "open")
+        with tempfile.TemporaryDirectory() as td:
+            app = deck_pwa.DeckApp(db_path=Path(td) / "desk.db", token=TOKEN, transport=FakeTransport(),
+                                   config=steer_config.load_steer_config(use_starter_only=True))
+            biz = next(k for k in desk_d.OWNERS if k != steer_config.get_config()["local_owner"])
+            d = app._open()
+            try:
+                code = d.create_item(owner=biz, kind="question", subject="Keep the rule?", body="Approve the rule.",
+                                     options=[{"key": "A", "label": "Keep"}, {"key": "B", "label": "Drop"}])["code"]
+            finally:
+                d.close()
+            with mock.patch.object(deck_pwa.threading, "Timer") as timer:
+                res = app.decide(code, decision="option", note="A: Keep", idempotency_key="later-key-01", delay_seconds=1)
+            args = timer.call_args.kwargs["args"]
+            self.assertEqual(args, (res["code"], res["decision_id"]))
+            self.assertNotIn("created_at", res)
+            app._background_finalize_decision(*args)
+            d = app._open()
+            try:
+                status = d.conn.execute("SELECT status FROM items WHERE code = ?", (code,)).fetchone()["status"]
+            finally:
+                d.close()
+            self.assertNotEqual(status, "open")
 
 
 class ClientDisconnectTests(unittest.TestCase):

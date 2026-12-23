@@ -493,10 +493,6 @@ def render_shell_html(
     return _SHELL_ASSET_REF_RE.sub(_stamp, raw).encode("utf-8")
 
 
-def read_index_html(*, base_dir: Optional[Path] = None) -> bytes:
-    return _read_contained_file(Path("index.html"), base_dir=base_dir)
-
-
 def read_login_html(*, base_dir: Optional[Path] = None) -> bytes:
     return _read_contained_file(Path("login.html"), base_dir=base_dir)
 

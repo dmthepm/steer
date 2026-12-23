@@ -20,6 +20,8 @@ Choose roles by lifetime and responsibility:
 | Recovery agent | One idle agent per account can take a bounded local recovery request | One attempt within ten minutes, then the operator handles any remaining blocker |
 | Disposable lane | A bounded implementation or investigation has a clear finish | One task in its own checkout; reports evidence to its PM, then exits |
 
+**Close a session when its work is done.** Before starting more, run `steer sessions stale`: it lists sessions that look finished, with age, last activity, memory and owner, and changes nothing. Confirm with the owner, save the result, then close your own. Where a new behavior belongs (check, command, skill, or the OS): "The Rule" in Steer's `AGENTS.md`.
+
 Start with one workspace for a shared workflow. Add a workspace when priorities, access or routing need a separate owner. A project alone does not require another Steer workspace. Agree on a mapping with the operator before moving live delivery targets.
 
 ## Keep Herdr names compatible
@@ -28,7 +30,7 @@ Start with one workspace for a shared workflow. Add a workspace when priorities,
 - Use one Herdr space per workspace, named with the workspace id. Its orchestrator tab has the exact delivery name; each workspace maps to a different terminal. Visible tab labels do not replace live `hc` names.
 - Project PM tabs can use `<ws>-proj-<slug>`; disposable tabs can use `<ws>-lane-<task>`. Keep each name unique and short enough for `hc`. PMs and lanes report to the orchestrator; cards use the workspace default unless a deliberately live `--target-agent` is needed.
 - Launch the orchestrator with a supported agent, for example `hc run --bg --name ops-orchestrator claude`. Check `hc ls` and the matching Steer config entry before sending a test card.
-- **Keep disposable lanes thin (zero MCPs by default):** Give standing roles only the MCP servers they actively use, and launch disposable build, test, and review lanes with zero MCP servers by default (using each CLI's native opt-in flags, such as `--strict-mcp-config` or disabled-by-default MCP profiles, plus bounded test-worker concurrency). This keeps duplicate Node servers and credential daemons from piling up inside workspace memory caps on both macOS and Linux.
+- **Keep disposable lanes thin (zero MCPs by default):** Give standing roles only the MCP servers they actively use, and launch disposable build, test, and review lanes with zero MCP servers by default (using each CLI's native opt-in flags, such as `--strict-mcp-config` or disabled-by-default MCP profiles, plus bounded test-worker concurrency).
 - Run `steer doctor --phase herdr` and `steer doctor --all`. Resolve any missing-terminal, process identity or delivery warnings; a missing target can queue phone replies even when the phone looks healthy.
 
 Recommend one recovery agent per account; it is opt-in, set with `steer recovery set NAME` once the operator chooses it. Prefer a subscription on an independent provider. Keep it in the account it serves. A configured fallback can take a new episode if the primary is unavailable. Follow [setup](../steer-setup/references/day-2.md#blocked-agents-and-quota) to enable the guard and verify health.
@@ -55,7 +57,7 @@ steer focus projects --clear --send
 
 `rows.json` is `{"schema": "steer-focus-projects.v1", "source", "as_of", "unknown"?, "projects": [...]}`, up to 12 projects of `{"id", "name", "link"?, "as_of"?, "unknown"?, "today"?: {"merged", "proven"}, "next"?: {"name", "date"?, "percent"?}, "blockers"?: [{"id", "title", "link"?, "owner"?, "state"?}], "blockers_total"?, "tickets"?: ["ABC-12"]}`. `as_of` is ISO-8601 with a zone; `date` is `YYYY-MM-DD`; links are https. Merged and proven stay separate counts. Name a section you could not read (`today`, `next`, `blocked`) in `unknown` instead of sending zero (unknown wins over any value beside it, and an omitted `today` or blocker list reads "no data"), and send `[]` for a measured zero; `tickets` lists the issue ids your lanes carry so NOW can group them.
 
-Use short human-readable titles with no credentials or local paths. Clear focus when the goal finishes or before retiring its owner. Workspace accounts derive ownership from their UID and omit `--owner`; only the operator can write another configured owner's focus. A gate send confirms dispatch; inspect show after the next inbox sync to confirm ingestion.
+Clear focus when the goal finishes or before retiring its owner. Workspace accounts derive ownership from their UID and omit `--owner`; only the operator can write another configured owner's focus. A gate send confirms dispatch; inspect show after the next inbox sync to confirm ingestion.
 
 ## Choose isolation deliberately
 

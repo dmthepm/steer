@@ -278,10 +278,10 @@ export function tagFor(hostId, incidentId) {
 
 function copyFor(kind, sec, fromState) {
   const m = minutes(sec);
-  if (kind === "down") return { title: "Home heartbeat missing", body: `No heartbeat for ${m} min. Check home power, internet, or Steer host.` };
-  if (kind === "unhealthy") return { title: "Steer not answering", body: `Home is online, but Steer has failed its health check for ${m} min.` };
-  if (kind === "up" && fromState === "unhealthy") return { title: "Steer answering again", body: `Health check passing again after ${m} min.` };
-  if (kind === "up") return { title: "Home back online", body: `Heartbeat restored after ${m} min.` };
+  if (kind === "down") return { title: "Your Steer computer is not answering", body: `Nothing heard from it for ${m} min, so your agents and cards are out of reach. Please check its power and internet.` };
+  if (kind === "unhealthy") return { title: "Steer has stopped answering", body: `The computer is online, but Steer has not worked for ${m} min, so new cards cannot reach you. Please restart Steer on it.` };
+  if (kind === "up" && fromState === "unhealthy") return { title: "Steer is working again", body: `It was out for ${m} min. Nothing for you to do.` };
+  if (kind === "up") return { title: "Your Steer computer is back", body: `It was out of reach for ${m} min. Nothing for you to do.` };
   return { title: "Watchdog test", body: "Outage alerts can reach this device." };
 }
 

@@ -36,9 +36,9 @@ class PressureTests(unittest.TestCase):
 
     def test_profiles_and_strict_thresholds(self):
         expected = {
-            "laptop": {"ram_free_pct": 20, "swap_used_pct": 50, "load_per_core": .85},
-            "workstation": {"ram_free_pct": 12, "swap_used_pct": 85, "memory_full_psi_pct": 20, "disk_used_pct": 90},
-            "server": {"ram_free_pct": 8, "swap_used_pct": 90, "memory_full_psi_pct": 30, "disk_used_pct": 92},
+            "laptop": {"ram_free_pct": 25, "swap_used_pct": 50, "load_per_core": .85},
+            "workstation": {"ram_free_pct": 18, "swap_used_pct": 85, "memory_full_psi_pct": 10, "disk_used_pct": 90},
+            "server": {"ram_free_pct": 12, "swap_used_pct": 90, "memory_full_psi_pct": 15, "disk_used_pct": 92},
         }
         for profile, thresholds in expected.items():
             self.assertEqual(hp.PROFILES[profile], thresholds)
@@ -69,7 +69,7 @@ class PressureTests(unittest.TestCase):
         self.assertFalse(due)
         self.assertFalse(hp.advance(first, calm, "workstation", 1060)[1])
         for stressed in ({**calm, "memory_full_psi_pct": 8.0},
-                         {**calm, "ram_free_pct": 15.0, "memory_full_psi_pct": None}):
+                         {**calm, "ram_free_pct": 18.0, "memory_full_psi_pct": None}):
             first, due = hp.advance({}, stressed, "workstation", 1000)
             self.assertEqual(first["breached_signals"], ["swap_used_pct"])
             self.assertFalse(due)
@@ -161,7 +161,7 @@ class PressureTests(unittest.TestCase):
                 rows = steer_presets.build_preset_views(daemon.conn, config=cfg)
                 host = next(r for r in rows if r["id"] == "host-pressure")
                 self.assertTrue(host["enabled"])
-                self.assertEqual(host["thresholds"]["ram_free_pct"], 8)
+                self.assertEqual(host["thresholds"]["ram_free_pct"], 12)
                 detail = system_status.routine_detail("steer", "host-pressure", routines=rows)
                 self.assertEqual(detail["kind"], "watch")
                 self.assertEqual(detail["skill_status"], "none")
@@ -203,12 +203,11 @@ class PressureTests(unittest.TestCase):
                 (proc / str(pid)).mkdir()
                 (proc / str(pid) / "comm").write_text(name)
                 (proc / str(pid) / "cmdline").write_text("private command arguments")
-            subject, body, context = hp.alert_content(result, proc)
-        self.assertEqual(subject, "Host memory pressure")
-        self.assertIn("free RAM was 9%", body)
-        for line in ("## What breached", "- RAM free: 9.2% (alerts below 12%).",
-                     "- Memory stall (PSI): 24.1% (alerts above 20%).",
-                     "## Host snapshot", "- Swap used: 99.3%", "- Disk used: 76.6%",
+            context = hp.alert_details(result, proc)
+            self.assertNotIn("PID", hp.alert_details(result, proc, processes=False))
+        for line in ("## Details", "- RAM free: 9.2% (alerts below 18%).",
+                     "- Memory stall (PSI): 24.1% (alerts above 10%).",
+                     "## Computer now", "- Swap used: 99.3%", "- Disk used: 76.6%",
                      "- CPU load/core: 0.45", "- Profile: workstation", "## Top processes",
                      "- PID 1234 · python3 · 21% CPU · 690 MiB RAM", "- PID 2 · unknown"):
             self.assertIn(line, context)
@@ -238,16 +237,17 @@ class PressureTests(unittest.TestCase):
             with closing(desk_d.DeskDaemon(path)) as daemon:
                 alerts = daemon.conn.execute("SELECT * FROM items WHERE alert_key='host-pressure'").fetchall()
                 self.assertEqual(len(alerts), 1)
-                self.assertEqual(alerts[0]["subject"], "Host disk pressure (92% full)")
-                self.assertIn("System has been asked to investigate", alerts[0]["body"])
+                self.assertEqual(alerts[0]["subject"], "Your computer is running out of storage")
+                self.assertIn("System is looking into it and will ask before changing anything. Nothing for you to do.",
+                              alerts[0]["body"])
                 self.assertIn("- Disk used: 92.3% (alerts above 90%).", alerts[0]["context"])
                 self.assertEqual(json.loads(alerts[0]["alert_meta_json"])["wake_status"], "queued")
                 dumps = daemon.conn.execute("SELECT owner, body FROM items WHERE kind='dump'").fetchall()
                 self.assertEqual([row["owner"] for row in dumps], [owner, owner])
                 self.assertTrue(all("Ask for approval before changing workloads" in row["body"] for row in dumps))
-                self.assertTrue(all("## What breached" in row["body"] for row in dumps))
+                self.assertTrue(all("## Details" in row["body"] for row in dumps))
                 self.assertEqual(daemon.conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0], 2)
-            push.assert_called_once()
+            push.assert_not_called()  # an agent has it, so nothing reaches the phone
 
     def test_unavailable_system_triage_still_sends_actionable_alert(self):
         owner = desk_d.LOCAL_OWNER
@@ -255,18 +255,175 @@ class PressureTests(unittest.TestCase):
                   "metrics": {"ram_free_pct": 9}}
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"STEER_STATE_DIR": td}), \
                 mock.patch.object(desk_d.DeskDaemon, "submit_pwa_dump", return_value={"status": "held"}), \
-                mock.patch.object(steer_cli, "push_new_local_card"):
+                mock.patch.object(steer_cli, "push_new_local_card") as push:
             path = Path(td) / "desk.db"
             hp.deliver(result, config={"local_owner": owner}, db_path=path)
             with closing(desk_d.DeskDaemon(path)) as daemon:
                 row = daemon.conn.execute("SELECT * FROM items WHERE alert_key='host-pressure'").fetchone()
-                self.assertIn("Review the host now", row["body"])
+                self.assertIn("Please check what is running", row["body"])
+                push.assert_called_once()
                 self.assertEqual(json.loads(row["alert_meta_json"])["wake_status"], "action_needed")
+
+    def test_memory_goes_to_the_heaviest_team_and_reaches_the_phone_only_when_no_agent_took_it(self):
+        import hc_transport
+        config = {"local_owner": desk_d.LOCAL_OWNER, "runtime": {}}
+        heavy = {"owner": "shop", "orchestrator": "shop-orchestrator", "memory_bytes": 9 * 2**30, "sessions": 25}
+        result = {"profile": "workstation", "sampled_at": 1060, "sustained_signals": ["ram_free_pct"],
+                  "metrics": {"ram_free_pct": 9}}
+        transport = mock.Mock()
+        transport.deliver.return_value = hc_transport.Delivery("delivered", "")
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"STEER_STATE_DIR": td}), \
+                mock.patch.dict(desk_d.WORKSPACE_LABELS, {"shop": "Shop"}), \
+                mock.patch.object(desk_d.DeskDaemon, "submit_pwa_dump", return_value={"status": "held"}) as system, \
+                mock.patch.object(steer_cli, "push_new_local_card") as push:
+            path = Path(td) / "desk.db"
+
+            def card():
+                with closing(desk_d.DeskDaemon(path)) as daemon:
+                    return daemon.conn.execute("SELECT * FROM items WHERE alert_key='host-pressure'").fetchone()
+
+            self.assertEqual(hp.deliver(result, config=config, db_path=path, heavy=heavy, transport=transport), "shop")
+            owner, agent, text = transport.deliver.call_args.args
+            self.assertEqual((owner, agent), ("shop", "shop-orchestrator"))
+            self.assertIn("steer sessions stale", text)
+            self.assertIn("Never close a session that is still working", text)
+            row = card()
+            self.assertEqual(row["body"], "Agents may be slow until some of it is freed. Shop is using the most with 25 "
+                                          "sessions open. It has been asked to close finished sessions. Nothing for you to do.")
+            self.assertIn("9.0 GiB", row["context"])
+            system.assert_not_called()
+            push.assert_not_called()
+            # The team cannot be reached and System is held: now the operator is needed, at the same severity.
+            transport.deliver.return_value = hc_transport.Delivery("busy", "working")
+            self.assertIsNone(hp.deliver(result, config=config, db_path=path, heavy=heavy, transport=transport))
+            system.assert_called_once()
+            push.assert_called_once()
+            self.assertIn("Please check what is running", card()["body"])
+            # A full disk is not one team's sessions: it goes to System even when a team is heavy.
+            transport.deliver.reset_mock()
+            hp.deliver({**result, "sustained_signals": ["disk_used_pct"], "metrics": {"disk_used_pct": 95}},
+                       config=config, db_path=path, heavy=heavy, transport=transport)
+            transport.deliver.assert_not_called()
+
+    def test_heaviest_owner_reads_every_account_and_ignores_the_disk_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            policy = root / "gate-policy.json"
+            policy.write_text(json.dumps({"businesses": {"alpha": {"agent_uid": 2101}, "bravo": {"agent_uid": 2102}}}))
+            for uid, anon, cache in ((2101, 2, 40), (2102, 6, 1)):
+                (root / f"user-{uid}.slice").mkdir()
+                (root / f"user-{uid}.slice/memory.stat").write_text(f"anon {anon * 2**30}\nfile {cache * 2**30}\n")
+            cfg = {"local_owner": "ops", "runtime": {"gate_policy_path": str(policy)},
+                   "workspaces": [{"id": "ops", "kind": "system", "orchestrator": "ops-orchestrator"},
+                                  {"id": "alpha", "orchestrator": "alpha-orchestrator"},
+                                  {"id": "bravo", "orchestrator": "bravo-orchestrator"}]}
+            top = hp.heaviest_owner(cfg, cgroup_root=root, rows=[])
+            self.assertEqual((top["owner"], top["orchestrator"], top["sessions"]), ("bravo", "bravo-orchestrator", None))
+            local = [{"owner": "ops", "memory_bytes": 5 * 2**30}, {"owner": "ops", "memory_bytes": 4 * 2**30}]
+            top = hp.heaviest_owner(cfg, cgroup_root=root, rows=local)
+            self.assertEqual((top["owner"], top["sessions"], top["memory_bytes"]), ("ops", 2, 9 * 2**30))
+            self.assertIsNone(hp.heaviest_owner(cfg, cgroup_root=root / "none", rows=[]))
+
+    def test_the_card_clears_itself_once_the_strain_has_passed(self):
+        samples = [{"disk_used_pct": 95}, {"disk_used_pct": 95}, {"disk_used_pct": 50}, {"disk_used_pct": 50}, {"disk_used_pct": 50}]
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"STEER_STATE_DIR": td}), \
+                mock.patch.object(hp, "sample", side_effect=samples), mock.patch.object(hp, "deliver", return_value=None), \
+                mock.patch.object(hp, "process_counters", return_value={}), \
+                mock.patch.object(steer_guards, "living_alert") as alert:
+            cfg = {"runtime": {"host_pressure_profile": "server"}}
+            for i in range(3):
+                hp.run(cfg, db_path="unused", wake=True, now=1000 + 60 * i)
+            alert.assert_not_called()  # one calm sample is not enough
+            for i in range(3, 5):
+                hp.run(cfg, db_path="unused", wake=True, now=1000 + 60 * i)
+            alert.assert_called_once()
+            self.assertEqual((alert.call_args.args[2], alert.call_args.args[4]), ("host-pressure", True))
+
+    def test_missing_metric_samples_never_clear_an_open_alert(self):
+        # Absent disk readings after a disk alert must keep the alert open.
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"STEER_STATE_DIR": td}), \
+                mock.patch.object(hp, "sample", side_effect=[{"disk_used_pct": 95}, {"disk_used_pct": 95}, {}, {}, {"ram_free_pct": 60}]), \
+                mock.patch.object(hp, "deliver", return_value=None), \
+                mock.patch.object(hp, "process_counters", return_value={}), \
+                mock.patch.object(steer_guards, "living_alert") as alert:
+            cfg = {"runtime": {"host_pressure_profile": "server"}}
+            for i in range(5):
+                hp.run(cfg, db_path="unused", wake=True, now=1000 + 60 * i)
+            alert.assert_not_called()
+
+        # Confirmed RAM alert followed by healthy disk-only readings stays open, then resolves once RAM is observed calm twice.
+        ram_samples = [
+            {"ram_free_pct": 5, "disk_used_pct": 40},
+            {"ram_free_pct": 5, "disk_used_pct": 40},
+            {"disk_used_pct": 40},
+            {"disk_used_pct": 40},
+            {"ram_free_pct": 40},
+            {"disk_used_pct": 40},  # missing RAM resets the clear streak
+            {"ram_free_pct": 40},
+            {"ram_free_pct": 40},
+        ]
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"STEER_STATE_DIR": td}), \
+                mock.patch.object(hp, "sample", side_effect=ram_samples), \
+                mock.patch.object(hp, "deliver", return_value=None), \
+                mock.patch.object(hp, "process_counters", return_value={}), \
+                mock.patch.object(steer_guards, "living_alert") as alert:
+            cfg = {"runtime": {"host_pressure_profile": "server"}}
+            for i in range(7):
+                hp.run(cfg, db_path="unused", wake=True, now=2000 + 60 * i)
+            alert.assert_not_called()
+            hp.run(cfg, db_path="unused", wake=True, now=2000 + 60 * 7)
+            alert.assert_called_once()
+            self.assertEqual((alert.call_args.args[2], alert.call_args.args[4]), ("host-pressure", True))
+
+        # Composite swap alert triggered by PSI (95% swap, PSI 8) must NOT clear on high swap + calm RAM with PSI missing,
+        # and resolves once PSI is observed calm twice (or swap itself drops below threshold).
+        swap_psi_samples = [
+            {"swap_used_pct": 95, "memory_full_psi_pct": 8, "ram_free_pct": 40},
+            {"swap_used_pct": 95, "memory_full_psi_pct": 8, "ram_free_pct": 40},
+            {"swap_used_pct": 95, "ram_free_pct": 40},  # PSI missing -> must stay open
+            {"swap_used_pct": 95, "ram_free_pct": 40},  # PSI missing -> must stay open
+            {"swap_used_pct": 95, "memory_full_psi_pct": 2, "ram_free_pct": 40},
+            {"swap_used_pct": 95, "memory_full_psi_pct": 2, "ram_free_pct": 40},
+        ]
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"STEER_STATE_DIR": td}), \
+                mock.patch.object(hp, "sample", side_effect=swap_psi_samples), \
+                mock.patch.object(hp, "deliver", return_value=None), \
+                mock.patch.object(hp, "process_counters", return_value={}), \
+                mock.patch.object(steer_guards, "living_alert") as alert:
+            cfg = {"runtime": {"host_pressure_profile": "server"}}
+            for i in range(5):
+                hp.run(cfg, db_path="unused", wake=True, now=3000 + 60 * i)
+            alert.assert_not_called()
+            hp.run(cfg, db_path="unused", wake=True, now=3000 + 60 * 5)
+            alert.assert_called_once()
+            self.assertEqual((alert.call_args.args[2], alert.call_args.args[4]), ("host-pressure", True))
+
+        # Swap alert triggered by low RAM on a host without PSI still resolves once RAM recovers, without needing PSI.
+        swap_ram_samples = [
+            {"swap_used_pct": 95, "ram_free_pct": 10},
+            {"swap_used_pct": 95, "ram_free_pct": 10},
+            {"swap_used_pct": 95},  # RAM missing -> must stay open
+            {"swap_used_pct": 95},
+            {"swap_used_pct": 95, "ram_free_pct": 40},
+            {"swap_used_pct": 95, "ram_free_pct": 40},
+        ]
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"STEER_STATE_DIR": td}), \
+                mock.patch.object(hp, "sample", side_effect=swap_ram_samples), \
+                mock.patch.object(hp, "deliver", return_value=None), \
+                mock.patch.object(hp, "process_counters", return_value={}), \
+                mock.patch.object(steer_guards, "living_alert") as alert:
+            cfg = {"runtime": {"host_pressure_profile": "server"}}
+            for i in range(5):
+                hp.run(cfg, db_path="unused", wake=True, now=4000 + 60 * i)
+            alert.assert_not_called()
+            hp.run(cfg, db_path="unused", wake=True, now=4000 + 60 * 5)
+            alert.assert_called_once()
+            self.assertEqual((alert.call_args.args[2], alert.call_args.args[4]), ("host-pressure", True))
 
     def test_corrupt_sample_state_fails_quietly(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "sample.json"
-            for value in ({"sampled_at": "bad"}, {"sampled_at": float("nan")}, {"breached_signals": [{}]}, {"processes": {"5": "bad"}}):
+            for value in ({"sampled_at": "bad"}, {"sampled_at": float("nan")}, {"breached_signals": [{}]}, {"active_signals": [1]}, {"active_swap_triggers": ["bad"]}, {"clear_streak": -1}, {"processes": {"5": "bad"}}):
                 path.write_text(json.dumps(value))
                 self.assertEqual(hp.read_state(path), {})
 
@@ -366,7 +523,7 @@ class PressureTests(unittest.TestCase):
                 r1 = hp.run(cfg, db_path=db_path, wake=True, now=1000, cgroup_root=cg)
                 self.assertEqual(r1["slice_warnings_due"], [])
                 self.assertEqual(sent, [])
-                # Sample 2 (+60s): sustained >=80% warns ONLY alpha-orchestrator, never operator
+                # Sample 2 (+60s): sustained >=70% warns ONLY alpha-orchestrator, never operator
                 r2 = hp.run(cfg, db_path=db_path, wake=True, now=1060, cgroup_root=cg)
                 self.assertEqual(r2["slice_warnings_due"], ["alpha"])
                 self.assertEqual(r2["slice_warnings_delivered"], ["alpha"])

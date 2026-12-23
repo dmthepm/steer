@@ -169,16 +169,20 @@ def settle_receipt_alerts(config, db_path, verdicts):
 
     for routine_id, verdict in verdicts:
         key = desk_d.playbook_receipt_alert_key(routine_id)
-        subject = f"{routine_label(routine_id)} Playbook left no receipt"
+        label = routine_label(routine_id)
         try:
             if verdict == "no_receipt":
                 steer_guards.living_alert(
-                    config, db_path, key, subject, False,
-                    "Its wake was delivered, but no card for this routine and no checkpoint update followed "
-                    f"within {desk_d.PLAYBOOK_RECEIPT_TIMEOUT_SEC // 60} minutes.")
+                    config, db_path, key, f"{label} Playbook did not report back", False,
+                    "It started, but no result came back, so this run may be missing. It runs again at its next "
+                    "scheduled time. Nothing for you to do.",
+                    context=steer_guards.details(
+                        ("Playbook", routine_id), ("Agent asked", "yes"),
+                        ("Waited", f"{desk_d.PLAYBOOK_RECEIPT_TIMEOUT_SEC // 60} minutes for a card or a checkpoint update")),
+                    quiet=True)
             else:
-                steer_guards.living_alert(config, db_path, key, subject, True,
-                                          "Its latest run finished with a receipt or found nothing to do.")
+                steer_guards.living_alert(config, db_path, key, f"{label} Playbook is working again", True,
+                                          "Its latest run finished, or found nothing to do. Nothing for you to do.")
         except Exception:
             pass  # An alert is best effort; the receipt itself already records the outcome.
 

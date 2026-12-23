@@ -1,6 +1,6 @@
 # Operator Notes
 
-Reference notes for running Steer day to day. Setup itself is in the [README](../README.md#setup) and the [steer-setup skill](../skills/steer-setup/SKILL.md).
+Reference notes for running Steer day to day. Setup itself is in the [reference](REFERENCE.md#manual-setup) and the [steer-setup skill](../skills/steer-setup/SKILL.md).
 
 ## Local delivery and phone diagnostics
 

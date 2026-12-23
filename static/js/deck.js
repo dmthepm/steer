@@ -354,7 +354,7 @@ function alertOwnerStatus(meta, item) {
   const ws = String((meta && meta.wake_status) || "").toLowerCase();
   if (sev === "resolved" || ws === "resolved") return { who, state: "Resolved", cls: "is-resolved" };
   if (meta?.alert_key === "host-pressure") {
-    if (ws === "queued") return { who, state: "Triage requested", cls: "" };
+    if (ws === "queued") return { who, state: "Working on it", cls: "" };
     if (ws === "action_needed") return { who, state: "Needs your review", cls: "" };
   }
   if (hasBreakdown || ws === "breakdown_posted") return { who, state: "Breakdown posted", cls: "is-posted" };

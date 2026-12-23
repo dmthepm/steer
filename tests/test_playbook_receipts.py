@@ -504,7 +504,8 @@ class SilentRunSkillTests(unittest.TestCase):
         # The no-receipt alert's subject is the words both promise.
         with mock.patch.object(steer_guards, "living_alert") as alert:
             runner.settle_receipt_alerts({}, Path("/nonexistent/desk.db"), [("product-council", "no_receipt")])
-        self.assertTrue(alert.call_args.args[3].endswith("Playbook left no receipt"))
+        self.assertTrue(alert.call_args.args[3].endswith("Playbook did not report back"))
+        self.assertTrue(alert.call_args.kwargs["quiet"])
 
 
 if __name__ == "__main__":

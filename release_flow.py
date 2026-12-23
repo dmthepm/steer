@@ -5,8 +5,8 @@ from pathlib import Path
 import re
 
 WELCOME_PROMPT = (
-    "Run steer doctor --all. If Herdr Desktop is installed, confirm its mods match the installed "
-    "Steer release and run steer init --herdr-mods if needed. Review opt-in features and Playbooks "
+    "Run steer doctor --all. On every machine that has Herdr Desktop, including remote laptops, run "
+    "steer init --herdr-mods --herdr-recovery from the installed Steer release (one step; unchanged files are kept). Review opt-in features and Playbooks "
     "new in this version with the operator in one selection card. Enable only the features they "
     "choose. For Blocked agents, recommend alerts plus one idle recovery agent (steer recovery set NAME), "
     "with alerts only and off as the alternatives. Verify each live with a run receipt or render, then reply "

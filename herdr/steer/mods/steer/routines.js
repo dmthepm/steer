@@ -92,27 +92,6 @@ export function systemRoutines(data) {
   return raw.slice(0, MAX_ROUTINE_ROWS).filter((r) => validRoutine(r) && r.owner !== PRESET_OWNER);
 }
 
-/** Groups in workspace order (configured workspaces first, then the rest alphabetically). */
-export function routineGroups(routines, workspaces = []) {
-  const order = (Array.isArray(workspaces) ? workspaces : []).map((w) => w?.id).filter(Boolean);
-  const byOwner = new Map();
-  for (const r of Array.isArray(routines) ? routines : []) {
-    if (!byOwner.has(r.owner)) byOwner.set(r.owner, []);
-    byOwner.get(r.owner).push(r);
-  }
-  const rank = (o) => {
-    const i = order.indexOf(o);
-    return i < 0 ? order.length : i;
-  };
-  return [...byOwner.keys()]
-    .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
-    .map((owner) => {
-      const rows = byOwner.get(owner);
-      const active = rows.filter((r) => !["off", "expired"].includes(routineState(r))).length;
-      return { owner, label: workspaceLabel(owner, workspaces), routines: rows, active, off: rows.length - active };
-    });
-}
-
 /** A local {enabled?, slot?} patch; a slot also moves the cron + label so every line reads true at once. */
 export function presetWith(p, patch, slots = []) {
   const out = { ...p, ...patch };

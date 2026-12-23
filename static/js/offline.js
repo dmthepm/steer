@@ -15,7 +15,7 @@ let offlineSending = { at: 0, of: 0 };
 let offlineLastSyncedAt = 0;
 let offlineCachedCardCount = 0;
 let offlineOutboxCache = [];
-// Auth fence, bumped synchronously on 401/purge: no late pre-revocation read or prefetch refills IndexedDB.
+// Auth fence, bumped on 401/purge: no late read refills IndexedDB.
 let offlineAuthGeneration = 0;
 let _activeIdbPurgePromise = Promise.resolve();
 
@@ -28,11 +28,7 @@ function makeIdempotencyKey() {
     if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
       const bytes = new Uint8Array(12);
       crypto.getRandomValues(bytes);
-      let hex = "";
-      for (let i = 0; i < bytes.length; i++) {
-        hex += bytes[i].toString(16).padStart(2, "0");
-      }
-      return `mp_${hex}`;
+      return `mp_${Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("")}`;
     }
   } catch (_) {}
   const rand = Math.random().toString(36).slice(2, 12) + Math.random().toString(36).slice(2, 12);
@@ -48,13 +44,8 @@ function isFetchNetworkError(err) {
   if (isDeviceOffline()) return true;
   if (err.name === "TypeError" || err.name === "AbortError" || err.name === "TimeoutError") return true;
   const msg = String(err.message || "").toLowerCase();
-  return (
-    msg.includes("failed to fetch") ||
-    msg.includes("networkerror") ||
-    msg.includes("load failed") ||
-    msg.includes("network request failed") ||
-    msg.includes("offline")
-  );
+  return ["failed to fetch", "networkerror", "load failed", "network request failed", "offline"]
+    .some(part => msg.includes(part));
 }
 
 function formatCatchupError(label, err) {
@@ -163,8 +154,7 @@ async function idbListOutbox() {
   }
 }
 
-// A successful request can still abort on commit. Never clear a draft or
-// dispatch a retry until its outbox record has actually committed.
+// A commit can still fail: clear no draft and send no retry before the outbox record commits.
 async function writeOutbox(db, method, entry) {
   const tx = db.transaction(OFFLINE_STORE_OUTBOX, "readwrite");
   const req = tx.objectStore(OFFLINE_STORE_OUTBOX)[method](entry);
@@ -239,7 +229,7 @@ function notifySwClearOfflineCaches() {
 }
 
 async function purgeOfflineDataOnAuthFailure() {
-  // Bumped before any await, fencing in-flight pre-401 fetches.
+  // Bumped before any await.
   offlineAuthGeneration += 1;
   offlineLastSyncedAt = 0;
   offlineCachedCardCount = 0;
@@ -271,7 +261,7 @@ async function saveOfflineSnapshot(stateData, expectedAuthGen = null, session = 
 
   const nowMs = Date.now();
   const items = Array.isArray(stateData.items) ? stateData.items : [];
-  // D509: asked_at (read sent) hides cards replied after it, even saved late.
+  // D509: asked_at hides cards replied after it.
   await idbPutSnapshot({ key: "latest", data: stateData, synced_at: nowMs, session, asked_at: askedAt });
   if (reqGen !== offlineAuthGeneration) {
     await idbClearAll();
@@ -299,7 +289,7 @@ async function loadOfflineSnapshot() {
 }
 
 const BOOT_CACHE_BUDGET_MS = 250;
-// Read (never paint) the stored deck, bounded so a stuck IndexedDB cannot hold up the live answer.
+// Read (never paint) the stored deck, bounded in case IndexedDB is stuck.
 function readStoredDeck() {
   if (typeof loadOfflineSnapshot !== "function") return Promise.resolve(null);
   const read = (async () => {
@@ -532,7 +522,7 @@ async function inspectOfflineConflict(row, btn = null) {
   }
 }
 
-// Only a row that was never sent can be taken back here. A tried one may already be on the desk.
+// Only a never-sent row can be taken back: a tried one may be on the desk.
 async function cancelOfflineOutboxEntry(id) {
   await _activeIdbPurgePromise;
   const rows = await idbListOutbox();
@@ -552,7 +542,7 @@ async function discardOfflineConflict(id) {
   await refreshOfflineOutboxCache();
 }
 
-// A "sending" row was cut off mid-send (the app closed): its key makes a resend safe for as long as the server keeps it.
+// A "sending" row was cut off mid-send; its key makes a resend safe.
 function isPendingAction(row) {
   return row?.status === "queued" || row?.status === "sending";
 }
@@ -617,7 +607,7 @@ async function drainOfflineOutbox() {
       }
       const bodyObj = { ...(row.payload || {}) };
       if (dump || row.endpoint === "/api/decide") bodyObj.delay_seconds = 0;
-      // A reply queued a moment ago still shows its Undo: the desk holds it for what is left of those seconds.
+      // A just-queued reply still shows its Undo for the seconds left.
       if (row.endpoint === "/api/decide" && !again) {
         bodyObj.delay_seconds = Math.min(UNDO_WINDOW_SECONDS, Math.max(0, Math.ceil(UNDO_WINDOW_SECONDS - (Date.now() - row.created_at) / 1000)));
       }

@@ -2,6 +2,15 @@
 
 Steer is a zero-build mobile PWA and native Herdr Desktop decision deck built on Python's standard library, SQLite WAL, plain CSS, and plain JS. Read `docs/DESIGN.md` before changing any UI surface, token, or interaction.
 
+## The Rule: where a new behavior goes
+
+- Must happen when nobody is thinking about it: a small built-in check, no AI.
+- A fact someone needs: a CLI command.
+- Takes judgment: a few lines in a skill.
+- Must be enforced: the operating system or the vendor, not Steer.
+
+Before building any of these, check whether an existing command, skill, or vendor feature already does it.
+
 ## 1. Architecture Boundaries
 
 - **Zero build, zero CDN:** No npm, no bundler, no external scripts/fonts/stylesheets. Every static file in `static/index.html` must be allowlisted in `static_assets.py`.

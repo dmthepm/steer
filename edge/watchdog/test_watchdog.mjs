@@ -330,7 +330,7 @@ test("VAPID: PEM, JWK and raw-scalar keys agree; mismatched public key fails clo
 test("CPU budget: 4-recipient outage tick (cold VAPID import and warm) stays well under the 10 ms Free-plan limit", async t => {
   const v = await makeVapid();
   const subs = await Promise.all(ENDPOINTS.map(makeSubscriber)); // 4 distinct push services: 4 JWT signatures
-  const payload = { title: "Home heartbeat missing", body: "No heartbeat for 5 min. Check home power, internet, or Steer host.", url: "/", code: tagFor(HOST, "0123456789abcdef") };
+  const payload = { title: "Your Steer computer is not answering", body: "Nothing heard from it for 5 min, so your agents and cards are out of reach. Please check its power and internet.", url: "/", code: tagFor(HOST, "0123456789abcdef") };
   const load = () => importVapidKeys({ privateKey: v.pem, publicKey: v.publicB64u, subject: "mailto:ops@example.com" });
   const warmVapid = await load();
   async function tick(vapid) {
@@ -557,7 +557,7 @@ test("host silence -> down: pending pushes commit with the transition and the sa
     const claims = JSON.parse(DEC.decode(b64uDecode(hd.Authorization.split(".")[1])));
     assert.equal(claims.aud, new URL(item.url).origin);
     const payload = await h.decrypted(item);
-    assert.deepEqual(payload, { title: "Home heartbeat missing", body: "No heartbeat for 5 min. Check home power, internet, or Steer host.", url: "/", code: rows[0].tag });
+    assert.deepEqual(payload, { title: "Your Steer computer is not answering", body: "Nothing heard from it for 5 min, so your agents and cards are out of reach. Please check its power and internet.", url: "/", code: rows[0].tag });
   }
   // Still silent: no second alert, state stays down.
   h.advance(600);
@@ -770,7 +770,7 @@ test("an alert queued while VAPID is broken is not lost: it is delivered once ke
 // ---------------------------------------------------------------------------------------------
 // Unhealthy vs down; recovery ordering
 
-test("host alive but deck_ok=false for 2+ beats and 120s -> unhealthy 'Steer not answering'", async () => {
+test("host alive but deck_ok=false for 2+ beats and 120s -> unhealthy 'Steer has stopped answering'", async () => {
   const h = await setup({ subs: 1 });
   await h.beat();
   h.advance(60);
@@ -785,11 +785,11 @@ test("host alive but deck_ok=false for 2+ beats and 120s -> unhealthy 'Steer not
   assert.equal(row.deck_ok, 0);
   const [p] = h.pushes();
   assert.equal(p.kind, "unhealthy");
-  assert.equal(p.title, "Steer not answering");
+  assert.equal(p.title, "Steer has stopped answering");
   assert.equal(p.ttl_sec, 300);
   await h.cron();
   const payload = await h.decrypted(h.push.sent[0]);
-  assert.equal(payload.title, "Steer not answering");
+  assert.equal(payload.title, "Steer has stopped answering");
   assert.equal(h.push.sent[0].init.headers.Urgency, "high");
   // Still failing: no repeat alert.
   h.advance(60);
@@ -828,7 +828,7 @@ test("unhealthy -> down escalates the same incident and supersedes the unsent un
   assert.equal(down.accepted_at, h.now());
 });
 
-test("recovery after a delivered outage queues 'Home back online' (TTL 600, same tag) on the next cron", async () => {
+test("recovery after a delivered outage queues 'Your Steer computer is back' (TTL 600, same tag) on the next cron", async () => {
   const h = await setup({ subs: 2 });
   await h.beat();
   h.advance(300);
@@ -842,15 +842,15 @@ test("recovery after a delivered outage queues 'Home back online' (TTL 600, same
   for (const p of ups) {
     assert.equal(p.ttl_sec, PUSH_TTL.up);
     assert.equal(p.tag, tagFor(HOST, incident));
-    assert.equal(p.title, "Home back online");
-    assert.equal(p.body, "Heartbeat restored after 7 min.");
+    assert.equal(p.title, "Your Steer computer is back");
+    assert.equal(p.body, "It was out of reach for 7 min. Nothing for you to do.");
   }
   await h.cron();
   const sentUp = h.push.sent.slice(2);
   assert.equal(sentUp.length, 2);
   assert.equal(sentUp[0].init.headers.TTL, "600");
   assert.equal(sentUp[0].init.headers.Urgency, "normal");
-  assert.equal((await h.decrypted(sentUp[0])).title, "Home back online");
+  assert.equal((await h.decrypted(sentUp[0])).title, "Your Steer computer is back");
 });
 
 test("recovery CAS suppresses an obsolete unsent 'down' and still closes the loop for an attempted one", async () => {
@@ -869,7 +869,7 @@ test("recovery CAS suppresses an obsolete unsent 'down' and still closes the loo
   h.advance(60);
   await h.cron();
   assert.equal(h.push.sent.length, 2);
-  assert.equal((await h.decrypted(h.push.sent[1])).title, "Home back online", "the stale 'offline' is never retried after recovery");
+  assert.equal((await h.decrypted(h.push.sent[1])).title, "Your Steer computer is back", "the stale 'offline' is never retried after recovery");
 });
 
 test("an outage that was never announced is not followed by a confusing 'back online'", async () => {

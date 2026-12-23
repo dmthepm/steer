@@ -267,9 +267,6 @@ def run(args, config, stdin, *, db_path=None):
         write_cache(path, value)
         if state != "unknown":
             import steer_guards
-            steer_guards.living_alert(config, db_path, f"auth:{provider}",
-                                      f"{provider.title()} authentication", state == "ok",
-                                      "Authentication restored." if state == "ok" else
-                                      "Provider reports signed out. Sign in to restore agent access.")
+            steer_guards.auth_alert(config, db_path, provider, state == "ok")
     return {"ok": True, "provider": provider, "available": available, "auth_state": state,
             "written": bool(args.write), "quota": value}

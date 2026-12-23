@@ -281,7 +281,7 @@ class DownGuardTests(unittest.TestCase):
         return steer_guards.check_roles_down(config, db_path=self.db, now=NOW + offset, fleet=fleet)
 
     def card(self, key=DOWN_KEY):
-        row = self.daemon.conn.execute("SELECT body, alert_meta_json FROM items WHERE alert_key=?", (key,)).fetchone()
+        row = self.daemon.conn.execute("SELECT context, alert_meta_json FROM items WHERE alert_key=?", (key,)).fetchone()
         return row and (row[0], json.loads(row[1])["severity"])
 
     def go_down(self, fleet=(ORCH_FINISHED, LANE_FINISHED), start=0):
@@ -294,8 +294,8 @@ class DownGuardTests(unittest.TestCase):
         self.assertIsNone(self.card())
         for offset in (300, 360, 420):
             self.sample([ORCH_FINISHED, LANE_FINISHED], offset)
-        body, severity = self.card()
-        self.assertIn("Harbor orchestrator down (finished)", body)
+        details, severity = self.card()
+        self.assertIn("Harbor orchestrator down (finished)", details)
         self.assertEqual((severity, self.push.call_count), ("watch", 1))
         self.sample([ORCH_LIVE], 480)
         self.assertEqual(self.card()[1], "resolved")
@@ -329,8 +329,8 @@ class DownGuardTests(unittest.TestCase):
             self.assertEqual([level for level, _ in alerts], ["crit"])
             self.assertIn("Harbor orchestrator down (bare shell)", alerts[0][1])
             self.go_down(fleet)
-        body, severity = self.card()
-        self.assertIn("Harbor orchestrator down (bare shell)", body)
+        details, severity = self.card()
+        self.assertIn("Harbor orchestrator down (bare shell)", details)
         self.assertEqual((severity, self.push.call_count), ("watch", 1))
 
     def test_only_a_recognized_live_state_of_the_same_business_and_role_resolves(self):

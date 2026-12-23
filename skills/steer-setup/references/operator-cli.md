@@ -192,6 +192,15 @@ Use `steer host-updates --json` to inspect cached local OS patch evidence, or
 `steer host-updates --write --json` to merge it into private boxes.json. See the
 [Day-2 guide](day-2.md) for scope, unsupported platforms and scheduling.
 
+## Finished sessions (`steer sessions stale`)
+
+```bash
+steer sessions stale               # sessions quiet for 12 hours or more
+steer sessions stale --hours 4 --json
+```
+
+Lists each open session on this account that looks finished, heaviest first, with its age, last activity, memory and owner. It is read only: it never closes, stops or changes a session. A session counts when it has finished its turn or is an empty shell, has been quiet that long, and is not meant to stay open (orchestrators, rescuers, standing roles and `hc keep` terminals are left out). Quiet is not proof: check with the owner before closing one. Workspace accounts can run it for their own sessions. Memory is the session's whole process tree and reads `unknown` on macOS. When Herdr is not running it says so and exits 1.
+
 ## Restart check (`steer restart-check`)
 
 ```bash

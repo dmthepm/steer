@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import contextlib
 import errno
 import hashlib
 import datetime as dt
@@ -79,7 +80,7 @@ SHARED_RELEASE_CLI_FILES = (
     "steer", "steer_cli.py", "steer_config.py", "steer_paths.py", "steer_setup.py", "steer_validate.py", "steer_quota.py",
     "host_updates.py", "boxes_state.py", "focus_state.py", "sqlite_backup.py", "preset_runner.py", "user_playbooks.py", "steer_presets.py", "steer_guards.py",
     "agent_currency.py", "steer_manual.py", "workspace_retire.py", "steer_recovery.py", "release-notes.json", "herdr_recovery.py", "hc-osc7577",
-    "host_pressure.py", "restart_check.py", "steer_readiness.py", "hc_transport.py", "role_contract.py", "role_wake.py",
+    "host_pressure.py", "agent_sessions.py", "restart_check.py", "steer_readiness.py", "hc_transport.py", "role_contract.py", "role_wake.py",
 )
 SHARED_RELEASE_SKILLS = (
     "steer-card", "steer-visual", "steer-setup", "steer-workspaces", "balance-deck-curate", "evenings-back", "stale-queue-sweep", "curate-reading-mix", "patch-check", "product-council", "catch-up", "promise-check",
@@ -911,6 +912,51 @@ def _saved_vapid_contact(paths: "Paths") -> Optional[str]:
         return None
 
 
+def is_remote_client(env: Env) -> bool:
+    """True when this computer only controls a Steer that runs elsewhere: its Herdr app points at another machine's
+    Steer, and nothing here serves one (no desk database, no Deck service). Any doubt means it is not a client."""
+    import steer_cli
+
+    served_here = (env.paths.db, env.paths.systemd_dir / SYSTEMD_DECK_UNIT, env.paths.launchd_dir / f"{LAUNCHD_DECK_LABEL}.plist")
+    if any(_lstat(p) is not None for p in served_here):
+        return False
+    try:
+        home = env.herdr_app_home or steer_cli.default_herdr_app_home(environ=env.environ, home=env.paths.home)
+        url = (steer_cli.load_herdr_remote_config(herdr_app_home=home) or {}).get("url")
+        return bool(url) and not steer_cli.validate_remote_url(str(url))["is_loopback"]
+    except Exception:  # an unreadable or unsafe profile proves nothing
+        return False
+
+
+def _host_pressure_chosen(env: Env) -> bool:
+    """Whether the operator already turned Host pressure watch on or off. An unreadable database counts as chosen."""
+    import steer_presets
+
+    if _lstat(env.paths.db) is None:
+        return False
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{env.paths.db}?mode=ro", uri=True, timeout=2)) as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key = ?", (steer_presets.ROUTINE_PRESETS_META_KEY,)).fetchone()
+        stored = json.loads(row[0]) if row else {}
+        return bool((stored.get("host-pressure") or {}).get("updated_at"))
+    except (sqlite3.Error, OSError, ValueError, AttributeError):
+        return True
+
+
+def offer_host_pressure(args: argparse.Namespace, env: Env) -> Optional[bool]:
+    """The operator's choice for Host pressure watch: --host-pressure means on, a terminal is asked once (Enter means
+    on), and a script or an earlier choice changes nothing (None)."""
+    if getattr(args, "host_pressure", False):
+        return True
+    if not env.interactive or getattr(args, "json", False) or is_remote_client(env) or _host_pressure_chosen(env):
+        return None
+    try:
+        answer = input("Have your agents deal with it early when this computer runs low on memory or storage? [Y/n]: ")
+    except EOFError:
+        return None
+    return answer.strip().lower() not in ("n", "no")
+
+
 def run_init(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
     paths = env.paths
     contact = getattr(args, "vapid_contact", None)
@@ -928,7 +974,10 @@ def run_init(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
         raise SetupError("--port must be between 1024 and 65535 (no root)")
     if env.uid == 0:
         raise SetupError("run steer init as your normal user, not root")
-    if getattr(args, "herdr_recovery", False) and env.system != "Linux":
+    # The one update command is the same on every machine: with --herdr-mods, a non-Linux machine skips the hook.
+    skip_recovery = (getattr(args, "herdr_recovery", False) and env.system != "Linux"
+                     and bool(getattr(args, "herdr_mods", False)))
+    if getattr(args, "herdr_recovery", False) and env.system != "Linux" and not skip_recovery:
         import herdr_recovery  # refused before anything is written
         raise SetupError("herdr recovery: " + herdr_recovery.LINUX_ONLY.format(system=env.system))
 
@@ -1041,15 +1090,31 @@ def run_init(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
         steps.extend(install_herdr_mods(env))
     if getattr(args, "herdr_skill", False):
         steps.extend(install_herdr_core_skill(env, cfg))
-    if getattr(args, "herdr_recovery", False):
+    if skip_recovery:
+        steps.append({"id": "herdr.recovery", "action": "skipped", "detail": f"not needed on {env.system}: the hook is Linux-only"})
+    elif getattr(args, "herdr_recovery", False):
         import herdr_recovery
-        steps.extend(herdr_recovery.install(env))
-        next_steps.append("Codex: approve the new hc-osc7577 hook in Codex's hook-trust prompt (hooks feature on)")
-        next_steps.append("restart each running agent once (its next session start registers it); nothing was restarted")
+        installed = herdr_recovery.install(env)
+        steps.extend(installed)
+        if any(s["action"] in ("created", "updated", "mode fixed") for s in installed):
+            next_steps.append("Codex: approve the new hc-osc7577 hook in Codex's hook-trust prompt (hooks feature on)")
+            next_steps.append("restart each running agent once (its next session start registers it); nothing was restarted")
     if getattr(args, "herdr_mods", False) or getattr(args, "herdr_skill", False) or getattr(args, "herdr_recovery", False):
         next_steps.append("steer doctor --phase herdr")
 
-    next_steps.append("steer doctor --phase core")
+    watch = offer_host_pressure(args, env)
+    if watch is not None:
+        import desk_d
+
+        with contextlib.closing(desk_d.DeskDaemon(paths.db)) as daemon:
+            daemon.set_routine_preset("host-pressure", {"enabled": watch})
+        steps.append({"id": "host-pressure", "action": "updated",
+                      "detail": "on: agents are asked first, you only hear when none can help" if watch else
+                                "off: turn it on any time in System > Playbooks"})
+    client = is_remote_client(env)
+    if not client and not _host_pressure_chosen(env):
+        next_steps.append("optional: steer init --host-pressure (agents deal with low memory or storage early)")
+    next_steps.append("steer doctor --phase remote" if client else "steer doctor --phase core")
 
     if args.copy_token:
         steps.append(copy_token_to_clipboard(env))
@@ -2266,11 +2331,19 @@ def check_hc_boot(env: Env) -> Optional[Dict[str, str]]:
 
 def phase_herdr(env: Env) -> List[Dict[str, str]]:
     out: List[Dict[str, str]] = []
+    client = is_remote_client(env)
+    if client:
+        out.append(check("herdr.client", "pass", "this computer controls a Steer that runs on another machine; replies "
+                                                 "reach agents there, so none need to run here"))
     if not env.which("hc"):
+        if client:
+            return out + _herdr_app_checks(env)
         out.append(check("hc", "fail", "Herdr (hc) not found: replies cannot reach agents", "install Herdr (hc) and put it on PATH"))
         return out
     rc, status_out = env.run_quiet(["hc", "server", "status", "--json"])
-    if rc != 0:
+    if rc != 0 and client:
+        pass  # no agents run here, so there is no local server to miss
+    elif rc != 0:
         out.append(check("hc.server", "fail", "hc server not running", "hc server start"))
     else:
         keeps_after_logout: Optional[bool] = None
@@ -2297,12 +2370,14 @@ def phase_herdr(env: Env) -> List[Dict[str, str]]:
             out.append(check("hc.server", "warn",
                              "hc server running, but whether it survives logout could not be confirmed",
                              "update hc, then check keeps_running_after_logout in hc server status --json"))
-    if env.system == "Linux":
+    if env.system == "Linux" and not client:
         boot = check_hc_boot(env)
         if boot is not None:
             out.append(boot)
     cfg, err = load_config_for_doctor(env)
-    if cfg is None:
+    if client:
+        pass  # every workspace's orchestrator lives on the machine that serves Steer; its own doctor checks them
+    elif cfg is None:
         out.append(check("hc.orchestrators", "fail", f"no readable config ({err})", "steer init"))
     else:
         import hc_transport
@@ -2348,12 +2423,20 @@ def phase_herdr(env: Env) -> List[Dict[str, str]]:
     out.append(check_herdr_core_skill(env, cfg))
     if env.system == "Linux":
         import herdr_recovery
-        out.extend(herdr_recovery.doctor_checks(env))
+        rows = herdr_recovery.doctor_checks(env)
+        # Without a local server a client has no terminal list to read; a hook problem still shows.
+        out.extend(r for r in rows if not (client and rc != 0 and r["id"] == "hc.recovery"))
     else:
         # The reboot-recovery hook finds the agent's terminal through Linux /proc: nothing to install or check here.
         out.append(check("herdr.recovery", "pass", f"not used on {env.system}: the reboot-recovery hook is Linux-only; "
                                                    "hc keep restores the terminal, and the agent resumes only if it "
                                                    "recorded how"))
+    return out + _herdr_app_checks(env)
+
+
+def _herdr_app_checks(env: Env) -> List[Dict[str, str]]:
+    """Herdr Desktop's Steer mods against this checkout; nothing when the app is not installed."""
+    out: List[Dict[str, str]] = []
     if env.which("herdr-app"):
         mods_dir = env.paths.home / ".config/herdr-app/mods"
         installed = [m for m in HERDR_MOD_NAMES if (mods_dir / m).is_dir() and not (mods_dir / m).is_symlink()]
@@ -2998,6 +3081,8 @@ def build_alert(args: argparse.Namespace, *, existing: Optional[Dict[str, Any]])
     if len(body) > steer_validate.MAX_OUTBOUND_TEXT:
         raise SetupError(f"--body must be <= {steer_validate.MAX_OUTBOUND_TEXT} chars")
     meta: Dict[str, Any] = {"alert_key": key, "severity": severity, "source": "monitor"}
+    if getattr(args, "quiet", False):
+        meta["quiet"] = True
     for k, v in metrics:
         if k in ("events", "users") and v.isdigit():
             meta[k] = int(v)
@@ -3035,8 +3120,8 @@ def send_local_alert(daemon: Any, *, owner: str, alert: Dict[str, Any], target_a
         )
     except (ValueError, KeyError) as exc:
         raise SetupError(f"alert rejected: {exc}") from None
-    if not res.get("updated") or res.get("escalated"):
-        # One push per open or escalation; quiet in-place updates never re-notify.
+    if (not res.get("updated") or res.get("escalated")) and not alert["alert_meta"].get("quiet"):
+        # One push per open or escalation; in-place updates never re-notify, and a quiet alert never pushes.
         row = daemon.conn.execute("SELECT updated_at FROM items WHERE code = ?", (res["code"],)).fetchone()
         res["push"] = steer_cli.push_new_local_card(
             daemon,
@@ -3088,7 +3173,8 @@ def add_subparsers(sub: Any, *, owner_action: Any = "store") -> None:
     p_init.add_argument("--service", action="store_true", help="Write systemd --user units (Linux) or LaunchAgents (macOS); never enables them")
     p_init.add_argument("--herdr-mods", action="store_true", help="Install Steer mods, themes and layout into ~/.config/herdr-app/ (idempotent)")
     p_init.add_argument("--herdr-skill", action="store_true", help="Install Herdr's pinned herdr-core agent skill into every targeted skill dir (idempotent; refuses to overwrite)")
-    p_init.add_argument("--herdr-recovery", action="store_true", help="Linux only: install the pinned hc-osc7577 reboot-recovery hook for Claude (every config dir), Codex and Antigravity (idempotent; restarts nothing)")
+    p_init.add_argument("--herdr-recovery", action="store_true", help="Linux only: install the pinned hc-osc7577 reboot-recovery hook for Claude (every config dir), Codex and Antigravity (idempotent; restarts nothing). With --herdr-mods it is skipped, not refused, on other systems, so one update command fits every machine")
+    p_init.add_argument("--host-pressure", action="store_true", help="Turn on Host pressure watch: agents are asked to act early when this computer runs low on memory or storage (off until you choose it)")
     p_init.add_argument("--copy-token", action="store_true", help="Copy the token to the clipboard for phone pairing (human-run; never printed)")
     p_init.add_argument("--vapid-contact", default=None, help="Public mailto: or https:// contact for Web Push; also repairs existing installs")
     p_init.add_argument("--state-dir", default=None, help="State dir (default ~/.local/state/desk)")
@@ -3112,6 +3198,7 @@ def add_subparsers(sub: Any, *, owner_action: Any = "store") -> None:
     p_al.add_argument("--key", "--topic", dest="key", required=True, help="Stable source:id (--topic is an alias), e.g. disk:root, backup:nightly, shop:checkout-errors")
     p_al.add_argument("--severity", choices=("watch", "urgent", "resolved"), default="watch")
     p_al.add_argument("--resolve", action="store_true", help="Mark this key resolved in place (same as --severity resolved)")
+    p_al.add_argument("--quiet", action="store_true", help="Nothing is needed from the operator: update the card, never push it to the phone")
     p_al.add_argument("--subject", default=None, help="Plain headline (required when the key is new)")
     p_al.add_argument("--body", default=None, help="1-2 sentences: what is wrong and what it affects")
     p_al.add_argument("--metric", action="append", default=[], help="key=value shown under ## Metrics (repeatable)")

@@ -1074,7 +1074,7 @@ test("Host pressure and watchdog render in native Playbooks with thresholds and 
   const guard = { id: "host-pressure", owner: "steer", preset: true, kind: "watch", mode: "watch",
     title: "Host pressure watch", subtitle: "Wakes System only after sustained pressure", profile: "server", enabled: true, cadence: "Every minute", schedule: "* * * * *",
     status: "scheduled", slot_label: "Every minute", skill: "", script_name: "steer host-pressure", on_change: true,
-    status_line: "2 samples in a row · 30 min cooldown · wakes System", guard_details: "RAM available < 8% · memory full PSI > 30%" };
+    status_line: "2 samples in a row · 30 min cooldown · asks an agent first", guard_details: "RAM available < 8% · memory full PSI > 30%" };
   payload.routine_presets.push(guard, { ...guard, id: "off-host-watchdog", title: "Off-host outage watchdog", read_only: true,
     profile: undefined, status_line: "Last heartbeat 1 min ago", guard_details: "Managed externally" });
   const { mod, cx, calls } = await bootPlaybooks({ payload });

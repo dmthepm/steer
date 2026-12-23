@@ -19,6 +19,7 @@ steer alert --key disk:root --resolve --send
 ```
 - `--key source:id`: stable per problem (`backup:nightly`, `shop:checkout-errors`, `ads:daily-spend`, `cron:invoice-run`).
 - `--severity watch|urgent|resolved`: `urgent` pushes with high priority; `--resolve` keeps the card's facts and marks it resolved.
+- `--quiet`: nothing is needed from the operator, so the card never reaches the phone. Drop it once they must act, and that update pushes.
 - `--metric k=v`: shown under `## Metrics`. Plain values only, never secrets.
 - `--owner <workspace>` routes it to another workspace; replies go to that workspace's orchestrator.
 

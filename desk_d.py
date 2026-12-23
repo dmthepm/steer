@@ -1381,7 +1381,7 @@ ALERT_META_ALLOWED_KEYS = frozenset({
     "alert_key", "severity", "short_id", "events", "users", "first_seen", "last_seen",
     "owner_role", "owner_label", "wake_status", "woke_at", "source",
     "issue_count", "issue_ids", "breakdown", "history",
-    "cycle", "breakdown_notified_cycle",
+    "cycle", "breakdown_notified_cycle", "quiet",
 })
 ALERT_BREAKDOWN_ALLOWED_KEYS = frozenset({
     "body", "context", "links", "sender", "sender_label", "updated_at", "subject",
@@ -1677,6 +1677,11 @@ def validate_alert_meta(raw: Any, *, expected_key: Optional[str] = None) -> Dict
         if not isinstance(ws, str) or (ws != "" and not ALERT_STATUS_RE.fullmatch(ws)):
             raise ValueError("invalid alert_meta.wake_status")
         out["wake_status"] = ws
+    if raw.get("quiet") is not None:
+        if type(raw["quiet"]) is not bool:
+            raise ValueError("alert_meta.quiet must be true or false")
+        if raw["quiet"]:
+            out["quiet"] = True  # nothing is needed from the operator: this card never reaches the phone
     source = raw.get("source", "sentry")
     if not isinstance(source, str) or source not in ALERT_SOURCES:
         raise ValueError("invalid alert_meta.source")
@@ -3947,7 +3952,9 @@ class DeskDaemon:
                     prev_links = []
                 merged_links = _merge_validated_links(prev_links, clean_links)
 
-                escalated = ALERT_SEV_RANK[new_sev] > ALERT_SEV_RANK[prev_sev]
+                # A quiet card that now needs the operator is news, even at the same severity.
+                escalated = ALERT_SEV_RANK[new_sev] > ALERT_SEV_RANK[prev_sev] or (
+                    new_sev != "resolved" and prev_meta.get("quiet") is True and not clean_meta.get("quiet"))
                 if escalated:
                     reopened = (existing["status"] != "open") or bool(existing["snoozed_until"])
                     new_status = "open"
@@ -4449,29 +4456,6 @@ class DeskDaemon:
                 self.conn.execute("ROLLBACK")
             raise
 
-    def record_idempotency(
-        self,
-        endpoint: str,
-        idempotency_key: Optional[str],
-        request_hash: Optional[str],
-        status_code: int,
-        response_obj: Dict[str, Any],
-    ) -> None:
-        key = validate_idempotency_key(idempotency_key)
-        if not key or not request_hash or not (200 <= int(status_code) < 300):
-            return
-        now = self.now_fn()
-        now_str = iso_utc(now)
-        self.conn.execute("BEGIN IMMEDIATE")
-        try:
-            self._prune_idempotency_in_tx(now)
-            self._record_idempotency_in_tx(endpoint, key, request_hash, status_code, response_obj, now_str)
-            self.conn.execute("COMMIT")
-        except Exception:
-            if self.conn.in_transaction:
-                self.conn.execute("ROLLBACK")
-            raise
-
     def snooze_item(
         self,
         code_or_id: str,
@@ -4901,55 +4885,6 @@ class DeskDaemon:
         if tracked_attachments:
             out["tracked_attachments"] = tracked_attachments
         return out
-
-    def has_delivered_receipt(self, code_or_id: str, decision_id: str) -> Optional[Dict[str, Any]]:
-        """Return durable delivery receipt metadata ONLY when DECISION_ID is actually delivered (never deferred/uncertain)."""
-        dec = str(decision_id or "").strip()
-        if not dec:
-            return None
-        try:
-            item = self._card_row(code_or_id)
-        except AmbiguousCardCode:
-            return None  # no receipt is ever read off a card picked by guess
-        if item is None or item["decision_id"] != dec or item["status"] != "delivered":
-            return None
-        # Every leg bound to this exact decision must have delivered; unbound rows (status nudges) are ignored.
-        pending_leg = self.conn.execute(
-            "SELECT 1 FROM deliveries WHERE item_id = ? AND decision_id = ? AND status != 'delivered' LIMIT 1",
-            (item["id"], dec),
-        ).fetchone()
-        if pending_leg is not None:
-            return None
-        deliv = self.conn.execute(
-            "SELECT id, delivered_at FROM deliveries WHERE item_id = ? AND decision_id = ? AND status = 'delivered' AND delivered_at IS NOT NULL ORDER BY id DESC LIMIT 1",
-            (item["id"], dec),
-        ).fetchone()
-        if deliv is not None:
-            return {
-                "item_id": item["id"],
-                "code": item["code"],
-                "decision_id": dec,
-                "delivery_id": deliv["id"],
-                "delivered_at": deliv["delivered_at"],
-                "created_at": item["created_at"],
-                "reply_text": item["reply_text"] or "",
-            }
-        # Quick-ack notice has no agent delivery row by design
-        any_deliv = self.conn.execute(
-            "SELECT id FROM deliveries WHERE item_id = ? AND decision_id = ? LIMIT 1",
-            (item["id"], dec),
-        ).fetchone()
-        if any_deliv is None and item["reply_text"] == "Acknowledged":
-            return {
-                "item_id": item["id"],
-                "code": item["code"],
-                "decision_id": dec,
-                "delivery_id": None,
-                "delivered_at": item["resolved_at"],
-                "created_at": item["created_at"],
-                "reply_text": item["reply_text"] or "",
-            }
-        return None
 
     def undo_decision(self, code_or_id: str, decision_id: Optional[str] = None) -> Dict[str, Any]:
         """Atomically re-open a recently decided item ONLY with the exact decision_id and before delivery claim/send."""
@@ -6628,19 +6563,6 @@ class DeskDaemon:
 
         # 3. Thin stateless brain-dump router
         return self._route_brain_dump(rowid, text, next_attempt_at=next_at, undo_token=dump_undo_token, delay_sec=delay_sec)
-
-    def _hold_inbound_credential(self, rowid: int, reason: str) -> Dict[str, Any]:
-        now_str = iso_utc(self.now_fn())
-        with self.conn:
-            self.conn.execute(
-                """
-                UPDATE inbound SET status = 'held', route_method = 'credential_hold',
-                                   route_json = ?, routed_at = ?
-                WHERE rowid = ?
-                """,
-                (json.dumps({"reason": reason}), now_str, rowid),
-            )
-        return {"rowid": rowid, "duplicate": False, "status": "held", "route_method": "credential_hold", "reason": reason}
 
     def _try_fast_path(
         self,

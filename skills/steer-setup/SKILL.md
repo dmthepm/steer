@@ -5,7 +5,7 @@ description: "Set up, extend, or verify a self-hosted Steer install: first-time 
 
 # Steer setup
 
-Steer puts an agent's judgment calls on the operator's phone as short cards. This skill walks a fresh Linux or macOS box from clone to a phone that buzzes, then to living alerts. Agents do the deterministic work with `steer init` and `steer doctor`; the human does only the taps no agent can do.
+Steer puts an agent's judgment calls on the operator's phone as short cards. Agents do the deterministic work with `steer init` and `steer doctor`; the human does only the taps no agent can do.
 
 **Steer requires Herdr (`hc`).** Replies reach agents only through `hc`, so every workspace orchestrator runs as a named `hc` terminal. Without `hc` the phone works but agents never hear back, and preflight fails.
 
@@ -15,7 +15,7 @@ Complete this journey with the operator, checking each result before moving on:
 
 1. Install Steer on the chosen host using the interview and doctor gates below.
 2. Pair the phone, then **Add to Home Screen**. The Home Screen PWA is the primary mobile loop: open it, enable notifications there and answer a test card. With agent delivery, verify the reply reaches the agent through `hc`; deck-only plans confirm in chat. A browser tab alone does not finish phone setup.
-3. On a server that delivers to agents, pass the herdr gate (hc server, orchestrator names). Only with Herdr Desktop, install its Steer skin via `steer init --herdr-mods` from the **server's release tag** (check it out first on a second machine). See [references/herdr.md](references/herdr.md).
+3. On a server that delivers to agents, pass the herdr gate (hc server, orchestrator names). Only with Herdr Desktop, run `steer init --herdr-mods` from the **server's release tag**. See [references/herdr.md](references/herdr.md).
 4. Give a two-minute tour in the Home Screen app: open Live, inspect Host vitals, open Settings, and point out notifications and appearance. Have the operator return to the deck and answer a card.
 5. Hand off to [steer-workspaces](../steer-workspaces/SKILL.md) with the chosen topology and live terminal names. With agent delivery, finish with a green delivery check.
 
@@ -24,8 +24,8 @@ Complete this journey with the operator, checking each result before moving on:
 1. After the operator chooses A on a release card, confirm `origin` matches the card's approved `Repository`, check for local changes, fetch tags from `origin`, verify `git rev-parse "refs/tags/<tag>^{commit}"` equals the exact approved 40-char `Commit` (abort on any mismatch), and check out that verified tag/commit; stop if local changes would be lost.
 2. Restart the installed user service using its existing Linux systemd or macOS launchctl command; confirm the server responds and `steer version` reports that tag.
 3. Pass each applicable phase gate (Done when, below); fix failures and explain warnings before declaring the server ready.
-4. If Desktop is in use, from that same verified commit/tag run `steer init --herdr-mods`, refresh any remote Desktop checkout (re-verifying the 40-char commit) and reload it. Refresh any shared CLI/skills release. With agent delivery, pass `steer doctor --phase herdr` and a reply through `hc`.
-5. The next server start after an upgrade shows a quiet turn-on-and-verify card: A asks System to run doctor, sync Desktop mods, review new opt-in features and Playbooks with the operator and verify them; B closes it. Fresh installs stay silent.
+4. On every machine with Herdr, remote laptops included, check out that same verified commit and run one step: `steer init --herdr-mods --herdr-recovery`, then reload Desktop. Refresh any shared CLI/skills release. With agent delivery, pass `steer doctor --phase herdr` and a reply through `hc`.
+5. The next server start after an upgrade shows a quiet turn-on-and-verify card: A asks System to run doctor, sync Desktop and review new opt-in features with the operator; B closes it.
 
 For Host pressure profiles, Playbooks guard toggles, and which guards wake System, follow [references/guards.md](references/guards.md).
 
@@ -41,10 +41,10 @@ Daily release approval cards are on by default (System → Playbooks → Release
 
 Before `steer init`, ask in **one short message**. On upgrades, read config and past choices first, ask only about gaps, keep explicit offs.
 
-1. **Devices:** Where will Steer and the agents run, what sleeps, and which devices only view the deck? *(A Mac runs the full loop to try today; for keeps, recommend an always-on Linux box with the Mac as thin client: replies survive a sleeping laptop.)*
+1. **Machines:** "For each machine, do agents need to work here?" *([Yes, a screen, or report only](references/topology.md#what-each-machine-is-for).)* What sleeps, and which devices only view the deck? *(A Mac runs the full loop to try today; for keeps, recommend an always-on Linux box with the Mac as thin client: replies survive a sleeping laptop.)*
 2. **Process owners:** Do all agents run under your OS account, or must workspaces be isolated in separate accounts? Name the first workspaces, their exact `hc` orchestrator terminals, and the local System terminal for scheduled work.
 3. **Private HTTPS:** Tailscale Serve, or Caddy/nginx on a private LAN/VPN, and which clients? Ask about Herdr Desktop only if they use it.
-4. **Watch and maintain:** Just the deck, or also stuck agents, usage, host health, backups, existing incident monitors or reading? Ask about providers, jobs, timers only for picks.
+4. **Watch and maintain:** Just the deck, or also stuck agents, usage, backups, incident monitors or reading? Offer **Host pressure watch** (recommended; off until they say yes): `steer init --host-pressure` has agents act early when memory or storage runs low.
 5. **What may wake an agent or leave this host:** alerts only, a named idle rescuer *(ideally another AI provider)*, or off-host outage pushes from the Cloudflare Worker watchdog? *(Disclose before consent: Watchdog keeps card content at home but stores the VAPID private key, heartbeat secret, admin token and push subscription data in your own Worker secrets and D1.)*
 
 Answer with one plan from [references/topology.md](references/topology.md): each item **already on / recommended / needs a prerequisite / skipped**, with reason and undo; only the operator approves changes. Separate accounts need its administrator recipe before init; never silently collapse them. Add [edge/watchdog/README.md](../../edge/watchdog/README.md) only if chosen in Q5.

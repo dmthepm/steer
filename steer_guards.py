@@ -18,7 +18,7 @@ LABELS = {"ram_free_pct": "RAM available", "swap_used_pct": "Swap used", "memory
 
 GUARD_SPECS = (
     {"id": "agent-blocked", "title": "Blocked agents", "subtitle": "Alerts after five minutes blocked, in error, or a standing role down", "schedule": "* * * * *", "cadence": "Every minute"},
-    {"id": "host-pressure", "title": "Host pressure watch", "subtitle": "Wakes System only after sustained pressure", "schedule": "* * * * *", "cadence": "Every minute"},
+    {"id": "host-pressure", "title": "Host pressure watch", "subtitle": "Asks the agent team using the most to act before things slow down", "schedule": "* * * * *", "cadence": "Every minute"},
     {"id": "release-updates", "title": "Release updates", "subtitle": "Sends one approval card per release", "schedule": "0 9 * * *", "cadence": "Daily"},
     {"id": "agent-currency", "title": "Agent tools and skills", "subtitle": "Cards you only when a root sync is needed", "schedule": "0 9 * * *", "cadence": "Daily"},
     {"id": "off-host-watchdog", "title": "Off-host outage watchdog", "subtitle": "Outage pushes from your own Worker", "schedule": "* * * * *", "cadence": "Every minute", "read_only": True},
@@ -64,7 +64,7 @@ def rows(stored, config, now, *, demo=False):
         # Plain words: the profile already rides on the schedule line, "free" means no model tokens.
         status = "Healthy runs are free"
         if pid == "host-pressure":
-            status = "2 samples in a row · 30 min cooldown · wakes System"
+            status = "2 samples in a row · 30 min cooldown · asks an agent first"
         elif pid == "agent-blocked":
             status = f"Alerts after {_plain_duration(blocked_threshold(config))} blocked · free"
         elif pid == "release-updates":
@@ -103,8 +103,15 @@ def alert_owner(config):
     return config.get("system_owner") or config["local_owner"]
 
 
-def living_alert(config, db_path, key, subject, resolved, body, *, severity="watch"):
-    """Use the normal alert lifecycle and escalation-only push path."""
+def details(*rows):
+    """The numbers behind an alert, for its context. The card front stays in plain words."""
+    return "## Details\n" + "\n".join(f"- {label}: {value}" for label, value in rows if value not in (None, ""))
+
+
+def living_alert(config, db_path, key, subject, resolved, body, *, severity="watch", context="", quiet=False):
+    """Use the normal alert lifecycle and escalation-only push path. The front (subject and body) says in plain words
+    what is wrong, what it affects, what the operator must do and what is already being done; numbers go in context.
+    quiet: nothing is needed from the operator, so the card is never pushed to the phone."""
     import desk_d
     import steer_cli
     import steer_setup
@@ -119,6 +126,10 @@ def living_alert(config, db_path, key, subject, resolved, body, *, severity="wat
                 return
     argv = ["alert", "--key", key, "--subject", subject, "--body", body,
             "--owner", owner, "--db", str(path), "--send", "--json", "--severity", severity]
+    if context:
+        argv += ["--context", context]
+    if quiet:
+        argv.append("--quiet")
     if resolved:
         argv.append("--resolve")
     args = steer_cli.build_parser().parse_args(argv)
@@ -141,6 +152,54 @@ def quota_state(window, *, credits=0):
 
 
 QUOTA_SEVERITY = {"low": 1, "critical": 2, "exhausted": 3, "grace": 3}
+WINDOW_WORDS = {"weekly": "weekly", "5h": "5-hour"}
+
+
+def plain_time(epoch):
+    return None if epoch is None else time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(epoch))
+
+
+def auth_alert(config, db_path, provider, signed_in):
+    """One living alert per provider sign-in. Only the operator can sign in, so a sign-out reaches the phone."""
+    name = {"agy": "Antigravity"}.get(provider, provider.title())
+    if signed_in:
+        living_alert(config, db_path, f"auth:{provider}", f"{name} is signed in again", True,
+                     f"Agents can use {name} again. Nothing for you to do.")
+    else:
+        living_alert(config, db_path, f"auth:{provider}", f"{name} is signed out", False,
+                     f"Agents that use {name} cannot work until you sign in again. "
+                     f"Please sign in to {name} on the computer that runs your agents.")
+
+
+def quota_alert(config, db_path, key, pool, window, state, reading, end):
+    """Raise or update one allowance alert. Running low needs nothing from the operator, so it stays off the phone."""
+    from system_tiles import quota_display
+
+    name = pool.replace("-", " ").title()
+    ask = "If that work cannot wait, ask System to move it to another provider."
+    subject, body = {
+        "low": (f"{name} is running low",
+                f"Agents using {name} can keep working for now. They will pause if it runs out. Nothing for you to do."),
+        "critical": (f"{name} is almost used up",
+                     f"Agents using {name} will stop soon and start again when it refills. {ask}"),
+        "exhausted": (f"{name} is used up",
+                      f"Agents using {name} have stopped until it refills. {ask}"),
+        "grace": (f"{name} is used up",
+                  f"Agents using {name} may stop. Reset credits are available: use one to keep them working, "
+                  "or wait for the refill."),
+    }[state]
+    display = quota_display(reading["remaining_fraction"], limit_reached=reading["limit_reached"])
+    measured = (f"{display['used']} used, {display['left']}" if display["used_pct"] is not None
+                else "the provider reports the limit was reached")
+    living_alert(config, db_path, key, subject, False, body, severity="watch" if state == "low" else "urgent",
+                 context=details(("Allowance", WINDOW_WORDS.get(window, window)), ("Measured", measured),
+                                 ("Refills", plain_time(end) or "not reported")), quiet=state == "low")
+
+
+def quota_clear(config, db_path, key, pool):
+    name = pool.replace("-", " ").title()
+    living_alert(config, db_path, key, f"{name} is available again", True,
+                 f"Agents using {name} can work normally. Nothing for you to do.")
 
 
 def _meta_read(conn, key):
@@ -158,7 +217,6 @@ def check_quota(config, *, db_path, now):
     """Check local caches once per minute, independently of the blocked-agent preset."""
     import system_status
     import watchdog_heartbeat
-    from system_tiles import quota_display
 
     path = Path(db_path)
     root = quota_root(config)
@@ -180,13 +238,12 @@ def check_quota(config, *, db_path, now):
                 # The same evidence rescue reads: a stale or future-dated auth state neither alerts nor resolves.
                 state = auth_evidence(root, file)
                 if state is not None and auth.get(provider) != state:
-                    living_alert(config, path, f"auth:{provider}", f"{file.title()} authentication", state == "ok",
-                                 "Authentication restored." if state == "ok" else "Provider reports signed out. Sign in to restore agent access.")
+                    auth_alert(config, path, provider, state == "ok")
                     auth[provider] = state
             for key, previous in tracked.items():
                 end = previous["end"]
                 if previous["state"] != "ok" and end is not None and end <= now:
-                    living_alert(config, path, key, previous["subject"], True, "The quota window reset.")
+                    quota_clear(config, path, key, key.split(":")[1])
                     previous["state"] = "ok"
             pools = system_status.collect_pools(root, allow_bg_refresh=False, probe_jev=False)
             for pool in pools:
@@ -203,7 +260,7 @@ def check_quota(config, *, db_path, now):
                         # The provider reports a reset that has already passed. If it ends the tracked window
                         # (one whose end was unknown or is this one), that window's alert resolves now.
                         if old_state in QUOTA_SEVERITY and previous_end in (None, end):
-                            living_alert(config, path, key, previous["subject"], True, "The quota window reset.")
+                            quota_clear(config, path, key, pool["id"])
                             tracked[key] = {**previous, "end": end, "state": "ok"}
                         continue
                     track_daily_burn(baselines, burns, f"{pool['id']}:{name}", window.get("remaining_fraction"))
@@ -217,26 +274,19 @@ def check_quota(config, *, db_path, now):
                                    or (old_state in QUOTA_SEVERITY and None in (previous_end, end)))
                     if same_window and end is None:
                         end = previous_end
-                    subject = previous.get("subject") or f"{pool['id'].replace('-', ' ').title()} {name} quota"
                     if state == "ok":
                         if old_state in QUOTA_SEVERITY:
-                            living_alert(config, path, key, subject, True, "Quota recovered.")
+                            quota_clear(config, path, key, pool["id"])
                             if end is None:
                                 tracked.pop(key)
                             else:
-                                tracked[key] = {"end": end, "state": "ok", "subject": subject}
+                                tracked[key] = {"end": end, "state": "ok"}
                     elif not same_window or (old_state is None or state != old_state
                                              and QUOTA_SEVERITY[state] >= QUOTA_SEVERITY.get(old_state, 4)):
                         if not same_window and old_state in QUOTA_SEVERITY:
-                            living_alert(config, path, key, subject, True, "The quota window reset.")
-                        display = quota_display(window["remaining_fraction"], limit_reached=window["limit_reached"])
-                        body = (f"{display['used']} used · {display['left']}." if display["used_pct"] is not None
-                                else "Provider reports the quota limit was reached.")
-                        if state == "grace":
-                            body += " Reset credits are available."
-                        living_alert(config, path, key, subject, False, body,
-                                     severity="watch" if state == "low" else "urgent")
-                        tracked[key] = {"end": end, "state": state, "subject": subject}
+                            quota_clear(config, path, key, pool["id"])
+                        quota_alert(config, path, key, pool["id"], name, state, window, end)
+                        tracked[key] = {"end": end, "state": state}
                     elif end != previous_end:
                         # Same window and no new alert: keep the reset time learned now, so the open alert
                         # resolves when this window ends even if the provider stops reporting it.
@@ -315,12 +365,14 @@ def _sync_daily_cap_alert(conn, config, db_path, gate):
     if db_path is None:
         db_path = conn.execute("PRAGMA database_list").fetchone()[2]
     if previous:
-        living_alert(config, db_path, daily_cap_alert_key(previous), "Daily quota cap", True,
-                     "Today's quota use is back under the daily cap; scheduled Playbook wakes resume.")
+        living_alert(config, db_path, daily_cap_alert_key(previous), "Scheduled work is running again", True,
+                     "Your agents are back under the daily limit you set. Nothing for you to do.")
     if wanted:
-        living_alert(config, db_path, daily_cap_alert_key(wanted), "Daily quota cap reached", False,
-                     f"{wanted} has used {gate['burn_pct']:g} points today, at or over the {gate['cap_pct']:g}% daily cap. "
-                     "Scheduled Playbook wakes are skipped until it resets; health checks keep running.")
+        living_alert(config, db_path, daily_cap_alert_key(wanted), "Scheduled work is paused for today", False,
+                     "Your agents reached the daily usage limit you set, so scheduled Playbooks are skipped until it "
+                     "resets. Health checks keep running. Nothing for you to do.",
+                     context=details(("Allowance", wanted), ("Used today", f"{gate['burn_pct']:g} points"),
+                                     ("Your daily limit", f"{gate['cap_pct']:g} points")), quiet=True)
     _meta_write(conn, DAILY_CAP_ALERT_META, {"pool": wanted})
 
 
@@ -639,8 +691,9 @@ def send_rescue(transport, rescuer, rescuer_info, slug, state, seconds, *, owner
         "destructive actions, another account, or any operator approval. "
         "If it clears, do not send an alert. If you hit a gate or cannot clear it, send the finding "
         f"with steer alert --key agent:{slug}:blocked --owner {owner} --db {shlex.quote(str(db_path.resolve()))} "
-        "--subject 'Agent needs attention' "
-        "--body '<what you tried and what remains blocked>' --send. Steer also escalates at the deadline."
+        "--subject 'An agent is stuck and needs you' "
+        "--body '<in plain words: what is stuck, what you tried, and the one thing the operator must do>' --send. "
+        "Steer also escalates at the deadline."
     )
     status, _ = transport._deliver_local_hc(
         rescuer, prompt, desk_d._clean_hc_env(), allowed_states=RESCUE_HEALTHY,
@@ -704,15 +757,15 @@ def check_agent_blocked(config, *, db_path, now):
                         continue
                 if state in (*RESCUE_HEALTHY, "busy") and (sent_at is None or proof):
                     if previous.get("active") or sent_at is not None:
-                        message = f"Agent {slug} cleared its blocked state."
+                        message = f"{slug} is working again. Nothing for you to do."
                         if sent_at is not None:
-                            message += f" Steer requested one recovery attempt from {previous['rescuer']}."
+                            message += f" {previous['rescuer']} was asked to help it."
                             if proof == "successor":
-                                message += " A verified replacement terminal took over."
+                                message += " A new session took over its work."
                             receipts.append({"at": now, "agent": slug, "rescuer": previous["rescuer"],
                                              "outcome": "recovered" if proof == "original" else "replaced",
                                              "body": message})
-                        living_alert(config, path, key, "Agent needs attention", True, message)
+                        living_alert(config, path, key, "A stuck agent is working again", True, message)
                     tracked.pop(slug, None)
                     continue
 
@@ -732,21 +785,21 @@ def check_agent_blocked(config, *, db_path, now):
                         continue
                     if now - sent_at < RESCUE_DEADLINE:
                         continue
-                    reason = f"{previous['rescuer']} was asked to help. No recovery was confirmed within ten minutes."
+                    reason = f"{previous['rescuer']} tried to help but could not get it going within ten minutes."
                 elif episode["since"] is None or now - episode["since"] < blocked_threshold(config):
                     continue
                 else:
-                    reason = "Review its terminal."
+                    reason = ""
                     if _alert_open(conn, owner, key):
                         episode["active"] = True
                         continue
                     if rescuers and isinstance(info, dict):
                         if slug in rescuers:
-                            reason = "This agent is a configured rescuer."
+                            reason = "It is the agent that normally helps the others."
                         elif any(a["agent"] == slug and episode["since"] - a["at"] < RESCUE_COOLDOWN for a in attempts):
-                            reason = "Steer requested recovery for this agent within the past hour."
+                            reason = "It was already helped once within the past hour."
                         elif len(attempts) >= RESCUE_DAILY_LIMIT:
-                            reason = "Steer reached its daily recovery budget."
+                            reason = "Steer has used up the help it may ask for today."
                         else:
                             if transport is None:
                                 transport = recovery_transport(config)
@@ -754,7 +807,7 @@ def check_agent_blocked(config, *, db_path, now):
                                 availability = provider_availability(config, now)
                             target = verified_local(transport, slug, info)
                             if target is None:
-                                reason = "Steer could not verify this agent as local to its account."
+                                reason = "Steer could not confirm that it runs in this account, so it did not send help."
                             else:
                                 excluded = {e["rescuer"] for e in tracked.values()
                                             if e.get("rescuer") and not e.get("active") and now - e["rescue_sent_at"] < RESCUE_DEADLINE}
@@ -778,11 +831,16 @@ def check_agent_blocked(config, *, db_path, now):
                                         continue
                                     if outcome == "uncertain":
                                         continue
-                                    reason = f"Steer could not deliver the recovery request to {rescuer}."
+                                    reason = f"Steer asked {rescuer} to help but could not reach it."
                                 else:
-                                    reason = "No configured rescuer is available."
-                living_alert(config, path, key, "Agent needs attention", False,
-                             f"Agent {slug} has remained blocked or in error. {reason}")
+                                    reason = "No helper agent is free right now."
+                since = episode.get("since")
+                living_alert(config, path, key, "An agent is stuck and needs you", False,
+                             " ".join(filter(None, (f"{slug} has stopped and its work is waiting.", reason,
+                                                    "Please open it and answer or restart it."))),
+                             context=details(("Agent", slug), ("Last seen", state or "not listed"),
+                                             ("Stuck for", _plain_duration(now - since) if since is not None else None),
+                                             ("Helper", episode.get("rescuer"))))
                 episode["active"] = True
             _meta_write(conn, "agent_blocked", data)
     return "unknown" if states is None else "checked"
@@ -842,15 +900,17 @@ def check_roles_down(config, *, db_path, now, fleet=None):
                 continue
             if ep.get("owner") not in ids or ep.get("owner") in gone:
                 if ep.get("active"):
-                    living_alert(config, path, key, "Agent down", True,
-                                 f"{ep.get('who') or key}: its business is no longer in Steer.")
+                    living_alert(config, path, key, "A stopped agent was removed", True,
+                                 f"{ep.get('who') or key} belonged to a workspace that is no longer in Steer. "
+                                 "Nothing for you to do.")
                 continue
             if ep.get("active") and not _alert_open(conn, owner, key):
                 continue  # The operator closed it (or a retire resolved it): a later outage starts afresh.
             if key in down or (ep.get("active") and key not in live):
                 roles[key] = ep
             elif ep.get("active"):
-                living_alert(config, path, key, "Agent down", True, f"{ep.get('who') or key} is live again.")
+                living_alert(config, path, key, "A stopped agent is running again", True,
+                             f"{ep.get('who') or key} is running again. Nothing for you to do.")
         for key, row in down.items():
             ep = roles.get(key, {})
             since = ep.get("since") if continuous else None
@@ -858,9 +918,11 @@ def check_roles_down(config, *, db_path, now, fleet=None):
                   "since": since if type(since) in (int, float) and since <= now else now}
             roles[key] = ep
             if not ep.get("active") and now - ep["since"] >= blocked_threshold(config):
-                living_alert(config, path, key, "Agent down", False,
-                             f"{row['text']}. It has not come back for {int(now - ep['since']) // 60} minutes; "
-                             "restart it, or retire the workspace if it is gone for good.")
+                living_alert(config, path, key, "An agent has stopped and needs you", False,
+                             f"{row['who']} is not running, so its messages and work are waiting. Please restart it, "
+                             "or retire the workspace if you no longer need it.",
+                             context=details(("Agent", row["name"]), ("Status", row["text"]),
+                                             ("Not running for", _plain_duration(now - ep["since"]))))
                 ep["active"] = True
         _meta_write(conn, "agent_down", {"sampled_at": now, "roles": roles})
     return "checked"

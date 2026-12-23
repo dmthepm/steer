@@ -135,7 +135,7 @@ class RescueRegressionTests(RescueFixture):
         target = self.tracked()["agents"]["worker"].get("target") or {}
         self.assertEqual((target.get("address"), target.get("app"), target.get("created_ms")), ("t1", "codex", 1000))
         self.tick(900)
-        self.assertIn("No recovery was confirmed", self.alert("agent:worker:blocked")["body"])
+        self.assertIn("could not get it going within ten minutes", self.alert("agent:worker:blocked")["body"])
         self.push.assert_called_once()
 
     def test_original_target_or_verified_successor_closes_quietly(self):
@@ -226,7 +226,7 @@ class RescueRegressionTests(RescueFixture):
         self.assertEqual(steer_guards.provider_availability(self.config, NOW).get("claude"), "out")
         self.stuck()
         self.hc.transport._deliver_local_hc.assert_not_called()
-        self.assertIn("No configured rescuer is available", self.alert("agent:worker:blocked")["body"])
+        self.assertIn("No helper agent is free right now", self.alert("agent:worker:blocked")["body"])
 
         # No fresh account at all is its own case: unknown, which neither rules a rescuer out nor ranks it first.
         write(stale)
@@ -453,7 +453,7 @@ class TransportBoundaryTests(RescueFixture):
         self.reply = {"jsonrpc": "2.0", "id": 1, "error": {"message": "gone", "data": {"kind": "not_found"}}}
         self.stuck()
         self.assertEqual(self.sends, ["t2"])
-        self.assertIn("could not deliver", self.alert("agent:worker:blocked")["body"])
+        self.assertIn("could not reach it", self.alert("agent:worker:blocked")["body"])
         self.assertNotIn("rescue_sent_ms", self.tracked()["agents"]["worker"])
         self.tick(360)
         self.assertEqual(self.tracked()["rescue_receipts"], [])
@@ -492,7 +492,7 @@ class QuotaResetRegressionTests(GuardFixture):
         watch = steer_guards._meta_read(self.desk.conn, "quota_watch")["windows"]["quota:codex:weekly"]
         self.assertEqual(watch["end"], NOW + 600)
         self.assertEqual(json.loads(tick(660, iso(NOW + 600))["alert_meta_json"])["severity"], "resolved")
-        self.push.assert_called_once()
+        self.push.assert_not_called()  # running low needs nothing from the operator
 
     def test_reset_first_reported_after_it_passed_resolves_the_watch(self):
         # Round 3 finding 3: the watch opened with no known end, and the first reset time the provider
@@ -514,7 +514,7 @@ class QuotaResetRegressionTests(GuardFixture):
         self.assertEqual((watch["end"], watch["state"]), (NOW + 30, "ok"))
         # A later tick still reporting that past reset changes nothing.
         self.assertEqual(tick(120, iso(NOW + 30)), "resolved")
-        self.push.assert_called_once()
+        self.push.assert_not_called()  # running low needs nothing from the operator
 
     def test_future_reset_reported_with_unknown_usage_still_resolves_the_watch(self):
         # Round 4 finding 3: the watch opened with no known end. The next sample reports the reset but no usage
@@ -538,7 +538,7 @@ class QuotaResetRegressionTests(GuardFixture):
         self.assertEqual(watch["end"], NOW + 600)
         self.assertEqual(tick(120), "watch")
         self.assertEqual(tick(660), "resolved")
-        self.push.assert_called_once()
+        self.push.assert_not_called()  # running low needs nothing from the operator
 
 
 def _resolver(host, port, type=0):

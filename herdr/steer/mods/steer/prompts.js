@@ -9,7 +9,7 @@
 // The slot's label opens Quick Dump with a setup context for a question first.
 
 import { div } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { h_flex } from "gpui-base";
 import { SETUP_LABELS, auditAllNeedsPrompt, auditFixPrompt, needsItemName, isSetupSlug, setupPrompt } from "./steer_core.js";
 import { actionButton, typeScale } from "./ui.js";
 
@@ -87,18 +87,6 @@ export function renderSetupRow(v, t, slug, idPrefix) {
         onClick: (_e, cx) => v.handlePromptAction({ kind: "setup", id: slug }, cx),
       })),
     );
-}
-
-/** An empty slot with its quiet line and, when the slug is registered, the setup row under it. */
-export function renderSetupEmpty(v, t, { id, text, slug }) {
-  const ts = typeScale();
-  const row = renderSetupRow(v, t, slug, id);
-  return v_flex()
-    .id(id)
-    .w_full()
-    .gap(8)
-    .child(div().text_size(ts.body).text_color(t.muted).child(text))
-    .when(Boolean(row), (el) => el.child(row));
 }
 
 /**

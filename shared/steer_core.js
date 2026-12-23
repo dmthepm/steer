@@ -1656,29 +1656,6 @@ export function parseSteerCardLink(raw) {
   return BADGE_CODE_RE.test(code) ? code : null;
 }
 
-/** Activity feed filters: id, label, and the exact /api/recent `kind` value ("" = all). */
-export const ACTIVITY_KINDS = Object.freeze([
-  Object.freeze({ id: "all", label: "All", kind: "" }),
-  Object.freeze({ id: "decisions", label: "Decisions", kind: "decisions" }),
-  Object.freeze({ id: "actions", label: "Actions", kind: "actions" }),
-  Object.freeze({ id: "alerts", label: "Alerts", kind: "alerts" }),
-  Object.freeze({ id: "dumps", label: "Dumps", kind: "dumps" }),
-]);
-export const ACTIVITY_PAGE_SIZE = 25;
-
-/** Normalized /api/recent query: allowlisted kind, slug-shaped owner, bounded offset. */
-export function recentQuery({ offset = 0, owner = "", kind = "" } = {}) {
-  const k = ACTIVITY_KINDS.find((x) => x.id === kind || (x.kind && x.kind === kind));
-  const own = badgeKey(owner);
-  const off = Number(offset);
-  return {
-    offset: Number.isInteger(off) && off > 0 ? Math.min(off, 100000) : 0,
-    limit: ACTIVITY_PAGE_SIZE,
-    owner: own === "all" ? "" : own,
-    kind: k ? k.kind : "",
-  };
-}
-
 /* ---- History: Workspace ledger (group=thread) shared by the PWA and Herdr Desktop ----
  * The server owns every number (a card's `counts`, its remaining rows in `more`) and every page position
  * (`more[workspace].before`, a cursor). The client keys rows by (workspace, thread) and adds nothing up from them. */
@@ -4118,7 +4095,7 @@ export function routinePipelineSteps(r, nowMs = Date.now(), ownerLabel = "") {
     ? { k: "Trigger", v: routineTriggerLabel(r) }
     : { k: "Schedule", v: r.preset ? presetWhenLine(r, nowMs) : routineScheduleHuman(r.schedule, r.timezone, nowMs) };
   if (kind === "watch") {
-    return [when, { k: "Script", v: r.script_name || "watch script", code: true }, { k: "Event", v: r.id === "host-pressure" && r.preset ? "Sustained pressure · wake System · 30 min cooldown" : (r.on_change ? "on change" : "every run") }];
+    return [when, { k: "Script", v: r.script_name || "watch script", code: true }, { k: "Event", v: r.id === "host-pressure" && r.preset ? "Sustained pressure · ask an agent · 30 min cooldown" : (r.on_change ? "on change" : "every run") }];
   }
   const skill = { k: "SKILL.md", v: r.skill || "skill", code: true };
   const card = { k: "Steer card", v: r.preset ? "1 at most" : (ownerLabel || String(r.owner || "")) };

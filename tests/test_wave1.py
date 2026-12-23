@@ -491,15 +491,15 @@ class RecoveryGuardTests(PrivateFixture):
         self.agents["off-account"] = {"state": "blocked", "app": "codex", "address": "other/t7"}
         self.stuck(420)
         self.transport._deliver_local_hc.assert_called_once()
-        self.assertIn("local to its account", self.alert("off-account")["body"])
+        self.assertIn("could not confirm that it runs in this account", self.alert("off-account")["body"])
 
     def test_no_chain_or_quota_dead_rescuer(self):
         self.availability["codex"] = "out"
         self.agents["recovery-agent"]["state"] = "error"
         self.stuck()
         self.transport._deliver_local_hc.assert_not_called()
-        self.assertIn("configured rescuer", self.alert("recovery-agent")["body"])
-        self.assertIn("No configured rescuer", self.alert()["body"])
+        self.assertIn("normally helps the others", self.alert("recovery-agent")["body"])
+        self.assertIn("No helper agent is free", self.alert()["body"])
 
     def test_hourly_budget_skips_to_backup_and_daily_budget_escalates(self):
         earlier = [{"at": NOW - 120 * idx, "agent": f"earlier-{idx}", "rescuer": "recovery-agent"}
@@ -516,14 +516,14 @@ class RecoveryGuardTests(PrivateFixture):
         steer_guards._meta_write(self.desk.conn, "agent_blocked", data)
         self.agents["new-worker"] = {"state": "blocked", "app": "codex", "address": "t7"}
         self.stuck(420)
-        self.assertIn("daily recovery budget", self.alert("new-worker")["body"])
+        self.assertIn("used up the help it may ask for today", self.alert("new-worker")["body"])
         send.assert_called_once()
 
     def test_delivery_failure_escalates_without_asking_backup(self):
         send = self.transport._deliver_local_hc
         send.return_value = ("error", "")
         self.stuck()
-        self.assertIn("could not deliver", self.alert()["body"])
+        self.assertIn("could not reach it", self.alert()["body"])
         send.assert_called_once()
         self.push.assert_called_once()
 
@@ -651,28 +651,32 @@ class QuotaGuardTests(PrivateFixture):
                                     "remaining_fraction": remaining, "limit_reached": hit, "window_end": stamp,
                                     "stale": stale, "reset_credits": {"available_count": credits}})
             steer_guards.check_quota(config, db_path=self.db, now=NOW + offset)
-            return daemon.conn.execute("SELECT code, body, alert_meta_json FROM items WHERE alert_key=?", (key,)).fetchone()
+            return daemon.conn.execute("SELECT code, subject, body, context, alert_meta_json FROM items WHERE alert_key=?", (key,)).fetchone()
 
         with mock.patch.object(system_status, "_maybe_refresh_antigravity_async"), \
              mock.patch.object(steer_cli, "push_new_local_card", return_value={}) as push:
             self.assertIsNone(tick(0, 0.051))
             first = tick(60, 0.05)
             self.assertEqual(json.loads(first["alert_meta_json"])["severity"], "watch")
+            self.assertTrue(json.loads(first["alert_meta_json"])["quiet"])
+            self.assertIn("Nothing for you to do.", first["body"])
+            push.assert_not_called()  # running low needs nothing from the operator
             row = tick(120, 0.00033)
-            self.assertIn("<1% left", row["body"])
+            self.assertIn("<1% left", row["context"])
+            self.assertNotRegex(row["subject"] + row["body"], r"\d")
             self.assertEqual(json.loads(row["alert_meta_json"])["severity"], "urgent")
             self.assertEqual(tick(180, 0.04)["body"], row["body"])
-            self.assertIn("exhausted", tick(240, 0.02, hit=True)["body"])
+            self.assertIn("exhausted", tick(240, 0.02, hit=True)["context"])
             self.assertIn("Reset credits", tick(300, 0, credits=1)["body"])
-            self.assertEqual(push.call_count, 2)
+            self.assertEqual(push.call_count, 1)
             self.assertEqual(json.loads(tick(360, 0.5)["alert_meta_json"])["severity"], "resolved")
             self.assertEqual(json.loads(tick(420, 0)["alert_meta_json"])["severity"], "resolved")
-            self.assertEqual(push.call_count, 2)
+            self.assertEqual(push.call_count, 1)
             reopened = tick(600, 0, reset=end + 600)
             self.assertEqual(reopened["code"], first["code"])
-            self.assertEqual(push.call_count, 3)
+            self.assertEqual(push.call_count, 2)
             self.assertEqual(json.loads(tick(1200, 0, reset=end + 600, stale=True)["alert_meta_json"])["severity"], "resolved")
-            self.assertEqual(push.call_count, 3)
+            self.assertEqual(push.call_count, 2)
 
     def test_agy_sign_out_and_restore_reuse_one_alert(self):
         daemon = self.daemon()

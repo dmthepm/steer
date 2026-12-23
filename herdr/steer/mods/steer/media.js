@@ -756,11 +756,6 @@ export async function purgeOriginCache(configOrUrl) {
   return r?.code === 0;
 }
 
-export async function purgeAllMediaCaches() {
-  const r = await exec("python3", ["-c", PY_MEDIA, "purge-all", appHome()]).catch(() => null);
-  return r?.code === 0;
-}
-
 const UNSUPPORTED = new Set(["bad_type", "unsafe_svg", "too_large", "http_404", "http_415"]);
 
 /**

@@ -3552,6 +3552,27 @@ def run_role_digest(args: argparse.Namespace, *, override_user: Optional[str], s
     return 0
 
 
+def run_sessions_stale(args: argparse.Namespace, *, caller_biz: Optional[str]) -> int:
+    """`steer sessions stale`: list this account's sessions that look finished. Read only, for the operator and for
+    each workspace account."""
+    import agent_sessions
+    import restart_check
+
+    if not (0 < args.hours <= 24 * 365):
+        raise SteerError("--hours must be more than 0 and at most a year")
+    try:
+        rows = agent_sessions.sessions(_steer_config.get_config(), account_owner=caller_biz)
+    except restart_check.RestartCheckError as exc:
+        raise SteerError(str(exc)) from None
+    found = agent_sessions.stale(rows, args.hours)
+    if args.json:
+        print(json.dumps({"ok": True, "read_only": True, "hours": args.hours, "open_sessions": len(rows),
+                          "stale": found}, ensure_ascii=False, indent=2))
+    else:
+        print(agent_sessions.text(found, len(rows), args.hours))
+    return 0
+
+
 def run_focus_stale(args: argparse.Namespace, *, caller_biz: Optional[str], db_path: Optional[Path]) -> int:
     """`steer focus stale`: read-only and 0-token. With --preflight, exit 10 when nothing is stale (the quiet
     preflight convention: no wake) and 0 when at least one workspace is."""
@@ -4760,7 +4781,7 @@ def _check_herdr_release(path: Optional[Path], caller_user: str, runner: Callabl
         if "sha256" in result:
             context.append(f"- SHA256 ({result['platform']}): {result['sha256']}")
         context.extend(["## After approval", "Use Settings > Updates in Herdr Desktop or the verified release installer.",
-                        "If Steer mods changed, run steer init --herdr-mods afterward."])
+                        "If Steer changed too, run steer init --herdr-mods --herdr-recovery on each machine afterward."])
         card = [
             "--subject", f"Herdr Desktop {latest} is available",
             "--body", f"You have Herdr Desktop {current}. Approve the update to {latest}? Nothing installs automatically.",
@@ -4934,6 +4955,12 @@ def build_parser() -> argparse.ArgumentParser:
     f_stale.add_argument("--preflight", action="store_true",
                          help="Quiet-preflight exit: 10 when nothing is stale, 0 when at least one workspace is")
     f_stale.add_argument("--json", action="store_true")
+
+    p_sessions = sub.add_parser("sessions", help="Read-only: agent sessions on this account that look finished")
+    s_stale = p_sessions.add_subparsers(dest="sessions_cmd", required=True).add_parser(
+        "stale", help="List sessions that look finished: age, last activity, memory, owner. Never closes anything")
+    s_stale.add_argument("--hours", type=float, default=12.0, help="Quiet for at least this many hours (default 12)")
+    s_stale.add_argument("--json", action="store_true")
 
     p_ack = sub.add_parser("ack", help="Silently update a Waiting item's status in plain English, or clear it with --done")
     p_ack.add_argument("code", help="Existing same-owner card code (e.g. CS212)")
@@ -5413,6 +5440,8 @@ def main(
             raise SteerError(f"unsupported caller identity {caller_user!r}; run as {OPERATOR_USERNAME} or an allowlisted <workspace>-agent")
         if args.cmd == "focus" and args.focus_cmd == "stale":
             return run_focus_stale(args, caller_biz=caller_biz, db_path=db_path)
+        if args.cmd == "sessions":
+            return run_sessions_stale(args, caller_biz=caller_biz)
         if args.cmd in ("init", "doctor"):
             import steer_setup
 

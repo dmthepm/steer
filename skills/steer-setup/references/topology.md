@@ -2,6 +2,20 @@
 
 Use the 5-question interview in `SKILL.md` to choose **one** situation below, then answer with one short plan. Skip everything that does not apply.
 
+## What each machine is for
+
+Ask about every machine the operator names: **"For each machine, do agents need to work here?"**
+
+| Machine | Put on it |
+| --- | --- |
+| Agents work here | Herdr Core |
+| You sit at it | the Herdr app, as a screen onto the others |
+| It keeps things you cannot lose, or runs one service (backups, NAS, router, smart home) | no Herdr Core; it only sends Steer a health report, from a scheduled check that ends in `steer alert` ([alerts.md](alerts.md)) |
+
+Tie-breaker: **"If an agent ran the worst possible command here, could you recover from somewhere else?"** If not, report only.
+
+With one machine, start there. Keep one backup copy somewhere agents cannot delete it.
+
 ## Pick the situation
 
 | Situation | Offer and limit |
@@ -57,7 +71,7 @@ Best for Day 1 or trying Steer on one repo before dedicating an always-on host.
 Best for continuous background work, overnight playbooks, and reliable phone notifications.
 
 - **Always-on box (Linux mini-PC or Mac Mini):** runs `desk-deck`, `desk-drain`, Tailscale Serve (or private TLS reverse proxy), and your workspace `hc` orchestrators (Linux recommended: host pressure and reboot recovery checks need it). Follow the applicable-phase checklist in `SKILL.md`: `preflight`, `core`, `service`, `expose`, and `phone`; add `herdr` on a server delivering to agents (Desktop mods only if used); add `alerts` once a monitor runs (always verify `alerts.secrets` via `steer doctor --phase alerts --json`); finish with `tour` and `verify`.
-- **Remote laptop:** with the Herdr remote profile, runs **Phase 6 (`remote`)** only — clone Steer (or install the Herdr mod), pair once to the always-on box's tailnet HTTPS URL, and verify with `steer doctor --phase remote`. A browser-only laptop opens that URL and runs no gate. Do **not** start a second `desk-deck` server on the laptop.
+- **Remote laptop:** with the Herdr remote profile, runs **Phase 6 (`remote`)** only — clone Steer (or install the Herdr mod), pair once to the always-on box's tailnet HTTPS URL, and verify with `steer doctor --phase remote` (`--phase herdr` also passes there: the agents live on the box). A browser-only laptop opens that URL and runs no gate. Do **not** start a second `desk-deck` server on the laptop.
 - **Why it works better:** closing the laptop never interrupts agents, phone pushes, or reply delivery.
 - **Before relying on it:** work through [Is my Ubuntu home lab strong?](../../../docs/HOME-LAB.md#is-my-ubuntu-home-lab-strong) (disk, patches, network, accounts, boot, restores, power).
 
