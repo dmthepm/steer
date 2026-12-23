@@ -620,7 +620,7 @@ class PartsTests(unittest.TestCase):
     def test_hidden_login_and_missing_last_message_never_pass_as_clean(self):
         before = {"own:steward": {
             "name": "steward", "account": "own", "kind": "codex", "state": "live",
-            "login": "/home/u/.codex", "conversation": SESSION, "last_message": T0,
+            "login": "/srv/agent/.codex", "conversation": SESSION, "last_message": T0,
             "notes": False, "registered": True,
         }}
         # Simulates hidden /proc/<pid>/environ + no accepted resume record + same UUID in two login folders:
@@ -641,7 +641,7 @@ class PartsTests(unittest.TestCase):
         # Same if login is known but last_message could not be read for a previously known last_message.
         after_no_msg = {"own:steward": {
             "name": "steward", "account": "own", "kind": "codex", "state": "live",
-            "login": "/home/u/.codex", "conversation": SESSION, "last_message": None,
+            "login": "/srv/agent/.codex", "conversation": SESSION, "last_message": None,
             "notes": False, "registered": False,
         }}
         res2 = rc.compare(before, after_no_msg, T0 + 60)

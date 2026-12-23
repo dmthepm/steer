@@ -373,21 +373,6 @@ if ("serviceWorker" in navigator) {
   });
 }
 
-if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-  window.addEventListener("online", () => {
-    if (typeof offlineModeActive !== "undefined") offlineModeActive = false;
-    if (typeof renderOfflineStrip === "function") renderOfflineStrip();
-    syncReadOnly();
-    // The server is asked first: loadState() replays the queue once its answer has arrived (D441).
-    loadState(true);
-  });
-  window.addEventListener("offline", () => {
-    if (typeof offlineModeActive !== "undefined") offlineModeActive = true;
-    if (typeof renderOfflineStrip === "function") renderOfflineStrip();
-    syncReadOnly();
-  });
-}
-
 let deepLinked = false;
 async function bootDeck() {
   const bootEpoch = viewEpoch;
@@ -542,7 +527,7 @@ function startSteer(core) {
   window.SteerCore = core;
   applyClientConfig(STEER_CONFIG);
   bootDeck();
-  setInterval(() => loadState(false), 10000);
+  setInterval(tickDeck, 10000);
   setInterval(() => { if (!document.hidden && pushEndpoint) reportPresence(true); }, 15000);
   setInterval(() => { if (!document.hidden) refreshSystemDot(); }, 45000);
 }

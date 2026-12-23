@@ -578,6 +578,8 @@ test("an offline reopen is read-only: real taps on Reply, a decision, Snooze, De
   b.documents.length = 0;
   await b.cdp("Page.navigate", { url: b.url });
   await b.until(`document.querySelectorAll("#deck .card").length > 0 && document.documentElement.hasAttribute("data-read-only")`, "the stored deck, read-only");
+  // DevTools cuts off the page but not its worker, which would still carry a ping: nothing may get out.
+  await b.evaluate(`window.__fetch = window.fetch; window.fetch = () => Promise.reject(new TypeError("Failed to fetch")); 0`);
   await b.shot("offline-read-only.png");
   assert.deepEqual(b.documents, [{ status: 200, fromWorker: true }]);
   const page = () => b.evaluate(`({
@@ -591,7 +593,7 @@ test("an offline reopen is read-only: real taps on Reply, a decision, Snooze, De
   })`);
   const readOnly = { label: "Offline: read only", composer: [true, "", "Offline: read only"], docks: 0, reply: false, ask: false, snooze: false, conflict: false, cards: [true, true], queueRead: 0 };
   const first = await page();
-  assert.match(first.strip, /^Offline: read only · Cached (just now|\S+ ago)$/, "the strip names no queued action and no conflict");
+  assert.match(first.strip, /^Offline: read only · deck from (just now|\S+ ago)$/, "the strip names no queued action and no conflict");
   assert.deepEqual({ ...first, strip: 0, toast: 0 }, { ...readOnly, strip: 0, toast: 0 }, "both cards are there to read: the queue was not read, so it hides neither");
 
   // Real taps, each on the control itself. Every one answers "Offline: read only" and does nothing else.
@@ -631,6 +633,7 @@ test("an offline reopen is read-only: real taps on Reply, a decision, Snooze, De
   assert.deepEqual(writes(), [], "and nothing was sent");
 
   // The network returns: the same page asks Steer, is confirmed, and is the app again.
+  await b.evaluate(`window.fetch = window.__fetch; 0`);
   await b.offline(false);
   await b.until(`!document.documentElement.hasAttribute("data-read-only") && document.getElementById("dumpInput").value === ${JSON.stringify(DRAFT)}`, "the confirmed page, draft restored");
   await b.until(`(async () => (await idbListOutbox()).every(r => r.status !== "queued"))()`, "the queue to be sent");

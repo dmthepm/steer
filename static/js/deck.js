@@ -88,7 +88,11 @@ function intentIconHtml(intent) {
 }
 
 function providerMarkHtml(row, options = {}) {
-  const mark = window.SteerCore.providerMark(row, options);
+  return modelMarkHtml(window.SteerCore.providerMark(row, options));
+}
+
+/** A SteerCore mark ({ key, word, effort }) as markup: logo, model name, reasoning level. */
+function modelMarkHtml(mark) {
   if (!mark) return "";
   const word = mark.word ? `<span class="prov-word">${esc(mark.word)}</span>` : "";
   const effort = mark.word && mark.effort ? `<span class="prov-effort">${esc(mark.effort)}</span>` : "";

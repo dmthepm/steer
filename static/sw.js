@@ -1,6 +1,7 @@
 const SHELL_CACHE = "steer-shell-v13";
 const MEDIA_CACHE = "steer-media-v1";
 const NAV_CACHE = "steer-nav-v1";
+const MEDIA_WAIT_MS = 3000;
 const MAX_MEDIA_CACHE_ENTRIES = 30;
 const NAV_KEY = "/__pending_nav__";
 const CARD_CODE_RE = /^[A-Z]{1,3}[1-9][0-9]{0,4}$/;
@@ -346,29 +347,42 @@ self.addEventListener("fetch", e => {
   }
 
   if (pathname.startsWith("/media/")) {
-    e.respondWith((async () => {
-      try {
-        const res = await fetch(req);
-        if (res && res.status === 401) {
-          await purgeAllOfflineCaches(true);
-          return res;
-        }
-        if (isCacheableResponse(res)) {
-          await safeCachePut(MEDIA_CACHE, req, res.clone(), reqGen, { boundedMedia: true });
-        }
-        return res;
-      } catch (err) {
-        await activePurgePromise;
-        if ("caches" in self) {
-          const cache = await caches.open(MEDIA_CACHE);
-          const hit = await cache.match(req);
-          if (hit) return hit;
-        }
-        throw err;
+    // Network first, for MEDIA_WAIT_MS: a revised card can reuse a picture's URL. Then the copy on this device shows
+    // while the network goes on and refreshes it for next time. With no copy there is only the network to wait for.
+    const live = (async () => {
+      const res = await fetch(req);
+      if (res && res.status === 401) {
+        await purgeAllOfflineCaches(true);
+      } else if (isCacheableResponse(res)) {
+        await safeCachePut(MEDIA_CACHE, req, res.clone(), reqGen, { boundedMedia: true });
       }
+      return res;
+    })();
+    e.waitUntil(live.catch(() => {}));
+    e.respondWith((async () => {
+      let timer;
+      const slow = new Promise(resolve => { timer = setTimeout(resolve, MEDIA_WAIT_MS, null); });
+      let failed = null;
+      const res = await Promise.race([live.catch(err => { failed = err; return null; }), slow]);
+      clearTimeout(timer);
+      if (res) return res;
+      const hit = await heldMedia(req);
+      if (hit) return hit;
+      if (failed) throw failed;
+      return live;
     })());
   }
 });
+
+async function heldMedia(req) {
+  await activePurgePromise;
+  if (!("caches" in self)) return null;
+  try {
+    return (await (await caches.open(MEDIA_CACHE)).match(req)) || null;
+  } catch (_) {
+    return null;
+  }
+}
 
 self.addEventListener("push", e => {
   let data = { title: "Steer", body: "New decision ready", url: "/" };

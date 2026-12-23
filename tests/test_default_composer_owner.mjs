@@ -24,6 +24,8 @@ function boot({ offline = false, deferredCore = false, realPost = false } = {}) 
     localStorage: { getItem() { return null; }, setItem() {} },
     triggerHaptic() {}, toast() {}, makeIdempotencyKey: () => "example-key-001", setTimeout() {},
     isDeviceOffline: () => offline, renderOfflineStrip() {},
+    linkIsDown: () => ctx.isDeviceOffline(), noteLinkDown() {}, wakeLink: () => false, SEND_LIMIT_MS: 8000, // link.js
+    fetchWithin: (url, opts) => ctx.fetch(url, opts),
     queueOfflineAction: async p => { log.posts.push(p.payload); return { id: "entry" }; },
     cancelOfflineOutboxEntry: async () => true,
     showUndoToast: (_label, cb) => { log.undo = cb; },

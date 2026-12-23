@@ -1698,6 +1698,13 @@ def _fleet_pulse_fields(owner: str, terminal: Dict[str, Any]) -> Dict[str, Any]:
     return fields
 
 
+def _launch_model(detail: Dict[str, Any]) -> Dict[str, str]:
+    """The `model` and `effort` named on a terminal's launch argv; each key only when argv names one."""
+    runtime, model = steer_config.hc_model_identity(detail)
+    effort = steer_config.hc_launch_effort(detail, runtime)[0]
+    return {k: v for k, v in (("model", model), ("effort", effort)) if v}
+
+
 def _pulse_cards(db_path: Optional[Path], cutoff: float,
                  owners: Optional[tuple] = None) -> Optional[List[tuple]]:
     """Today's cards for `owners` (default: every configured workspace). None when the DB is unreadable.
@@ -2613,6 +2620,7 @@ def _resolve_hc_rows(hc_bin: str, rows: List[Dict[str, Any]], env: Dict[str, str
         owner = _local_fleet_owner(name)
         disp, rkind = format_role_display(name, owner)
         out.append({
+            "model": "",
             **_fleet_pulse_fields(owner, detail if detail.get("state") == "live" else {}),
             **({"shell_verified": True} if state == "shell" else {}),
             "name": name,
@@ -2622,7 +2630,7 @@ def _resolve_hc_rows(hc_bin: str, rows: List[Dict[str, Any]], env: Dict[str, str
             "team_label": TEAM_LABELS.get(owner, owner.title()),
             "state": state,
             "app": app,
-            "model": steer_config.hc_model_identity(detail)[1] if state != "shell" else "",
+            **(_launch_model(detail) if state != "shell" else {"model": ""}),
             "ticket_meta": extract_ticket_meta(owner, detail.get("labels") or r["term"].get("labels"),
                                                pane_name=name),
         })
@@ -2747,6 +2755,7 @@ def _gate_probe_role(
                 # The gate omits foreground argv. Its shell report can also describe a running command.
                 state, app = "unknown", ""
             return {
+                "model": "",
                 **_fleet_pulse_fields(biz, ag),
                 "name": name,
                 "display_label": disp,
@@ -2755,7 +2764,7 @@ def _gate_probe_role(
                 "team_label": tlabel,
                 "state": state,
                 "app": app,
-                "model": steer_config.hc_model_identity(ag)[1],
+                **_launch_model(ag),
                 "ticket_meta": tmeta,
             }
         return {
@@ -2897,7 +2906,7 @@ def collect_verified_waiting_meta(
     probe_agents: bool = True,
     report: Optional[Dict[str, Any]] = None,
 ) -> Dict[tuple[str, str], Dict[str, Any]]:
-    """Return {(owner, target_agent): {working_since, agent_state, live_label}} from verified hc/gate probes.
+    """Return {(owner, target_agent): {working_since, agent_state, live_label, model?, effort?}} from verified hc/gate probes.
 
     Never infers active working time from queue age, and NEVER reads raw scrollback or status.msg.
     When `report` is a dict it receives `timed_out` (the snapshot is partial) and `answered`: the pairs whose
@@ -3086,7 +3095,7 @@ def collect_verified_waiting_meta(
                         working_since = dt.datetime.fromtimestamp(child_ms / 1000.0, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 live_label = _extract_waiting_live_label(owner, detail.get("labels"))
                 if working_since or agent_state or live_label:
-                    return (pair, {"working_since": working_since, "agent_state": agent_state, "live_label": live_label}, True)
+                    return (pair, {"working_since": working_since, "agent_state": agent_state, "live_label": live_label, **_launch_model(detail)}, True)
                 return (pair, None, True)
             if not Path(gp_bin).is_file():
                 return (pair, None, False)
@@ -3115,7 +3124,7 @@ def collect_verified_waiting_meta(
                         working_since = started_iso
             live_label = _extract_waiting_live_label(owner, ag.get("labels"))
             if working_since or agent_state or live_label:
-                return (pair, {"working_since": working_since, "agent_state": agent_state, "live_label": live_label}, True)
+                return (pair, {"working_since": working_since, "agent_state": agent_state, "live_label": live_label, **_launch_model(ag)}, True)
             return (pair, None, True)
         except subprocess.TimeoutExpired:
             timed_out_ev.set()

@@ -163,28 +163,6 @@ test("D248 fleetStripParts: team count equals the Teams rows (fleet ∪ pulse ow
     "2 teams · 1 agent · 1 blocked · 1 down");
 });
 
-test("D248 fleetLiveRoles: every live / down role with provider marks, most urgent first", () => {
-  const fleet = [...FLEET,
-    role("studio", "studio-lane", "idle", { role_kind: "task", app: "codex", ticket_meta: { ticket: "ST-9", ticket_url: "https://tracker.example/ST-9", pr: "web#4", pr_url: "https://code.example/web/4" } }),
-    role("personal", "personal-sync", "offline")];
-  const live = core.fleetLiveRoles(fleet, { teamOrder: ORDER, workspaces: WORKSPACES });
-  assert.equal(live.show, true);
-  const names = live.rows.map((r) => r.name);
-  assert.deepEqual(names.slice(0, 2).sort(), ["personal-sync", "shop-catalog"], "shell / offline lead");
-  assert.ok(!names.includes("ops-docs") && !names.includes("personal-notes"), "idle roles stay in their team tile");
-  const by = Object.fromEntries(live.rows.map((r) => [r.name, r]));
-  assert.equal(by["shop-catalog"].provider, "shell");
-  assert.equal(by["studio-editor"].provider, "claude");
-  assert.equal(by["product-design"].provider, "agy");
-  assert.equal(by["shop-orchestrator"].provider, "agy");
-  assert.equal(by["studio-lane"].provider, "codex");
-  assert.equal(by["studio-lane"].ticket, "ST-9");
-  assert.equal(by["studio-lane"].pr, "web#4");
-  assert.equal(by["studio-orchestrator"], undefined);
-  assert.equal(by["studio-editor"].teamName, "Studio");
-  assert.equal(core.fleetLiveRoles([role("ops", "ops-x", "offline")]).show, false, "offline alone does not open the card");
-});
-
 test("D248 quietStripRows / quietTeamRows: active + priority teams only, never hiding a working team", () => {
   const rows = core.quietStripRows(PULSE, WORKSPACES).map((r) => r.owner);
   assert.deepEqual(rows, ["product", "studio", "shop", "ops"], "quiet non-priority teams drop; working studio/shop stay");
@@ -255,7 +233,7 @@ test("PWA Live: a row opens in place: the roles that are down, stalled or workin
   const studio = rowOf(html, "studio");
   assert.match(studio, /<button class="team-face" type="button" data-tile-key="team:studio" aria-expanded="true" aria-controls="sys-team-body-studio" aria-label="Studio: 1 of 2 agents · working"/);
   assert.match(studio, /<div class="team-body" id="sys-team-body-studio">/);
-  assert.match(studio, /<div class="team-role is-working" data-agent-name="studio-editor"[^>]*>[\s\S]*?team-role-name">studio-editor<\/span><span class="team-role-vendor">claude<\/span><\/span><span class="team-role-state">working<\/span>/);
+  assert.match(studio, /<div class="team-role is-working" data-agent-name="studio-editor"[^>]*>[\s\S]*?team-role-name">studio-editor<\/span><span class="prov-mark-wrap"[^>]*><svg[\s\S]*?<\/svg><span class="prov-word">Claude<\/span><\/span><\/span><span class="team-role-state">working<\/span>/);
   assert.match(studio, /<button class="team-quiet-btn" type="button" data-tile-key="quiet:studio" aria-expanded="false" onclick="toggleSystemTile\(this\)"><span>1 quiet<\/span>/);
   assert.doesNotMatch(studio, /studio-orchestrator/, "quiet roles stay behind the fold");
   // Down leads working inside a team; a bare shell names its vendor as the shell it is.

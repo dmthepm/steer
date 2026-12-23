@@ -5,7 +5,7 @@ import test from "node:test";
 import vm from "node:vm";
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
-const OFFLINE_JS = fs.readFileSync(path.join(ROOT, "static/js/offline.js"), "utf8");
+const OFFLINE_JS = ["offline.js", "link.js"].map(f => fs.readFileSync(path.join(ROOT, "static/js", f), "utf8")).join("\n");
 const API_JS = fs.readFileSync(path.join(ROOT, "static/js/api.js"), "utf8");
 
 function makeDomNode(tag = "div") {
@@ -34,10 +34,11 @@ function createSandbox(overrides = {}) {
   const sandbox = {
     console,
     Date,
-    setTimeout,
+    setTimeout: (fn, ms) => setTimeout(fn, ms).unref(), // a page keeps asking for Steer; a test must be able to end
     clearTimeout,
     navigator: { onLine: true },
     // state.js (D441): these pages are past their sign-in check, so nothing is read-only.
+    steerSession: "5e55aaaaaaaaaaaa",
     confirmedSession: () => "5e55aaaaaaaaaaaa",
     steerOpenConfirmed: true, steerReadOnly: () => false, steerReadOnlyLabel: () => "", syncReadOnly() {},
     UNDO_WINDOW_SECONDS: 6,
@@ -102,6 +103,7 @@ test("Online POST /api/decide sends X-Idempotency-Key and reuses the exact same 
     loadState: async () => {},
   });
   vm.runInNewContext(API_JS, sandbox, { filename: "api.js" });
+  sandbox.rememberSession("5e55aaaaaaaaaaaa");
 
   await sandbox.decide("A42", "done");
 

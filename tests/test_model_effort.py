@@ -26,6 +26,7 @@ import desk_d
 import inbox_sync
 import steer_cli
 import steer_config
+import system_status
 
 AGENT_ENV_KEYS = (
     "STEER_PROVIDER", "STEER_MODEL", "STEER_EFFORT", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_EFFORT",
@@ -409,6 +410,56 @@ class StampAndStorageTests(EffortCase):
             with self.subTest(raw=raw):
                 out = deck_views.clean_turn_meta({"provider": "claude", "model": "claude-opus-5-5", "effort": raw}, {"effort": "stale"})
                 self.assertEqual(out.get("effort"), want)
+
+
+NEON_ARGV = ["agy", "--model", "gemini-4-neon-high"]
+
+
+class ModelLabelTests(unittest.TestCase):
+    """the server hands every surface the model and level the launch argv names, and nothing it guessed."""
+
+    def test_send_time_provider_agrees_with_the_display_fixture(self) -> None:
+        ids = json.loads((ROOT / "tests/fixtures/model_labels.json").read_text(encoding="utf-8"))["ids"]
+        for row in ids:
+            with self.subTest(row["model"]):
+                self.assertEqual(steer_cli._provider_from_model_name(row["model"]), row["provider"])
+
+    def fleet_row(self, detail: dict, state: str = "working", app: str = "claude") -> dict:
+        rows = [{"name": "ops-lane", "term": {"address": "t20", "name": "ops-lane"}}]
+        with mock.patch.object(system_status, "_hc_get_foreground", return_value=(state, app, detail)):
+            return system_status._resolve_hc_rows("hc", rows, {})[0]
+
+    def test_fleet_rows_carry_the_model_and_effort_on_the_launch_argv(self) -> None:
+        cases = (
+            (["claude", "--model", "claude-opus-5-6", "--effort", "high"], "claude", ("claude-opus-5-6", "high")),
+            (["codex", "-m", "gpt-6-sol", "-c", "model_reasoning_effort=xhigh"], "codex", ("gpt-6-sol", "xhigh")),
+            (NEON_ARGV, "agy", ("gemini-4-neon-high", None)),
+            (["claude"], "claude", ("", None)),
+        )
+        for argv, app, want in cases:
+            with self.subTest(argv):
+                row = self.fleet_row({"state": "live", "foreground": {"argv": argv}}, app=app)
+                self.assertEqual((row["model"], row.get("effort")), want)
+
+    def test_a_reported_model_survives_an_argv_that_names_none(self) -> None:
+        detail = {"state": "live", "foreground": {"argv": ["claude"]}, "status": {"app": "claude", "model": "claude-opus-5-6"}}
+        self.assertEqual(self.fleet_row(detail)["model"], "claude-opus-5-6")
+        self.assertEqual(self.fleet_row(detail, state="shell", app="bash")["model"], "", "a bare shell runs no model")
+        self.assertEqual(self.fleet_row({}, state="unknown", app="")["model"], "")
+
+    def test_a_working_row_names_the_model_its_probe_saw(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = desk_d.DeskDaemon(Path(tmp.name) / "desk.db")
+        self.addCleanup(d.close)
+        code = d.create_item(owner="ops", subject="Ship?", body="Ship it?", kind="question", target_agent="ops-orchestrator")["code"]
+        d.conn.execute("UPDATE items SET status = 'delivered', reply_text = 'steer: yes', resolved_at = ? WHERE code = ?", (desk_d.iso_utc(), code))
+
+        def rows(probe):
+            return deck_views.load_waiting_items(d.conn, cutoff="2000-01-01T00:00:00Z", working_starts_provider=lambda targets: {t: probe for t in targets})
+        self.assertEqual(rows({"agent_state": "working", "model": "gemini-4-neon-high"})[0]["agent_model"], {"model": "gemini-4-neon-high"})
+        self.assertIsNone(rows({"agent_state": "working"})[0]["agent_model"])
+        self.assertIsNone(rows("2026-01-01T00:00:00Z")[0]["agent_model"])
 
 
 if __name__ == "__main__":

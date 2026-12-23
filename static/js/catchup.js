@@ -15,7 +15,7 @@ function requestWorkspaceCatchup(ev, owner) {
   if (!own || _catchupInFlight.has(own)) return;
   const label = ownerName(own);
   triggerHaptic();
-  if (typeof isDeviceOffline === "function" && isDeviceOffline()) { toast(`Offline — couldn't reach ${label}`, null, 3400); return; }
+  if (typeof isDeviceOffline === "function" && isDeviceOffline()) { toast(`Offline. Couldn't reach ${label}`, null, 3400); return; }
   // Only a real button is relabelled.
   const btn = ev?.currentTarget?.tagName === "BUTTON" ? ev.currentTarget : null, orig = btn ? btn.textContent : "";
   // This request's token: it frees only its own hold, never a newer request's for the same workspace.

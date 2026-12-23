@@ -354,7 +354,7 @@ async function _ctxSend(text, { fromStarter, raw }) {
     if (typeof queueOfflineAction !== "function") return;
     const queued = await queueOfflineAction({ endpoint: "/api/dump", payload, label: `Note for ${owner}`, expectedAuthGen: authGen, idempotency_key: idem, first_dispatch_at: first });
     if (!queued) return;
-    if (typeof renderOfflineStrip === "function") { offlineModeActive = true; renderOfflineStrip(); }
+    globalThis.noteLinkDown?.();
     clearIfSame();
     toast(`Queued for ${owner} offline`);
   };
@@ -363,7 +363,7 @@ async function _ctxSend(text, { fromStarter, raw }) {
   let data, failure, first = null;
   try {
     if (review) data = await postReviewedContext(review, payload, attachments);
-    else if (typeof isDeviceOffline === "function" && isDeviceOffline()) failure = new TypeError("offline");
+    else if (attachments.length ? globalThis.isDeviceOffline?.() : globalThis.linkIsDown?.()) failure = new TypeError("offline");
     else { first = Date.now(); data = await postDump(payload, attachments, idem); }
   } catch (e) {
     failure = e || new Error("send failed");
@@ -461,18 +461,17 @@ async function refineReviewDecision(code, item, decisionId, intent, provider) {
 }
 
 function showDecisionUndo(code, item, data, restoreDraft, summary, extra = {}) {
-  const core = typeof window !== "undefined" ? window.SteerCore : null;
-  const intent = String(extra?.intent || "");
-  const decId = data?.decision_id || null;
+  const core = globalThis.window?.SteerCore, intent = String(extra?.intent || ""), decId = data?.decision_id || null;
   const prov = String(data?.target_provider || extra?.target_provider || "");
   const team = item && typeof ownerName === "function" ? ownerName(item.owner) : "";
-  const copy = (core?.intentUndoSummary ? core.intentUndoSummary(intent, { provider: prov, team }) : "") || summary;
+  const copy = core?.intentUndoSummary?.(intent, { provider: prov, team }) || summary;
+  const g = globalThis.captureSessionGuard?.(), ok = () => !globalThis.sessionGuardLive || sessionGuardLive(g);
   const opts = { glyph: intent === "decision" ? "" : intent };
   if (core?.REVIEW_INTENTS?.includes(intent) && typeof refineReviewDecision === "function") {
     opts.label = "Refine…";
-    opts.onAction = () => refineReviewDecision(code, item, decId, intent, prov);
+    opts.onAction = () => (ok() ? refineReviewDecision(code, item, decId, intent, prov) : false);
   }
-  return showUndoToast(copy, () => undoServerDecision(code, item, decId, restoreDraft), UNDO_WINDOW_MS, "Undo", opts);
+  return showUndoToast(copy, () => (ok() ? undoServerDecision(code, item, decId, restoreDraft, g) : false), UNDO_WINDOW_MS, "Undo", opts);
 }
 
 function _ctxTrigger(ref, root = document) {

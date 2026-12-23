@@ -3,7 +3,6 @@ const OFFLINE_DB_NAME = "steer_offline_v1";
 const OFFLINE_DB_VERSION = 1;
 const OFFLINE_STORE_SNAPSHOTS = "snapshots";
 const OFFLINE_STORE_OUTBOX = "outbox";
-const OFFLINE_PREFETCH_IMAGE_LIMIT = 12;
 
 let _offlineDbPromise = null;
 let _offlineMemSnapshot = null;
@@ -12,13 +11,13 @@ let _offlineMemSeq = 1;
 
 let offlineModeActive = false;
 let offlineDraining = false;
+let offlineSending = { at: 0, of: 0 };
 let offlineLastSyncedAt = 0;
 let offlineCachedCardCount = 0;
 let offlineOutboxCache = [];
 // Auth fence, bumped synchronously on 401/purge: no late pre-revocation read or prefetch refills IndexedDB.
 let offlineAuthGeneration = 0;
 let _activeIdbPurgePromise = Promise.resolve();
-const _prefetchedMediaUrls = new Set();
 
 function getOfflineAuthGeneration() {
   return offlineAuthGeneration;
@@ -41,7 +40,7 @@ function makeIdempotencyKey() {
 }
 
 function isDeviceOffline() {
-  return typeof navigator !== "undefined" && navigator.onLine === false;
+  return typeof navigator !== "undefined" && navigator.onLine === false && !linkAnswered;
 }
 
 function isFetchNetworkError(err) {
@@ -62,8 +61,8 @@ function formatCatchupError(label, err) {
   const net = !err || (!err.httpStatus && isFetchNetworkError(err));
   if (net) {
     return isDeviceOffline()
-      ? `Offline — couldn't reach ${label}`
-      : `Couldn't reach ${label} — try again when back online`;
+      ? `Offline. Couldn't reach ${label}`
+      : `Couldn't reach ${label}. Try again when back online`;
   }
   return `Couldn't ask ${label}: ${err.message || `HTTP ${err.httpStatus}`}`;
 }
@@ -255,27 +254,6 @@ async function purgeOfflineDataOnAuthFailure() {
   renderOfflineStrip();
 }
 
-function _prefetchOpenCardImages(items, reqGen = offlineAuthGeneration) {
-  if (reqGen !== offlineAuthGeneration) return;
-  if (isDeviceOffline() || typeof fetch !== "function" || !Array.isArray(items)) return;
-  let count = 0;
-  for (const item of items) {
-    if (reqGen !== offlineAuthGeneration) return;
-    const media = (item && Array.isArray(item.media_items)) ? item.media_items : [];
-    for (const m of media) {
-      if (reqGen !== offlineAuthGeneration) return;
-      if (count >= OFFLINE_PREFETCH_IMAGE_LIMIT) return;
-      if (!m || m.type !== "image" || typeof m.url !== "string" || !m.url.startsWith("/media/")) continue;
-      if (_prefetchedMediaUrls.has(m.url)) continue;
-      _prefetchedMediaUrls.add(m.url);
-      count++;
-      try {
-        Promise.resolve(fetch(m.url, { credentials: "same-origin" })).catch(() => {});
-      } catch (_) {}
-    }
-  }
-}
-
 async function refreshOfflineOutboxCache() {
   await _activeIdbPurgePromise;
   // D441: an unconfirmed open reads no queue (state.js).
@@ -302,7 +280,6 @@ async function saveOfflineSnapshot(stateData, expectedAuthGen = null, session = 
   offlineLastSyncedAt = nowMs;
   offlineCachedCardCount = items.length;
   offlineModeActive = false;
-  _prefetchOpenCardImages(items, reqGen);
   await refreshOfflineOutboxCache();
   return true;
 }
@@ -321,11 +298,26 @@ async function loadOfflineSnapshot() {
   return rec;
 }
 
+const BOOT_CACHE_BUDGET_MS = 250;
+// Read (never paint) the stored deck, bounded so a stuck IndexedDB cannot hold up the live answer.
+function readStoredDeck() {
+  if (typeof loadOfflineSnapshot !== "function") return Promise.resolve(null);
+  const read = (async () => {
+    try {
+      const rec = await loadOfflineSnapshot();
+      return rec && rec.data && typeof rec.data === "object" ? rec : null;
+    } catch (_) {
+      return null;
+    }
+  })();
+  return Promise.race([read, new Promise(r => setTimeout(() => r(null), BOOT_CACHE_BUDGET_MS))]);
+}
+
 function applyOutboxMaskToItems(items, outboxRows = offlineOutboxCache) {
   if (!Array.isArray(items)) return [];
   const hiddenCodes = new Set();
   for (const row of (outboxRows || [])) {
-    if (!row || !row.card_code) continue;
+    if (!row || !row.card_code || (typeof dumpInSession === "function" && !dumpInSession(row))) continue;
     if (row.status === "queued" || row.status === "sending") {
       if (row.endpoint === "/api/decide" || row.endpoint === "/api/snooze") {
         hiddenCodes.add(String(row.card_code).toUpperCase());
@@ -367,11 +359,19 @@ async function queueOfflineAction({
   card_code = null,
   restore_draft = null,
   expectedAuthGen = null,
+  expectedSession = null,
+  expectedEpoch = null,
   idempotency_key = null,
   first_dispatch_at = null,
+  tried = false,
 }) {
   const reqGen = expectedAuthGen === null ? offlineAuthGeneration : expectedAuthGen;
+  const liveSession = globalThis.confirmedSession?.() || "";
+  const stored = globalThis.storedSession?.();
+  const liveEpoch = globalThis.steerAuthEpoch?.();
   if (reqGen !== offlineAuthGeneration || !steerOpenConfirmed) return null;
+  if (expectedSession !== null && (!expectedSession || liveSession !== expectedSession || (stored && stored !== expectedSession))) return null;
+  if (expectedEpoch !== null && liveEpoch !== expectedEpoch) return null;
   const suppliedKey = (typeof idempotency_key === "string" && idempotency_key.trim()) ? idempotency_key.trim() : "";
   const entry = {
     idempotency_key: suppliedKey || makeIdempotencyKey(),
@@ -384,7 +384,10 @@ async function queueOfflineAction({
     status: "queued",
     conflict_message: "",
   };
+  const sess = expectedSession || liveSession;
+  if (sess) entry.dispatch_session = sess;
   if (endpoint === "/api/dump") entry.first_dispatch_at = first_dispatch_at;
+  if (tried) entry.tried = true;
   const saved = await _safeOutboxAdd(entry, reqGen);
   if (!saved) {
     if (reqGen === offlineAuthGeneration && typeof toast === "function") toast("Could not queue offline. Draft kept.", null, 4500);
@@ -412,7 +415,7 @@ async function _reconcileClosedDecideConflict(row, drainGen) {
   }
   let res;
   try {
-    res = await fetch("/api/item/" + encodeURIComponent(row.card_code));
+    res = await fetchWithin("/api/item/" + encodeURIComponent(row.card_code));
   } catch (_) {
     return { reconciled: false, authRevoked: false, message: null };
   }
@@ -436,8 +439,8 @@ async function _reconcileClosedDecideConflict(row, drainGen) {
   const shortActual = actual.length > 48 ? `${actual.slice(0, 47)}…` : actual;
   const statusLbl = String(item.status || "closed");
   const msg = shortActual
-    ? `Already ${statusLbl} (“${shortActual}”) — queued action not sent`
-    : `Already ${statusLbl} — queued action not sent`;
+    ? `Already ${statusLbl} (“${shortActual}”). Queued action not sent`
+    : `Already ${statusLbl}. Queued action not sent`;
   return { reconciled: false, authRevoked: false, message: msg };
 }
 
@@ -495,7 +498,7 @@ async function inspectOfflineConflict(row, btn = null) {
     let notFound = false;
     if (!isDeviceOffline() && typeof fetch === "function") {
       try {
-        const res = await fetch("/api/item/" + encodeURIComponent(code));
+        const res = await fetchWithin("/api/item/" + encodeURIComponent(code));
         if (res.status === 401) {
           await purgeOfflineDataOnAuthFailure();
           try { if (typeof location !== "undefined" && typeof location.reload === "function") location.reload(); } catch (_) {}
@@ -514,8 +517,8 @@ async function inspectOfflineConflict(row, btn = null) {
     if (typeof toast === "function") {
       toast(
         notFound
-          ? `Card ${code} is no longer available — tap Discard to clear`
-          : `Could not load ${code} — check connection or tap Discard`,
+          ? `Card ${code} is no longer available. Tap Discard to clear`
+          : `Could not load ${code}. Check connection or tap Discard`,
         null,
         4500,
       );
@@ -529,11 +532,12 @@ async function inspectOfflineConflict(row, btn = null) {
   }
 }
 
+// Only a row that was never sent can be taken back here. A tried one may already be on the desk.
 async function cancelOfflineOutboxEntry(id) {
   await _activeIdbPurgePromise;
   const rows = await idbListOutbox();
   const target = rows.find(r => r && r.id === id);
-  if (!target || target.status !== "queued") {
+  if (!target || target.status !== "queued" || target.tried) {
     await refreshOfflineOutboxCache();
     return null;
   }
@@ -548,8 +552,9 @@ async function discardOfflineConflict(id) {
   await refreshOfflineOutboxCache();
 }
 
-function canDrainAction(row) {
-  return row?.status === "queued" || (row?.status === "sending" && row.endpoint === "/api/dump");
+// A "sending" row was cut off mid-send (the app closed): its key makes a resend safe for as long as the server keeps it.
+function isPendingAction(row) {
+  return row?.status === "queued" || row?.status === "sending";
 }
 
 async function drainOfflineOutbox() {
@@ -567,7 +572,7 @@ async function drainOfflineOutbox() {
   const rows = await idbListOutbox();
   if (offlineDraining) return;
   if (!live()) return { sent: 0, conflicts: 0, authRevoked: true };
-  const queued = rows.filter(canDrainAction).filter(dumpInSession);
+  const queued = rows.filter(isPendingAction).filter(dumpInSession);
   if (!queued.length) {
     offlineOutboxCache = rows;
     renderOfflineStrip();
@@ -575,6 +580,7 @@ async function drainOfflineOutbox() {
   }
 
   offlineDraining = true;
+  offlineSending = { at: 1, of: queued.length };
   offlineOutboxCache = rows;
   renderOfflineStrip();
 
@@ -590,8 +596,9 @@ async function drainOfflineOutbox() {
   try {
     for (const row of queued) {
       if (isDeviceOffline()) break;
+      offlineSending.at = queued.indexOf(row) + 1;
       const dump = row.endpoint === "/api/dump";
-      if (dump && !prepareDumpReplay(row)) {
+      if (!prepareDumpReplay(row)) {
         if (!await update(row, "conflict", { conflict_message: "Check History before resending." })) break;
         conflicts++;
         continue;
@@ -602,17 +609,23 @@ async function drainOfflineOutbox() {
 
       if (!live()) { authRevoked = true; break; }
       if (!dumpInSession(row)) break;
-      if (dump && !dumpRetrySafe(row.idempotency_key, row.first_dispatch_at)) {
+      const again = row.tried || row.status === "sending"; // it may already be on the desk
+      if ((dump || again) && !dumpRetrySafe(row.idempotency_key, dump ? row.first_dispatch_at : row.created_at)) {
         if (!await update(row, "conflict", { conflict_message: "Check History before resending." })) break;
         conflicts++;
         continue;
       }
       const bodyObj = { ...(row.payload || {}) };
       if (dump || row.endpoint === "/api/decide") bodyObj.delay_seconds = 0;
+      // A reply queued a moment ago still shows its Undo: the desk holds it for what is left of those seconds.
+      if (row.endpoint === "/api/decide" && !again) {
+        bodyObj.delay_seconds = Math.min(UNDO_WINDOW_SECONDS, Math.max(0, Math.ceil(UNDO_WINDOW_SECONDS - (Date.now() - row.created_at) / 1000)));
+      }
+      row.tried = true;
 
-      let res;
+      let res, raw = "";
       try {
-        res = await fetch(row.endpoint, {
+        res = await fetchWithin(row.endpoint, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -620,8 +633,9 @@ async function drainOfflineOutbox() {
           },
           body: JSON.stringify(bodyObj),
         });
+        if (res.status !== 401) raw = await res.text();
       } catch (_) {
-        if (await update(row, "queued")) offlineModeActive = true;
+        if (await update(row, "queued")) noteLinkDown();
         break;
       }
 
@@ -635,9 +649,7 @@ async function drainOfflineOutbox() {
       if (!live()) { authRevoked = true; break; }
 
       let data;
-      try { data = JSON.parse(await res.text()); } catch (_) {}
-
-      if (!live()) { authRevoked = true; break; }
+      try { data = JSON.parse(raw); } catch (_) {}
 
       if (res.ok && (!dump || dumpReceipt(data, row.payload))) {
         if (ticket && row.endpoint === "/api/decide") ackDecided(ticket, row.card_code, res, data);
@@ -685,117 +697,12 @@ async function drainOfflineOutbox() {
   }
 
   if (!authRevoked && drainGen === offlineAuthGeneration && sent > 0) {
-    const remainingQueued = offlineOutboxCache.filter(isPendingAction).length;
-    if (remainingQueued === 0 && typeof toast === "function") {
-      toast(sent === 1 ? "1 offline action sent ✓" : `All ${sent} offline actions sent ✓`);
-    }
-    if (typeof loadState === "function") {
+    noteSent(sent);
+    renderOfflineStrip();
+    if (typeof loadState === "function" && !linkIsDown()) {
       await loadState(true).catch(() => {});
     }
   }
 
   return { sent, conflicts, authRevoked };
-}
-
-function isPendingAction(row) {
-  return row?.status === "queued" || row?.status === "sending";
-}
-
-function renderOfflineStrip() {
-  const el = document.getElementById("offlineStrip");
-  if (!el) return;
-
-  const isOff = offlineModeActive || isDeviceOffline();
-  const rows = offlineOutboxCache.filter(dumpInSession);
-  const conflicts = rows.filter(r => r && (r.status === "conflict" || r.status === "failed"));
-  const pendingCount = rows.filter(isPendingAction).length;
-
-  if (!isOff && pendingCount === 0 && conflicts.length === 0) {
-    el.hidden = true;
-    if (el.style) el.style.display = "none";
-    if (typeof el.replaceChildren === "function") el.replaceChildren();
-    else el.innerHTML = "";
-    return;
-  }
-
-  el.hidden = false;
-  if (el.style) el.style.display = "flex";
-  if (typeof el.appendChild !== "function" || typeof document.createElement !== "function") {
-    return;
-  }
-  if (typeof el.replaceChildren === "function") el.replaceChildren();
-  else el.innerHTML = "";
-
-  if (isOff || pendingCount > 0) {
-    const bar = document.createElement("div");
-    bar.className = "offline-bar" + (offlineDraining ? " is-syncing" : (isOff ? " is-offline" : " is-ready"));
-
-    const dot = document.createElement("span");
-    dot.className = "offline-dot";
-    dot.setAttribute("aria-hidden", "true");
-    bar.appendChild(dot);
-
-    const text = document.createElement("span");
-    text.className = "offline-text";
-    if (offlineDraining) {
-      text.textContent = `Syncing ${pendingCount} offline action${pendingCount === 1 ? "" : "s"}…`;
-    } else if (isOff) {
-      const parts = [steerReadOnlyLabel() || "Offline"];
-      if (pendingCount > 0) parts.push(`${pendingCount} queued to send`);
-      const age = formatOfflineAge(offlineLastSyncedAt);
-      parts.push(age ? `Cached ${age}` : "No cached deck yet");
-      text.textContent = parts.join(" · ");
-    } else {
-      text.textContent = `${pendingCount} offline action${pendingCount === 1 ? "" : "s"} ready to send`;
-    }
-    bar.appendChild(text);
-
-    if (!isOff && pendingCount > 0 && !offlineDraining) {
-      const syncBtn = document.createElement("button");
-      syncBtn.className = "offline-sync-btn";
-      syncBtn.type = "button";
-      syncBtn.textContent = "Sync now";
-      syncBtn.onclick = () => { loadState(true); };
-      bar.appendChild(syncBtn);
-    }
-    el.appendChild(bar);
-  }
-
-  for (const row of conflicts) {
-    const chip = document.createElement("div");
-    chip.className = "offline-conflict";
-
-    const msg = document.createElement("span");
-    msg.className = "offline-conflict-msg";
-    const reason = String(row.conflict_message || "card updated while offline");
-    const prefix = conflicts.length === 1
-      ? "1 offline action needs review"
-      : (row.card_code ? `Offline action (${row.card_code})` : "Offline action needs review");
-    msg.textContent = `${prefix} — ${reason}`;
-    chip.appendChild(msg);
-
-    const actions = document.createElement("span");
-    actions.className = "offline-conflict-actions";
-
-    if (row.endpoint === "/api/dump") {
-      actions.appendChild(dumpRestoreButton(row));
-    } else if (row.card_code && (typeof openDetail === "function" || typeof focusCard === "function")) {
-      const inspectBtn = document.createElement("button");
-      inspectBtn.className = "offline-conflict-btn is-inspect";
-      inspectBtn.type = "button";
-      inspectBtn.textContent = "Inspect";
-      inspectBtn.onclick = () => { inspectOfflineConflict(row, inspectBtn); };
-      actions.appendChild(inspectBtn);
-    }
-
-    const discardBtn = document.createElement("button");
-    discardBtn.className = "offline-conflict-btn";
-    discardBtn.type = "button";
-    discardBtn.textContent = "Discard";
-    discardBtn.onclick = () => { discardOfflineConflict(row.id); };
-    actions.appendChild(discardBtn);
-
-    chip.appendChild(actions);
-    el.appendChild(chip);
-  }
 }

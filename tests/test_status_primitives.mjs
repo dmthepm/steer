@@ -148,6 +148,7 @@ test("D440 a waiting pill opens its own workspace's card in Detail, also for a c
       },
     });
     vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js/api.js"), "utf8").match(/async function openArchivedCard[\s\S]*?\n}\n/)[0], ctx);
+    ctx.fetchWithin = (url, opts) => ctx.fetch(url, opts); // link.js
     const pulse = ["ops", "product"].map((owner) => ({ owner, state: "waiting_on_you", open_cards: 1, blocking_code: "A1", blocking_subject: CARDS[owner].subject }));
     vm.runInContext(`businessPulse = ${JSON.stringify(pulse)};`, ctx);
     return { ctx, log, pulse };
@@ -203,6 +204,7 @@ test("An alert opens its own workspace's card: System 'Open card', the quiet str
       },
     });
     vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js/api.js"), "utf8").match(/async function openArchivedCard[\s\S]*?\n}\n/)[0], ctx);
+    ctx.fetchWithin = (url, opts) => ctx.fetch(url, opts); // link.js
     ctx.sys = { alerts: [], incident_watch: { status: "watch", active_alerts: alerts } };
     vm.runInContext(`lastSystemData = sys; systemSegment = "machine"; setQuietAlerts(sys.incident_watch.active_alerts);
       for (const r of window.SteerCore.needsYouModel(sys).rows) openSystemTiles.add(r.key);`, ctx);

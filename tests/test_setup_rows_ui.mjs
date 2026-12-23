@@ -146,7 +146,7 @@ test("offline: the same buttons read Copy prompt and copy the fixed prompt; a ne
   vm.runInContext('postDump = async () => { const e = new TypeError("Failed to fetch"); throw e; }', ctx);
   assert.equal(await ctx.runFixPrompt(null, "needs", "needs-you"), false);
   assert.equal(log.copied.at(-1), core.auditFixPrompt("needs", "needs-you"));
-  assert.match(log.toasts.at(-1), /^Offline — prompt copied for System/);
+  assert.match(log.toasts.at(-1), /^Offline\. Prompt copied for System/);
   assert.doesNotMatch(ctx.fixButtonHtml("needs", "needs-you"), / disabled/, "guard released after a failed POST");
 });
 

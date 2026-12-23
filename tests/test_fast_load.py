@@ -206,6 +206,12 @@ class ShellServingTests(unittest.TestCase):
         self.assertNotIn(token, session)
         self.assertNotEqual(session, hashlib.sha256(token.encode()).hexdigest()[:16])
 
+    def test_ping_names_the_sign_in_and_nothing_else(self) -> None:
+        status, headers, body = _get(f"{self.base}/api/ping")
+        self.assertEqual((status, json.loads(body)), (200, {}))
+        self.assertEqual(headers.get("X-Steer-Session"), self.srv.deck_app.session_id)
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+
     def test_state_poll_honors_deck_header_and_feed_query_independently(self) -> None:
         url = f"{self.base}/api/state"
         full = json.loads(_get(url)[2])
@@ -214,6 +220,11 @@ class ShellServingTests(unittest.TestCase):
         poll = json.loads(_get(f"{url}?feed_rev={feed}", headers)[2])
         self.assertEqual(poll["balance_deck"], {"unchanged": True, "rev": deck})
         self.assertEqual(poll["feed_items"], {"unchanged": True, "rev": feed})
+        # feed=0 names the feed and never sends it, whatever revision the page holds; the deck is whole.
+        for query in ("feed=0", "feed=0&feed_rev=0000000000000000"):
+            light = json.loads(_get(f"{url}?{query}")[2])
+            self.assertEqual((light["feed_items"], light["feed_rev"]), ({"unchanged": True, "rev": feed}, feed))
+            self.assertEqual([c["code"] for c in light["items"]], [c["code"] for c in full["items"]])
         legacy = json.loads(_get(url, headers)[2])
         self.assertEqual(legacy["feed_items"], full["feed_items"])
 

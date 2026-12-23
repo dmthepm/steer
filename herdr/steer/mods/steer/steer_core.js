@@ -700,15 +700,21 @@ function modelProviderKey(model) {
   return "";
 }
 
-export function modelShortName(model) {
-  if (typeof model !== "string" || !MODEL_ID_RE.test(model)) return "";
-  const claude = /^(?:claude-)?(opus|sonnet|fable|haiku)(?:-(\d+)(?:[.-](\d{1,2})(?=-|$))?)?(?:-|$)/.exec(model);
-  if (claude) {
-    const [, name, major, minor] = claude;
-    const version = major ? ` ${major}${minor ? `.${minor}` : ""}` : "";
-    return name[0].toUpperCase() + name.slice(1) + version;
-  }
-  return ownValue(PROVIDER_MARK_LABELS, modelProviderKey(model)) || "";
+/**
+ * { name, effort } read from a model id's own shape, with no per-model table, so a new codename needs no
+ * change here: "gemini-4-neon-high" is Neon + high, "claude-opus-5-6" is Opus 5.6. Only Claude keeps its
+ * version. An id with no name in it ("gpt-5.4", "o3-mini") takes the provider's; an unknown id gives "".
+ */
+export function modelParts(model) {
+  const key = typeof model === "string" ? modelProviderKey(model) : "";
+  if (!key) return { name: "", effort: "" };
+  // "gpt-5.1-codex-max" is a model of that name, not a reasoning level.
+  const tail = model.endsWith("codex-max") ? null : /-(minimal|low|medium|high|xhigh|max)$/.exec(model);
+  const name = (tail ? model.slice(0, tail.index) : model)
+    .replace(/^(?:claude|gpt|codex|gemini|o\d.*)(?:-|$)/, "").replace(/(\d)-(\d{1,2})(?=-|$)/, "$1.$2").split("-")
+    .filter((w) => /^(?!(?:preview|latest|exp)$)[a-z]+$/.test(w) || (key === "claude" && /^\d{1,2}(?:\.\d{1,2})?$/.test(w)))
+    .map((w) => w[0].toUpperCase() + w.slice(1)).join(" ");
+  return { name: /[a-z]/i.test(name) ? name : ownValue(PROVIDER_MARK_LABELS, key), effort: tail ? tail[1] : "" };
 }
 
 // Recorded reasoning effort: [chip word, spoken word]. Anything else is not shown.
@@ -718,7 +724,8 @@ const EFFORT_WORDS = lookupTable({
 });
 
 /**
- * Shared model presentation: the model's short name plus an `effort` chip word when one was recorded.
+ * The one model mark, on every surface: provider key, the model's name, and an `effort` chip word. A recorded
+ * effort wins over the one in the model id. An Antigravity turn on a known model takes that model's mark.
  * Provider-only card and reply rows keep their legacy mono marks.
  */
 export function providerMark(row, { live = false, showLegacy = true } = {}) {
@@ -726,20 +733,21 @@ export function providerMark(row, { live = false, showLegacy = true } = {}) {
   const rawModel = ownValue(row, "model");
   const model = typeof rawModel === "string" && MODEL_ID_RE.test(rawModel) ? rawModel : "";
   const explicit = ownValue(row, "provider");
+  const modelKey = modelProviderKey(model);
   const key = live ? fleetProviderKey(row)
-    : (ownValue(PROVIDER_MARK_LABELS, explicit) ? explicit : modelProviderKey(model));
+    : (ownValue(PROVIDER_MARK_LABELS, explicit) && !(explicit === "agy" && modelKey) ? explicit : modelKey);
   if (key === "shell") return null;
   if (key === "agy" || (!key && (model || rawModel === null))) {
     return { key: "agy", label: model ? `Model not recorded (${model})` : "Model not recorded", word: live ? "Antigravity" : "", color: "" };
   }
   if (!key || (!live && !model && !showLegacy)) return null;
   const name = ownValue(PROVIDER_MARK_LABELS, key);
-  const word = model ? (modelProviderKey(model) === key ? modelShortName(model) : "") || name
-    : live ? name : "";
+  const parts = modelKey === key ? modelParts(model) : { name: "", effort: "" };
+  const word = model ? parts.name || name : live ? name : "";
   const rawEffort = ownValue(row, "effort");
-  const [effort, spoken] = (model && typeof rawEffort === "string" && ownValue(EFFORT_WORDS, rawEffort)) || ["", ""];
+  const [effort, spoken] = (model && ((typeof rawEffort === "string" && ownValue(EFFORT_WORDS, rawEffort)) || ownValue(EFFORT_WORDS, parts.effort))) || ["", ""];
   return {
-    key, label: `${word || name}${model ? ` (${model})` : ""}${spoken ? `, ${spoken} reasoning` : ""}`, word, effort,
+    key, label: `${word && !word.startsWith(name) ? `${name} ${word}` : word || name}${model ? ` (${model})` : ""}${spoken ? `, ${spoken} reasoning` : ""}`, word, effort,
     color: word ? ownValue(PROVIDER_MARK_COLORS, key) || "" : "",
   };
 }
@@ -2547,7 +2555,6 @@ const ROLE_STATUS = lookupTable({
   working: "working", running: "working", blocked: "stalled", error: "stalled", shell: "down", offline: "down", finished: "down",
   exited: "down", dead: "down", stopped: "down", idle: "quiet", done: "quiet", waiting: "quiet",
 });
-const VENDOR_LABELS = lookupTable({ claude: "claude", codex: "codex", agy: "antigravity", gemini: "gemini", jev: "jev", shell: "shell" });
 
 export const PRIORITY_MAX_CHARS = 80;
 export const PRIORITY_DIM_DAYS = 7;
@@ -2646,10 +2653,8 @@ function elapsedText(sec) {
   return m < 1440 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${Math.floor(m / 1440)}d`;
 }
 
-/** The vendor a role runs on, as a small mono word ("claude", "codex", "antigravity"); "" when unknown. */
-export function roleVendor(a) {
-  return ownValue(VENDOR_LABELS, fleetProviderKey(a)) || "";
-}
+// A bare shell runs no model: it says so in the mark's place.
+const SHELL_MARK = Object.freeze({ key: "shell", label: "Shell, no agent running", word: "shell", effort: "", color: "" });
 
 export const IDLE_FRESH_SEC = 2 * 3600;
 export const IDLE_TODAY_SEC = 24 * 3600;
@@ -2699,7 +2704,7 @@ export function roleRowModel(a, nowSec = Date.now() / 1000) {
   return {
     name: String(ownValue(a, "name") ?? ""),
     label: String(ownValue(a, "display_label") || ownValue(a, "name") || "Role"),
-    status, vendor: roleVendor(a), meta, isIdleAge,
+    status, mark: fleetProviderKey(a) === "shell" ? SHELL_MARK : providerMark(a, { live: true }), meta, isIdleAge,
     idleTier: recency?.tier ?? "", idleAgeSec: recency?.ageSec ?? null,
     ticketUrl: ticket && tm ? String(ownValue(tm, "ticket_url") ?? "") : "",
     agent: a,
@@ -2834,55 +2839,6 @@ export function fleetProviderKey(a) {
   if (fleetState(a) === "shell" || SHELL_APP_NAMES.has(app)) return "shell";
   const model = ownValue(a, "model");
   return (typeof model === "string" ? modelProviderKey(model) : "") || ownValue(PROVIDER_APP_KEYS, app) || "";
-}
-
-const LIVE_ROLE_RANK = lookupTable({ error: 0, shell: 0, offline: 0, blocked: 1, working: 2, running: 2 });
-
-/**
- * Live Roles at a glance across the fleet: every working / blocked / error / bare-shell / ticketed role
- * plus offline roles. Rows: { owner, teamName, name, label, state, tone, provider, ticket, ticketUrl,
- * pr, prUrl, roleKind }, most urgent first, then team order. `show` is true only when at least one role
- * is live (working, blocked, error, shell or ticketed).
- */
-export function fleetLiveRoles(fleet, { teamOrder = [], workspaces = [], pulse = [] } = {}) {
-  const order = (Array.isArray(teamOrder) ? teamOrder : []).map((x) => String(x || ""));
-  const pulseBy = new Map();
-  for (const row of Array.isArray(pulse) ? pulse : []) {
-    const own = row && typeof row === "object" ? teamOwner(ownValue(row, "owner")) : "";
-    if (own && !pulseBy.has(own)) pulseBy.set(own, row);
-  }
-  const list = (Array.isArray(fleet) ? fleet : []).filter((a) => a && typeof a === "object");
-  const picked = list.filter((a) => isFleetAgentActive(a) || (isFleetAgentDown(a) && fleetState(a) === "offline"));
-  const rankOf = (a) => {
-    const r = ownValue(LIVE_ROLE_RANK, fleetState(a));
-    return r === undefined ? 3 : r;
-  };
-  const teamIdx = (a) => {
-    const i = order.indexOf(teamOwner(ownValue(a, "owner")));
-    return i < 0 ? order.length : i;
-  };
-  const sorted = sortFleet(picked).sort((a, b) => (rankOf(a) - rankOf(b)) || (teamIdx(a) - teamIdx(b)));
-  const rows = sorted.map((a) => {
-    const owner = teamOwner(ownValue(a, "owner")) || "other";
-    const st = fleetState(a);
-    const tm = ownValue(a, "ticket_meta");
-    const ticket = tm && typeof tm === "object" ? String(ownValue(tm, "ticket") ?? "") : "";
-    return {
-      owner,
-      teamName: teamLabel(owner, { row: pulseBy.get(owner) || null, agents: [a], workspaces }),
-      name: String(ownValue(a, "name") ?? ""),
-      label: String(ownValue(a, "display_label") || ownValue(a, "name") || "Role"),
-      state: st,
-      tone: (st === "working" || st === "running") ? "ok" : (st === "blocked" ? "warn" : (st === "shell" || st === "error" || st === "offline" ? "crit" : "unknown")),
-      provider: fleetProviderKey(a),
-      ticket,
-      ticketUrl: ticket && tm ? String(ownValue(tm, "ticket_url") ?? "") : "",
-      pr: ticket && tm ? String(ownValue(tm, "pr") ?? "") : "",
-      prUrl: ticket && tm ? String(ownValue(tm, "pr_url") ?? "") : "",
-      roleKind: String(ownValue(a, "role_kind") ?? "standing"),
-    };
-  });
-  return { show: picked.some(isFleetAgentActive), rows };
 }
 
 /** Incident Watch health line for Host Vitals: { text, level: "" | "warn" | "crit" }. */

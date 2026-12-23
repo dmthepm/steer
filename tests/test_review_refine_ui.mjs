@@ -204,11 +204,11 @@ test("Working attributes a reply to the ack and names the requested reviewer bef
   assert.doesNotMatch(pending, /prov-mark/);
   const html = ctx.renderWaitingRow({ ...row, waiting_ack: { status: "Comparing eviction policies", at: new Date().toISOString(),
     provider: "claude", model: "claude-opus-5-5-medium" } });
-  assert.match(html, /role="img" aria-label="Opus 5.5 \(claude-opus-5-5-medium\)"/);
-  assert.match(html, /#D97757[\s\S]*class="prov-word">Opus 5.5<\/span><\/span>/, "no effort recorded: no chip");
+  assert.match(html, /role="img" aria-label="Claude Opus 5.5 \(claude-opus-5-5-medium\), medium reasoning"/);
+  assert.match(html, /#D97757[\s\S]*class="prov-word">Opus 5.5<\/span><span class="prov-effort">Medium<\/span><\/span>/, "the level named in the id");
   const withEffort = ctx.renderWaitingRow({ ...row, waiting_ack: { status: "Comparing eviction policies", at: new Date().toISOString(),
     provider: "claude", model: "claude-opus-5-5", effort: "high" } });
-  assert.match(withEffort, /role="img" aria-label="Opus 5.5 \(claude-opus-5-5\), high reasoning"/);
+  assert.match(withEffort, /role="img" aria-label="Claude Opus 5.5 \(claude-opus-5-5\), high reasoning"/);
   assert.match(withEffort, /class="prov-word">Opus 5.5<\/span><span class="prov-effort">High<\/span><\/span>/);
   assert.doesNotMatch(withEffort + html, /Written by/);
   assert.equal((html.match(/class="wait-reply-h"/g) || []).length, 1);

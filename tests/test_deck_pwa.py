@@ -82,6 +82,7 @@ class PreferencesApiTests(unittest.TestCase):
 
     def test_requires_auth_for_get_and_put(self) -> None:
         self.assertEqual(self._req("GET", "/api/preferences", token=None)[0], 401)
+        self.assertEqual(self._req("GET", "/api/ping", token=None)[0], 401)
         self.assertEqual(self._req("PUT", "/api/preferences", {"theme": "kyoto"}, token=None)[0], 401)
         self.assertEqual(self._req("PUT", "/api/preferences", {"theme": "kyoto"}, token="wrong")[0], 401)
         self.assertEqual(self._req("GET", "/api/preferences")[1]["theme"]["resolved"], "dither-dark")

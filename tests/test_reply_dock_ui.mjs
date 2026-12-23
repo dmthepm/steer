@@ -152,9 +152,10 @@ function load({ postDump, items = [OPEN, NOTICE], server = null } = {}) {
   vm.createContext(ctx);
   // server: the real decide() and offline.js against a fake /api/decide (see fakeServer).
   const files = ["owner_chip.js", "ui_helpers.js", "undo.js", "deck.js", "api.js", "message_team.js", "context_composer.js", "reply_dock.js"];
-  for (const f of server ? ["offline.js", ...files] : files) {
+  for (const f of server ? ["offline.js", "link.js", ...files] : files) {
     vm.runInContext(read(`static/js/${f}`), ctx, { filename: f });
   }
+  if (!server) ctx.fetchWithin = (url, opts) => ctx.fetch(url, opts); // link.js
   ctx.triggerHaptic = () => {};
   ctx.captureTap = () => {};
   // A refresh that never settles proves nothing waits on it; Undo tests swap in a settling one.
@@ -843,7 +844,9 @@ test("D463: the offline path is no worse: a network error queues once under the 
   assert.equal(rows[0].idempotency_key, server.posts[0].key, "queued under the key the failed POST carried");
   assert.equal(rows[0].payload.expected_revision, 2);
   assert.equal(rows[0].payload.note, "Audit the checks deeply");
-  assert.ok(log.undos.at(-1).summary.endsWith("· queued offline"));
+  assert.equal(rows[0].tried, true);
+  assert.equal(log.undos.length, 0, "it may already be on the desk, so there is no Undo to promise");
+  assert.equal(log.toasts.at(-1).msg, "Not confirmed. Steer will retry");
   assert.equal(docks().length, 0, "one retry path: the queued reply is not also left in a dock to send again");
   assert.equal(store.has("steer_reply_draft:PS2"), false);
   // Offline with a photo: nothing is sent or queued, and the text and photo stay on the card.

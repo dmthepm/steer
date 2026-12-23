@@ -173,6 +173,14 @@ class ParallelProbeTests(unittest.TestCase):
         self.assertEqual(report, {"timed_out": True, "answered": {LOCAL}})
         self.assertIsNone(cached)
 
+    def test_both_probes_name_the_model_on_the_launch_argv(self):
+        argv = ["claude", "--model", "claude-opus-5-6", "--effort", "high"]
+        gate = lambda cmd, kw: mock.Mock(returncode=0, stdout=json.dumps({"result": {"agent": {
+            "agent_status": "working", "agent": "codex", "argv": ["codex", "-m", "gpt-6-sol"], "labels": {}}}}))
+        result, *_ = self.run_probe(gate=gate, fg=lambda: ("idle", "claude", {"state": "live", "labels": {}, "foreground": {"argv": argv}}))
+        self.assertEqual((result[LOCAL]["model"], result[LOCAL]["effort"]), ("claude-opus-5-6", "high"))
+        self.assertEqual((result[REMOTE]["model"], result[REMOTE].get("effort")), ("gpt-6-sol", None))
+
     def test_an_unknown_local_foreground_is_no_verdict_but_a_live_shell_is(self):
         _r, report, *_ = self.run_probe(fg=lambda: ("unknown", "", {}))
         self.assertEqual(report["answered"], {REMOTE})

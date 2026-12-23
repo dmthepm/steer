@@ -310,7 +310,7 @@ export function renderWorkingRow(v, t, sc, w) {
     ? String(w.summary || "").replace(/\s+/g, " ").trim().slice(0, 110)
     : stripWirePrefix(w.reply_text || "");
   const nudged = Boolean(v.nudgePending?.has(w.code)) || Boolean(w.nudge_cooldown_until && Date.parse(w.nudge_cooldown_until) > Date.now());
-  const mark = providerMarkEl(providerMark(w.waiting_ack), t.muted);
+  const mark = providerMarkEl(providerMark(ackStatus ? w.waiting_ack : w.agent_model), t.muted);
 
   return v_flex()
     .id(`activity-working-row-${w.code}`)
@@ -348,7 +348,8 @@ export function renderWorkingRow(v, t, sc, w) {
       })),
     )
     .when(Boolean(liveLabel), (el) =>
-      el.child(div().text_size(typeScale().sub).text_color(sc.rec).truncate().child(liveLabel)),
+      el.child(h_flex().gap(6).items_center().min_w(0).children([mark].filter(Boolean))
+        .child(div().flex_1().min_w(0).text_size(typeScale().sub).text_color(sc.rec).truncate().child(liveLabel))),
     )
     .when(Boolean(preview), (el) =>
       el.child(div().text_size(typeScale().sub).text_color(sc.body).truncate().child(preview)),

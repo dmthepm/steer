@@ -315,7 +315,7 @@ async function submitRoutineSteer(ev) {
       endpoint: "/api/dump", payload, label: `Steer for ${owner}`, expectedAuthGen: reqAuthGen, idempotency_key: idempotencyKey, first_dispatch_at: firstDispatch,
     });
     if (!queued) return;
-    if (typeof renderOfflineStrip === "function") { offlineModeActive = true; renderOfflineStrip(); }
+    globalThis.noteLinkDown?.();
     if (stillHere()) setComposerText(inp, "");
     toast(`Queued for ${owner} offline`);
   };
@@ -323,7 +323,7 @@ async function submitRoutineSteer(ev) {
   if (btn) btn.disabled = true;
   if (typeof triggerHaptic === "function") triggerHaptic();
   try {
-    if (typeof isDeviceOffline === "function" && isDeviceOffline()) {
+    if (globalThis.linkIsDown?.()) {
       await queueOffline();
       return;
     }

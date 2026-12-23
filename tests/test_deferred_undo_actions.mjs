@@ -75,7 +75,7 @@ function harness(files, globals = {}, answer = steerAck) {
   const store = new Map();  // the device's shared storage, as every tab sees it
   ctx.localStorage = { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
   Object.assign(ctx, { STEER_AUTH_EPOCH_KEY: "steer_auth_epoch", STEER_SESSION_KEY: "steer_session_v1" });
-  for (const f of ["offline.js", "undo.js", ...files]) vm.runInContext(read(`static/js/${f}`), ctx, { filename: f });
+  for (const f of ["offline.js", "link.js", "undo.js", ...files]) vm.runInContext(read(`static/js/${f}`), ctx, { filename: f });
   // The production session helpers (api.js), and a normal page: its confirmed session A is the device's.
   if (!files.includes("api.js")) vm.runInContext(SESSION_SRC, ctx, { filename: "api.js#session" });
   vm.runInContext("rememberSession('A')", ctx);
@@ -773,7 +773,7 @@ test("Nudge retry: an offline tap says so at once and schedules, paints and send
   const h = nudgeHarness([ack()]);
   h.ctx.navigator.onLine = false;
   h.ctx.nudgeWaiting(null, "PS1", "Product");
-  assert.deepEqual(h.toasts, ["Offline — couldn't nudge Product"]);
+  assert.deepEqual(h.toasts, ["Offline. Couldn't nudge Product"]);
   assert.equal(h.pending(), 0, "no Undo window");
   assert.deepEqual(h.nudged(), [false, "Nudge"]);
   assert.equal(vm.runInContext("nudgePendingCodes.size", h.ctx), 0);
@@ -829,7 +829,7 @@ test("Nudge retry: two dropped tries say so plainly and put the button back, eve
   await h.fire(1200);
   await p;
   assert.equal(h.tries.length, 2, "one retry only");
-  assert.deepEqual(h.toasts, ["Couldn't reach Steer — nudge to Product not confirmed. Try again."]);
+  assert.deepEqual(h.toasts, ["Couldn't reach Steer. Nudge to Product not confirmed. Try again."]);
   assert.doesNotMatch(h.toasts.join(" "), RAW);
   assert.deepEqual(h.nudged(), [false, "Nudge"], "never stuck on Nudged with nothing confirmed");
   assert.equal(h.reloads, 1);
@@ -842,7 +842,7 @@ test("Nudge retry: two dropped tries say so plainly and put the button back, eve
   off.ctx.fetch = ((f) => (url, opts) => { off.ctx.navigator.onLine = false; return f(url, opts); })(off.ctx.fetch);
   await off.ctx.commitNudgeWaiting("PS1", "Product");
   assert.equal(off.tries.length, 1);
-  assert.deepEqual(off.toasts, ["Offline — nudge to Product not confirmed. Try again."]);
+  assert.deepEqual(off.toasts, ["Offline. Nudge to Product not confirmed. Try again."]);
   assert.deepEqual(off.nudged(), [false, "Nudge"]);
 
   // Offline when the wait ends: the retry is not sent.
@@ -853,7 +853,7 @@ test("Nudge retry: two dropped tries say so plainly and put the button back, eve
   await later.fire(1200);
   await q;
   assert.equal(later.tries.length, 1);
-  assert.deepEqual(later.toasts, ["Offline — nudge to Product not confirmed. Try again."]);
+  assert.deepEqual(later.toasts, ["Offline. Nudge to Product not confirmed. Try again."]);
 });
 
 test("Nudge retry: a sign-in change before or during the wait sends no retry and touches nothing", async () => {
@@ -891,7 +891,7 @@ test("Nudge retry: a try that hangs is stopped at 10s and counts as a dropped co
   await h.fire(10000);
   await p;
   assert.equal(h.tries.length, 2);
-  assert.deepEqual(h.toasts, ["Couldn't reach Steer — nudge to Product not confirmed. Try again."]);
+  assert.deepEqual(h.toasts, ["Couldn't reach Steer. Nudge to Product not confirmed. Try again."]);
   assert.doesNotMatch(h.toasts.join(" "), RAW);
   assert.deepEqual(h.nudged(), [false, "Nudge"]);
 });

@@ -46,7 +46,7 @@ function _teamRoleHtml(r) {
     : `<span class="team-role-meta${r.isIdleAge ? " is-age" : ""}">${esc(r.meta)}</span>`;
   return `<div class="team-role is-${esc(r.status.tone)}${_idleClass(r.idleTier)}" data-agent-name="${esc(r.name)}" title="${esc(r.name)}">`
     + `<span class="team-role-who"><span class="team-role-name">${esc(r.label)}</span>`
-    + (r.vendor ? `<span class="team-role-vendor">${esc(r.vendor)}</span>` : "") + `</span>`
+    + modelMarkHtml(r.mark) + `</span>`
     + `<span class="team-role-state">${esc(r.status.label)}</span>${meta}</div>`;
 }
 

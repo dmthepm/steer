@@ -110,7 +110,13 @@ function makeEl(id) {
   };
 }
 
-function openTab(origin, { onLine = true, stored = null, now = 40, outbox = [], tabStore = makeStorage(), idb = null } = {}) {
+// With `timed`, the page's clock and timers move only by tab.elapse(ms).
+function openTab(origin, { onLine = true, stored = null, now = 40, outbox = [], tabStore = makeStorage(), idb = null, timed = false } = {}) {
+  let ahead = 0, timers = [];
+  class PageDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [Date.now() + ahead])); }
+    static now() { return Date.now() + ahead; }
+  }
   const els = {};
   for (const id of ["deck", "filters", "headerStatusText", "headerRefresh", "composer", "modeBanner", "signedOut", "detailPage", "offlineStrip", "dumpInput"]) els[id] = makeEl(id);
   els.dumpInput.value = "";
@@ -122,9 +128,13 @@ function openTab(origin, { onLine = true, stored = null, now = 40, outbox = [], 
   const toasts = [];
   let clock = now;
   const ctx = {
-    console, Date, Promise, Object, String, Math, Number, Boolean, Array, Set, Map, JSON, Error, TypeError,
-    setTimeout: (fn, ms) => { const t = setTimeout(fn, ms); if (t.unref) t.unref(); return t; },
-    clearTimeout,
+    console, Date: timed ? PageDate : Date, Promise, Object, String, Math, Number, Boolean, Array, Set, Map, JSON, Error, TypeError,
+    setTimeout: (fn, ms) => {
+      if (timed) { const t = { fn, at: ahead + (ms || 0) }; timers.push(t); return t; }
+      const t = setTimeout(fn, ms); if (t.unref) t.unref(); return t;
+    },
+    clearTimeout: t => { if (timed) timers = timers.filter(x => x !== t); else clearTimeout(t); },
+    AbortController, UNDO_WINDOW_SECONDS: 6,
     performance: { now: () => clock },
     navigator: { onLine },
     document: {
@@ -166,17 +176,31 @@ function openTab(origin, { onLine = true, stored = null, now = 40, outbox = [], 
   const tab = {
     ctx, els, root, requests, replaced, toasts, tabStore, deaf: false,
     // Requests by kind: the deck asks (/api/state) and everything the page sent as an action.
-    asks: () => requests.filter(r => r.url === "/api/state"),
-    sent: () => requests.filter(r => r.url !== "/api/state"),
+    asks: () => requests.filter(r => r.url.startsWith("/api/state")),
+    sent: () => requests.filter(r => !/^\/(api\/(state|ping)|media\/)/.test(r.url)),
+    media: () => requests.filter(r => r.url.startsWith("/media/")).map(r => r.url),
+    pings: () => requests.filter(r => r.url === "/api/ping"),
     fire(type, ev) { for (const fn of listeners[type] || []) fn(ev); },
     val: expr => vm.runInContext(expr, ctx),
     advance(ms) { clock += ms; },
+    async elapse(ms) {
+      const end = ahead + ms;
+      for (;;) {
+        await settle();
+        const next = timers.filter(t => t.at <= end).sort((a, b) => a.at - b.at)[0];
+        if (!next) break;
+        timers = timers.filter(t => t !== next);
+        ahead = Math.max(ahead, next.at);
+        next.fn();
+      }
+      ahead = end;
+    },
     // What a person would see: the codes in the deck, or "" for a blank deck.
     deck: () => els.deck.textContent,
     // The offline strip's words ("" while it is hidden), and whether it shows anything the device kept: a
     // bare "Offline: read only" bar with the age of the stored deck is not that.
     stripText: () => (els.offlineStrip.style.display === "flex" ? els.offlineStrip.text() : ""),
-    strip: () => !/^(Offline: read only · (Cached .*|No cached deck yet))?$/.test(tab.stripText()),
+    strip: () => !/^(Offline: read only · (deck from .*|no saved deck yet))?$/.test(tab.stripText()),
     // Why the page is read-only ("" once it is not), and whether the Home composer can be used at all.
     readOnly: () => vm.runInContext("steerReadOnlyLabel()", ctx),
     composerInert: () => els.composer.inert === true,
@@ -209,6 +233,7 @@ function openTab(origin, { onLine = true, stored = null, now = 40, outbox = [], 
   vm.runInContext(read("static/js/decided.js"), ctx, { filename: "decided.js" });
   vm.runInContext(read("static/js/dump_delivery.js"), ctx);
   vm.runInContext(read("static/js/offline.js"), ctx, { filename: "offline.js" });
+  vm.runInContext(read("static/js/link.js"), ctx, { filename: "link.js" });
   vm.runInContext(read("static/js/api.js"), ctx, { filename: "api.js" });
   vm.runInContext(OPEN_SRC, ctx, { filename: "open_like_app.js" });
   // The device's IndexedDB: rows given here, or a whole store handed on from an earlier page of the same device.
@@ -421,7 +446,7 @@ test("deployed-format storage, offline open: a matching stored deck may be read 
   await mine.open();
   await settle();
   assert.equal(mine.deck(), "OLD1,OLD2", "the stored deck as it was fetched: the queue is not read, so it hides no card");
-  assert.match(mine.stripText(), /^Offline: read only · Cached \S+ ago$/, "the strip says so, and names no queued action");
+  assert.match(mine.stripText(), /^Offline: read only · deck from \S+ ago$/, "the strip says so, and names no queued action");
   assert.deepEqual([mine.readOnly(), mine.composerInert(), mine.root.attrs.has("data-read-only")], ["Offline: read only", true, true]);
   await tryEverything(mine);
   mine.val("offlineModeActive = true"); mine.ctx.renderOfflineStrip();
@@ -510,7 +535,9 @@ test("deployed-format storage, valid open: the original draft survives a typing 
   tab.val(`dumpInput.value = "a newer note"; syncComposer()`);
   assert.equal(tab.ctx.localStorage.getItem("desk_dump_draft_v1"), "a newer note");
   const row = await tab.ctx.queueOfflineAction({ endpoint: "/api/decide", payload: { code: "OLD2", decision: "approve" }, label: "Approved OLD2", card_code: "OLD2" });
-  assert.deepEqual(Object.keys(row).sort(), Object.keys(MAIN_ROW).sort());
+  // Outbox actions bind dispatch_session at enqueue so a direct A->B sign-in switch can never replay A's action into B.
+  assert.deepEqual(Object.keys(row).sort(), [...Object.keys(MAIN_ROW), "dispatch_session"].sort());
+  assert.equal(row.dispatch_session, S_A);
   const NEW_KEYS = ["steer_session_v1", "steer_boot_v1", "steer_auth_epoch_v1", "steer_decided_v1"]; // the lane's own, beside main's
   assert.deepEqual([...dev.origin.store.keys()].filter(k => !NEW_KEYS.includes(k)), ["desk_dump_draft_v1"]);
   assert.deepEqual(Object.keys(dev.tabStore).sort(), Object.keys(MAIN_TAB).sort());
@@ -579,15 +606,18 @@ test("the read-only rule is the first thing every deck control asks, and the she
 });
 
 test("every replay trigger asks the server first, and only a live answer confirms an open", () => {
-  const api = read("static/js/api.js"), offline = read("static/js/offline.js");
-  const online = APP_JS.slice(APP_JS.indexOf('window.addEventListener("online"'), APP_JS.indexOf('window.addEventListener("offline"'));
-  assert.match(online, /loadState\(true\);/);
-  assert.doesNotMatch(online, /drainOfflineOutbox/, "reconnect");
+  const api = read("static/js/api.js"), offline = read("static/js/offline.js") + read("static/js/link.js");
+  // Reconnect: a small ping first. Its answer may send the queue only for an open already confirmed, under the very
+  // sign-in that confirmed it, with no sign-out since; any other open asks for its deck, as before.
+  assert.doesNotMatch(APP_JS, /drainOfflineOutbox/);
+  const back = offline.match(/\nasync function linkBack\(session\) \{[\s\S]*?\n\}\n/)[0];
+  assert.match(back, /const same = steerOpenConfirmed && session && session === confirmedSession\(\) && linkEpoch === steerAuthEpoch\(\);\n  const out = same \? await drainOfflineOutbox\(\)/);
+  assert.equal(api.match(/noteLinkUp\(reqEpoch\)/g).length, 1, "the epoch is remembered only beside a confirmed deck");
   assert.doesNotMatch(api.match(/\nasync function handleForegroundResume\([\s\S]*?\n\}\n/)[0], /drainOfflineOutbox/, "resume");
   assert.doesNotMatch(offline, /onclick = \(\) => \{ drainOfflineOutbox/, "Sync now");
   assert.match(offline, /syncBtn\.onclick = \(\) => \{ loadState\(true\); \};/);
   const callers = (api + APP_JS + read("static/js/state.js") + offline).match(/drainOfflineOutbox\(/g).length;
-  assert.equal(callers, 2, "the definition and loadState()'s one call");
+  assert.equal(callers, 3, "the definition, loadState()'s one call and linkBack()'s");
   assert.match(offline, /async function drainOfflineOutbox\(\) \{\n  if \(!steerOpenConfirmed \|\| /);
   // confirmOpen() is called in one place: after this open's own request came back 200 and still current.
   assert.equal(api.match(/confirmOpen\(/g).length, 1);
@@ -595,7 +625,7 @@ test("every replay trigger asks the server first, and only a live answer confirm
   assert.ok(load.indexOf("if (!res.ok) {") < load.indexOf("confirmOpen();"));
   // ...named its session and parsed into a deck: the three checks sit directly above the call.
   assert.ok(load.indexOf("if (!/^[0-9a-f]{16}$/.test(session) || !data || !Array.isArray(data.items)) return;\n  await confirmOpen();\n  if (!current()) return;") > load.indexOf("data = await res.json()"));
-  const hydrate = load.slice(load.indexOf("const hydrateOffline = async"), load.indexOf("if (typeof isDeviceOffline"));
+  const hydrate = load.slice(load.indexOf("const hydrateOffline = async"), load.indexOf("if (isDeviceOffline())"));
   assert.doesNotMatch(hydrate, /confirmOpen/, "an offline open is never a confirmed one");
   // No session tags anywhere in what the device keeps for the operator.
   assert.doesNotMatch(api + offline + APP_JS + UI_JS + STATE_JS, /steerOpenSession|steer_tab_session|DRAFT_KEY \+ "@"|session: steer|X-Steer-Session": /);
@@ -1410,4 +1440,531 @@ test("A legacy interrupted send without a dispatch session requires deliberate l
   assert.equal(tab.sent().length, 0);
   assert.match(tab.stripText(), /Restore/);
   assert.equal(tab.idb().outbox[0].payload.text, queuedDump.payload.text);
+});
+
+// B1: the app closed while a queued reply or snooze was on the wire, so its row was left as "sending".
+for (const [endpoint, payload, sentBody, reply] of [
+  ["/api/decide", { code: "A1", decision: "approve", note: "", expected_revision: 2 }, { delay_seconds: 0 }, realAck("A1")],
+  ["/api/snooze", { code: "A1", preset: "tomorrow" }, {}, { code: "A1", status: "open", snoozed_until: "2026-12-23T08:00:00Z" }],
+]) {
+  const cutOff = { id: 31, endpoint, payload, idempotency_key: "cut-off-mid-send", dispatch_session: S_A,
+    label: "Reply to A1", card_code: "A1", restore_draft: null, created_at: Date.now() - 60000, status: "sending", conflict_message: "" };
+  const reopen = async (row, session = S_A) => {
+    const origin = makeOrigin();
+    origin.store.set("steer_session_v1", S_A);
+    const tab = openTab(origin, { outbox: [row] });
+    const opened = tab.open();
+    await settle();
+    assert.equal(tab.sent().length, 0, "no replay before the open is confirmed");
+    tab.asks()[0].answer({ session, items: [card("A1"), card("B1")] });
+    await opened;
+    await settle();
+    return tab;
+  };
+
+  test(`An interrupted ${endpoint} is sent again once, with its own key and session, and never stranded`, async () => {
+    const tab = await reopen(cutOff);
+    assert.equal(tab.deck(), "B1", "the card stays put away while its reply is on the wire");
+    assert.equal(tab.sent().length, 1);
+    const [post] = tab.sent();
+    assert.equal(post.url, endpoint);
+    assert.equal(post.opts.headers["X-Idempotency-Key"], cutOff.idempotency_key);
+    assert.deepEqual(JSON.parse(post.opts.body), { ...payload, ...sentBody });
+    // The signal drops again: the row waits as an ordinary queued one, keeping its dispatch_session.
+    post.fail();
+    await settle();
+    assert.equal(tab.idb().outbox[0].status, "queued");
+    assert.equal(tab.idb().outbox[0].dispatch_session, S_A);
+    const poll = tab.poll();
+    await settle();
+    tab.asks().at(-1).answer({ session: S_A, items: [card("A1"), card("B1")] });
+    await poll;
+    await settle();
+    assert.equal(tab.sent().length, 2);
+    assert.equal(tab.sent()[1].opts.headers["X-Idempotency-Key"], cutOff.idempotency_key);
+    tab.sent()[1].answer({ data: reply });
+    await settle();
+    assert.equal(tab.idb().outbox.length, 0);
+  });
+
+  test(`An interrupted ${endpoint} stays bound to session A across a direct A->B sign-in switch`, async () => {
+    const other = await reopen(cutOff, S_B);
+    assert.equal(other.sent().length, 0, "session B must never replay A's action");
+    assert.equal(other.deck(), "A1,B1", "A's outbox row must not hide B's matching card code");
+    assert.doesNotMatch(other.stripText(), /Reply to A1|Check History/);
+    const [kept] = other.idb().outbox;
+    assert.equal(kept.dispatch_session, S_A);
+    const back = await reopen(kept, S_A);
+    assert.equal(back.sent().length, 1);
+    assert.equal(back.sent()[0].url, endpoint);
+    assert.equal(back.sent()[0].opts.headers["X-Idempotency-Key"], cutOff.idempotency_key);
+  });
+
+  test(`A legacy interrupted ${endpoint} without a dispatch_session refuses automatic replay`, async () => {
+    const tab = await reopen({ ...cutOff, dispatch_session: undefined }, S_A);
+    assert.equal(tab.sent().length, 0);
+    assert.equal(tab.idb().outbox[0].status, "conflict");
+    assert.match(tab.stripText(), /Check History before resending/);
+  });
+
+  test(`An interrupted ${endpoint} older than the server's key lifetime asks for review and shows its card`, async () => {
+    const tab = await reopen({ ...cutOff, created_at: Date.now() - 8 * 86400000 });
+    assert.equal(tab.sent().length, 0);
+    assert.equal(tab.idb().outbox[0].status, "conflict");
+    assert.match(tab.stripText(), /Check History before resending/);
+    tab.val("showLiveBanner = () => {}"); // the returning card's banner needs the Detail page
+    const poll = tab.poll();
+    await settle();
+    tab.asks().at(-1).answer({ session: S_A, items: [card("A1"), card("B1")] });
+    await poll;
+    assert.equal(tab.deck(), "A1,B1");
+  });
+}
+
+// ---- Short-burst offline sync: a ten-second burst of signal -----------------------------------------------------------------------------
+const queuedReply = (over = {}) => ({ id: 41, endpoint: "/api/decide", payload: { code: "A1", decision: "approve", note: "" }, idempotency_key: "burst-reply-A1",
+  label: "Approved A1", card_code: "A1", restore_draft: null, created_at: Date.now() - 60000, status: "queued", conflict_message: "", ...over });
+// A confirmed open whose link has since gone down, with these rows waiting. Pings start at once.
+async function droppedTab(outbox, { origin = makeOrigin() } = {}) {
+  const tab = openTab(origin, { timed: true });
+  const opened = tab.open();
+  await settle();
+  tab.asks()[0].answer({ session: S_A, items: [card("A1"), card("B1")] });
+  await opened;
+  tab.val("showLiveBanner = () => {}");
+  Object.assign(tab.ctx, { __rows: outbox.map(r => ({ ...r })) });
+  tab.val("_offlineMemOutbox = __rows; offlineOutboxCache = __rows.slice(); noteLinkDown()");
+  await tab.elapse(0);
+  return tab;
+}
+
+test("signal back sends the queue before the deck is asked for, and the strip says each step", async () => {
+  const tab = await droppedTab([queuedReply(), queuedReply({ id: 42, card_code: "B1", payload: { code: "B1", decision: "approve", note: "" }, idempotency_key: "burst-reply-B1" })]);
+  assert.match(tab.stripText(), /^Offline · 2 waiting to send · deck from just now$/);
+  assert.deepEqual([tab.pings().length, tab.asks().length], [1, 1]);
+  tab.pings()[0].answer({ session: S_A, data: {} });
+  await settle();
+  assert.equal(tab.stripText(), "Signal back · sending 1 of 2…");
+  assert.deepEqual(tab.sent().map(r => r.opts.headers["X-Idempotency-Key"]), ["burst-reply-A1"]);
+  assert.equal(tab.asks().length, 1, "no deck read yet");
+  tab.sent()[0].answer({ data: realAck("A1") });
+  await settle();
+  assert.equal(tab.stripText(), "Signal back · sending 2 of 2…");
+  tab.sent()[1].answer({ data: realAck("B1") });
+  await settle();
+  assert.equal(tab.asks().length, 2, "then the deck, once");
+  assert.equal(tab.asks()[1].url, "/api/state?feed=0", "without the feed");
+  assert.equal(tab.stripText(), "2 sent ✓");
+  tab.asks()[1].answer({ session: S_A, items: [] });
+  await tab.elapse(5000);
+  assert.equal(tab.stripText(), "", "and the strip leaves");
+  assert.equal(tab.idb().outbox.length, 0);
+});
+
+test("a ping under another sign-in, after a sign-out elsewhere, or on an unconfirmed open sends nothing", async () => {
+  const other = await droppedTab([queuedReply()]);
+  other.pings()[0].answer({ session: "0123456789abcdef", data: {} });
+  await settle();
+  assert.deepEqual([other.sent().length, other.asks().length], [0, 2], "another session: the deck is asked first");
+
+  const origin = makeOrigin();
+  const moved = await droppedTab([queuedReply()], { origin });
+  origin.store.set("steer_auth_epoch", "moved-while-asleep"); // the storage event has not reached this page yet
+  moved.pings()[0].answer({ session: S_A, data: {} });
+  await settle();
+  assert.deepEqual([moved.sent().length, moved.asks().length], [0, 2]);
+
+  const cold = openTab(makeOrigin(), { timed: true, outbox: [queuedReply()] });
+  cold.open();
+  await settle();
+  cold.asks()[0].fail();
+  await cold.elapse(0);
+  cold.pings()[0].answer({ session: S_A, data: {} });
+  await settle();
+  assert.deepEqual([cold.sent().length, cold.asks().length], [0, 2]);
+  cold.asks()[1].answer({ session: S_A, items: [card("A1")] });
+  await settle();
+  assert.equal(cold.sent().length, 1, "its own deck answer confirms it, then the queue goes");
+
+  const out = await droppedTab([queuedReply()]);
+  out.pings()[0].answer({ status: 401 });
+  await settle();
+  assert.equal(out.signedOut(), true);
+  assert.equal(out.sent().length, 0);
+});
+
+test("pings wait 0, 1, 2 then 3 seconds, give up after 3, ease to 10 after two minutes, and stop while hidden", async () => {
+  const tab = await droppedTab([]);
+  const at = async (ms, count, what) => { await tab.elapse(ms); assert.equal(tab.pings().length, count, what); };
+  assert.equal(tab.pings().length, 1);
+  await at(2999, 1, "one at a time: the first is still out");
+  await at(1, 1);
+  assert.equal(tab.pings()[0].opts.signal.aborted, true, "dropped at 3 s");
+  await at(1000, 2);
+  await at(3000 + 1999, 2);
+  await at(1, 3);
+  await at(6000, 4, "3 s limit, 3 s wait");
+  await tab.elapse(120000);
+  const eased = tab.pings().length;
+  await at(13000, eased + 1, "10 s apart after two minutes");
+  tab.ctx.document.hidden = true;
+  await tab.elapse(60000);
+  const asleep = tab.pings().length;
+  await at(60000, asleep, "none in the background");
+  tab.ctx.document.hidden = false;
+  tab.ctx.handleForegroundResume();
+  await settle();
+  assert.equal(tab.pings().length, asleep + 1, "the return to the app asks at once");
+  assert.equal(tab.asks().length, 1, "with a ping, not a whole deck");
+});
+
+test("a tap or the online event asks at once, even while the phone still says it is offline", async () => {
+  const tab = await droppedTab([queuedReply()]);
+  tab.ctx.navigator.onLine = false;
+  tab.pings()[0].fail();
+  await tab.elapse(20000);
+  assert.equal(tab.pings().length, 1, "timed pings are skipped while the phone says offline");
+  tab.fire("pointerdown", {});
+  await settle();
+  assert.equal(tab.pings().length, 2);
+  tab.pings()[1].answer({ session: S_A, data: {} });
+  await settle();
+  assert.equal(tab.sent().length, 1, "and an answered ping is believed over the phone");
+  const quiet = await liveTab(makeOrigin(), S_A, ["A1"]);
+  quiet.fire("pointerdown", {});
+  await settle();
+  assert.equal(quiet.pings().length, 0, "taps ask nothing while Steer answers");
+});
+
+test("a reply left hanging is queued at 8 seconds under its own key, with no Undo, and goes out on the next signal", async () => {
+  const tab = await droppedTab([]);
+  tab.pings()[0].answer({ session: S_A, data: {} });
+  await settle();
+  tab.asks().at(-1).answer({ session: S_A, items: [card("A1"), card("B1")] });
+  await settle();
+  const undos = [];
+  Object.assign(tab.ctx, { UNDO_WINDOW_SECONDS: 6, UNDO_WINDOW_MS: 6000, triggerHaptic() {}, clearShownNotification() {}, closeDetail() {},
+    formatDecisionUndoSummary: () => "Approved", showUndoToast: (msg, undo) => undos.push({ msg, undo }), lastTapPos: null });
+  tab.val("var activeDetailItem = null;");
+  const sending = tab.ctx.decide("A1", "approve");
+  await tab.elapse(7999);
+  assert.equal(tab.idb().outbox.length, 0);
+  await tab.elapse(1);
+  await sending;
+  const [first] = tab.sent();
+  assert.equal(first.opts.signal.aborted, true);
+  const [row] = tab.idb().outbox;
+  assert.deepEqual([row.idempotency_key, row.tried, undos.length, tab.toasts.at(-1)],
+    [first.opts.headers["X-Idempotency-Key"], true, 0, "Not confirmed. Steer will retry"]);
+  assert.equal(await tab.ctx.cancelOfflineOutboxEntry(row.id), null, "nothing can take it back quietly");
+
+  // While the link is known to be down the next reply does not wait 8 seconds: it queues at once, with its Undo.
+  const known = tab.sent().length;
+  await tab.ctx.decide("B1", "approve");
+  assert.equal(tab.sent().length, known);
+  assert.equal(undos.at(-1).msg, "Approved · queued offline");
+
+  await tab.elapse(1000); // it dropped again soon after coming back, so the first ping waits a second
+  assert.equal(tab.pings().length, 2);
+  tab.pings()[1].answer({ session: S_A, data: {} });
+  await settle();
+  assert.equal(tab.sent()[1].opts.headers["X-Idempotency-Key"], row.idempotency_key);
+  assert.equal(JSON.parse(tab.sent()[1].opts.body).delay_seconds, 0);
+  tab.sent()[1].answer({ data: realAck("A1") });
+  await settle();
+  const fresh = JSON.parse(tab.sent()[2].opts.body);
+  assert.equal(fresh.code, "B1");
+  assert.ok(fresh.delay_seconds >= 5 && fresh.delay_seconds <= 6, "the desk holds a just-queued reply for the rest of its Undo");
+  tab.sent()[2].answer({ data: realAck("B1") });
+  await settle();
+  undos.at(-1).undo();
+  await settle();
+  assert.equal(tab.sent()[3].url, "/api/undo", "so its Undo still works after it has gone out");
+});
+
+test("a queued reply that went out and was not answered can no longer be taken back as if it never left", async () => {
+  const tab = await droppedTab([queuedReply({ created_at: Date.now() })]);
+  tab.pings()[0].answer({ session: S_A, data: {} });
+  await settle();
+  assert.equal(tab.sent().length, 1);
+  await tab.elapse(8000);
+  assert.deepEqual([tab.idb().outbox[0].status, tab.stripText().split(" · ")[1]], ["queued", "1 waiting to send"]);
+  assert.equal(await tab.ctx.cancelOfflineOutboxEntry(41), null);
+  assert.equal(tab.idb().outbox.length, 1, "it is kept, and retried under its key");
+  // One that never left is still the operator's to take back.
+  const kept = await droppedTab([queuedReply()]);
+  assert.equal((await kept.ctx.cancelOfflineOutboxEntry(41)).id, 41);
+  assert.equal(kept.idb().outbox.length, 0);
+});
+
+test("a deck read gets 8 seconds to answer and 30 for its body; ticks never pile up", async () => {
+  const tab = await droppedTab([]);
+  tab.pings()[0].answer({ session: S_A, data: {} });
+  await settle();
+  tab.asks()[1].answer({ session: S_A, items: [card("A1")], bodyLater: true });
+  await tab.elapse(29000);
+  assert.equal(tab.val("linkDownAt"), 0, "a slow body is left alone");
+  tab.asks()[1].finishBody();
+  await settle();
+  tab.ctx.tickDeck();
+  tab.ctx.tickDeck();
+  await settle();
+  assert.equal(tab.asks().length, 3, "one tick at a time");
+  await tab.elapse(8000);
+  assert.ok(tab.val("linkDownAt") > 0);
+  assert.equal(tab.pings().length, 2);
+  tab.ctx.tickDeck();
+  await settle();
+  assert.equal(tab.asks().length, 3, "and none while pings are asking");
+});
+
+// The deck answers as the server gives them: feed=0 names the feed, a matching feed_rev says unchanged, else it is sent.
+const FEED = [{ id: "story-1", title: "A calm read" }], FEED_REV = "feedfeed00000001";
+const stub = { rev: FEED_REV, unchanged: true };
+const pic = n => ({ ...card("P" + n), media_items: [{ type: "image", url: `/media/${n}/0` }] });
+
+test("an open asks for the deck alone; the next ordinary read asks for the feed", async () => {
+  const tab = openTab(makeOrigin(), { timed: true });
+  tab.val("var fed = []; ingestQueueZeroMix = (_, items) => { fed.push(items); }");
+  const opened = tab.open();
+  await settle();
+  assert.equal(tab.asks()[0].url, "/api/state?feed=0");
+  tab.asks()[0].answer({ session: S_A, data: { items: [pic(1)], feed_rev: FEED_REV, feed_items: stub } });
+  await opened;
+  assert.equal(tab.deck(), "P1");
+  assert.equal(tab.val("fed.at(-1)"), null, "a first-ever open has no feed yet, and is never handed the bare name");
+  assert.equal(tab.storedSnapshot().data.feed_items, null);
+  assert.deepEqual(tab.media(), [], "no picture before the feed");
+
+  tab.ctx.tickDeck();
+  await settle();
+  assert.equal(tab.asks()[1].url, "/api/state");
+  tab.asks()[1].answer({ session: S_A, data: { items: [pic(1)], feed_rev: FEED_REV, feed_items: FEED } });
+  await settle();
+  assert.deepEqual(tab.val("fed.at(-1)"), FEED);
+  assert.deepEqual(tab.media(), ["/media/1/0?v=preview"], "pictures last");
+
+  // Back in the app: the deck alone again, and the feed this page holds is neither emptied nor saved as a name.
+  tab.ctx.handleForegroundResume();
+  await settle();
+  assert.equal(tab.asks()[2].url, "/api/state?feed=0");
+  tab.asks()[2].answer({ session: S_A, data: { items: [pic(1)], feed_rev: "feedfeed00000002", feed_items: { rev: "feedfeed00000002", unchanged: true } } });
+  await settle();
+  assert.deepEqual([tab.val("fed.at(-1)"), tab.storedSnapshot().data.feed_items, tab.storedSnapshot().data.feed_rev], [FEED, FEED, FEED_REV]);
+  tab.ctx.tickDeck();
+  await settle();
+  assert.equal(tab.asks()[3].url, "/api/state?feed_rev=" + FEED_REV, "asked by the revision really held, so a changed feed comes");
+});
+
+test("a cold open fills the feed from this sign-in's stored deck, and never from another's", async () => {
+  for (const [who, want] of [[S_A, FEED], ["0123456789abcdef", null]]) {
+    const origin = makeOrigin();
+    origin.store.set("steer_session_v1", S_A);
+    const tab = openTab(origin);
+    Object.assign(tab.ctx, { __snap: { key: "latest", session: S_A, synced_at: 1, asked_at: 1, data: { items: [card("A1")], feed_items: FEED, feed_rev: FEED_REV } } });
+    tab.val("_offlineMemSnapshot = __snap; var fed = []; ingestQueueZeroMix = (_, items) => { fed.push(items); }");
+    const opened = tab.open();
+    await settle();
+    tab.asks()[0].answer({ session: who, data: { items: [card("B1")], feed_rev: "feedfeed00000002", feed_items: { rev: "feedfeed00000002", unchanged: true } } });
+    await opened;
+    assert.deepEqual(tab.val("fed.at(-1)"), want, who);
+    assert.deepEqual(tab.storedSnapshot().data.feed_items, want);
+    assert.equal(tab.storedSnapshot().data.feed_rev, want ? FEED_REV : "");
+  }
+});
+
+test("pictures come one at a time, four to a read, stop when the link drops, and a failed one is tried again", async () => {
+  const tab = await liveTab(makeOrigin(), S_A, ["A1"]);
+  const items = [1, 2, 3, 4, 5].map(pic);
+  const reqs = () => tab.requests.filter(r => r.url.startsWith("/media/"));
+  tab.ctx.prefetchCardImages(items);
+  tab.ctx.prefetchCardImages(items);
+  await settle();
+  assert.deepEqual(tab.media(), ["/media/1/0?v=preview"]);
+  reqs()[0].answer({});
+  await settle();
+  assert.equal(tab.media().length, 2);
+  reqs()[1].fail();
+  await settle();
+  assert.equal(tab.media().length, 2, "the link went: no more now");
+  tab.ctx.prefetchCardImages(items);
+  await settle();
+  assert.equal(tab.media()[2], "/media/2/0?v=preview", "the failed one first, the finished one not again");
+  for (let i = 2; i < 6; i++) { reqs()[i]?.answer({}); await settle(); }
+  assert.deepEqual(tab.media().slice(2), [2, 3, 4, 5].map(n => `/media/${n}/0?v=preview`));
+  const waiting = await liveTab(makeOrigin(), S_A, ["A1"]);
+  waiting.val('offlineOutboxCache = [{ status: "queued" }]');
+  await waiting.ctx.prefetchCardImages(items);
+  assert.deepEqual(waiting.media(), [], "never ahead of a waiting reply");
+});
+
+test("a notification opens a card this page holds at once, and still waits for one it does not", async () => {
+  const tab = await liveTab(makeOrigin(), S_A, ["A1"]);
+  const seen = [];
+  Object.assign(tab.ctx, { CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]*$/, userChangedView: false, composerExpanded: false, activeOwner: "all", _hideSystemPage() {}, _syncBodyOverflow() {},
+    closeLightbox() {}, closeSnooze() {}, _hideDetailPage() {}, _hideYouPage() {}, requestAnimationFrame: () => seen.push("landed") });
+  let opened = null;
+  tab.ctx.focusCard("A1").then(ok => { opened = ok; });
+  await settle();
+  assert.equal(opened, true, "before the deck has answered");
+  assert.deepEqual([seen, tab.asks().length], [["landed"], 2]);
+  let done = false;
+  tab.val("showLiveBanner = () => {}");
+  tab.ctx.focusCard("B1").then(() => { done = true; });
+  await settle();
+  assert.equal(done, false);
+  tab.asks()[2].answer({ session: S_A, items: [card("A1"), card("B1")] });
+  await settle();
+  assert.equal(done, true);
+});
+
+test("Session switch: A pending POST /api/decide -> B state accepted -> A fails leaves zero B replay, masking, or draft restore", async () => {
+  const tab = await decidingTab(makeOrigin(), ["A1", "B1"]);
+  const restored = [];
+  const toasts = [];
+  Object.assign(tab.ctx, {
+    restoreReplyDraft: (code, draft) => restored.push({ code, draft }),
+    toast: msg => toasts.push(msg),
+    showUndoToast: msg => toasts.push(msg),
+  });
+  // Start A's POST /api/decide with a note draft while confirmed on SD.
+  const pending = tab.ctx.decide("A1", "steer", "secret note from A");
+  await settle();
+  const [postA] = tab.sent();
+  assert.equal(postA.url, "/api/decide");
+
+  // Direct A -> B sign-in switch (no 401): B's state is accepted while A's POST is still in flight.
+  const pollB = tab.poll();
+  await settle();
+  tab.asks().at(-1).answer({ session: S_B, items: [card("A1"), card("B2")] });
+  await pollB;
+  await settle();
+  assert.equal(tab.ctx.confirmedSession(), S_B);
+  assert.equal(tab.deck(), "A1,B2");
+
+  // Now A's pending POST fails with a network error (timeout/drop).
+  postA.fail();
+  await pending;
+  await settle();
+
+  // Zero outbox row bound to B, zero replay into B, zero B masking, zero A draft restored into B, zero B toast.
+  assert.equal(tab.idb().outbox.length, 0, "A's late failure must never bind an outbox row to session B");
+  assert.equal(tab.sent().length, 1, "no retry POST may go out under session B");
+  assert.equal(tab.deck(), "A1,B2", "B's matching A1 card must not be masked or overwritten");
+  assert.deepEqual(restored, [], "A's reply draft must never restore into session B");
+  assert.deepEqual(toasts, [], "A's delayed failure must not toast or show Undo in session B");
+});
+
+test("Session switch: A pending POST /api/snooze -> B state accepted -> A fails leaves zero B replay or masking", async () => {
+  const tab = await decidingTab(makeOrigin(), ["A1", "B1"]);
+  const toasts = [];
+  Object.assign(tab.ctx, {
+    snoozeTargetCode: "A1",
+    captureTap() {},
+    closeSnooze() {},
+    formatSnoozeUndoSummary: (p, l) => `Snoozed ${l || p}`,
+    toast: msg => toasts.push(msg),
+    showUndoToast: msg => toasts.push(msg),
+  });
+  const detailSrc = fs.readFileSync(path.join(ROOT, "static/js/detail.js"), "utf8");
+  vm.runInContext(detailSrc.slice(detailSrc.indexOf("async function confirmSnooze("), detailSrc.indexOf("// Kept for older cached markup")), tab.ctx);
+
+  const pending = tab.ctx.confirmSnooze(null, "tomorrow", "Tomorrow");
+  await settle();
+  const [postA] = tab.sent();
+  assert.equal(postA.url, "/api/snooze");
+
+  // Direct A -> B sign-in switch (no 401) while A's snooze POST is pending.
+  const pollB = tab.poll();
+  await settle();
+  tab.asks().at(-1).answer({ session: S_B, items: [card("A1"), card("B2")] });
+  await pollB;
+  await settle();
+  assert.equal(tab.ctx.confirmedSession(), S_B);
+  assert.equal(tab.deck(), "A1,B2");
+
+  // A's snooze POST fails after B is live.
+  postA.fail();
+  await pending;
+  await settle();
+
+  assert.equal(tab.idb().outbox.length, 0, "A's late snooze failure must never queue under session B");
+  assert.equal(tab.sent().length, 1, "no snooze retry may go out under session B");
+  assert.equal(tab.deck(), "A1,B2", "B's A1 card must remain visible");
+  assert.deepEqual(toasts, [], "A's delayed snooze failure must not toast in session B");
+});
+
+test("Undo session guard: undoServerDecision succeeds cleanly and restores draft on same session; A->B before click or response blocks Undo", async () => {
+  const ccSrc = fs.readFileSync(path.join(ROOT, "static/js/context_composer.js"), "utf8");
+  const showUndoFnSrc = ccSrc.slice(ccSrc.indexOf("function showDecisionUndo("), ccSrc.indexOf("function _ctxTrigger("));
+  const setupUndoTab = async () => {
+    const tab = await decidingTab(makeOrigin(), ["A1", "B1"]);
+    const restored = [];
+    const toasts = [];
+    let undoCb = null;
+    Object.assign(tab.ctx, {
+      UNDO_WINDOW_MS: 6000,
+      restoreReplyDraft: (code, draft) => restored.push({ code, draft }),
+      toast: msg => toasts.push(msg),
+      showUndoToast: (msg, cb) => { toasts.push(msg); undoCb = cb; },
+    });
+    vm.runInContext(showUndoFnSrc, tab.ctx);
+    return { tab, restored, toasts, getUndoCb: () => undoCb };
+  };
+
+  // 1. Successful actual undoServerDecision on the same session: returns true, toasts "Undone", restores draft.
+  {
+    const { tab, restored, toasts, getUndoCb } = await setupUndoTab();
+    const draft = { note: "keep my text", attachments: [], links: [], rev: 1, key: "k1" };
+    tab.ctx.showDecisionUndo("A1", card("A1"), { decision_id: "dec-1" }, draft, "Replied", {});
+    const p = getUndoCb()();
+    await settle();
+    const undoPost = tab.sent().find(r => r.url === "/api/undo");
+    assert.ok(undoPost, "POST /api/undo must be sent");
+    undoPost.answer({ status: 200, data: { ok: true } });
+    await settle();
+    tab.asks().at(-1).answer({ session: SD, items: [card("A1"), card("B1")] });
+    const ok = await p;
+    assert.equal(ok, true, "undoServerDecision must succeed without ReferenceError");
+    assert.ok(toasts.includes("Undone"), "must toast Undone");
+    assert.equal(restored.length, 1);
+    assert.deepEqual(restored[0], { code: "A1", draft });
+  }
+
+  // 2. Direct A -> B switch BEFORE Undo click: callback must send zero POST /api/undo and restore nothing.
+  {
+    const { tab, restored, toasts, getUndoCb } = await setupUndoTab();
+    tab.ctx.showDecisionUndo("A1", card("A1"), { decision_id: "dec-2" }, { note: "from A" }, "Replied", {});
+    toasts.length = 0;
+    const pollB = tab.poll();
+    await settle();
+    tab.asks().at(-1).answer({ session: S_B, items: [card("A1"), card("B2")] });
+    await pollB;
+    const ok = await getUndoCb()();
+    assert.equal(ok, false);
+    assert.equal(tab.sent().filter(r => r.url === "/api/undo").length, 0, "no /api/undo after A->B switch");
+    assert.deepEqual(restored, []);
+    assert.deepEqual(toasts, []);
+  }
+
+  // 3. Direct A -> B switch WHILE POST /api/undo is in flight: response must not toast or restore A's draft into B.
+  {
+    const { tab, restored, toasts, getUndoCb } = await setupUndoTab();
+    tab.ctx.showDecisionUndo("A1", card("A1"), { decision_id: "dec-3" }, { note: "from A" }, "Replied", {});
+    toasts.length = 0;
+    const p = getUndoCb()();
+    await settle();
+    const undoPost = tab.sent().find(r => r.url === "/api/undo");
+    assert.ok(undoPost);
+    const pollB = tab.poll();
+    await settle();
+    tab.asks().at(-1).answer({ session: S_B, items: [card("A1"), card("B2")] });
+    await pollB;
+    undoPost.answer({ status: 200, data: { ok: true } });
+    const ok = await p;
+    await settle();
+    assert.equal(ok, false);
+    assert.deepEqual(restored, [], "A's undone draft must never restore into B");
+    assert.deepEqual(toasts, [], "A's late undo response must not toast in B");
+  }
 });

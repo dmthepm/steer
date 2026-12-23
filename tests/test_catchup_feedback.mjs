@@ -66,7 +66,7 @@ function loadCatchupHarness({ online = true, fetchImpl } = {}) {
   const store = new Map();  // the device's shared storage, as every tab sees it
   ctx.localStorage = { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
   ctx.STEER_AUTH_EPOCH_KEY = "steer_auth_epoch";
-  for (const f of ["offline.js", "undo.js", "api.js", "catchup.js"]) {
+  for (const f of ["offline.js", "link.js", "undo.js", "api.js", "catchup.js"]) {
     vm.runInContext(read(`static/js/${f}`), ctx, { filename: f });
   }
   // The production toast() (it also ends the active Undo sequence), recorded.
@@ -282,7 +282,7 @@ test("Catch me up: offline at the tap schedules nothing; network and timeout thr
   const h = loadCatchupHarness({ online: false, fetchImpl: async () => { throw new TypeError("Load failed"); } });
   const btnOff = h.tap("product");
   assert.equal(h.undoShowing, false, "no Undo bar for something that cannot go");
-  assert.equal(h.toasts.at(-1).msg, "Offline — couldn't reach Product");
+  assert.equal(h.toasts.at(-1).msg, "Offline. Couldn't reach Product");
   assert.equal(btnOff.disabled, false);
   assert.equal(btnOff.textContent, "Run now");
   assert.equal(h.busy(), 0);
@@ -291,7 +291,7 @@ test("Catch me up: offline at the tap schedules nothing; network and timeout thr
   const btnNet = h.tap("product");
   await h.closeWindow();
   assert.equal(h.posts.length, 1);
-  assert.equal(h.toasts.at(-1).msg, "Couldn't reach Product — try again when back online");
+  assert.equal(h.toasts.at(-1).msg, "Couldn't reach Product. Try again when back online");
   assert.doesNotMatch(h.toasts.at(-1).msg, /Load failed|TypeError/);
   assert.equal(btnNet.disabled, false);
   assert.equal(btnNet.textContent, "Run now");
@@ -299,7 +299,7 @@ test("Catch me up: offline at the tap schedules nothing; network and timeout thr
   h.setFetch(async () => { throw Object.assign(new Error("The operation was aborted"), { name: "AbortError" }); });
   const btnTimeout = h.tap("ops", makeBtn("Run now"));
   await h.closeWindow();
-  assert.equal(h.toasts.at(-1).msg, "Couldn't reach Ops — try again when back online");
+  assert.equal(h.toasts.at(-1).msg, "Couldn't reach Ops. Try again when back online");
   assert.equal(btnTimeout.disabled, false);
   assert.equal(btnTimeout.textContent, "Run now");
 });

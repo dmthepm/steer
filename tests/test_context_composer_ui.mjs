@@ -56,7 +56,8 @@ function load(workspaces = WS, extra = {}) {
     undoServerDump: async () => {},
     loadState: () => { log.loads += 1; return new Promise(() => {}); },
     refreshSystemDot: () => new Promise(() => {}),
-    isDeviceOffline: () => false,
+    isDeviceOffline: () => false, linkIsDown: () => ctx.isDeviceOffline(),
+    SEND_LIMIT_MS: 8000, fetchWithin: (url, opts) => ctx.fetch(url, opts), // link.js
     isFetchNetworkError: (e) => e && e.name === "TypeError",
     fetch: async (url, opts) => {
       log.posts.push({ url, body: JSON.parse(opts.body || "{}") });

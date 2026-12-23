@@ -1765,11 +1765,13 @@ def load_waiting_items(
             st_val = str(probe_val.get("agent_state") or "").strip().lower()
             w["agent_state"] = st_val if st_val in ("working", "idle", "waiting", "done", "stopped") else None
             w["live_label"] = _sanitize_live_label(probe_val.get("live_label"))
+            # What the agent on this request runs now, for the row to name before any update of its own does.
+            w["agent_model"] = {k: probe_val[k] for k in ("model", "effort") if probe_val.get(k)} or None
         else:
             # Backward-compatible string ISO working_since provider
             w["active_working_since"] = probe_val
             w["agent_state"] = "working" if probe_val else None
-            w["live_label"] = None
+            w["live_label"] = w["agent_model"] = None
         last_nudge = w.get("last_nudged_at")
         cooldown_until = None
         if last_nudge:

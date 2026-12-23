@@ -2816,7 +2816,7 @@ test("T13-4. Agents team rows expanded: priority, its actions, waiting cards, ac
         ],
       }],
       fleet: [
-        { owner: "bravo", name: "bravo-orchestrator", state: "working", role_kind: "orchestrator", app: "claude", ticket_meta: { ticket: "HS42", ticket_url: "https://example.com/HS42" } },
+        { owner: "bravo", name: "bravo-orchestrator", state: "working", role_kind: "orchestrator", app: "antigravity", model: "gemini-4-neon-high", ticket_meta: { ticket: "HS42", ticket_url: "https://example.com/HS42" } },
         { owner: "bravo", name: "bravo-reviewer", state: "blocked", role_kind: "standing", app: "codex", state_since_ts: nowSec - 4320 },
         { owner: "bravo", name: "bravo-writer", state: "idle", role_kind: "standing" },
         { owner: "bravo", name: "bravo-scout", state: "idle", role_kind: "standing" },
@@ -2834,11 +2834,11 @@ test("T13-4. Agents team rows expanded: priority, its actions, waiting cards, ac
     const roles = t.node("sys-team-roles-bravo");
     assert.deepEqual(roles.items.map((n) => n.nodeId), ["sys-bravo-agent-bravo-reviewer", "sys-bravo-agent-bravo-orchestrator", "sys-idle-toggle-bravo"]);
     for (const [i, r] of model.active.entries()) {
-      const want = [r.label, r.vendor, r.status.label, r.ticketUrl ? `${r.meta} ↗` : r.meta].filter(Boolean).join(" ");
+      const want = [r.label, r.mark?.word, r.mark?.effort, r.status.label, r.ticketUrl ? `${r.meta} ↗` : r.meta].filter(Boolean).join(" ");
       assert.equal(collectText(roles.items[i]).join(" "), want);
     }
-    assert.match(collectText(roles.items[0]).join(" "), / codex stalled 1h 12m$/);
-    assert.match(collectText(roles.items[1]).join(" "), / claude working HS42 ↗$/);
+    assert.match(collectText(roles.items[0]).join(" "), / Codex stalled 1h 12m$/);
+    assert.match(collectText(roles.items[1]).join(" "), / Neon High working HS42 ↗$/);
     assert.equal(t.text("sys-idle-toggle-bravo"), "2 quiet ›");
     assert.equal(t.node("sys-bravo-idle-agent-bravo-writer"), null);
     click(t.mod.render(t.cx), "sys-idle-toggle-bravo", t.cx);
@@ -3136,7 +3136,7 @@ test("card header model mark: short model name plus a small effort tag, no 'Writ
     const opus = text.indexOf("Opus 5.5");
     assert.ok(opus >= 0, "the model short name renders");
     assert.equal(text[opus + 1], "High", "the effort tag follows the model name");
-    assert.ok(text.includes("Codex"), "a card with no recorded effort keeps its model word");
+    assert.ok(text.includes("Sol"), "a card with no recorded effort keeps its model word");
     assert.equal(text.filter((s) => s === "High").length, 1, "only the card that recorded effort carries a tag");
     assert.ok(!text.some((s) => /Written by/.test(String(s))));
   } finally {

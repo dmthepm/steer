@@ -73,7 +73,7 @@ function loadPwa({ detail = null, detailStatus = 200, workspaces = WORKSPACES } 
     undoServerDump: async () => {},
     makeIdempotencyKey: () => "idem-routine-1",
     getOfflineAuthGeneration: () => 0,
-    isDeviceOffline: () => false,
+    linkIsDown: () => false, SEND_LIMIT_MS: 8000, fetchWithin: (url, opts) => ctx.fetch(url, opts),
     isFetchNetworkError: () => false,
     loadState: async () => {},
     _syncBodyOverflow() {},

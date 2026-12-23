@@ -97,10 +97,10 @@ test("model marks cover recorded models, unknown Antigravity and legacy rows in 
   const desktop = await import(path.join(ROOT, "herdr/steer/mods/steer/steer_core.js"));
   for (const { providerMark, providerMarkSvg } of [core, desktop]) {
     const opus = providerMark({ provider: "claude", model: "claude-opus-5-5-medium" });
-    assert.deepEqual(opus, { key: "claude", label: "Opus 5.5 (claude-opus-5-5-medium)", word: "Opus 5.5", effort: "", color: "#D97757" });
+    assert.deepEqual(opus, { key: "claude", label: "Claude Opus 5.5 (claude-opus-5-5-medium), medium reasoning", word: "Opus 5.5", effort: "Medium", color: "#D97757" });
     assert.match(providerMarkSvg(opus.key, "prov-mark", opus), /aria-hidden="true".*#D97757/);
     assert.equal(providerMark({ model: "o3-mini" }).word, "Codex");
-    assert.equal(providerMark({ model: "gemini-2.5-pro" }).word, "Gemini");
+    assert.equal(providerMark({ model: "gemini-2.5-pro" }).word, "Pro");
     const unknown = providerMark({ provider: "agy" });
     assert.deepEqual(unknown, { key: "agy", label: "Model not recorded", word: "", color: "" });
     assert.match(providerMarkSvg(unknown.key, "prov-mark", unknown), /<circle.*currentColor/);
@@ -120,13 +120,13 @@ test("model marks: model short name plus an allowlisted effort chip, never 'Writ
   const desktop = await import(path.join(ROOT, "herdr/steer/mods/steer/steer_core.js"));
   for (const { providerMark } of [core, desktop]) {
     const high = providerMark({ provider: "claude", model: "claude-opus-5-5", effort: "high" });
-    assert.deepEqual(high, { key: "claude", label: "Opus 5.5 (claude-opus-5-5), high reasoning", word: "Opus 5.5", effort: "High", color: "#D97757" });
+    assert.deepEqual(high, { key: "claude", label: "Claude Opus 5.5 (claude-opus-5-5), high reasoning", word: "Opus 5.5", effort: "High", color: "#D97757" });
     const codex = providerMark({ provider: "codex", model: "gpt-6-sol", effort: "xhigh" });
-    assert.deepEqual([codex.word, codex.effort, codex.label], ["Codex", "X-High", "Codex (gpt-6-sol), extra high reasoning"]);
+    assert.deepEqual([codex.word, codex.effort, codex.label], ["Sol", "X-High", "Codex Sol (gpt-6-sol), extra high reasoning"]);
     assert.equal(providerMark({ model: "gemini-2.5-pro", effort: "minimal" }).effort, "Minimal");
     for (const junk of ["turbo", "HIGH", " high", "__proto__", "constructor", "", null, 3, ["high"], { high: 1 }]) {
       const m = providerMark({ provider: "claude", model: "claude-opus-5-5", effort: junk });
-      assert.deepEqual([m.effort, m.label], ["", "Opus 5.5 (claude-opus-5-5)"], String(junk));
+      assert.deepEqual([m.effort, m.label], ["", "Claude Opus 5.5 (claude-opus-5-5)"], String(junk));
     }
     // Old rows (no effort key) and rows with no recorded model carry no chip.
     assert.equal(providerMark({ provider: "claude", model: "claude-opus-5-5" }).effort, "");
@@ -134,6 +134,27 @@ test("model marks: model short name plus an allowlisted effort chip, never 'Writ
     assert.equal(providerMark({ provider: "codex", effort: "high" }, { showLegacy: false }), null);
     assert.equal(providerMark({ provider: "agy", effort: "high" }).effort, undefined);
     for (const row of [high, codex]) assert.doesNotMatch(row.label, /Written/);
+  }
+});
+
+// one parser reads the name and the reasoning level from any model id. The provider column is checked
+// against steer_cli's send-time rule in test_model_effort.py, from this same fixture.
+test("modelParts: every recorded id names its model and level in both clients, with no per-model table", async () => {
+  const desktop = await import(path.join(ROOT, "herdr/steer/mods/steer/steer_core.js"));
+  const { ids } = JSON.parse(fs.readFileSync(path.join(ROOT, "tests/fixtures/model_labels.json"), "utf8"));
+  for (const { modelParts, providerMark } of [core, desktop]) {
+    for (const { model, provider, name, effort } of ids) {
+      assert.deepEqual(modelParts(model), { name, effort }, model);
+      const mark = providerMark({ model });
+      assert.equal(mark.key, provider || "agy", model);
+      assert.equal(mark.word, name, model);
+      // An Antigravity turn on a known model takes that model's mark; a recorded level wins over the id's.
+      assert.deepEqual(providerMark({ provider: "agy", model }), mark, model);
+      if (name) assert.equal(providerMark({ model, effort: "low" }).effort, "Low", model);
+    }
+    for (const junk of ["", "../x", "GPT-6", "__proto__", null, 7, ["gpt-6-sol"], {}]) assert.deepEqual(modelParts(junk), { name: "", effort: "" });
+    assert.equal(providerMark({ provider: "gemini", model: "gemini-4-neon-high" }).label, "Gemini Neon (gemini-4-neon-high), high reasoning");
+    assert.equal(providerMark({ provider: "jev", model: "gpt-6-sol" }).word, "Jev", "a model of another provider lends no name");
   }
 });
 

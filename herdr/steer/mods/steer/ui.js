@@ -59,12 +59,12 @@ export function intentIconEl(intent, color, size = 12) {
 export function providerMarkEl(mark, color, size = 14) {
   if (!mark) return null;
   const ink = mark.color && !isDarkTheme() ? mixHex(mark.color, color, 0.24) : mark.color || color;
-  const icon = mark.key === "agy"
-    ? div().w(10).h(10).rounded(5).border_1().border_color(color).flex_none()
-    : iconEl(PROVIDER_ICON_FILES[mark.key], mark.word ? size : 12, ink);
+  const file = PROVIDER_ICON_FILES[mark.key];
+  const icon = file ? iconEl(file, mark.word ? size : 12, ink)
+    : mark.key === "agy" ? div().w(10).h(10).rounded(5).border_1().border_color(color).flex_none() : null;
   if (!mark.word) return icon;
   const row = h_flex().gap(4).items_center().flex_none()
-    .child(icon)
+    .children([icon].filter(Boolean))
     .child(div().text_size(typeScale().sub).text_color(color).child(mark.word));
   // Reasoning effort as a small outlined tag ("Opus 5.5 [High]"); nothing when none was recorded.
   return mark.effort

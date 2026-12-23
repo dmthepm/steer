@@ -187,11 +187,14 @@ function dumpInSession(row) {
 
 // Legacy rows have no first_dispatch_at. Their creation date is the earliest
 // possible attempt. Only a new, explicitly unsent row may start its clock now.
+// Applies to every outbox endpoint: unattributed interruptions never auto-replay.
 function prepareDumpReplay(row) {
-  if (row.status === "sending" && !row.dispatch_session) return false;
+  if ((row.status === "sending" || row.tried) && !row.dispatch_session) return false;
   row.dispatch_session ||= globalThis.confirmedSession?.();
-  if (row.status === "queued" && row.first_dispatch_at === null) row.first_dispatch_at = Date.now();
-  else row.first_dispatch_at ??= row.created_at;
+  if (row.endpoint === "/api/dump") {
+    if (row.status === "queued" && row.first_dispatch_at === null) row.first_dispatch_at = Date.now();
+    else row.first_dispatch_at ??= row.created_at;
+  }
   return true;
 }
 

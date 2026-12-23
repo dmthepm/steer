@@ -1097,6 +1097,7 @@ class DeckApp:
 
     def get_state(
         self, *, endpoint: Optional[str] = None, deck_rev: Optional[str] = None, feed_rev: Optional[str] = None,
+        with_feed: bool = True,
     ) -> Dict[str, Any]:
         if self.legacy_ledger and legacy_bridge is not None:
             with self.lock:
@@ -1155,7 +1156,7 @@ class DeckApp:
                 "balance_deck": self._balance_deck_state(d, deck_rev),
                 "queue_zero_mix": d.get_queue_zero_mix(),
                 "feed_rev": rev,
-                "feed_items": {"rev": rev, "unchanged": True} if feed_rev == rev else feed,
+                "feed_items": {"rev": rev, "unchanged": True} if feed_rev == rev or not with_feed else feed,
                 "mix_photos": self.list_mix_photos(d),
                 "config": self.get_client_config(),
                 "appearance": self._read_appearance_from_conn(d.conn),
@@ -2589,6 +2590,10 @@ def make_handler(app: DeckApp):
             if path == "/api/health":
                 self._send_json(*app.health_check())
                 return
+            if path == "/api/ping":
+                # "is Steer back, and is this still my sign-in?" in one small answer.
+                self._send_json(HTTPStatus.OK, {}, extra_headers={"X-Steer-Session": app.session_id})
+                return
             if path == "/api/config":
                 self._send_json(HTTPStatus.OK, app.get_client_config())
                 return
@@ -2603,12 +2608,14 @@ def make_handler(app: DeckApp):
                 qs = parse_qs(parsed.query)
                 rev_hdr = (self.headers.get("X-Steer-Deck-Rev") or qs.get("deck_rev", [""])[0]).strip()
                 feed_rev = qs.get("feed_rev", [""])[0]
+                # an open, a resume or a reconnect asks for the deck alone; the reading feed is five times its size.
+                with_feed = qs.get("feed", [""])[0] != "0"
                 deck_rev = rev_hdr if BALANCE_DECK_REV_RE.fullmatch(rev_hdr) else None
                 # Never compressed: the payload mixes private fields with text other people submitted.
                 # X-Steer-Session lets the device tie its stored copy of this deck to the sign-in that fetched it.
                 self._send_json(
                     HTTPStatus.OK,
-                    app.get_state(endpoint=ep_hdr, deck_rev=deck_rev, feed_rev=feed_rev),
+                    app.get_state(endpoint=ep_hdr, deck_rev=deck_rev, feed_rev=feed_rev, with_feed=with_feed),
                     extra_headers={"X-Steer-Session": app.session_id},
                 )
                 return

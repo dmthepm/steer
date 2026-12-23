@@ -63,7 +63,7 @@ function loadPwa({ workspaces = WORKSPACES } = {}) {
     triggerHaptic() {},
   };
   vm.createContext(ctx);
-  for (const f of ["owner_chip.js", "ui_helpers.js", "system.js", "teams.js"]) {
+  for (const f of ["owner_chip.js", "ui_helpers.js", "deck.js", "system.js", "teams.js"]) {
     vm.runInContext(read(`static/js/${f}`), ctx, { filename: f });
   }
   vm.runInContext(`Date.now = () => ${NOW_MS}; systemSegment = "agents";`, ctx);
@@ -326,7 +326,7 @@ test("parity: at days 6, 7 and 14 the phone row prints exactly the core model bo
   }
 });
 
-test("open row: Edit or Add priority, the waiting cards, the roles with vendor and status, then the N quiet fold", () => {
+test("open row: Edit or Add priority, the waiting cards, the roles with model and status, then the N quiet fold", () => {
   const page = loadPwa();
   const cards = [
     { code: "NS4", kind: "decision", subject: "Approve the pricing page copy" },
@@ -335,8 +335,8 @@ test("open row: Edit or Add priority, the waiting cards, the roles with vendor a
   ];
   const fleet = [
     role("north", "north-orchestrator", "blocked", { role_kind: "orchestrator", app: "claude", display_label: "Orchestrator", state_since_ts: NOW - 4320 }),
-    role("north", "north-review", "working", { app: "codex", display_label: "Reviewer", ticket_meta: { ticket: "HS42", ticket_url: "https://tracker.example/HS42" } }),
-    role("north", "north-draft", "working", { app: "antigravity", display_label: "Drafts", state_since_ts: NOW - 360 }),
+    role("north", "north-review", "working", { app: "codex", model: "gpt-6-sol", effort: "xhigh", display_label: "Reviewer", ticket_meta: { ticket: "HS42", ticket_url: "https://tracker.example/HS42" } }),
+    role("north", "north-draft", "working", { app: "antigravity", model: "gemini-4-neon-high", display_label: "Drafts", state_since_ts: NOW - 360 }),
     role("north", "north-docs", "idle", { app: "codex", display_label: "Docs" }),
     role("north", "north-lane", "offline", { role_kind: "task", display_label: "Old lane" }),
   ];
@@ -371,17 +371,17 @@ test("open row: Edit or Add priority, the waiting cards, the roles with vendor a
   const handlers = new Set([...html.matchAll(/ on[a-z]+="([^"]*)"/g)].map((m) => m[1]));
   assert.deepEqual([...handlers].sort(), ["openTeamTileCard(event, this.dataset.code, this.dataset.owner)", "toggleSystemTile(this)"]);
 
-  // Roles: stalled before working, each with its mono vendor word, its status word, and its age or ticket.
+  // Roles: stalled before working, each with its model mark, its status word, and its age or ticket.
   const shown = [...north.slice(north.indexOf("team-sec team-roles")).split("team-quiet-btn")[0]
-    .matchAll(/<div class="team-role is-([a-z]+)" data-agent-name="([a-z-]+)" title="[a-z-]+"><span class="team-role-who"><span class="team-role-name">([^<]*)<\/span>(?:<span class="team-role-vendor">([^<]*)<\/span>)?<\/span><span class="team-role-state">([^<]*)<\/span>(?:<(a|span) class="team-role-meta"[^>]*>([^<]*)<)?/g)]
+    .matchAll(/<div class="team-role is-([a-z]+)" data-agent-name="([a-z-]+)" title="[a-z-]+"><span class="team-role-who"><span class="team-role-name">([^<]*)<\/span>(?:<span class="prov-mark-wrap"[^>]*><svg[^>]*>.*?<\/svg><span class="prov-word">([^<]*)<\/span>(?:<span class="prov-effort">([^<]*)<\/span>)?<\/span>)?<\/span><span class="team-role-state">([^<]*)<\/span>(?:<(a|span) class="team-role-meta"[^>]*>([^<]*)<)?/g)]
     .map((m) => m.slice(1));
   assert.deepEqual(shown, [
-    ["stalled", "north-orchestrator", "Orchestrator", "claude", "stalled", "span", "1h 12m"],
-    ["working", "north-draft", "Drafts", "antigravity", "working", "span", "6m"],
-    ["working", "north-review", "Reviewer", "codex", "working", "a", "HS42"],
+    ["stalled", "north-orchestrator", "Orchestrator", "Claude", undefined, "stalled", "span", "1h 12m"],
+    ["working", "north-draft", "Drafts", "Neon", "High", "working", "span", "6m"],
+    ["working", "north-review", "Reviewer", "Sol", "X-High", "working", "a", "HS42"],
   ]);
   assert.match(north, /<a class="team-role-meta" href="https:\/\/tracker\.example\/HS42" target="_blank" rel="noopener noreferrer">HS42<\/a>/);
-  assert.deepEqual(["claude", "codex", "antigravity", "agy", "bash"].map((app) => core.roleVendor({ app })), ["claude", "codex", "antigravity", "antigravity", "shell"]);
+  assert.deepEqual(["claude", "codex", "antigravity", "agy", "bash", ""].map((app) => core.roleRowModel({ app }).mark?.word), ["Claude", "Codex", "Antigravity", "Antigravity", "shell", undefined]);
 
   // N quiet: folded by default behind its own key; a finished task lane is quiet, not down.
   assert.match(north, /<button class="team-quiet-btn" type="button" data-tile-key="quiet:north" aria-expanded="false" onclick="toggleSystemTile\(this\)"><span>2 quiet<\/span>/);
@@ -761,10 +761,6 @@ test("non-interactive running lanes count and render as working rather than quie
   assert.deepEqual(north.quiet.map((r) => r.name), ["north-orchestrator"]);
   assert.equal(core.isFleetAgentActive(fleet[1]), true);
   assert.equal(core.fleetStripParts({ fleet, pulse: [] }).working, 1);
-  const live = core.fleetLiveRoles(fleet, { workspaces: [{ id: "north", label: "North" }] });
-  assert.equal(live.show, true);
-  assert.equal(live.rows[0].name, "north-site-build");
-  assert.equal(live.rows[0].tone, "ok");
 });
 
 test("unknown role rows stay separate from quiet counts and render as unverified", () => {

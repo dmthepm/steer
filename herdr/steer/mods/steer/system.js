@@ -62,6 +62,7 @@ import {
   liveAgentCandidates,
   openExternalUrl,
   pill,
+  providerMarkEl,
   relativeTime,
   safeHttpUrl,
   semanticColors,
@@ -771,7 +772,7 @@ function quietNameInk(t, sc, tier) {
   return t.foreground;
 }
 
-/** One role line: label · vendor · status · ticket or held time. A click focuses the role's terminal. */
+/** One role line: label · model mark · status · ticket or held time. A click focuses the role's terminal. */
 function renderRoleRow(v, t, sc, role, idPrefix) {
   const ts = typeScale();
   const a = role.agent;
@@ -789,7 +790,8 @@ function renderRoleRow(v, t, sc, role, idPrefix) {
     .hover((s) => s.bg(t.hover || t.raised))
     .on_click(() => focusFleetAgent(v, a))
     .child(div().flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(nameInk).truncate().child(role.label));
-  if (role.vendor) row.child(div().flex_none().text_size(ts.pill).text_color(t.muted).child(role.vendor));
+  const mark = providerMarkEl(role.mark, t.muted, 12);
+  if (mark) row.child(mark);
   row.child(div().flex_none().text_size(ts.pill).font_semibold().text_color(statusInk(t, sc, role.status.key)).child(role.status.label));
   if (role.meta && ticketUrl) {
     row.child(actionButton(t, { id: `${idPrefix}-ticket-${role.name}`, label: `${role.meta} ↗`, variant: "subtle", compact: true, onClick: () => openExternalUrl(ticketUrl) }));

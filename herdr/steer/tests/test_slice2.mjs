@@ -2113,9 +2113,9 @@ test("S2-28. [D184] Herdr N quiet fold: quiet roles sit behind one toggle; down,
   assert.deepEqual([...ids].sort(), ["product-docs", "product-proj-a", "product-proj-b", "product-research"]);
   const rowText = (name) => texts(byId(tree, `sys-product-idle-agent-${name}`));
   // Quiet durations sit beside the status when known.
-  assert.equal(rowText("product-proj-a"), "Alpha PM claude quiet 18m");
-  assert.equal(rowText("product-proj-b"), "Bravo PM codex quiet 3h");
-  assert.equal(rowText("product-research"), "Research antigravity quiet 4d");
+  assert.equal(rowText("product-proj-a"), "Alpha PM Claude quiet 18m");
+  assert.equal(rowText("product-proj-b"), "Bravo PM Codex quiet 3h");
+  assert.equal(rowText("product-research"), "Research Antigravity quiet 4d");
   assert.equal(rowText("product-docs"), "Docs quiet");
   let quietName = null;
   walk(byId(tree, "sys-product-idle-agent-product-research"), (n) => { if (!quietName && n.items.includes("Research")) quietName = n; });

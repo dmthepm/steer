@@ -56,7 +56,8 @@ function serveRelease(release, extra = {}) {
   return { ...routes, ...extra };
 }
 
-function makeWorker({ routes = {} } = {}) {
+// mediaClock: how fast the worker's own timers run (0.01: its three seconds take thirty milliseconds).
+function makeWorker({ routes = {}, mediaClock = 1 } = {}) {
   const stores = new Map();
   const cacheKey = key => (typeof key === "string" ? key : new URL(key.url).pathname + new URL(key.url).search);
   const failPut = new Set();
@@ -82,6 +83,7 @@ function makeWorker({ routes = {} } = {}) {
   const server = { routes: { ...routes } };
   const ctx = {
     URL, Response, Promise, Set, Map, Date, JSON, String, Boolean, Object, Array, Error, RegExp, console,
+    setTimeout: (fn, ms, arg) => setTimeout(fn, ms * mediaClock, arg), clearTimeout,
     crypto: webcrypto,
     caches,
     fetch: async input => {
@@ -539,7 +541,7 @@ test("theme_boot asks for live state before the app scripts and holds the last d
   const stored = bootTheme({ hint: "43,1" });
   assert.equal(stored.attrs.get("data-boot"), "tags");
   assert.equal(stored.styles.get("--boot-filters-h"), "43px");
-  assert.deepEqual(stored.asked, ["/api/state"]);
+  assert.deepEqual(stored.asked, ["/api/state?feed=0"], "the deck first, without the reading feed");
   // The request is bound, at dispatch, to the auth epoch every tab shares.
   assert.ok(stored.early && typeof stored.early.res.then === "function");
   assert.equal(stored.early.epoch, "");
@@ -616,6 +618,9 @@ function loadApi({ early = null, offline = false, session = new Map() } = {}) {
     const newlyArrivedCodes = new Set();
     let reveals = 0, purges = 0, steerOpenConfirmed = false, viewEpoch = 0;
     function confirmOpen() { steerOpenConfirmed = true; }
+    async function readStoredDeck() { return null; } async function drainOfflineOutbox() {}
+    function isFetchNetworkError() { return false; } function isPendingAction(row) { return row.status === "queued"; }
+    function syncReadOnly() {} const dumpInSession = () => true, offlineAuthGeneration = 0;
     function hideLiveBanner() {} function reportPresence() {}
     async function consumePendingNotificationNav() { return ""; }
     function ingestReleaseUpdate() {} function ingestBalanceDeck() {} function renderFilters() {} function renderDeck() {}
@@ -627,6 +632,7 @@ function loadApi({ early = null, offline = false, session = new Map() } = {}) {
     async function loadOfflineSnapshot() { return null; }
     async function purgeOfflineDataOnAuthFailure() { purges += 1; }
   `, ctx);
+  vm.runInContext(read("static/js/link.js"), ctx, { filename: "link.js" });
   vm.runInContext(read("static/js/api.js"), ctx, { filename: "api.js" });
   if (early) vm.runInContext("steerBootState = __early", Object.assign(ctx, { __early: early }));
   const runTimers = () => { for (const t of timers) if (t.live) { t.live = false; t.fn(); } };
@@ -910,4 +916,38 @@ test("state polls send both revisions and keep full offline and live sections th
     assert.equal(val("familyNotes[0].text"), label);
     assert.equal(ctx.feed[0].title, label);
   }
+});
+
+test("a picture gets three seconds of network, then this device's copy; a revised one is kept for next time", async () => {
+  const URL_ = "/media/7/0?v=preview";
+  const w = makeWorker({ routes: { [URL_]: "first" }, mediaClock: 0.01 });
+  assert.equal((await w.load(URL_)).text, "first");
+  // The card was revised under the same address and the link is quick: the new picture shows, never the old copy.
+  w.server.routes[URL_] = "second";
+  assert.equal((await w.load(URL_)).text, "second");
+
+  // Now the network hangs: the held copy shows, and the late answer replaces it for the next look.
+  let arrive;
+  w.server.routes[URL_] = () => ({ response: new Promise(r => { arrive = () => r(new Response("third")); }) });
+  const slow = await w.get(URL_);
+  assert.equal(await slow.res.text(), "second");
+  arrive();
+  await slow.settle();
+  w.server.routes[URL_] = () => new TypeError("Failed to fetch");
+  assert.equal((await w.load(URL_)).text, "third", "and a dead link shows it at once");
+
+  // Nothing held: only the network can answer, however long it takes; and a dead link stays an error.
+  w.server.routes["/media/8/0"] = () => ({ response: new Promise(r => setTimeout(r, 90, new Response("late"))) });
+  assert.equal((await w.load("/media/8/0")).text, "late");
+  w.server.routes["/media/9/0"] = () => new TypeError("Failed to fetch");
+  await assert.rejects(w.get("/media/9/0"), /Failed to fetch/);
+
+  // A refused sign-in still drops every copy, also when it is heard after the held one was shown.
+  w.server.routes[URL_] = () => ({ response: new Promise(r => { arrive = () => r(new Response("", { status: 401 })); }) });
+  const last = await w.get(URL_);
+  assert.equal(await last.res.text(), "third");
+  arrive();
+  await last.settle();
+  assert.deepEqual([...w.stores.keys()], []);
+  assert.deepEqual(w.posted, [{ type: "steer-auth-revoked" }]);
 });

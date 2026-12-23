@@ -599,6 +599,7 @@ function loadApi(answer) {
   };
   vm.createContext(ctx);
   vm.runInContext(read("static/js/api.js"), ctx, { filename: "api.js" });
+  ctx.fetchWithin = (url, opts) => ctx.fetch(url, opts); // link.js
   return { ctx, log };
 }
 

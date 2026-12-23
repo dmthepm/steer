@@ -345,7 +345,7 @@ function openDetail(code, fetchedItem = null, opts = null) {
   // D441: an unconfirmed open shows no queued action and offers no Discard (state.js).
   const conflictRow = !steerOpenConfirmed ? null : (opts && opts.offlineConflict)
     || (typeof offlineOutboxCache !== "undefined" && Array.isArray(offlineOutboxCache)
-      ? offlineOutboxCache.find(r => r && (r.status === "conflict" || r.status === "failed") && String(r.card_code || "").toUpperCase() === String(code || "").toUpperCase())
+      ? offlineOutboxCache.find(r => r && (typeof dumpInSession !== "function" || dumpInSession(r)) && (r.status === "conflict" || r.status === "failed") && String(r.card_code || "").toUpperCase() === String(code || "").toUpperCase())
       : null);
   const conflictBannerHtml = conflictRow ? `
     <div class="detail-offline-conflict" id="detailOfflineConflict">
@@ -355,6 +355,7 @@ function openDetail(code, fetchedItem = null, opts = null) {
         <button class="offline-conflict-btn" type="button" id="detailDiscardConflictBtn">Discard offline action</button>
       </div>
     </div>` : "";
+  const madeByHtml = providerMarkHtml(item, { showLegacy: false }) + (typeof playbookTagHtml === "function" ? playbookTagHtml(item) : "");
   // D511: the old card's visuals stop watching (and retrying) before its markup is replaced.
   if (typeof releaseImageWatches === "function") releaseImageWatches(page);
   page.innerHTML = `
@@ -365,7 +366,6 @@ function openDetail(code, fetchedItem = null, opts = null) {
       </button>
       <div class="nav-title">
         ${ownerChipHtml(item.owner, "nav-owner")}
-        ${providerMarkHtml(item, { showLegacy: false })}
         ${navBadgesHtml}
       </div>
       ${rightNavHtml}
@@ -376,7 +376,7 @@ function openDetail(code, fetchedItem = null, opts = null) {
         ${closedBannerHtml}
         ${agentUpdateBannerHtml}
         ${ageBannerHtml}
-        ${typeof playbookTagHtml === "function" && playbookTagHtml(item) ? `<div class="detail-pb-row">${playbookTagHtml(item)}</div>` : ""}
+        ${madeByHtml ? `<div class="detail-pb-row">${madeByHtml}</div>` : ""}
         ${isDump ? `<h1 class="subject" style="font-size:19px;margin-bottom:8px">${esc(item.subject && item.subject !== DUMP_SUBJECT_SENTINEL ? item.subject : "Thought dump")}</h1>` : (item.subject ? `<h1 class="subject" style="font-size:19px;margin-bottom:8px">${esc(item.subject)}</h1>` : '')}
         ${riskHtml}
         ${isAlert ? alertDetailHtml : (isAction ? `${actionDetailHtml}${linksHtml}` : `${bodyBlock.html}${linksHtml}`)}
@@ -635,9 +635,15 @@ async function confirmSnooze(ev, preset, label) {
   renderDeck();
 
   const reqAuthGen = typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0;
+  const reqSession = typeof confirmedSession === "function" ? confirmedSession() : "";
+  const reqEpoch = typeof steerAuthEpoch === "function" ? steerAuthEpoch() : "";
+  const authLive = () => (typeof getOfflineAuthGeneration !== "function" || reqAuthGen === getOfflineAuthGeneration())
+    && (!reqSession || typeof confirmedSession !== "function" || confirmedSession() === reqSession)
+    && (!reqEpoch || typeof steerAuthEpoch !== "function" || steerAuthEpoch() === reqEpoch)
+    && !(typeof steerSignedOut !== "undefined" && steerSignedOut);
   const idempotencyKey = typeof makeIdempotencyKey === "function" ? makeIdempotencyKey() : "";
-  const enqueueOfflineSnooze = async () => {
-    if (typeof getOfflineAuthGeneration === "function" && reqAuthGen !== getOfflineAuthGeneration()) {
+  const enqueueOfflineSnooze = async (tried = false) => { // tried: as in decide(), api.js
+    if (!authLive()) {
       return;
     }
     const summary = formatSnoozeUndoSummary(preset, label);
@@ -647,13 +653,18 @@ async function confirmSnooze(ev, preset, label) {
       label: summary,
       card_code: code,
       expectedAuthGen: reqAuthGen,
+      expectedSession: reqSession || null,
+      expectedEpoch: reqEpoch || null,
       idempotency_key: idempotencyKey,
+      tried,
     });
-    if (!queued) return;
-    offlineModeActive = true;
-    renderOfflineStrip();
+    if (!queued || !authLive()) return;
+    noteLinkDown();
+    if (tried) return toast("Not confirmed. Steer will retry", null, 4500);
     showUndoToast(`${summary} · queued offline`, async () => {
+      if (!authLive()) return;
       const removed = await cancelOfflineOutboxEntry(queued.id);
+      if (!authLive()) return;
       if (removed) {
         if (savedItem && !allItems.some(i => i.code === code)) {
           allItems.unshift(savedItem);
@@ -662,12 +673,12 @@ async function confirmSnooze(ev, preset, label) {
         }
         toast("Removed from offline queue");
       } else {
-        toast("Already syncing");
+        toast("Too late to undo. Move it back from Later.");
       }
     }, UNDO_WINDOW_MS);
   };
 
-  if (typeof isDeviceOffline === "function" && isDeviceOffline()) {
+  if (linkIsDown()) {
     await enqueueOfflineSnooze();
     return;
   }
@@ -675,14 +686,14 @@ async function confirmSnooze(ev, preset, label) {
   try {
     const snoozeHeaders = { "Content-Type": "application/json" };
     if (idempotencyKey) snoozeHeaders["X-Idempotency-Key"] = idempotencyKey;
-    const res = await fetch("/api/snooze", {
+    const res = await fetchWithin("/api/snooze", {
       method: "POST",
       headers: snoozeHeaders,
       body: JSON.stringify({ code, preset })
     });
     if (res.status === 401) {
       if (typeof purgeOfflineDataOnAuthFailure === "function") await purgeOfflineDataOnAuthFailure();
-      if (savedItem && !allItems.some(i => i.code === code)) {
+      if (authLive() && savedItem && !allItems.some(i => i.code === code)) {
         allItems.unshift(savedItem);
         renderFilters();
         renderDeck();
@@ -691,6 +702,7 @@ async function confirmSnooze(ev, preset, label) {
       return;
     }
     const rawText = typeof res.text === "function" ? await res.text() : "";
+    if (!authLive()) return;
     let sData = {};
     try { sData = JSON.parse(rawText); } catch (_) {}
     if (!res.ok) throw new Error(sData.error || `HTTP ${res.status}`);
@@ -700,13 +712,14 @@ async function confirmSnooze(ev, preset, label) {
       ? sData.snooze_token : null;
     showUndoToast(
       formatSnoozeUndoSummary(preset, label),
-      () => unsnoozeCard(code, expectedUntil, expectedToken),
+      () => { if (authLive()) unsnoozeCard(code, expectedUntil, expectedToken); },
       UNDO_WINDOW_MS,
     );
     await loadState(true);
   } catch (e) {
+    if (!authLive()) return;
     if (typeof isFetchNetworkError === "function" && isFetchNetworkError(e)) {
-      await enqueueOfflineSnooze();
+      await enqueueOfflineSnooze(true);
       return;
     }
     toast("Snooze error: " + e.message);

@@ -148,6 +148,7 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
 }
 
 async function handleForegroundResume({ persisted = false } = {}) {
+  deckFirst = true;
   shellReturnQuiet = true;
   try { sessionStorage.removeItem(SHELL_AUTO_KEY); } catch (_) {}
   if (shellStaleRev) noteStaleShell(shellStaleRev);
@@ -163,10 +164,29 @@ async function handleForegroundResume({ persisted = false } = {}) {
     await focusCard(pendingCode);
     return;
   }
-  loadState(false);
+  if (!wakeLink()) loadState(false);
 }
 
-async function undoServerDecision(code, savedItem, decisionId = null, restoreDraft = null) {
+function captureSessionGuard() {
+  return {
+    authGen: typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0,
+    session: typeof confirmedSession === "function" ? confirmedSession() : "",
+    epoch: typeof steerAuthEpoch === "function" ? steerAuthEpoch() : "",
+  };
+}
+
+function sessionGuardLive(g) {
+  if (!g) return true;
+  return (typeof getOfflineAuthGeneration !== "function" || g.authGen === getOfflineAuthGeneration())
+    && (!g.session || typeof confirmedSession !== "function" || confirmedSession() === g.session)
+    && (!g.epoch || typeof steerAuthEpoch !== "function" || steerAuthEpoch() === g.epoch)
+    && !(typeof steerSignedOut !== "undefined" && steerSignedOut);
+}
+
+async function undoServerDecision(code, savedItem, decisionId = null, restoreDraft = null, guard = null) {
+  const g = guard || captureSessionGuard();
+  const undoLive = () => sessionGuardLive(g);
+  if (!undoLive()) return false;
   try {
     const res = await fetch("/api/undo", {
       method: "POST",
@@ -174,20 +194,23 @@ async function undoServerDecision(code, savedItem, decisionId = null, restoreDra
       body: JSON.stringify({ code, decision_id: decisionId })
     });
     const rawText = await res.text();
+    if (!undoLive()) return false;
     let data = {};
     try { data = JSON.parse(rawText); } catch (_) {}
     if (res.status === 409) {
       toast("Already sent — too late to undo");
       await loadState(true);
-      return;
+      return false;
     }
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     toast("Undone");
     await loadState(true);
+    if (!undoLive()) return false;
     // The undone steer returns as the card's reply-dock draft (text, files, links), dock raised.
     if (restoreDraft && typeof restoreReplyDraft === "function") restoreReplyDraft(code, restoreDraft);
     return true;
   } catch (e) {
+    if (!undoLive()) return false;
     toast("Could not undo: " + e.message);
     await loadState(true);
   }
@@ -280,30 +303,32 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
   if (hasAtts) bodyObj.attachments = attPayload;
   if (linkPayload.length) bodyObj.links = linkPayload;
 
-  const reqAuthGen = typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0;
+  const reqGuard = captureSessionGuard();
+  const reqAuthGen = reqGuard.authGen, reqSession = reqGuard.session, reqEpoch = reqGuard.epoch;
   const ticket = typeof decidedTicket === "function" ? decidedTicket() : null; // D509 (decided.js)
-  // A late callback after sign-out (or a 401) gives nothing back: no text, files or links.
-  const authLive = () => typeof getOfflineAuthGeneration !== "function" || reqAuthGen === getOfflineAuthGeneration();
+  // A late callback after sign-out, a 401, or a direct A->B session switch gives nothing back: no queue, card, draft or toast.
+  const authLive = () => sessionGuardLive(reqGuard);
   const restoreCardLocal = () => {
+    if (!authLive()) return;
     if (item && !allItems.some(i => i.code === code)) {
       allItems.unshift(item);
       renderFilters();
       renderDeck();
     }
-    if (!authLive()) return;
     if (restoreDraft && typeof restoreReplyDraft === "function") return restoreReplyDraft(code, restoreDraft);
     if (hasAtts) steerAttachments[code] = attachments.slice();
     if (linkPayload.length) steerLinks[code] = linkPayload.slice();
   };
 
-  const enqueueOfflineDecide = async () => {
+  // tried: this reply was sent and nothing came back, so it may be on the desk: retried under its key, with no Undo.
+  const enqueueOfflineDecide = async (tried = false) => {
     inFlightCodes.delete(code);
-    if (typeof getOfflineAuthGeneration === "function" && reqAuthGen !== getOfflineAuthGeneration()) {
+    if (!authLive()) {
       return;
     }
     if (hasAtts) {
       restoreCardLocal();
-      toast("Photos need signal to upload — text thoughts queue offline", null, 3800);
+      toast("Photos need signal to upload. Text replies queue offline.", null, 3800);
       return;
     }
     const queued = await queueOfflineAction({
@@ -313,23 +338,25 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
       card_code: code,
       restore_draft: restoreDraft,
       expectedAuthGen: reqAuthGen,
+      expectedSession: reqSession || null,
+      expectedEpoch: reqEpoch || null,
       idempotency_key: idempotencyKey,
+      tried,
     });
-    if (!queued) return;
-    offlineModeActive = true;
-    renderOfflineStrip();
+    if (!queued || !authLive()) return;
+    noteLinkDown();
+    if (tried) return toast("Not confirmed. Steer will retry", null, 4500);
     showUndoToast(`${summary} · queued offline`, async () => {
+      if (!authLive()) return;
       const removed = await cancelOfflineOutboxEntry(queued.id);
-      if (removed) {
-        restoreCardLocal();
-        toast("Removed from offline queue");
-      } else {
-        toast("Already syncing");
-      }
+      if (!authLive()) return;
+      if (!removed) return undoServerDecision(code, item, null, restoreDraft, { authGen: reqAuthGen, session: reqSession, epoch: reqEpoch }); // it has just gone out
+      restoreCardLocal();
+      toast("Removed from offline queue");
     }, UNDO_WINDOW_MS);
   };
 
-  if (typeof isDeviceOffline === "function" && isDeviceOffline()) {
+  if (hasAtts ? isDeviceOffline() : linkIsDown()) {
     await enqueueOfflineDecide();
     return;
   }
@@ -344,7 +371,7 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
       body: JSON.stringify(bodyObj),
     };
     if (!hasAtts) fetchOpts.keepalive = true;
-    const res = await fetch("/api/decide", fetchOpts);
+    const res = await fetchWithin("/api/decide", fetchOpts, hasAtts ? 0 : SEND_LIMIT_MS);
     if (res.status === 401) {
       inFlightCodes.delete(code);
       if (typeof purgeOfflineDataOnAuthFailure === "function") await purgeOfflineDataOnAuthFailure();
@@ -353,6 +380,10 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
       return;
     }
     const rawText = await res.text();
+    if (!authLive()) {
+      inFlightCodes.delete(code);
+      return;
+    }
     let data = {};
     try { data = JSON.parse(rawText); } catch (_) {}
     if (res.status === 409) {
@@ -383,8 +414,12 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
     showDecisionUndo(code, item, data, restoreDraft, summary, extra);
     await loadState(true);
   } catch (e) {
+    if (!authLive()) {
+      inFlightCodes.delete(code);
+      return;
+    }
     if (typeof isFetchNetworkError === "function" && isFetchNetworkError(e)) {
-      await enqueueOfflineDecide();
+      await enqueueOfflineDecide(true);
       return;
     }
     inFlightCodes.delete(code);
@@ -505,11 +540,8 @@ async function postDump(payload, attachments, idempotencyKey = "") {
   if (body.length > 30 * 1024 * 1024) throw new Error("Upload too large (max 30 MiB request)");
   const headers = { "Content-Type": "application/json" };
   if (idempotencyKey) headers["X-Idempotency-Key"] = idempotencyKey;
-  const res = await fetch("/api/dump", {
-    method: "POST",
-    headers,
-    body
-  });
+  // Only a send its key makes safe to repeat is cut off, and never an upload.
+  const res = await fetchWithin("/api/dump", { method: "POST", headers, body }, idempotencyKey && !attachments.length ? SEND_LIMIT_MS : 0);
   const raw = await res.text();
   let data = {};
   try { data = JSON.parse(raw); } catch (_) {}
@@ -741,7 +773,7 @@ async function submitDump() {
   const queueOfflineDump = async () => {
     if (!live()) return;
     if (draftSnapshot.attachments.length) {
-      toast("Photos need signal to upload — text thoughts queue offline", null, 3800);
+      toast("Photos need signal to upload. Text thoughts queue offline.", null, 3800);
       return;
     }
     const labelOwner = submitOwner || window.SteerCore.explicitPrefixOwner(fallbackText, WORKSPACE_LIST) || null;
@@ -751,14 +783,15 @@ async function submitDump() {
       label: labelOwner ? `Thought for ${ownerName(labelOwner)}` : "Thought queued offline",
       restore_draft: draftSnapshot,
       expectedAuthGen: reqAuthGen,
+      expectedSession: attempt.session || null,
       idempotency_key: attempt.key,
       first_dispatch_at: attempt.first,
     });
     if (!queued || !live()) return;
     forgetHomeAttempt(attempt);
-    offlineModeActive = true;
-    renderOfflineStrip();
+    noteLinkDown();
     clearComposer();
+    if (attempt.first !== null) return toast("Not confirmed. Steer will retry", null, 4500);
     showUndoToast("Thought queued offline", async () => {
       if (!live()) return;
       const removed = await cancelOfflineOutboxEntry(queued.id);
@@ -766,7 +799,7 @@ async function submitDump() {
       if (removed) {
         toast(restoreHomeDraft(draftSnapshot) ? "Removed from offline queue" : "Removed from queue. Newer draft kept.");
       } else {
-        toast("Already syncing");
+        toast("Too late to undo. It is on its way.");
       }
     }, UNDO_WINDOW_MS);
   };
@@ -776,7 +809,7 @@ async function submitDump() {
   try {
     if (globalThis.crypto?.subtle) attempt.digest ??= await homeFingerprint(attempt);
     if (!live()) return;
-    const offline = typeof isDeviceOffline === "function" && isDeviceOffline();
+    const offline = draftSnapshot.attachments.length ? isDeviceOffline() : linkIsDown();
     if (!bindHomeAttempt(attempt, draftSnapshot, payload, offline) || !live()) return;
     if (attempt.first !== null && !dumpRetrySafe(attempt.key, attempt.first)) {
       return toast("Retry expired. Check History before editing and sending again.", null, 4500);
@@ -943,7 +976,6 @@ function rememberBootFrame() {
 // paints only for that session: online, once this open's own /api/state answer names it; with no
 // network, for the session this device last confirmed. Until then an open shows only the shell.
 const STEER_SESSION_KEY = "steer_session_v1";
-const BOOT_CACHE_BUDGET_MS = 250;
 let steerSession = "";
 let steerSignedOut = false;
 let stateReadSeq = 0, stateReadTop = 0; // once a newer /api/state read is accepted, older ones are void
@@ -964,23 +996,10 @@ function confirmedSession() {
 
 function rememberSession(session) {
   if (!session || session === steerSession) return;
+  if (steerSession && typeof inFlightCodes !== "undefined" && inFlightCodes?.clear) inFlightCodes.clear();
   if (!steerSession && typeof restoreHomeOwner === "function") restoreHomeOwner(session);
   steerSession = session;
   try { localStorage.setItem(STEER_SESSION_KEY, session); } catch (_) {}
-}
-
-// Read (never paint) the stored deck, bounded so a stuck IndexedDB cannot hold up the live answer.
-function readStoredDeck() {
-  if (typeof loadOfflineSnapshot !== "function") return Promise.resolve(null);
-  const read = (async () => {
-    try {
-      const rec = await loadOfflineSnapshot();
-      return rec && rec.data && typeof rec.data === "object" ? rec : null;
-    } catch (_) {
-      return null;
-    }
-  })();
-  return Promise.race([read, new Promise(r => setTimeout(() => r(null), BOOT_CACHE_BUDGET_MS))]);
 }
 
 // Every 401 and every sign-out heard from another tab or the worker ends here, before the purge awaits:
@@ -1068,28 +1087,28 @@ function activityWaitingFresh() {
 async function loadState(silent = false) {
   if (steerSignedOut || (document.hidden && !silent)) return;
   const headers = pushEndpoint ? { "X-Steer-Push-Endpoint": pushEndpoint } : {};
-  const { deck, feed, feedRev } = pollSections;
+  const { deck, feedRev } = pollSections;
   if (balanceDeckRev && deck?.rev === balanceDeckRev) headers["X-Steer-Deck-Rev"] = balanceDeckRev;
-  const stateUrl = feedRev ? "/api/state?feed_rev=" + encodeURIComponent(feedRev) : "/api/state";
+  const light = deckFirst;
+  const stateUrl = "/api/state" + (light ? "?feed=0" : feedRev ? "?feed_rev=" + encodeURIComponent(feedRev) : "");
   const authGen = () => (typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0);
 
   const hydrateOffline = async () => {
-    offlineModeActive = true;
-    syncReadOnly();
+    noteLinkDown();
     const gen = authGen();
     const epoch = steerAuthEpoch();
-    const rec = typeof loadOfflineSnapshot === "function" ? await loadOfflineSnapshot() : null;
+    const rec = await loadOfflineSnapshot();
     // Offline: only the last confirmed session's deck, and only if no sign-out landed meanwhile.
     const session = confirmedSession();
     if (rec && rec.data && session && rec.session === session && gen === authGen() && epoch === steerAuthEpoch()) {
       await _applyStatePayload(rec.data, { fromCache: true, askedAt: rec.asked_at, session: rec.session });
       return;
     }
-    if (typeof renderOfflineStrip === "function") renderOfflineStrip();
-    if (!silent) toast("Offline — no cached deck yet");
+    renderOfflineStrip();
+    if (!silent) toast("Offline. No saved deck yet.");
   };
 
-  if (typeof isDeviceOffline === "function" && isDeviceOffline()) {
+  if (isDeviceOffline()) {
     await hydrateOffline();
     return;
   }
@@ -1109,7 +1128,8 @@ async function loadState(silent = false) {
   const photoRead = early || typeof mixPhotoReadMark !== "function" ? 0 : mixPhotoReadMark();
   let res;
   try {
-    res = early ? await early.res : await fetch(stateUrl, { headers });
+    res = await (early ? answerWithin(early.res, READ_LIMIT_MS, READ_BODY_LIMIT_MS)
+      : fetchWithin(stateUrl, { headers }, READ_LIMIT_MS, READ_BODY_LIMIT_MS));
   } catch (netErr) {
     if (!current()) return;
     await hydrateOffline();
@@ -1139,7 +1159,9 @@ async function loadState(silent = false) {
     }
   }
   let data = null;
-  try { data = await res.json(); } catch (_) {}
+  try { data = await res.json(); } catch (err) {
+    if (current() && isFetchNetworkError(err)) return hydrateOffline(); // cut off part way
+  }
   // A delayed pre-401 200 never refills IndexedDB or the UI after revocation.
   if (!current()) return;
   // Only a recognizable Steer state answer confirms this open (state.js); a 200 sign-in page, 204 or bad
@@ -1149,23 +1171,19 @@ async function loadState(silent = false) {
   if (!current()) return;
   // Offline snapshots must be self-contained, including after an unchanged poll.
   if (data.balance_deck?.unchanged && data.balance_deck.rev === deck?.rev) data.balance_deck = deck;
-  if (data.feed_items?.unchanged && data.feed_items.rev === feedRev) data.feed_items = feed;
+  await fillFeed(data, stored, session);
+  if (!current()) return;
   stateReadTop = seq;
+  noteLinkUp(reqEpoch);
   const photoOk = [dev, session].includes(devSlot());
   rememberSession(session);
-  if (typeof saveOfflineSnapshot === "function" && await saveOfflineSnapshot(data, reqAuthGen, session, askedAt) === false) return;
+  if (await saveOfflineSnapshot(data, reqAuthGen, session, askedAt) === false) return;
   if (!current() || confirmedSession() !== session) return;
   await _applyStatePayload(data, { fromCache: false, photoRead: photoOk ? photoRead : null, seq, askedAt, session });
-  // The one place queued work replays: boot, reconnect, resume and Sync all ask the server first.
-  if (
-    typeof drainOfflineOutbox === "function" &&
-    Array.isArray(offlineOutboxCache) &&
-    current() && confirmedSession() === session && offlineOutboxCache.some(canDrainAction) &&
-    !offlineDraining
-  ) {
-    drainOfflineOutbox().catch(() => {});
-  }
-
+  // Queued work replays here, or in linkBack() (link.js): either way the server has just named this sign-in.
+  if (!current() || confirmedSession() !== session || offlineDraining) return;
+  if (offlineOutboxCache.some(r => isPendingAction(r) && dumpInSession(r))) drainOfflineOutbox().catch(() => {});
+  else if (!light) prefetchCardImages(data.items, reqAuthGen); // images last, once the feed is in too
 }
 
 function b64uToUint8(b64u) {
@@ -1278,7 +1296,7 @@ async function openArchivedCard(code, expectedEpoch = null, owner = "") {
     return false;
   }
   try {
-    const res = await fetch("/api/item/" + encodeURIComponent(clean) + (own ? "?owner=" + encodeURIComponent(own) : ""));
+    const res = await fetchWithin("/api/item/" + encodeURIComponent(clean) + (own ? "?owner=" + encodeURIComponent(own) : ""));
     if (reqEpoch !== viewEpoch) return false;
     if (res.status === 401) {
       location.reload();
@@ -1318,7 +1336,9 @@ async function focusCard(rawCode, expectedEpoch = null) {
   closeSnooze();
   if (composerExpanded) toggleComposerExpand(false);
   hideLiveBanner();
-  await loadState(true);
+  // A card this page already holds opens at once; the deck catches up behind it.
+  const fresh = Promise.resolve(loadState(true)).catch(() => {});
+  if (!pageHoldsCard(code)) await fresh;
   if (reqEpoch !== viewEpoch) return false;
   // 1. Open card -> land on main feed scrolled right to the compact card so A/B/C is 1-tap ready
   if (allItems.some(i => i.code === code)) {

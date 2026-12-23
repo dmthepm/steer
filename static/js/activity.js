@@ -92,19 +92,20 @@ function renderWaitingRow(w, inWaits = false) {
   if (nudgedAgo) agentBits.push(`<span>Nudged ${esc(nudgedAgo)} ago</span>`);
   if (due) agentBits.push(due === "late" ? `<span class="wait-late">Due ${esc(_fmtWaitDur(w.waiting_until))} ago</span>` : `<span>${esc(core.waitUntilLabel(w.waiting_until))}</span>`);
   const sep = '<span aria-hidden="true"> · </span>';
-  const mark = w.waiting_ack ? providerMarkHtml(w.waiting_ack) : "";
+  const run = ackStatus ? w.waiting_ack : w.agent_model;
+  const mark = run ? providerMarkHtml(run) : "";
   const reviewer = window.SteerCore.PROVIDER_MARK_LABELS[w.review_target];
-  const namedModel = Boolean(window.SteerCore.providerMark(w.waiting_ack)?.word);
+  const namedModel = Boolean(window.SteerCore.providerMark(run)?.word);
   const role = targetRole || (namedModel ? "Orchestrator" : "Agent");
-  const replyHead = (bits, ackMark = "") => `<div class="wait-reply-h"><span class="wait-who">${namedModel ? ackMark + sep : ""}${esc(role)}</span>${namedModel ? "" : ackMark}${bits.map(b => sep + b).join("")}</div>`;
+  const replyHead = bits => `<div class="wait-reply-h"><span class="wait-who">${namedModel ? mark + sep : ""}${esc(role)}</span>${namedModel ? "" : mark}${bits.map(b => sep + b).join("")}</div>`;
   let agentBlock = "";
   if (ackStatus) {
-    agentBlock = `<div class="wait-reply">${replyHead([...(ackAgo ? [`<span>${esc(ackAgo)} ago</span>`] : []), ...agentBits], mark)}<div class="wait-ack">${esc(ackStatus)}</div></div>`;
+    agentBlock = `<div class="wait-reply">${replyHead([...(ackAgo ? [`<span>${esc(ackAgo)} ago</span>`] : []), ...agentBits])}<div class="wait-ack">${esc(ackStatus)}</div></div>`;
   } else if (liveLabel) {
     agentBlock = `<div class="wait-reply is-live">${replyHead([`<span class="wait-active">Working now</span>`, ...agentBits])}<div class="wait-live">${esc(liveLabel)}</div></div>`;
   } else if (pendingMs >= NO_ACK_AFTER_MS || agentBits.length) {
     const noAck = pendingMs >= NO_ACK_AFTER_MS ? `<div class="wait-noack">No update yet · ${esc(_fmtWaitDur(w.ack_pending_since))}</div>` : "";
-    agentBlock = `<div class="wait-state">${noAck}${agentBits.map(b => `<span class="wait-state-bit">${b}</span>`).join("")}</div>`;
+    agentBlock = `<div class="wait-state">${noAck}${mark}${agentBits.map(b => `<span class="wait-state-bit">${b}</span>`).join("")}</div>`;
   }
   const youKey = `${isDump ? "Sent" : "You"}${waitDur ? ` · ${waitDur}` : ""}`;
   return `
@@ -179,7 +180,7 @@ function nudgeWaiting(ev, code, ownerLbl = "owner") {
   if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
   if (!code || nudgePendingCodes.has(code)) return;
   triggerHaptic();
-  if (isDeviceOffline()) { toast(`Offline — couldn't nudge ${ownerLbl}`, null, 3400); return; }
+  if (isDeviceOffline()) { toast(`Offline. Couldn't nudge ${ownerLbl}`, null, 3400); return; }
   nudgePendingCodes.add(code);
   _paintNudgeButtons(code, true);
   scheduleUndoable(`Nudged ${ownerLbl}`, {
@@ -228,7 +229,7 @@ async function commitNudgeWaiting(code, ownerLbl, live = () => true, retryMs = 1
         await new Promise(r => setTimeout(r, retryMs));
         if (live() && !isDeviceOffline()) continue;
       }
-      note = net ? `${isDeviceOffline() ? "Offline" : "Couldn't reach Steer"} — nudge to ${ownerLbl} not confirmed. Try again.` : "Nudge error: " + err.message;
+      note = net ? `${isDeviceOffline() ? "Offline" : "Couldn't reach Steer"}. Nudge to ${ownerLbl} not confirmed. Try again.` : "Nudge error: " + err.message;
       break;
     }
   } finally {

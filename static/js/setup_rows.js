@@ -129,7 +129,7 @@ async function runFixPrompt(ev, kind, id) {
     if (kind === "needs") fixCopyKeys.add(key);
     const offline = failure && typeof isFetchNetworkError === "function" && isFetchNetworkError(failure);
     await _fixCopy(key, text);
-    toast(offline ? `Offline — prompt copied for ${target.label}` : `Couldn't ask ${target.label} · prompt copied`, null, 4000);
+    toast(offline ? `Offline. Prompt copied for ${target.label}` : `Couldn't ask ${target.label} · prompt copied`, null, 4000);
     return false;
   }
   const codes = Array.isArray(data && data.undo_codes) ? data.undo_codes.filter(Boolean) : [];

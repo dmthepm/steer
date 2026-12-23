@@ -337,7 +337,7 @@ JS_SIZE_BASELINE_BYTES = {
     "deck.js": 54_000,
     "detail.js": 34_000,
     "lightbox.js": 46_000,
-    "offline.js": 23_000,
+    "offline.js": 20_000,  # the strip and image prefetch moved to link.js
     "primitives.js": 15_000,  # moved on review for HS825: the one shared Escape router and dialog focus hand-off
     "routines.js": 26_000,  # D279: Steer presets (switch rows, Undo, inspector slot select) joined the routine rows
     "settings.js": 17_500,  # moved on review: the quiet-hours scope select (FYIs only / everything except urgent)
