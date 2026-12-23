@@ -67,6 +67,11 @@ def trusted_role_card(value, root=None):
 # therefore carry the account, in the same `/usr/bin/env VAR=dir` shape hc-boot launches with. Core accepts an
 # absolute argv[0] (resume/protocol.rs:240) and execs it (platform/unix_resume.rs:136). Antigravity has no such
 # variable: its config follows HOME only (1.5.29 ignores GEMINI_HOME; checked in scratch 11 Dec 2026).
+# The record always says which account, the default one included: without a word for it the resumed CLI takes whatever
+# CLAUDE_CONFIG_DIR the login shell exports, and opens another account's old copy of the conversation. An agent
+# that ran without the variable is recorded as `-u VAR`, never as VAR=<home>/.claude: Claude Code reads its trusted
+# folders from ~/.claude.json only while the variable is unset, and from <dir>/.claude.json once it is set, even to the
+# default dir, so that spelling would bring the agent back to a trust question instead of its conversation.
 ENV = '/usr/bin/env'
 ACCOUNT_VARS = {'claude': 'CLAUDE_CONFIG_DIR', 'codex': 'CODEX_HOME'}
 # The one other launch variable a record carries: the agent's role name, for every CLI. A plain slug, never a path, shell
@@ -101,8 +106,9 @@ def account_dir(kind, value, home=None):
 
 
 def account_prefix(kind, environ=None, home=None):
-    """The `/usr/bin/env [VAR=dir] [MB_ROLE=name]` prefix for this hook's own account and role, or [] for the default
-    account with no role. A set but unsafe value raises: a record without it would resume the wrong account or role.
+    """The `/usr/bin/env -u VAR|VAR=dir [MB_ROLE=name]` prefix for this hook's own account and role: the account
+    variable exactly as the CLI has it, set or unset. [] only for a CLI without one and no role.
+    A set but unsafe value raises: a record without it would resume the wrong account or role.
     Both are read from this hook's own environment, inherited from the CLI that started it, never from
     /proc/<pid>/environ: a CLI that sets PR_SET_DUMPABLE=0 hides that file even from its own user."""
     environ = os.environ if environ is None else environ
@@ -110,8 +116,13 @@ def account_prefix(kind, environ=None, home=None):
     words = []
     var = ACCOUNT_VARS.get(kind)
     value = environ.get(var) if var else None
-    if value and value.rstrip('/') != os.path.join(home, '.' + kind):
+    default = os.path.join(home, '.' + kind)
+    if value and value.rstrip('/') == default:
+        words.append(var + '=' + default)
+    elif value:
         words.append(var + '=' + account_dir(kind, value, home))
+    elif var:
+        words += ['-u', var]
     role = environ.get(ROLE_VAR)
     if role:
         if not ROLE_SLUG.match(role):
@@ -125,8 +136,8 @@ def record_argv(words, kind, session, environ=None, home=None):
 
 
 def accepted_record(argv, home=None):
-    """True only for exactly what record_argv emits: [kind, ...] or
-    [/usr/bin/env, VAR=allowlisted dir and/or MB_ROLE=slug, kind, ...]."""
+    """True only for exactly what record_argv emits, [/usr/bin/env, -u VAR or VAR=allowlisted dir and/or MB_ROLE=slug,
+    kind, ...], or emitted before it named the default account: the same words without `-u VAR`."""
     try:
         if not isinstance(argv, list) or not all(isinstance(word, str) for word in argv):
             return False
@@ -134,6 +145,8 @@ def accepted_record(argv, home=None):
         rest = argv
         if argv[:1] == [ENV]:
             rest = argv[1:]
+            if rest[:1] == ['-u']:  # which variable is checked by the equality below
+                rest = rest[2:]
             while rest and '=' in rest[0]:  # any other variable, order or repeat fails the equality below
                 key, _, environ[key] = rest[0].partition('=')
                 rest = rest[1:]
@@ -143,6 +156,8 @@ def accepted_record(argv, home=None):
         if rest[1] != ('resume' if kind == 'codex' else '--resume'):
             return False
         expected = record_argv(rest, kind, rest[2], environ, home)
+        if expected[1:2] == ['-u'] and '-u' not in argv[1:2]:
+            expected = [ENV, *expected[3:]] if environ else expected[3:]
         return expected == argv
     except (ValueError, KeyError, TypeError, OSError):
         return False

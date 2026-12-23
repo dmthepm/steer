@@ -4,7 +4,7 @@ These commands run as the operator, never from a workspace agent account. Agents
 
 ## Remote read-only lookups (`--remote`, `--url`, `--token-file`)
 
-On a laptop that is not the Steer host, `steer priority`, `steer actions`, `steer open` and `steer show` read over HTTPS instead of a local snapshot. Every remote lookup is strictly read-only.
+On a laptop that is not the Steer host, `steer priority`, `steer actions`, `steer open`, `steer owed` and `steer show` read over HTTPS instead of a local snapshot. Every remote lookup is strictly read-only.
 
 - `--remote` reads `~/.config/herdr-app/steer.json` plus the shared origin-keyed `herdr-steer` OS keyring entry (or a per-origin `0600` token file).
 - `--url https://... --token-file <0600-path>` names the origin and token file directly.
@@ -139,7 +139,7 @@ The CLI stamps the last version each account saw in that account's own state dir
 
 ## Release identification
 
-`steer version` prints the installed VERSION marker, an exact stable release tag, or the git short SHA. `steer version --json` returns the same identifier without an update check.
+`steer version` prints the installed VERSION marker, an exact stable release tag, or the git short SHA; `steer --version` and `steer -V` print the same line. `steer version --json` returns the same identifier without an update check.
 
 ## Release checks
 
@@ -191,6 +191,23 @@ On macOS, use a LaunchAgent with `StartInterval` set to `86400` and `ProgramArgu
 Use `steer host-updates --json` to inspect cached local OS patch evidence, or
 `steer host-updates --write --json` to merge it into private boxes.json. See the
 [Day-2 guide](day-2.md) for scope, unsupported platforms and scheduling.
+
+## Restart check (`steer restart-check`)
+
+```bash
+steer restart-check --ready      # before a planned restart: Ready, or Not ready and what is missing (exit 1)
+steer restart-check              # when Steer last saved, and what it found after the last restart
+steer restart-check --snapshot   # save now instead of waiting for the 15 minute save
+steer restart-check --recover    # after a restart: reopen what is safe, print the step for the rest
+```
+
+All four take `--json`. A workspace account can run only `--ready`, for its own agents. Linux only: agents are read through `/proc`, so on macOS `--ready` names them as unreadable and never says Ready.
+
+- **Save:** the sync tick saves each standing agent's program, login folder, open conversation and the time of its last message every 15 minutes, in `desk.db`. Terminals without `hc keep` are temporary and are not expected back.
+- **After a restart:** two minutes after the machine starts, Steer compares once. All back is one quiet Feed notice. Anything else is one Recover card naming each agent. An agent Steer cannot read is never counted as back.
+- **Recover:** reopens a conversation only on its saved login, only when that copy is not older than the save and no newer copy exists elsewhere. It never closes an agent, removes a file or crosses into another account; for those it prints the step. Tapping Recover on the card does the same on the next sync, with no agent involved.
+- **Second copy:** `--ready` stays Not ready until a backup proves a copy of the history is off the machine. Have the job that makes that copy run `touch "$state_dir/offsite-backup-success"` as the operator, only after the copy has finished. Each account reads the marker in its own state folder. A marker older than 36 hours counts as old. A copy on the same machine is no proof.
+- **Doctor:** `steer doctor --phase herdr` fails `hc.recovery.<name>` when a running agent is on another login than it is set up for, or has an old copy open while a newer one exists.
 
 ## Team focus
 

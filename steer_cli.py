@@ -1053,12 +1053,78 @@ def install_offline_network_isolation() -> None:
         raise OSError(err, f"prctl(PR_SET_SECCOMP) failed: {os.strerror(err)}")
 
 
+RENDER_DEFAULT_HEIGHT = 640
+RENDER_MAX_HEIGHT = 4000
+RENDER_TIMEOUT_SECONDS = 30
+_MEASURED_HEIGHT_RE = re.compile(r'<html[^>]*\sdata-steer-height="([0-9]{1,7})"')
+
+
+def _run_render_browser(cmd: List[str], tmp_dir: Path, runner: Callable[..., Any]) -> Any:
+    """One offline browser run. XDG_CONFIG_HOME points at an empty private folder, so a personal
+    chromium-flags.conf (Omarchy ships one that opens a debugging port and never exits) cannot change the run."""
+    config_home = tmp_dir / "config"
+    config_home.mkdir(mode=0o700, exist_ok=True)
+    try:
+        proc = runner(cmd, capture_output=True, text=True, timeout=RENDER_TIMEOUT_SECONDS, shell=False,
+                      env={**os.environ, "XDG_CONFIG_HOME": str(config_home)},
+                      preexec_fn=install_offline_network_isolation)
+    except subprocess.TimeoutExpired:
+        raise SteerError(f"the browser did not finish within {RENDER_TIMEOUT_SECONDS} seconds, so nothing was rendered; "
+                         "close any stuck browser and try again") from None
+    if getattr(proc, "returncode", 1) != 0:
+        err = (getattr(proc, "stderr", "") or "").strip()[:300]
+        raise SteerError(f"Chrome headless render failed (rc={proc.returncode}): {err}")
+    return proc
+
+
+def _measure_page_height(markup: str, height: int, base_cmd: List[str], tmp_dir: Path, runner: Callable[..., Any]) -> int:
+    """The full height in CSS px of this page laid out 390px wide in a viewport `height` px tall. The page sits in a
+    390px frame because headless Chrome never makes a window narrower than 500px."""
+    source = json.dumps(markup).replace("<", "\\u003c")
+    probe = tmp_dir / "measure.html"
+    probe.write_text(
+        "<!doctype html><html><body><script>const f=document.createElement('iframe');"
+        f"f.style.cssText='border:0;width:390px;height:{height}px';"
+        "f.onload=async()=>{const d=f.contentDocument;try{await d.fonts.ready}catch(e){}"
+        "document.documentElement.setAttribute('data-steer-height',Math.max(d.documentElement.scrollHeight,"
+        "d.body?d.body.scrollHeight:0))};"
+        f"f.srcdoc={source};document.body.appendChild(f)</script></body></html>", encoding="utf-8")
+    proc = _run_render_browser([*base_cmd, "--window-size=500,900", "--virtual-time-budget=5000", "--dump-dom",
+                                probe.as_uri()], tmp_dir, runner)
+    found = _MEASURED_HEIGHT_RE.search(str(getattr(proc, "stdout", "") or ""))
+    if found is None:
+        raise SteerError("could not measure how tall the page is, so nothing was rendered")
+    return int(found.group(1))
+
+
+def _fit_height(markup: str, height: Optional[int], base_cmd: List[str], tmp_dir: Path, runner: Callable[..., Any]) -> int:
+    """The capture height that shows the whole page: the given one when it does, or with none given the page's own
+    (at least the 640px default). Refuses instead of cutting content off."""
+    fitted = height if height is not None else RENDER_DEFAULT_HEIGHT
+    needed = _measure_page_height(markup, fitted, base_cmd, tmp_dir, runner)
+    for _ in range(3):
+        if needed <= fitted:
+            return fitted
+        if needed > RENDER_MAX_HEIGHT:
+            raise SteerError(f"the page is {needed}px tall and a visual can be at most {RENDER_MAX_HEIGHT}px; "
+                             "shorten it or split it in two")
+        if height is not None:
+            raise SteerError(f"--height {height} cuts off the page, which is {needed}px tall; "
+                             f"pass --height {needed}, or leave --height out to fit it")
+        # A taller viewport can make vh-sized content taller again: measure once more at the new height.
+        fitted = needed
+        needed = _measure_page_height(markup, fitted, base_cmd, tmp_dir, runner)
+    if needed <= fitted:
+        return fitted
+    raise SteerError("the page grows with the window, so no height shows all of it; use px instead of vh heights")
+
+
 def _render_linted_html_bytes(
     raw_bytes: bytes,
     suffix: str,
     out_png: Path,
     *,
-    height: int = 640,
+    height: Optional[int] = None,
     chrome_bin: Optional[str] = None,
     runner: Callable[..., Any] = subprocess.run,
 ) -> Dict[str, Any]:
@@ -1083,7 +1149,7 @@ def _render_linted_html_bytes(
                 written += os.write(in_fd, view[written:])
         finally:
             os.close(in_fd)
-        cmd = [
+        base_cmd = [
             chrome,
             "--headless=new",
             "--disable-gpu",
@@ -1094,30 +1160,27 @@ def _render_linted_html_bytes(
             "--disable-sync",
             f"--user-data-dir={profile_dir}",
             "--host-resolver-rules=MAP * ~NOTFOUND",
-            "--default-background-color=00000000",
             "--hide-scrollbars",
+        ]
+        markup = raw_bytes.decode("utf-8")
+        if tmp_in_name.endswith(".svg"):
+            markup = "<!doctype html><style>body{margin:0}svg{display:block}</style>" + markup
+        height = _fit_height(markup, height, base_cmd, tmp_dir, runner)
+        cmd = [
+            *base_cmd,
+            "--default-background-color=00000000",
             "--force-device-scale-factor=3",
             f"--window-size=390,{height}",
             f"--screenshot={tmp_png}",
             tmp_in.as_uri(),
         ]
-        proc = runner(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            shell=False,
-            preexec_fn=install_offline_network_isolation,
-        )
-        if getattr(proc, "returncode", 1) != 0:
-            err = (getattr(proc, "stderr", "") or "").strip()[:300]
-            raise SteerError(f"Chrome headless render failed (rc={proc.returncode}): {err}")
+        _run_render_browser(cmd, tmp_dir, runner)
         png_bytes = read_regular_file_safe(tmp_png, MAX_PNG_VERIFY_BYTES, allow_empty=False)
         png_info = validate_visual_png(tmp_png)
         if png_info["issues"]:
             raise SteerError("rendered PNG failed verification: " + "; ".join(png_info["issues"]))
         write_regular_file_atomic(out_png, png_bytes, mode=0o644)
-        return {"ok": True, "out": str(out_png), "png": png_info}
+        return {"ok": True, "out": str(out_png), "height": height, "png": png_info}
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -1126,7 +1189,7 @@ def render_visual_html(
     in_html: Path,
     out_png: Path,
     *,
-    height: int = 640,
+    height: Optional[int] = None,
     chrome_bin: Optional[str] = None,
     runner: Callable[..., Any] = subprocess.run,
     theme_override: Optional[str] = None,
@@ -1139,9 +1202,11 @@ def render_visual_html(
 
     Unless auto_theme is False, the operator's active theme is injected as canonical --steer-* custom
     properties before Chrome renders, so visuals written with var(--steer-*) match the live PWA.
+    Without a height the capture fits the page; a height that would cut the page off is refused.
     """
-    if not isinstance(height, int) or isinstance(height, bool) or not (120 <= height <= 4000):
-        raise SteerError("--height must be an integer between 120 and 4000")
+    if height is not None and (not isinstance(height, int) or isinstance(height, bool)
+                               or not 120 <= height <= RENDER_MAX_HEIGHT):
+        raise SteerError(f"--height must be an integer between 120 and {RENDER_MAX_HEIGHT}")
     in_path = Path(in_html)
     out_path = Path(out_png)
     if out_path.suffix.lower() != ".png":
@@ -1207,7 +1272,9 @@ def prepare_attachment(path: Path, *, local: bool = False) -> Dict[str, Any]:
         if not lint["ok"]:
             raise SteerError(f"attachment {p.name} failed visual lint: " + "; ".join(lint["errors"]))
         field = "diagram_svg" if ext == ".svg" else "diagram_html"
-        return {"kind": "diagram", "field": field, "content": text, "size": len(raw), "path": str(p.resolve(strict=True))}
+        return {"kind": "diagram", "field": field, "mime": "image/svg+xml" if ext == ".svg" else "text/html",
+                "content": text, "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest(),
+                "path": str(p.resolve(strict=True))}
 
     if ext in ALLOWED_VIDEO_EXTS:
         cap = MAX_LOCAL_VIDEO_ATTACH_BYTES if local else MAX_VIDEO_ATTACH_BYTES
@@ -1228,6 +1295,7 @@ def prepare_attachment(path: Path, *, local: bool = False) -> Dict[str, Any]:
             "mime": mime,
             "content": b64,
             "size": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
             "path": str(p.resolve(strict=True)),
         }
 
@@ -1245,6 +1313,7 @@ def prepare_attachment(path: Path, *, local: bool = False) -> Dict[str, Any]:
         "mime": mime,
         "content": b64,
         "size": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
         "path": str(p.resolve(strict=True)),
     }
 
@@ -2049,6 +2118,19 @@ def supplied_owner_filter(args: argparse.Namespace) -> Optional[str]:
     return None
 
 
+class VersionAction(argparse.Action):
+    """`steer --version` and `steer -V` print exactly what `steer version` prints."""
+
+    def __init__(self, option_strings: Sequence[str], dest: str, **kwargs: Any) -> None:
+        super().__init__(option_strings, dest, nargs=0, default=argparse.SUPPRESS,
+                         help="Print this Steer release and exit (same as steer version)")
+
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace, values: Any,
+                 option_string: Optional[str] = None) -> None:
+        _print_human("version", {"version": installed_version()})
+        parser.exit(0)
+
+
 def _is_remote_requested(args: argparse.Namespace) -> bool:
     return bool(
         getattr(args, "url", None)
@@ -2485,6 +2567,22 @@ def _parse_closes(raw_list: Optional[List[str]]) -> Optional[List[str]]:
     return codes or None
 
 
+ATTACHMENT_PAYLOAD_FIELDS = frozenset({"image_b64", "image_mime", "video_b64", "video_mime", "inline_media",
+                                       "diagram_html", "diagram_svg"})
+
+
+def _card_for_output(card: Dict[str, Any], attachments: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """The card as printed: each attached file as its name, size, digest and type, never its bytes. A printed card
+    lands in an agent's context, where one screenshot is hundreds of kilobytes. What is sent or exported with --out
+    is the card itself, untouched."""
+    if not attachments:
+        return card
+    shown = {k: v for k, v in card.items() if k not in ATTACHMENT_PAYLOAD_FIELDS}
+    shown["attachments"] = [{"filename": Path(a["path"]).name, "size_bytes": a["size"], "sha256": a["sha256"],
+                             "mime": a["mime"]} for a in attachments]
+    return shown
+
+
 def _draft_result(args: argparse.Namespace, card: Dict[str, Any], warnings: List[str]) -> Dict[str, Any]:
     """Result for a built card; not_sent marks a bare run (no --send, --dry-run or --out) for a loud NOT SENT line."""
     out: Dict[str, Any] = {"ok": True, "dry_run": not bool(args.send), "card": card, "warnings": warnings}
@@ -2625,12 +2723,14 @@ def handle_ask_or_notice(
         card["target_agent"] = args.target_agent.strip().lower()
 
     raw_media_paths: List[str] = []
+    prepared: List[Dict[str, Any]] = []
     if args.attach:
         if caller_biz is not None and len(args.attach) > MAX_INLINE_MEDIA_ITEMS:
             raise SteerError(f"business gate drops support at most {MAX_INLINE_MEDIA_ITEMS} --attach items per card")
         binary_atts: List[Dict[str, Any]] = []
         for att_path in args.attach:
             att = prepare_attachment(Path(att_path), local=(caller_biz is None))
+            prepared.append(att)
             raw_media_paths.append(att["path"])
             if att["kind"] == "diagram":
                 if att["field"] in card:
@@ -2685,7 +2785,7 @@ def handle_ask_or_notice(
     if args.out:
         write_regular_file_atomic(Path(args.out), (json.dumps(card, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
 
-    out: Dict[str, Any] = _draft_result(args, card, warnings)
+    out: Dict[str, Any] = _draft_result(args, _card_for_output(card, prepared), warnings)
     if args.send:
         if args.dry_run:
             raise SteerError("cannot combine --send and --dry-run")
@@ -3533,11 +3633,33 @@ def handle_owed(
     caller_biz: Optional[str],
     snapshot_base_dir: Path = DEFAULT_SNAPSHOT_BASE_DIR,
     db_path: Optional[Path] = None,
+    herdr_app_home: Optional[Path] = None,
+    runner: Callable[..., Any] = subprocess.run,
 ) -> Dict[str, Any]:
     """Read-only owed list: what waits on the operator and what agents still owe him, with ages.
 
-    The operator account reads desk.db (mode=ro); a workspace account reads its own snapshot, nothing else."""
+    The operator account reads desk.db (mode=ro), or with --remote the same list over HTTPS; a workspace account
+    reads its own snapshot, nothing else."""
     owner = supplied_owner_filter(args)  # exactly as given; only omission means every workspace
+    if _is_remote_requested(args) or getattr(args, "token_file", None):
+        if caller_biz is not None:
+            raise SteerError("workspace users cannot use remote HTTP lookup flags; use local snapshot lookup")
+        if getattr(args, "db", None):
+            raise SteerError("--db reads this machine; it cannot be combined with --remote or --url")
+        url_info, token, _src = _resolve_remote_context(args, herdr_app_home=herdr_app_home, runner=runner)
+        # The server knows its own workspaces; this machine's config may not.
+        query = f"?owner={quote(owner, safe='')}" if owner is not None else ""
+        try:
+            doc = remote_get_json(url_info, f"/api/owed{query}", token=token)
+        except SteerError as exc:
+            if str(exc).startswith("remote not found (404)"):
+                raise SteerError("that Steer server has no owed list to read remotely yet; update it first") from None
+            raise
+        if not all(isinstance(doc.get(key), list) for key in OWED_SECTIONS):
+            raise SteerError("remote Steer server returned an owed list this version cannot read")
+        for key in OWED_SECTIONS:
+            doc[key] = [r for r in doc[key] if isinstance(r, dict) and (owner is None or r.get("owner") == owner)]
+        return {**doc, "ok": True, "source": "remote", "url": url_info["url"]}
     if owner is not None and owner not in ALL_OWNERS:
         raise SteerError(f"unknown workspace: {owner!r}")
     if caller_biz is not None:
@@ -4687,6 +4809,7 @@ class _HintArgumentParser(argparse.ArgumentParser):
 
 def build_parser() -> argparse.ArgumentParser:
     p = _HintArgumentParser(prog="steer", description="Shared Steer decision-card & visual CLI")
+    p.add_argument("--version", "-V", action=VersionAction)
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def _add_card_common(sp: argparse.ArgumentParser, *, mode: str) -> None:
@@ -4886,6 +5009,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_owed.add_argument("--workspace", "--owner", dest="owner", action=OwnerSelector, default=None,
                         help="One workspace (workspace accounts: own workspace only)")
     p_owed.add_argument("--db", default=None, help="SQLite DB path (operator UID only)")
+    _add_remote_readonly_flags(p_owed)
     p_owed.add_argument("--json", action="store_true")
 
     p_done = sub.add_parser("done", help="Close an owed item or open Action card with --proof (or --note), or attach a closing note to a bare-closed Action card")
@@ -4917,7 +5041,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vr = vsub.add_parser("render", help="Offline-render HTML/SVG to 390px @3x PNG (1170px wide)")
     p_vr.add_argument("input_html", help="Path to self-contained HTML or SVG visual")
     p_vr.add_argument("--out", required=True, help="Output PNG path")
-    p_vr.add_argument("--height", type=int, default=640, help="Viewport height in CSS px (120-4000, default 640)")
+    p_vr.add_argument("--height", type=int, default=None, help="Fixed height in CSS px (120-4000); default fits the page. Too short is refused")
     p_vr.add_argument("--theme", default=None, help="Render with this theme instead of the operator's active one")
     p_vr.add_argument("--no-auto-theme", action="store_true", help="Do not inject the --steer-* theme stylesheet")
     p_vr.add_argument("--json", action="store_true")
@@ -4986,6 +5110,13 @@ def build_parser() -> argparse.ArgumentParser:
     r_clr = rsub.add_parser("clear", help="Empty runtime.rescuers: Blocked agents only alerts you")
     for r_sp in (r_set, r_clr):
         r_sp.add_argument("--json", action="store_true")
+
+    p_rc = sub.add_parser("restart-check", help="Is it safe to restart, and did every agent come back on its own conversation?")
+    rc_mode = p_rc.add_mutually_exclusive_group()
+    rc_mode.add_argument("--ready", action="store_true", help="Say Ready or Not ready before a planned restart, and what is missing (exit 1 when not)")
+    rc_mode.add_argument("--snapshot", action="store_true", help="Save what each agent runs now (Steer does this every 15 minutes)")
+    rc_mode.add_argument("--recover", action="store_true", help="Reopen saved conversations that did not come back, only where that is safe")
+    p_rc.add_argument("--json", action="store_true")
 
     p_role = sub.add_parser("role", help="Standing roles under the role contract")
     rolesub = p_role.add_subparsers(dest="role_cmd", required=True)
@@ -5273,7 +5404,7 @@ def main(
     try:
         # A blank --owner / --business is refused for every verb, before any default or "no filter" can replace it.
         supplied_owner_filter(args)
-        is_remote_readonly = args.cmd in ("actions", "open", "show", "done", "respond", "priority") and _is_remote_requested(args) and caller_biz is None
+        is_remote_readonly = args.cmd in ("actions", "open", "show", "done", "respond", "priority", "owed") and _is_remote_requested(args) and caller_biz is None
         if args.cmd == "done" and caller_biz is not None and getattr(args, "proof", None) is None:
             raise SteerError(
                 "workspace users cannot mark cards done; the operator closes Action cards from Steer or `steer done --remote`"
@@ -5323,6 +5454,20 @@ def main(
             else:
                 workspace_retire.print_plan(res)
             return 0 if res.get("ok") else 1
+        if args.cmd == "restart-check":
+            import restart_check
+
+            # A workspace account has only the shared CLI files: no desk_d, and no database to read.
+            db = _import_local_desk_d().DEFAULT_DB if caller_biz is None else None
+            try:
+                res = restart_check.run(args, db, operator=caller_biz is None)
+            except restart_check.RestartCheckError as exc:
+                raise SteerError(str(exc)) from None
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                restart_check.print_human(res)
+            return restart_check.exit_code(res)
         if args.cmd == "recovery":
             if caller_biz is not None:
                 raise SteerError("steer recovery runs on the operator account only")
@@ -5455,7 +5600,8 @@ def main(
             res = handle_priority(args, caller_biz=caller_biz, snapshot_base_dir=snapshot_base_dir,
                                   db_path=db_path, herdr_app_home=herdr_app_home, runner=runner)
         elif args.cmd == "owed":
-            res = handle_owed(args, caller_biz=caller_biz, snapshot_base_dir=snapshot_base_dir, db_path=db_path)
+            res = handle_owed(args, caller_biz=caller_biz, snapshot_base_dir=snapshot_base_dir, db_path=db_path,
+                              herdr_app_home=herdr_app_home, runner=runner)
         elif args.cmd in ("open", "show"):
             res = handle_open_or_show(
                 args,

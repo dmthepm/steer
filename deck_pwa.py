@@ -869,6 +869,16 @@ class DeckApp:
         finally:
             d.close()
 
+    def get_owed(self, *, owner: Optional[str] = None) -> Dict[str, Any]:
+        """The owed list `steer owed` prints, read-only, for `steer owed --remote`."""
+        if owner is not None and owner not in desk_d.OWNERS:
+            raise ValueError("unknown workspace")
+        d = self._open(read_only=True)
+        try:
+            return deck_views.load_owed(d.conn, now_dt=dt.datetime.now(dt.timezone.utc), owner=owner)
+        finally:
+            d.close()
+
     def _load_balance_catalog(self) -> Dict[str, Any]:
         """The operator catalog when it is present and valid, else the built-in deck from notes.json."""
         try:
@@ -2601,6 +2611,12 @@ def make_handler(app: DeckApp):
                     app.get_state(endpoint=ep_hdr, deck_rev=deck_rev, feed_rev=feed_rev),
                     extra_headers={"X-Steer-Session": app.session_id},
                 )
+                return
+            if path == "/api/owed":
+                try:
+                    self._send_json(HTTPStatus.OK, app.get_owed(owner=supplied_owner(parsed.query)))
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
             if path == "/api/recent":
                 qs = parse_qs(parsed.query)

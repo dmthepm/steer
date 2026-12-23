@@ -157,7 +157,8 @@ state directory or their configured locations, preserving private permissions.
 - Uploaded attachments (`uploads/`)
 - Any external media locations referenced by the active configuration or cards
 
-Encrypt and retain the set off host. Track capture, off-host pull, backup and
+Encrypt and retain the set off host. When that copy has finished, `touch "$state_dir/offsite-backup-success"`:
+`steer restart-check --ready` reads it as the only proof of a second copy. Track capture, off-host pull, backup and
 restore timestamps separately. Never overwrite a running deck.
 
 1. Restore the set into an isolated private directory. Point media references at

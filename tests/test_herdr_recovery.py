@@ -275,7 +275,7 @@ time.sleep(120)
 
 @unittest.skipUnless(Path("/proc/self/exe").exists(),
                      "needs Linux /proc: these tests read /proc/<pid>/exe and process metadata of real processes")
-class DoctorTests(_Umask022, SetupTestBase):
+class AgentFixture(_Umask022, SetupTestBase):
     """Record owners are real terminal roots: forked onto their own pty (session leader, foreground group) and exec'd
     as a copy of the Python binary named like the program (claude, codex, node, bash), so /proc/<pid>/exe names it,
     each with its own account variable. The home sits under the real home, so account dirs have safe ancestors."""
@@ -440,6 +440,8 @@ class DoctorTests(_Umask022, SetupTestBase):
         validator = herdr_recovery.hook_validator(herdr_recovery.hook_bytes())
         return lambda argv: validator["accepted_record"](argv, str(self.home))
 
+
+class DoctorTests(AgentFixture):
     def test_a_codex_that_hides_its_executable_and_environment_is_still_identified(self):
         """F529: Codex 0.177.3 sets PR_SET_DUMPABLE=0, so /proc/<pid>/exe and environ answer EACCES to the same user.
         The program then comes from argv[0] and comm together, and the account from the record the hook emitted."""
@@ -557,7 +559,7 @@ class DoctorTests(_Umask022, SetupTestBase):
         self.assertIsNotNone(frame, data)
         self.assertEqual(int(frame.group(1)), owner["pid"])
         self.assertEqual([base64.b64decode(word).decode() for word in frame.group(2).split(b",")],
-                         ["codex", "resume", SESSION])
+                         [herdr_recovery.ENV, "-u", "CODEX_HOME", "codex", "resume", SESSION])
 
     def test_the_hook_takes_its_account_from_its_own_environment(self):
         hook = herdr_recovery.hook_validator(herdr_recovery.hook_bytes())
@@ -576,6 +578,40 @@ class DoctorTests(_Umask022, SetupTestBase):
         (root / "41" / "stat").write_text("41 (codex) S 1 41 41 1025 41 0 0")  # /dev/tty1: not a PTY
         with self.assertRaises(ValueError):
             hook["_controlling_pty"](41, root)
+
+    def test_the_record_always_says_which_login_and_older_records_still_count(self):
+        """A record without a word for the default login came back on whatever login the shell exports."""
+        hook = herdr_recovery.hook_validator(herdr_recovery.hook_bytes())
+        home, env, role = str(self.home), herdr_recovery.ENV, "MB_ROLE=ops-lead"
+        for kind, var, tail in (("claude", "CLAUDE_CONFIG_DIR", ["claude", "--resume", SESSION]),
+                                ("codex", "CODEX_HOME", ["codex", "resume", SESSION])):
+            default = f"{home}/.{kind}"
+            with self.subTest(kind=kind):
+                unset = hook["record_argv"]([kind], kind, SESSION, {}, home)
+                self.assertEqual(unset, [env, "-u", var, *tail])
+                # Set to the default dir is not the same as unset (Claude keeps its trust file elsewhere): kept as is.
+                given = hook["record_argv"]([kind], kind, SESSION, {var: default + "/"}, home)
+                self.assertEqual(given, [env, f"{var}={default}", *tail])
+                for argv in (unset, given, tail, [env, role, *tail], [env, "-u", var, role, *tail]):
+                    self.assertTrue(hook["accepted_record"](argv, home), argv)
+                    self.assertEqual(herdr_recovery.record_identity(argv, self.home), (kind, None))
+                for argv in ([env, "-u", "PATH", *tail], [env, "-u", var, f"{var}={default}", *tail], [env, *tail],
+                             [env, role, "-u", var, *tail], [env, "-u", *tail], [env, "-u", var, "-u", var, *tail]):
+                    self.assertFalse(hook["accepted_record"](argv, home), argv)
+        self.assertEqual(hook["record_argv"](["agy"], "agy", SESSION, {}, home), ["agy", "--resume", SESSION])
+        # The recorded command really clears an inherited login.
+        shown = subprocess.run([env, "-u", "CLAUDE_CONFIG_DIR", "/bin/sh", "-c", "echo ${CLAUDE_CONFIG_DIR-unset}"],
+                               env={"CLAUDE_CONFIG_DIR": self.backup}, capture_output=True, text=True, check=True)
+        self.assertEqual(shown.stdout.strip(), "unset")
+
+    def test_trust_is_read_where_that_launch_keeps_it(self):
+        self.ready()
+        unset = [herdr_recovery.ENV, "-u", "CLAUDE_CONFIG_DIR", "claude", "--resume", SESSION]
+        given = [herdr_recovery.ENV, f"CLAUDE_CONFIG_DIR={self.home}/.claude", "claude", "--resume", SESSION]
+        command = herdr_recovery.hook_command(self.home, "claude")
+        herdr_recovery.claude_ready(self.home, None, str(self.work), unset, command)
+        with self.assertRaisesRegex(herdr_recovery.Unverified, "~/.claude/.claude.json is absent"):
+            herdr_recovery.claude_ready(self.home, None, str(self.work), given, command)
 
     def test_kept_terminals_pass_when_registered_and_warn_with_the_fix_otherwise(self):
         self.registry(self.term("ops-orchestrator", ["claude", "--resume", SESSION, "--model", "opus"]),
@@ -674,8 +710,10 @@ class DoctorTests(_Umask022, SetupTestBase):
         home, backup, role = str(self.home), self.backup, "MB_ROLE=ops-lead"
         env, tail = herdr_recovery.ENV, ["claude", "--resume", SESSION]
         both = [env, "CLAUDE_CONFIG_DIR=" + backup, role, *tail]
-        self.assertEqual(hook["record_argv"](["claude"], "claude", SESSION, {}, home), tail)
-        self.assertEqual(hook["record_argv"](["claude"], "claude", SESSION, {"MB_ROLE": "ops-lead"}, home), [env, role, *tail])
+        unset = [env, "-u", "CLAUDE_CONFIG_DIR"]
+        self.assertEqual(hook["record_argv"](["claude"], "claude", SESSION, {}, home), [*unset, *tail])
+        self.assertEqual(hook["record_argv"](["claude"], "claude", SESSION, {"MB_ROLE": "ops-lead"}, home),
+                         [*unset, role, *tail])
         self.assertEqual(hook["record_argv"](["claude"], "claude", SESSION,
                                              {"MB_ROLE": "ops-lead", "CLAUDE_CONFIG_DIR": backup}, home), both)
         for value in ("ops lead", "ops;id", "$(id)", "../ops", "/tmp/ops", "Ops", "ops\n", "a" * 65, "sk-ant-abc123",

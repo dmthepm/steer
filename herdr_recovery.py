@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 _HERE = Path(__file__).resolve().parent
 HOOK_NAME = "hc-osc7577"
 # The reviewed hook (pinned like --herdr-skill). A different file is never installed or run.
-HOOK_SHA256 = "43d8da1dd2e8e0ac7eb4ced0697aae3137c425000fcc3295449b32a59ab4ec51"
+HOOK_SHA256 = "36accd4e09f5a2df2a515946d9f4731ac101c79793e33a49f9dad5f5c43caec6"
 MAX_CONFIG_BYTES = 256 * 1024
 MAX_REGISTRY_BYTES = 8 * 1024 * 1024
 ACCOUNT_DIR = {"claude": re.compile(r"\.claude(-[a-z0-9]{1,32})?\Z"), "codex": re.compile(r"\.codex(-[a-z0-9]{1,32})?\Z")}
@@ -491,14 +491,17 @@ def program_of(words: List[str]) -> Optional[str]:
 
 
 def _launch(words: Any, environ: Optional[Dict[str, str]], home: Path) -> Optional[Tuple[str, Optional[str], bool]]:
-    """(cli, account, explicit) of a launch argv after an optional `/usr/bin/env K=V ...` prefix; explicit says the
-    account variable was given. None when the program is not a CLI."""
+    """(cli, account, explicit) of a launch argv after an optional `/usr/bin/env [-u K ...] [K=V ...]` prefix; explicit
+    says the account variable was given or cleared. None when the program is not a CLI."""
     if not isinstance(words, list) or not words or not all(isinstance(w, str) for w in words):
         return None
     env = dict(environ or {})
     rest = list(words)
     if rest[0] == ENV:
         rest = rest[1:]
+        while len(rest) > 1 and rest[0] == "-u":
+            env[rest[1]] = ""  # cleared: the default account, said explicitly
+            rest = rest[2:]
         while rest and "=" in rest[0] and not rest[0].startswith("-"):
             key, _, value = rest[0].partition("=")
             env[key] = value
@@ -596,6 +599,22 @@ def _children(proc_root: Path, pid: int) -> List[int]:
 _NO_ACCOUNT: Any = object()
 
 
+def agent_process(proc_root: Path, pid: int, uid: int) -> Optional[Tuple[int, str]]:
+    """(pid, cli) of the agent a live process of ours really runs: itself, or for a shell its live agent child."""
+    if (proc_root / str(pid)).stat().st_uid != uid:
+        raise ValueError("foreign process")
+    kind = exe_program(proc_root, pid)
+    if kind is not None:
+        return pid, kind
+    if _exe_name(proc_root, pid) in SHELLS:
+        for child in _children(proc_root, pid):
+            if (proc_root / str(child)).stat().st_uid == uid:
+                kind = exe_program(proc_root, child)
+                if kind is not None:
+                    return child, kind
+    return None
+
+
 def process_identity(proc_root: Path, pid: int, uid: int, home: Path, root_pid: Optional[int] = None, *,
                      hidden_account: Any = _NO_ACCOUNT) -> Optional[Tuple[str, Optional[str]]]:
     """(cli, account) of the agent a live process of ours really runs, or None. The program comes from the executable,
@@ -603,18 +622,10 @@ def process_identity(proc_root: Path, pid: int, uid: int, home: Path, root_pid: 
     terminal's foreground process group. The account is that process's own account variable (nothing else is read
     out or kept). When the agent hides its environment from its own user (EACCES, see _hidden_name), the account is
     hidden_account when the caller gives one, else the PermissionError stands."""
-    if (proc_root / str(pid)).stat().st_uid != uid:
-        raise ValueError("foreign process")
-    agent, kind = pid, exe_program(proc_root, pid)
-    if kind is None and _exe_name(proc_root, pid) in SHELLS:
-        for child in _children(proc_root, pid):
-            if (proc_root / str(child)).stat().st_uid == uid:
-                kind = exe_program(proc_root, child)
-                if kind is not None:
-                    agent = child
-                    break
-    if kind is None:
+    found = agent_process(proc_root, pid, uid)
+    if found is None:
         return None
+    agent, kind = found
     if root_pid is not None and _pgroups(proc_root, agent)[0] != _pgroups(proc_root, root_pid)[1]:
         return None  # not the terminal's foreground program
     var = ACCOUNT_VARS.get(kind)
@@ -836,7 +847,9 @@ def claude_ready(home: Path, account: Optional[str], cwd: str, argv: List[str], 
     sources = setting_sources(argv)
     if sources is None:
         raise Unverified("its settings flags cannot be read")
-    state = Path(account) / ".claude.json" if account else home / ".claude.json"
+    # Claude keeps its trust file beside ~/.claude only while CLAUDE_CONFIG_DIR is unset (see hc-osc7577).
+    explicit_default = f"{ACCOUNT_VARS['claude']}={home}/.claude" in argv
+    state = Path(account) / ".claude.json" if account else home / (".claude/.claude.json" if explicit_default else ".claude.json")
     state_label = _display_path(state, home)
     cwd_label = _display_path(Path(cwd), home)
     try:
@@ -1042,16 +1055,20 @@ def _boot_roles(home_fd: int, uid: int) -> Dict[str, Dict[str, Any]]:
         return {}
 
 
-def boot_role_names(home: Path) -> set[str]:
-    """Read the enabled names in the local user's hc-boot manifest."""
+def boot_roles(home: Path) -> Dict[str, Dict[str, Any]]:
+    """The enabled roles in the local user's hc-boot manifest, by name."""
     try:
         fd = os.open(home, _DIR)
     except OSError:
-        return set()
+        return {}
     try:
-        return set(_boot_roles(fd, os.getuid()))
+        return _boot_roles(fd, os.getuid())
     finally:
         os.close(fd)
+
+
+def boot_role_names(home: Path) -> set[str]:
+    return set(boot_roles(home))
 
 
 def _registry(env: Any) -> Optional[List[Dict[str, Any]]]:
@@ -1083,6 +1100,10 @@ def doctor_checks(env: Any) -> List[Dict[str, str]]:
     """herdr.recovery (helper and an unconditional start hook in every config dir in use) and hc.recovery.<terminal>
     for every live kept terminal. Never executes anything but the pinned bytes it verified."""
     import steer_setup
+    try:
+        import restart_check
+    except ImportError:  # a shared copy published without the module skips the login check, like any older Steer
+        restart_check = None
     check = steer_setup.check
     home = env.paths.home
     try:
@@ -1190,7 +1211,12 @@ def doctor_checks(env: Any) -> List[Dict[str, str]]:
                        key=lambda t: str(t.get("name"))):
         name = term.get("name") if isinstance(term.get("name"), str) and NAME_RE.fullmatch(term["name"]) else "unnamed"
         argv, layer, why = verdict(term, accept, home, env.uid, proc_root, roles.get(name), helper=helper)
-        if argv is not None:
+        wrong = restart_check.login_problem(term, roles.get(name), validator, env) if restart_check else None
+        if wrong:
+            out.append(check(f"hc.recovery.{name}", "fail", wrong, "close that agent yourself, then reopen the newest copy "
+                             "of its conversation on the login it is set up for; steer restart-check --recover does it "
+                             "after a restart"))
+        elif argv is not None:
             # Describe the record core would resume and the settings layer that runs its hook.
             program, account = record_identity(argv, home)
             var = ACCOUNT_VARS[program] if account else ""

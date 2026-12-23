@@ -66,7 +66,7 @@ W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 # write "$W/evenings.html", then:
 steer visual check "$W/evenings.html"
-steer visual render "$W/evenings.html" --out "$W/evenings.png" --height 520
+steer visual render "$W/evenings.html" --out "$W/evenings.png"
 ```
 
 Inspect the rendered PNG yourself before attaching it. Skip the visual rather than ship one that fails the check.

@@ -28,9 +28,9 @@ A visual earns its place when the operator can decide from it on a phone without
 Render natively at **390 CSS px @3x (`1170px` wide PNG)** in headless offline Chrome:
 ```bash
 steer visual check visual.html
-steer visual render visual.html --out visual.png --height 1500
+steer visual render visual.html --out visual.png
 ```
-Set `--height` to the content (up to 4,000); a visual over budget loses its weakest section, not its type size.
+The height fits the content, up to 4,000. A `--height` that would cut it off is refused with the height it needs. A visual over budget loses its weakest section, not its type size.
 
 ## 3. Native Steer Palette Tokens
 
@@ -88,7 +88,7 @@ Set `--height` to the content (up to 4,000); a visual over budget loses its weak
 ## 7. Mandatory Pre-Attach Gate
 
 1. `steer visual check visual.html` passes with zero errors; resolve its contrast, `tabular-nums`, font-count and `root-border-radius` warnings.
-2. `steer visual render visual.html --out visual.png --height <H>` produces the `1170px`-wide PNG offline.
+2. `steer visual render visual.html --out visual.png` produces the `1170px`-wide PNG offline.
 3. Open `visual.png` and look at it: zero clipped labels, zero overlapping text, screenshots crisp, comfortable phone legibility.
 4. Re-run the usefulness bar against the PNG alone: the ask and the recommended option are in the top 830px, nothing is said twice, and you can name its real exhibit, its comparison and its measured numbers. If you cannot, fix the visual, not the caption.
 5. Attach with `steer ask ... --attach visual.png --send` (or `--attach visual.svg` for pure inline SVG).

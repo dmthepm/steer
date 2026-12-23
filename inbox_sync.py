@@ -1408,6 +1408,17 @@ def run_tick(
         daemon.close()
 
 
+def restart_check_step(db_path: Path) -> str:
+    """The restart check's turn, after the cards: whatever goes wrong in it never costs a sync."""
+    try:
+        import restart_check
+
+        return restart_check.tick(db_path)
+    except Exception as exc:  # noqa: BLE001
+        print(f"steer restart check: {type(exc).__name__}: {str(exc)[:200]}", file=sys.stderr)
+        return "error"
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(prog="desk-sync-tick")
     p.add_argument("--db", type=Path, default=desk_d.DEFAULT_DB)
@@ -1428,6 +1439,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         vapid_path=args.vapid,
         snapshot_base_dir=args.snapshot_base_dir,
     )
+    if args.db.resolve() == desk_d.DEFAULT_DB.resolve():  # it reads this machine's live agents: never for another db
+        res["restart_check"] = restart_check_step(args.db)
     print(json.dumps(res))
     return 0
 

@@ -1066,6 +1066,8 @@ class VisualThemeTests(unittest.TestCase):
 
     def _fake_runner(self, seen: dict):
         def runner(cmd, **kw):
+            if "--dump-dom" in cmd:  # the height measurement that comes before every capture
+                return subprocess.CompletedProcess(cmd, 0, stdout='<html data-steer-height="640"></html>', stderr="")
             shot = next(a for a in cmd if a.startswith("--screenshot=")).split("=", 1)[1]
             src = Path(urllib.request.url2pathname(cmd[-1][len("file://"):]))
             seen["input"] = src.read_text(encoding="utf-8")
