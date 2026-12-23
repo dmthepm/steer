@@ -310,21 +310,7 @@ def _hidden_codex_proc(pid: int) -> Tuple[Optional[Tuple[str, str]], str]:
 def _launched_program(argv: Any) -> str:
     """The program a terminal's launch argv runs, looking through one leading env (-i, -u VAR, -- and KEY=VAL only);
     "" when it cannot be told."""
-    if not isinstance(argv, list) or not argv or not all(isinstance(word, str) for word in argv):
-        return ""
-    words = list(argv)
-    if words[0] in ("env", "/usr/bin/env"):
-        del words[0]
-        while words and words[0].startswith("-"):
-            option = words.pop(0)
-            if option == "--":
-                break
-            if option == "-u" and words:
-                del words[0]
-            elif option != "-i":
-                return ""
-        while words and "=" in words[0]:
-            del words[0]
+    words = steer_config.strip_env(argv)
     return words[0] if words else ""
 
 

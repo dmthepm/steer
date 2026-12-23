@@ -43,7 +43,8 @@ import workspace_retire
 from system_tiles import memory_pressure_signal, swap_is_cold
 from steer_quota import discover_agy, quota_window, remaining_fraction, reported_limit, write_cache
 from steer_config import ALLOWED_LOCAL_COMMS_BY_APP, LOCAL_APP_ALIASES, normalize_local_app
-from hc_transport import VERSIONED_EXE_BASENAME_RE, VERSIONED_LOCAL_AGENT_EXE_ROOTS, is_shell_name
+from hc_transport import (HCTransport, VERSIONED_EXE_BASENAME_RE, VERSIONED_LOCAL_AGENT_EXE_ROOTS,
+                          _foreground_unreported, is_shell_name)
 
 _STEER_CFG = steer_config.get_config()
 HOST_LABEL = str(_STEER_CFG["host_label"])
@@ -2463,6 +2464,17 @@ def _foreground_runs(app: str, fg_name: str) -> bool:
     if fg_name in HC_RUNTIME_FOREGROUNDS[app] or _RT_CFG.get("single_user"):
         return True
     return app in VERSIONED_LOCAL_AGENT_EXE_ROOTS and bool(VERSIONED_EXE_BASENAME_RE.fullmatch(fg_name))
+
+
+def _hidden_codex_runs(app: str, name: Optional[str], detail: Dict[str, Any]) -> bool:
+    """Whether DETAIL is a Codex that hides its executable, so hc names no foreground. Local delivery's own check
+    decides, unchanged: anything it cannot prove (another app, uid, process group, program or a macOS host) is False."""
+    if app != "codex" or not _foreground_unreported(detail):
+        return False
+    transport = HCTransport(single_user=bool(_RT_CFG.get("single_user")))
+    return transport._verify_local_term(name, detail, oldest_age_sec=0.0, require_ready=False)[0] is not None
+
+
 HC_AGENT_STATUSES = frozenset({"idle", "working", "done", "blocked", "error"})  # hc OSC 7501 statuses
 HC_FINISHED_STATES = frozenset({"finished", "exited", "dead", "stopped"})  # hc reports live | finished
 
@@ -2490,7 +2502,8 @@ def _hc_get_foreground(
 
     "shell" requires an idle shell foreground and a standing role or agent launch argv;
     "offline" only for an explicit finished terminal;
-    an agent state only when status.app names a supported runtime AND the foreground proves it (_foreground_runs);
+    an agent state only when status.app names a supported runtime AND the foreground proves it (_foreground_runs),
+    or the terminal's own process does for a Codex that hides its executable (_hidden_codex_runs);
     "unknown" for everything else (failure, mismatch, missing or unrecognized state/foreground).
     """
     unknown: tuple[str, str, Dict[str, Any]] = ("unknown", "", {})
@@ -2531,7 +2544,7 @@ def _hc_get_foreground(
     st = detail.get("status") if isinstance(detail.get("status"), dict) else {}
     app = normalize_local_app(_process_name(st.get("app") or detail.get("agent")))
     status = str(st.get("state") or "").lower()
-    if _foreground_runs(app, fg_name) and status in HC_AGENT_STATUSES:
+    if status in HC_AGENT_STATUSES and (_foreground_runs(app, fg_name) or _hidden_codex_runs(app, name, detail)):
         return status, _process_name(st.get("app") or detail.get("agent")), detail
     return unknown
 

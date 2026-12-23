@@ -2838,7 +2838,7 @@ test("T13-4. Agents team rows expanded: priority, its actions, waiting cards, ac
       assert.equal(collectText(roles.items[i]).join(" "), want);
     }
     assert.match(collectText(roles.items[0]).join(" "), / Codex stalled 1h 12m$/);
-    assert.match(collectText(roles.items[1]).join(" "), / Neon High working HS42 ↗$/);
+    assert.match(collectText(roles.items[1]).join(" "), / Neon working HS42 ↗$/);
     assert.equal(t.text("sys-idle-toggle-bravo"), "2 quiet ›");
     assert.equal(t.node("sys-bravo-idle-agent-bravo-writer"), null);
     click(t.mod.render(t.cx), "sys-idle-toggle-bravo", t.cx);

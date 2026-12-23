@@ -142,6 +142,23 @@ test("model marks: model short name plus an allowlisted effort chip, never 'Writ
 test("modelParts: every recorded id names its model and level in both clients, with no per-model table", async () => {
   const desktop = await import(path.join(ROOT, "herdr/steer/mods/steer/steer_core.js"));
   const { ids } = JSON.parse(fs.readFileSync(path.join(ROOT, "tests/fixtures/model_labels.json"), "utf8"));
+  for (const { providerMark, roleRowModel } of [core, desktop]) {
+    // An agent row names the model only; the same record keeps its reasoning level on cards and in Working.
+    for (const [app, model, effort, key, word, spoken] of [
+      ["claude-code", "claude-opus-5-6", "high", "claude", "Opus 5.6", "Claude Opus 5.6 (claude-opus-5-6)"],
+      ["codex", "gpt-6.2-sol", "low", "codex", "Sol", "Codex Sol (gpt-6.2-sol)"],
+      ["antigravity", "gemini-4-neon-high", undefined, "gemini", "Neon", "Gemini Neon (gemini-4-neon-high)"],
+      ["antigravity", "claude-opus-5-6", "high", "claude", "Opus 5.6", "Claude Opus 5.6 (claude-opus-5-6)"],
+    ]) {
+      const { mark } = roleRowModel({ app, model, effort, state: "working" });
+      assert.deepEqual([mark.key, mark.word, mark.effort, mark.label], [key, word, "", spoken]);
+      assert.ok(mark.color, "the logo keeps its colour");
+      assert.notEqual(providerMark({ model, effort }).effort, "", model);
+      assert.match(providerMark({ model, effort }).label, / reasoning$/);
+      assert.notEqual(providerMark({ app, model, effort }, { live: true }).effort, "", "only the option drops it");
+    }
+    assert.equal(roleRowModel({ app: "antigravity", state: "working" }).mark.word, "Antigravity", "no model known");
+  }
   for (const { modelParts, providerMark } of [core, desktop]) {
     for (const { model, provider, name, effort } of ids) {
       assert.deepEqual(modelParts(model), { name, effort }, model);

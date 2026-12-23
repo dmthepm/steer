@@ -726,9 +726,10 @@ const EFFORT_WORDS = lookupTable({
 /**
  * The one model mark, on every surface: provider key, the model's name, and an `effort` chip word. A recorded
  * effort wins over the one in the model id. An Antigravity turn on a known model takes that model's mark.
- * Provider-only card and reply rows keep their legacy mono marks.
+ * Provider-only card and reply rows keep their legacy mono marks. `showEffort: false` (an agent row, where the
+ * question is which model runs) leaves the reasoning level out of the chip and the label.
  */
-export function providerMark(row, { live = false, showLegacy = true } = {}) {
+export function providerMark(row, { live = false, showLegacy = true, showEffort = true } = {}) {
   if (!row || typeof row !== "object") return null;
   const rawModel = ownValue(row, "model");
   const model = typeof rawModel === "string" && MODEL_ID_RE.test(rawModel) ? rawModel : "";
@@ -745,7 +746,7 @@ export function providerMark(row, { live = false, showLegacy = true } = {}) {
   const parts = modelKey === key ? modelParts(model) : { name: "", effort: "" };
   const word = model ? parts.name || name : live ? name : "";
   const rawEffort = ownValue(row, "effort");
-  const [effort, spoken] = (model && ((typeof rawEffort === "string" && ownValue(EFFORT_WORDS, rawEffort)) || ownValue(EFFORT_WORDS, parts.effort))) || ["", ""];
+  const [effort, spoken] = (showEffort && model && ((typeof rawEffort === "string" && ownValue(EFFORT_WORDS, rawEffort)) || ownValue(EFFORT_WORDS, parts.effort))) || ["", ""];
   return {
     key, label: `${word && !word.startsWith(name) ? `${name} ${word}` : word || name}${model ? ` (${model})` : ""}${spoken ? `, ${spoken} reasoning` : ""}`, word, effort,
     color: word ? ownValue(PROVIDER_MARK_COLORS, key) || "" : "",
@@ -2681,7 +2682,7 @@ export function roleRowModel(a, nowSec = Date.now() / 1000) {
   return {
     name: String(ownValue(a, "name") ?? ""),
     label: String(ownValue(a, "display_label") || ownValue(a, "name") || "Role"),
-    status, mark: fleetProviderKey(a) === "shell" ? SHELL_MARK : providerMark(a, { live: true }), meta, isIdleAge,
+    status, mark: fleetProviderKey(a) === "shell" ? SHELL_MARK : providerMark(a, { live: true, showEffort: false }), meta, isIdleAge,
     idleTier: recency?.tier ?? "", idleAgeSec: recency?.ageSec ?? null,
     ticketUrl: ticket && tm ? String(ownValue(tm, "ticket_url") ?? "") : "",
     agent: a,

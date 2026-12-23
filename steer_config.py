@@ -76,8 +76,29 @@ def normalize_model(raw: Any) -> str:
     return raw if isinstance(raw, str) and MODEL_ID_RE.fullmatch(raw) else ""
 
 
+def strip_env(argv: Any) -> List[str]:
+    """ARGV without one leading env (-i, -u VAR, -- and KEY=VAL only); [] when the program it runs cannot be told."""
+    if not isinstance(argv, list) or not argv or not all(isinstance(word, str) for word in argv):
+        return []
+    words = list(argv)
+    if words[0] in ("env", "/usr/bin/env"):
+        del words[0]
+        while words and words[0].startswith("-"):
+            option = words.pop(0)
+            if option == "--":
+                break
+            if option == "-u" and words:
+                del words[0]
+            elif option != "-i":
+                return []
+        while words and "=" in words[0]:
+            del words[0]
+    return words
+
+
 def _model_argv(argv: Any) -> List[str]:
-    if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
+    argv = strip_env(argv)
+    if not argv:
         return []
     exe = argv[0].rsplit("/", 1)[-1]
     if exe in ("sh", "bash", "dash", "zsh", "ksh"):
@@ -93,6 +114,7 @@ def _model_argv(argv: Any) -> List[str]:
             return []
         if argv and argv[0] == "exec":
             argv = argv[1:]
+        argv = strip_env(argv)
     return argv
 
 
