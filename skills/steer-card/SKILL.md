@@ -36,7 +36,7 @@ In the first five rows, first match wins.
 
 - Nothing sends without `--send`; a bare run prints `NOT SENT` first. `steer reply` and `steer done` are the exceptions and send at once.
 - Never fake A/B/C choices with `steer ask`. Never bury a required hands-on step in an ask or notice body or context: send a `steer action` with `--unblocks` and numbered `--step` items. Save for later parks it in My Actions.
-- One topic shows one card: a follow-up `steer ask` or `steer action` with `--parent` (or the same `--topic`) takes the thread over. Fold what a new card supersedes.
+- One topic shows one card: a follow-up `steer ask` or `steer action` with `--parent` (or the same `--topic`) takes the thread over. Fold what a new card supersedes; with `--closes`, say in one line what carries over and what drops, so no request vanishes.
 - Use `steer deliveries --stuck --json` before claiming an agent got a reply.
 
 ## 2. Catch-up and status cards
@@ -58,8 +58,8 @@ A decision on the operator → `steer ask` with A/B/C options (`rec` on the firs
 
 - **Plain English only (enforced):** 1–2 short sentences scannable on a phone. No SHAs, filenames, code syntax, test counts or lane/terminal ids.
   - *Bad:* `Lane 1 done (0b2bbbc, 97/97 tests, bare:true); starting Lane 2.`
-  - *Good:* `Cleaned up desktop colors and card borders. Now fixing how it resizes on smaller laptop screens.`
-- **While work, PRs, CI or lanes run:** keep it in Working with `steer ack ... --until <time>`; re-ack at milestones.
+  - *Good:* `Cleaned up desktop colors and card borders. Now fixing laptop sizes.`
+- **While work, PRs, CI or lanes run:** keep it in Working and re-ack at milestones.
 - **Closing:** only after promised work ships; SHAs/links are welcome in `--proof`. Refused while waiting on the operator or if `--proof` describes active work. Locking a plan or starting builds is never `steer done`. `steer ack ... --done` closes without evidence.
 - Acknowledging a Thought Dump: add a five or six word `--title`.
 
@@ -70,9 +70,9 @@ A decision on the operator → `steer ask` with A/B/C options (`rec` on the firs
 3. **Options:** the 2–4 things you will actually execute next, each with a unique key and a plain label. Omit options only for a genuine Yes/No. When you need open direction, ask one sharp question the operator can answer in a sentence. PR, deploy and release decisions add `steer ask --risk` (all 4 axes).
 4. **Context:** `## Headings` for sections, `- Key: Value` bullets for facts, `> quote` blocks for ready-to-approve drafts, and fenced `copy` blocks for text the operator will copy in one tap. Line breaks and `$` amounts go in a context file or `$'...'`, never double quotes. Long detail goes in `--link` or `--attach`.
 5. **Tracker links:** `--link` the project and each issue a card is about, follow-ups too, named in words, so the operator can tap through. A card about a Doc links the doc itself, its content in place as it will be presented; a project link is not the doc (`missing-doc-link`). Persistent Project PMs pass `--target-agent` with their own terminal name so replies route back.
-6. **Visuals:** when a visual communicates faster than text, or the operator tapped `Show visual`, follow the `steer-visual` skill: check, render and look at the PNG, then `--attach`.
+6. **Visuals:** when a visual communicates faster than text, or the operator tapped `Show visual`, follow the `steer-visual` skill: check, render, look at the PNG, then `--attach`.
 
-A pre-flight bounce names its rule. Limits: `steer --skill`. Fix the card and rerun, never work around the check.
+A pre-flight bounce names its rule. Fix the card and rerun, never work around the check.
 
 ## 5. Hard security rules
 

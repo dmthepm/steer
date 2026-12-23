@@ -488,6 +488,9 @@ def deliver(result, *, config, db_path, heavy=None, transport=None):
 def sample_business_slices(config, *, cgroup_root=CGROUP_USER_SLICE_ROOT):
     """Read each non-local workspace's cgroup v2 user slice memory.current/memory.high.
 
+    current_bytes is the working memory: file cache nobody has used lately (memory.stat inactive_file) is left out,
+    since the kernel takes it back before it slows anyone. Without a readable memory.stat nothing is left out.
+
     Fail-closed: single-user setups, missing gate policy, unknown OS users, and slices without a
     positive numeric memory.high (e.g. 'max' or unreadable) are omitted cleanly.
     """
@@ -501,11 +504,16 @@ def sample_business_slices(config, *, cgroup_root=CGROUP_USER_SLICE_ROOT):
         high = int(high_raw)
         if high <= 0:
             continue
-        cur = int(cur_raw)
+        raw = int(cur_raw)
+        cold = re.search(r"^inactive_file ([0-9]{1,18})$", read_text(sdir / "memory.stat"), re.M)
+        inactive_file = min(int(cold[1]), raw) if cold else 0
+        cur = raw - inactive_file
         out[owner] = {
             "uid": uid,
             "orchestrator": orchestrator,
             "current_bytes": cur,
+            "raw_current_bytes": raw,
+            "inactive_file_bytes": inactive_file,
             "high_bytes": high,
             "used_pct": round(100.0 * cur / high, 1),
         }

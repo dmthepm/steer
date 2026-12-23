@@ -482,6 +482,79 @@ class PressureTests(unittest.TestCase):
             cfg_single["runtime"]["single_user"] = True
             self.assertEqual(hp.sample_business_slices(cfg_single, cgroup_root=cg), {})
 
+    def _slice_fixture(self, root, current, high, stat=None):
+        """One workspace account whose slice holds current of high bytes, with this memory.stat (None: no file)."""
+        policy = root / "gate-policy.json"
+        policy.write_text(json.dumps({"businesses": {"alpha": {"agent_uid": 2101}}}))
+        sdir = root / "cgroup/user-2101.slice"
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "memory.current").write_text(f"{current}\n")
+        (sdir / "memory.high").write_text(f"{high}\n")
+        (sdir / "memory.stat").unlink(missing_ok=True)
+        if stat is not None:
+            (sdir / "memory.stat").write_bytes(stat)
+        return {"runtime": {"single_user": False, "gate_policy_path": str(policy), "host_pressure_profile": "workstation"},
+                "workspaces": [{"id": "alpha", "kind": "workspace", "orchestrator": "alpha-orchestrator"}]}
+
+    def _slice_warnings(self, cfg, root):
+        """Owners warned after two samples in a row on an otherwise calm host."""
+        import hc_transport
+        calm_host = {"ram_free_pct": 40.0, "swap_used_pct": 10.0, "memory_full_psi_pct": 0.1,
+                     "disk_used_pct": 50.0, "load_per_core": 0.5, "thermal_limit": False}
+        sent = []
+
+        def fake_deliver(_self, owner, _target_agent, prompt_text, **_kw):
+            sent.append((owner, prompt_text))
+            return hc_transport.Delivery("delivered", "")
+
+        with tempfile.TemporaryDirectory() as state, mock.patch.dict(os.environ, {"STEER_STATE_DIR": state}), \
+                mock.patch.object(hp, "sample", return_value=calm_host), \
+                mock.patch.object(hc_transport.HCTransport, "deliver", fake_deliver):
+            for now in (1000, 1060):
+                hp.run(cfg, db_path=Path(state) / "desk.db", wake=True, now=now, cgroup_root=root / "cgroup")
+        return sent
+
+    def test_business_slice_cold_file_cache_is_not_pressure(self):
+        gib = 2**30
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            raw, cold = int(19.2 * gib), 11 * gib
+            stat = f"anon {5 * gib}\nfile {13 * gib}\ninactive_file {cold}\nactive_file {2 * gib}\n".encode()
+            cfg = self._slice_fixture(root, raw, 20 * gib, stat)
+            got = hp.sample_business_slices(cfg, cgroup_root=root / "cgroup")["alpha"]
+            self.assertEqual((got["raw_current_bytes"], got["inactive_file_bytes"], got["current_bytes"]),
+                             (raw, cold, raw - cold))
+            self.assertEqual(got["used_pct"], 41.0)
+            self.assertEqual(self._slice_warnings(cfg, root), [])
+
+    def test_business_slice_genuine_working_set_still_warns(self):
+        gib = 2**30
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = self._slice_fixture(root, 18 * gib, 20 * gib, f"inactive_file {gib // 2}\n".encode())
+            got = hp.sample_business_slices(cfg, cgroup_root=root / "cgroup")["alpha"]
+            self.assertEqual(got["used_pct"], 87.5)
+            sent = self._slice_warnings(cfg, root)
+            self.assertEqual([owner for owner, _ in sent], ["alpha"])
+            self.assertIn("17.5 GiB of 20.0 GiB", sent[0][1])
+
+    def test_business_slice_unreadable_memory_stat_counts_everything(self):
+        gib = 2**30
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for stat in (None, b"", b"anon 5\n", b"inactive_file\n", b"inactive_file -1\n", b"inactive_file 1.5\n",
+                         b"inactive_file max\n", b"inactive_file 12 kB\n", b"total_inactive_file 12\n",
+                         "inactive_file \u0661\u0662\n".encode(), b"inactive_file 12\n\xff\xfe\n",
+                         b"inactive_file " + b"9" * 40 + b"\n"):
+                with self.subTest(stat=stat):
+                    cfg = self._slice_fixture(root, 18 * gib, 20 * gib, stat)
+                    got = hp.sample_business_slices(cfg, cgroup_root=root / "cgroup")["alpha"]
+                    self.assertEqual((got["current_bytes"], got["inactive_file_bytes"], got["used_pct"]), (18 * gib, 0, 90.0))
+            # The two files are read a moment apart, so the cache can look larger than the total: never below zero.
+            cfg = self._slice_fixture(root, 4 * gib, 20 * gib, f"inactive_file {5 * gib}\n".encode())
+            got = hp.sample_business_slices(cfg, cgroup_root=root / "cgroup")["alpha"]
+            self.assertEqual((got["current_bytes"], got["inactive_file_bytes"], got["used_pct"]), (0, 4 * gib, 0.0))
+
     def test_business_slice_warning_routes_to_business_orchestrator_not_operator(self):
         import hc_transport
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"STEER_STATE_DIR": td}):
