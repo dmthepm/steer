@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +28,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import desk_d
+import hc_transport
 import herdr_recovery
 import inbox_sync
 import restart_check as rc
@@ -298,6 +300,211 @@ class ReadyTests(RestartFixture):
         for flags in ((), ("snapshot",), ("recover",)):
             with self.subTest(flags=flags), self.assertRaisesRegex(rc.RestartCheckError, "operator runs the rest"):
                 self.cli(*flags, operator=False)
+
+
+class HiddenCodexTests(RestartFixture):
+    """Codex 0.177.3 hides its environment, so its login folder is proven another way or stays unknown."""
+    UNKNOWN = "cannot tell which saved login it uses"
+
+    def setUp(self):
+        super().setUp()
+        self.other = self.home / ".codex-second"
+        for login in (self.codex, self.other):
+            (login / "thread-writer-locks").mkdir(parents=True, mode=0o700)
+        (self.home / ".config/herdr-core").mkdir(parents=True)
+        (self.home / ".config/herdr-core/boot.json").write_text(json.dumps({"roles": [
+            {"name": "ops-steward", "enabled": True, "keep": False, "argv": ["codex"], "steer_checkpoint_boot": True}]}))
+        folder = self.home / ".config/steer/roles/ops-steward"
+        folder.mkdir(parents=True, mode=0o700)
+        for part in (folder, folder.parent, folder.parent.parent):
+            os.chmod(part, 0o700)
+        notes = folder / "checkpoint.md"
+        notes.write_text("Task: x\n")
+        os.chmod(notes, 0o600)
+        os.utime(notes, (self.now - 600, self.now - 600))
+        marker = self.steer / rc.BACKUP_MARKER
+        marker.touch()
+        os.utime(marker, (self.now - 60, self.now - 60))
+
+    def locked(self, login, conversation=SESSION, name=None):
+        path = login / "thread-writer-locks" / (name or f"{conversation}.lock")
+        path.touch()
+        return str(path)
+
+    def steward(self, *locks):
+        """A Codex that hides itself, started at boot and not kept, with no resume record: only its locks speak."""
+        self.owner_row, _ = self.hidden_owner("hidden-lock", extra=locks)
+        term = self.term("ops-steward", root=self.owner_row, launch=["codex"], keep=False)
+        self.registry(term)
+        return term
+
+    def login(self):
+        return rc.own_agents(self.m)["ops-steward"]["login"]
+
+    def shown(self, pid=None):
+        """What the evidence names for a Codex started on SESSION, which only the first login folder holds."""
+        self.write(self.codex, T0, kind="codex")
+        return rc._hidden_login(self.m, pid or self.owner_row["pid"], "codex", SESSION)
+
+    def test_the_login_that_holds_its_conversation_lock_makes_it_ready(self):
+        for login in (self.codex, self.other):
+            with self.subTest(login=login.name):
+                self.steward(self.locked(login), self.locked(login, OTHER))  # its own conversation and a helper's
+                self.assertEqual(self.login(), str(login))
+                res, text = self.cli("ready")
+                self.assertTrue(res["ready"], text)
+
+    def test_anything_short_of_one_locked_login_folder_stays_unknown(self):
+        linked = self.locked(self.codex, OTHER)
+        os.link(linked, self.other / "thread-writer-locks" / f"{OTHER}.lock")
+        for why, locks in (("no lock at all", ()),
+                           ("a lock in two login folders", (self.locked(self.codex), self.locked(self.other))),
+                           ("one file linked into two login folders", (linked,)),
+                           ("a lock that is not a conversation", (self.locked(self.codex, name="notes.lock"),)),
+                           ("a lock outside every login folder", (str(self.home / f"{SESSION}.lock"),))):
+            with self.subTest(why):
+                self.steward(*locks)
+                self.assertIsNone(self.login())
+                res, text = self.cli("ready")
+                self.assertFalse(res["ready"])
+                self.assertIn(f"ops-steward: Steer {self.UNKNOWN}", text)
+
+    def test_a_lock_another_process_holds_or_a_linked_lock_file_is_no_proof(self):
+        held = self.locked(self.codex)
+        other, _ = self.hidden_owner("hidden-lock", extra=(held,))
+        self.assertIn(os.stat(held).st_ino, {inode for _, _, inode in rc._write_locks(Path("/proc"), other["pid"])})
+        self.steward()
+        self.assertIsNone(self.login())
+        real = self.home / "elsewhere.lock"
+        (self.other / "thread-writer-locks" / f"{SESSION}.lock").symlink_to(real)
+        self.steward(str(real))
+        self.assertIsNone(self.login())
+
+    def test_only_a_proven_foreground_codex_that_stays_the_same_counts(self):
+        self.steward(self.locked(self.codex))
+        pid, real = self.owner_row["pid"], hc_transport._hidden_codex_proc
+        self.assertEqual(self.shown(), self.codex)
+        with mock.patch.object(self.m, "uid", self.m.uid + 1):  # the lock file must be this account's own
+            self.assertIsNone(self.shown())
+        for why, seen in (("refused", [(None, "not the terminal's foreground process group")]),
+                          ("gone after", [real(pid), (None, "process unreadable")]),
+                          ("another process after", [real(pid), (("1", "codex"), "")])):
+            with self.subTest(why), mock.patch.object(hc_transport, "_hidden_codex_proc", side_effect=seen):
+                self.assertIsNone(self.shown())
+        readable = self.locked(self.other, OTHER)
+        started = self.bindir / "readable-started"
+        owner = self.owner("codex", mode="readable-lock", extra=(str(started), readable))
+        for _ in range(500):
+            if started.exists():
+                break
+            time.sleep(0.02)
+        self.assertTrue(rc._write_locks(Path("/proc"), owner["pid"]))
+        self.assertIsNone(self.shown(owner["pid"]))
+
+    def test_a_lock_folder_that_links_outside_the_login_is_no_proof(self):
+        outside = self.home / "outside"
+        outside.mkdir()
+        locks = self.codex / "thread-writer-locks"
+        locks.rmdir()
+        locks.symlink_to(outside)
+        self.steward(self.locked(self.codex))  # the process does hold <session>.lock, but not in this login folder
+        self.assertIsNone(self.login())
+        self.assertIsNone(self.shown())
+        self.assertIn(self.UNKNOWN, self.cli("ready")[1])
+
+    def test_a_second_login_that_cannot_be_read_is_never_ignored(self):
+        self.steward(self.locked(self.codex), self.locked(self.other))
+        for closed in (self.other / "thread-writer-locks", self.other):
+            with self.subTest(closed=closed.name):
+                closed.chmod(0)
+                try:
+                    self.assertIsNone(self.login())
+                    self.assertIsNone(self.shown())
+                    self.assertIn(self.UNKNOWN, self.cli("ready")[1])
+                finally:
+                    closed.chmod(0o700)
+
+    def test_every_login_folder_must_be_a_real_one_of_ours(self):
+        self.steward(self.locked(self.codex))
+        odd = self.home / ".codex-odd"
+        for why, make in (("a link to a login", lambda: odd.symlink_to(self.other)), ("a file", odd.touch)):
+            with self.subTest(why):
+                make()
+                self.assertIsNone(self.shown())
+                odd.unlink()
+        locks = self.other / "thread-writer-locks"
+        locks.rmdir()
+        locks.touch()  # a file where the lock folder should be
+        self.assertIsNone(self.shown())
+        locks.unlink()
+        self.assertEqual(self.shown(), self.codex)  # no lock folder at all is fine
+        mine = os.fstat
+        inode = self.other.stat().st_ino
+
+        def foreign(fd):
+            info = mine(fd)
+            return SimpleNamespace(st_uid=info.st_uid + (info.st_ino == inode))
+
+        with mock.patch.object(rc.os, "fstat", foreign):
+            self.assertIsNone(self.shown())
+        real = os.stat
+
+        def foreign_file(path, **kw):
+            info = real(path, **kw)
+            return info if "dir_fd" not in kw else SimpleNamespace(
+                st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino, st_uid=info.st_uid + 1)
+
+        with mock.patch.object(rc.os, "stat", foreign_file):  # nobody else's lock file counts
+            self.assertIsNone(rc._codex_lock_login(self.m, self.owner_row["pid"]))
+        self.home.chmod(0o300)  # its login folders cannot be listed
+        try:
+            self.assertIsNone(rc._hidden_login(self.m, self.owner_row["pid"], "codex", SESSION))
+        finally:
+            self.home.chmod(0o755)
+
+    def test_the_conversation_names_the_login_only_when_no_lock_says_anything(self):
+        self.steward()
+        self.assertEqual(self.shown(), self.codex)
+        self.write(self.other, T0, kind="codex")
+        self.assertIsNone(self.shown())  # two folders hold it
+        self.steward(self.locked(self.codex, OTHER), self.locked(self.other, OTHER))
+        shutil.rmtree(self.other / "sessions")
+        self.assertIsNone(self.shown())  # one folder holds it, but the locks disagree
+
+    def test_a_lock_table_that_cannot_be_read_proves_nothing(self):
+        self.steward(self.locked(self.codex))
+        pid = self.owner_row["pid"]
+        for error in (PermissionError, FileNotFoundError, ValueError, IndexError):
+            with self.subTest(error=error), mock.patch.object(rc, "_write_locks", side_effect=error):
+                self.assertIsNone(self.shown())
+        table = self.home / "locks"
+        table.write_text(f"1: FLOCK  ADVISORY  WRITE {pid} fc:01:11 0 EOF\n1: -> FLOCK  ADVISORY  WRITE {pid} fc:01:12 0 EOF\n"
+                         f"2: FLOCK  ADVISORY  READ {pid} fc:01:13 0 EOF\n3: POSIX  ADVISORY  WRITE {pid} fc:01:14 0 EOF\n"
+                         f"4: FLOCK  ADVISORY  WRITE {pid}1 fc:01:15 0 EOF\n")
+        self.assertEqual(rc._write_locks(self.home, pid), {(0xfc, 1, 11)})
+
+    def test_the_doctor_sees_a_hidden_codex_on_the_wrong_login(self):
+        term = self.steward(self.locked(self.other))
+        term["argv"] = [herdr_recovery.ENV, "-u", "CODEX_HOME", "codex"]
+        env = SimpleNamespace(paths=self.m.paths, uid=self.m.uid, environ={}, proc_root=Path("/proc"))
+        self.assertEqual(rc.login_problem(term, None, rc._hook(), env),
+                         "runs on the codex-second login, but it is set up for codex")
+        term = self.steward(self.locked(self.codex))
+        term["argv"] = [herdr_recovery.ENV, "-u", "CODEX_HOME", "codex"]
+        self.assertIsNone(rc.login_problem(term, None, rc._hook(), env))
+
+    def test_after_a_restart_it_is_back_only_when_its_login_is_proven_again(self):
+        held = self.locked(self.codex)
+        self.steward(held)
+        self.assertEqual(self.tick(), "saved")
+        self.steward()  # running, but nothing shows its login yet
+        term = self.term("ops-steward", root=self.owner_row, launch=["codex"], keep=False)
+        self.restart(term)
+        self.assertEqual(self.tick(), "waiting")
+        self.now = self.booted + rc.GIVE_UP + 1
+        self.assertEqual(self.tick(), "clean")  # no Recover card, and not called a clean restart
+        self.assertIn("could not be checked", self.cards()[-1]["body"])
+        self.assertNotIn("Restarted cleanly", self.cards()[-1]["body"])
 
 
 class AfterRestartTests(RestartFixture):
@@ -647,6 +854,13 @@ class PartsTests(unittest.TestCase):
         res2 = rc.compare(before, after_no_msg, T0 + 60)
         self.assertFalse(res2[0]["read"])
 
+        # An agent that starts fresh from its notes has no conversation to compare, but its login still counts.
+        notes = {"own:steward": {**before["own:steward"], "notes": True}}
+        for login, read in ((None, False), ("/srv/agent/.codex", True)):
+            after = {"own:steward": {**after_ambiguous["own:steward"], "login": login}}
+            self.assertEqual(rc.compare(notes, after, T0 + 60)[0]["read"], read)
+        unknown = {"own:steward": {**notes["own:steward"], "login": None}}
+        self.assertTrue(rc.compare(unknown, after_ambiguous, T0 + 60)[0]["read"])  # nothing known was lost
 
 
 if __name__ == "__main__":

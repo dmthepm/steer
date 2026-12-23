@@ -273,7 +273,7 @@ def _foreground_unreported(term: Dict[str, Any]) -> bool:
     return fg is None or (isinstance(fg, dict) and fg.get("name") in (None, "") and fg.get("pid") is None)
 
 
-def _hidden_codex_proc(pid: int) -> Tuple[Optional[Tuple[str, str]], str]:
+def _hidden_codex_proc(pid: int, proc_root: Optional[Path] = None) -> Tuple[Optional[Tuple[str, str]], str]:
     """((start time, argv[0]), "") when PID is this user's Codex hiding its executable, else (None, reason).
 
     Codex 0.177.3 and later sets PR_SET_DUMPABLE=0 on Linux: /proc/<pid>/exe answers EACCES even to its own user, so
@@ -281,7 +281,7 @@ def _hidden_codex_proc(pid: int) -> Tuple[Optional[Tuple[str, str]], str]:
     are ours (no setuid), the process group holds the terminal's foreground, the executable is hidden (a shell's is
     readable) and both names are codex. comm and cmdline can be set by the process itself, so a multi-user install
     also proves the launched binary (HCTransport._verify_hidden_codex)."""
-    proc = PROC_ROOT / str(pid)
+    proc = (proc_root or PROC_ROOT) / str(pid)
     try:
         uids = next((line.split()[1:] for line in (proc / "status").read_text(encoding="utf-8").splitlines()
                      if line.startswith("Uid:")), [])

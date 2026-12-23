@@ -31,6 +31,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
+import hc_transport
 import herdr_recovery as hr
 import role_contract
 import steer_paths
@@ -198,6 +199,80 @@ def _open_conversation(words: List[str], kind: str) -> Optional[str]:
 
 
 _HIDDEN: Any = object()
+THREAD_LOCK_RE = re.compile(UUID_RE.pattern + r"\.lock")
+
+
+def _write_locks(proc_root: Path, pid: int) -> set:
+    """{(device major, minor, inode)} of every file this process holds a whole-file write lock on, from the kernel's
+    own table. A process that hides its open files cannot hide these."""
+    held = set()
+    for line in (proc_root / "locks").read_text(encoding="utf-8").splitlines():
+        words = line.split()  # "7: FLOCK ADVISORY WRITE <pid> <major>:<minor>:<inode> 0 EOF"; a waiting one has "->"
+        if words[1:5] == ["FLOCK", "ADVISORY", "WRITE", str(pid)]:
+            major, minor, inode = words[5].split(":")
+            held.add((int(major, 16), int(minor, 16), int(inode)))
+    return held
+
+
+def _own_dir(name: str, uid: int, parent: Optional[int] = None) -> int:
+    """An open handle on a real directory of ours. OSError or ValueError for a link, another file or another owner."""
+    fd = os.open(name, hr._DIR, dir_fd=parent)
+    if os.fstat(fd).st_uid != uid:
+        os.close(fd)
+        raise ValueError("another user's folder")
+    return fd
+
+
+def _holds_lock(home: int, login: str, uid: int, held: set) -> bool:
+    """Whether a login folder has a conversation lock file that is one of these held files. Raises when the folder
+    cannot be fully read; one without a lock folder has none."""
+    with contextlib.ExitStack() as stack:
+        folder = _own_dir(login, uid, home)
+        stack.callback(os.close, folder)
+        try:
+            locks = _own_dir("thread-writer-locks", uid, folder)
+        except FileNotFoundError:
+            return False
+        stack.callback(os.close, locks)
+        for name in os.listdir(locks):
+            if THREAD_LOCK_RE.fullmatch(name):
+                info = os.stat(name, dir_fd=locks, follow_symlinks=False)
+                if (stat.S_ISREG(info.st_mode) and info.st_uid == uid
+                        and (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino) in held):
+                    return True
+        return False
+
+
+def _codex_lock_login(m: Machine, pid: int) -> Optional[Path]:
+    """The login folder a Codex that hides its settings (0.177.3 and later on Linux) runs on, from the lock it keeps
+    on thread-writer-locks/<conversation>.lock there. Delivery's own check proves the process is this user's
+    foreground Codex, before and after. None when every login folder was read and none holds its lock. Raises when the
+    process is not proven, two folders match, or any login folder is a link, not ours or unreadable."""
+    seen = hc_transport._hidden_codex_proc(pid, m.proc_root)[0]
+    held = _write_locks(m.proc_root, pid)
+    home = os.open(m.home, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        found = [name for name in os.listdir(home) if hr.ACCOUNT_DIR["codex"].fullmatch(name)
+                 and _holds_lock(home, name, m.uid, held)]
+    finally:
+        os.close(home)
+    if seen is None or len(found) > 1 or hc_transport._hidden_codex_proc(pid, m.proc_root)[0] != seen:
+        raise ValueError("not one proven login")
+    return m.home / found[0] if found else None
+
+
+def _hidden_login(m: Machine, pid: int, kind: str, conversation: Optional[str]) -> Optional[Path]:
+    """The login folder of a program that hides its own settings, or None when it cannot be told. Without any lock
+    evidence, the one folder that holds the conversation it was started on names it; unclear evidence never does."""
+    if kind == "codex":
+        try:
+            login = _codex_lock_login(m, pid)
+        except (OSError, ValueError, IndexError):
+            return None
+        if login:
+            return login
+    holders = [d for d in login_dirs(kind, m.home) if conversation and conversation_files(kind, d, conversation)]
+    return holders[0] if len(holders) == 1 else None
 
 
 def _agent_row(term: Row, role: Optional[Row], hook: Dict[str, Any], m: Machine) -> Row:
@@ -240,10 +315,8 @@ def _agent_row(term: Row, role: Optional[Row], hook: Dict[str, Any], m: Machine)
     except (hr.Unverified, *hr._SHAPE_ERRORS):
         pass
     row["conversation"] = _open_conversation(words, kind)
-    if login is _HIDDEN:  # the program hides its own settings: the folder that holds the conversation names it
-        holders = [d for d in login_dirs(kind, m.home) if row["conversation"]
-                   and conversation_files(kind, d, row["conversation"])]
-        login = str(holders[0]) if len(holders) == 1 else _HIDDEN
+    if login is _HIDDEN:
+        login = _hidden_login(m, pid, kind, row["conversation"]) or _HIDDEN
     if login is not _HIDDEN:
         row["login"] = str(login or (m.home / (".gemini" if kind == "agy" else f".{kind}")))
     if row["login"] and row["conversation"]:
@@ -375,7 +448,9 @@ def _problems(b: Row, a: Optional[Row], booted: float) -> Tuple[List[str], bool]
     elif older:
         out.append("opened an old copy of its conversation")
     if b["notes"] or not b["conversation"]:
-        return out, True  # starts fresh from its notes, or there was no conversation to compare with
+        # Starts fresh from its notes, or there was no conversation to compare with. A login that was known before and
+        # cannot be read now is not a clean return.
+        return out, bool(out or a["login"] or not b["login"])
     if not a["conversation"]:
         out.append("came back without its conversation")
     elif not same and not _moved_on(b, a, booted):

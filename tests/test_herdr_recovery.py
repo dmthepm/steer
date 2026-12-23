@@ -258,7 +258,15 @@ mode = sys.argv[1] if len(sys.argv) > 1 else "sleep"
 if mode.startswith("child:"):
     _, exe, background = mode.split(":")
     subprocess.Popen([exe, sys.argv[0]], process_group=0 if background == "1" else None)
-if mode in ("hidden", "hidden-hook"):
+if mode in ("hidden-lock", "readable-lock"):
+    # Codex keeps an exclusive lock on each conversation it writes, in the login folder it runs on.
+    import fcntl
+    held = [open(path, "a") for path in sys.argv[3:]]
+    for lock in held:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    if mode == "readable-lock":
+        open(sys.argv[2], "w").close()
+if mode in ("hidden", "hidden-hook", "hidden-lock"):
     # What Codex 0.177.3 does: the kernel then hides exe, cwd, environ and fd from the process's own user.
     import ctypes
     ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE = 0
