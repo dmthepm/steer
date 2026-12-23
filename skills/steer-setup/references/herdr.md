@@ -59,7 +59,7 @@ A laptop on the same tailnet can run Herdr Desktop against the Steer server.
 
 1. Clone this repo on the laptop.
 2. Human: Herdr Desktop → Steer → Setup → Server URL + token → Save & connect.
-3. Agent: `steer init --herdr-mods --herdr-recovery`, `steer doctor --phase remote`, then `steer actions --remote`. `steer doctor --phase herdr` passes there without a local `hc` server: the agents run on the server.
+3. Agent: `steer init --herdr-mods --herdr-recovery`, `steer doctor --phase remote`, then `steer actions --remote`. `steer doctor --phase herdr` passes there without a local `hc` server: the agents run on the server. The init step writes no config, token or `steer` link on a laptop: with no `steer` on PATH, run it as `./steer` from this checkout.
 4. After each Steer release, check out the same tag here and rerun that one `steer init` line.
 
 Remote reads are origin-bound: the token comes from the OS keyring or a 0600 per-origin file, `STEER_TOKEN` is ignored, proxies and redirects are refused, and the only write is `steer done`.

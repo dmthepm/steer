@@ -8,7 +8,11 @@ Local agent app aliases share one allowlist. `runtime.local_apps` can restrict i
 canonical names (`claude`, `codex`, `antigravity`). Shells remain refused. Delivery
 checks Herdr's report (live terminal, exact name, allowed app, a foreground that is
 not a shell) and the foreground process's owner and start time, again just before
-the send. A multi-user Linux install also checks the agent's executable against
+the send. Codex on Linux hides its executable, so Herdr reports no foreground for it:
+delivery then requires the terminal's own process to be yours, named codex, in the
+terminal's foreground group and still hiding its executable, and on a multi-user
+install the binary its launch command names must pass the install-folder check, so
+start Codex there by absolute path rather than from a shell. A multi-user Linux install also checks the agent's executable against
 reviewed install folders; `runtime.local_app_roots` adds folders to that check and
 does nothing on a single-user install. Doctor checks each local workspace with the
 same verifier as delivery.

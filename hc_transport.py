@@ -4,8 +4,10 @@ One route rule (routes_to_local_hc) picks the path. The local path checks what h
 (live, exact name, an allowed agent app, a foreground that is not a shell) and the foreground process's owner UID
 and start time (Linux procfs or macOS libproc), then checks it all again immediately before the send. A multi-user
 Linux install (runtime.single_user false) also proves the foreground's executable sits inside a reviewed install
-folder; a single-user install never reads installer layouts. The gate path talks JSON-RPC over a Unix socket whose
-peer UID must be the workspace's agent account. Prompt bytes never travel in argv on either path.
+folder; a single-user install never reads installer layouts. Codex on Linux hides its executable, so hc reports no
+foreground for it: _hidden_codex_proc then proves the terminal's own process instead, or refuses. The gate path
+talks JSON-RPC over a Unix socket whose peer UID must be the workspace's agent account. Prompt bytes never travel in
+argv on either path.
 
 HCTransport.probe() reports identity and readiness without sending; HCTransport.deliver() sends and returns a
 Delivery. Queue claims, retries and holds stay with the caller (desk_d.DeskDaemon). desk_d re-exports this
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
+import errno
 import json
 import os
 import pwd
@@ -261,6 +264,89 @@ def _proc_exe(pid: int) -> Tuple[Optional[Tuple[str, os.stat_result]], str]:
         return None, "executable unreadable"
 
 
+PROC_ROOT = Path("/proc")  # read by the hidden Codex proof below
+
+
+def _foreground_unreported(term: Dict[str, Any]) -> bool:
+    """True only when hc names no foreground at all: absent, or a record with neither a name nor a pid."""
+    fg = term.get("foreground")
+    return fg is None or (isinstance(fg, dict) and fg.get("name") in (None, "") and fg.get("pid") is None)
+
+
+def _hidden_codex_proc(pid: int) -> Tuple[Optional[Tuple[str, str]], str]:
+    """((start time, argv[0]), "") when PID is this user's Codex hiding its executable, else (None, reason).
+
+    Codex 0.177.3 and later sets PR_SET_DUMPABLE=0 on Linux: /proc/<pid>/exe answers EACCES even to its own user, so
+    hc cannot name the foreground. status, stat, comm and cmdline stay readable, and every one must agree: all uids
+    are ours (no setuid), the process group holds the terminal's foreground, the executable is hidden (a shell's is
+    readable) and both names are codex. comm and cmdline can be set by the process itself, so a multi-user install
+    also proves the launched binary (HCTransport._verify_hidden_codex)."""
+    proc = PROC_ROOT / str(pid)
+    try:
+        uids = next((line.split()[1:] for line in (proc / "status").read_text(encoding="utf-8").splitlines()
+                     if line.startswith("Uid:")), [])
+        if len(uids) != 4 or set(uids) != {str(os.getuid())}:
+            return None, "uid check failed"
+        fields = (proc / "stat").read_text(encoding="utf-8").rpartition(")")[2].split()
+        if len(fields) < 20:
+            return None, "process stat unreadable"
+        if int(fields[2]) <= 0 or fields[2] != fields[5]:
+            return None, "not the terminal's foreground process group"
+        try:
+            os.readlink(proc / "exe")
+        except OSError as exc:
+            if exc.errno != errno.EACCES:
+                return None, "executable unreadable"
+        else:
+            return None, "executable is not hidden"
+        argv0 = (proc / "cmdline").read_bytes().split(b"\0")[0].decode("utf-8")
+        if (proc / "comm").read_bytes() != b"codex\n" or argv0.rsplit("/", 1)[-1] != "codex":
+            return None, "process is not named codex"
+        return (fields[19], argv0), ""
+    except (OSError, ValueError):
+        return None, "process unreadable"
+
+
+def _launched_program(argv: Any) -> str:
+    """The program a terminal's launch argv runs, looking through one leading env (-i, -u VAR, -- and KEY=VAL only);
+    "" when it cannot be told."""
+    if not isinstance(argv, list) or not argv or not all(isinstance(word, str) for word in argv):
+        return ""
+    words = list(argv)
+    if words[0] in ("env", "/usr/bin/env"):
+        del words[0]
+        while words and words[0].startswith("-"):
+            option = words.pop(0)
+            if option == "--":
+                break
+            if option == "-u" and words:
+                del words[0]
+            elif option != "-i":
+                return ""
+        while words and "=" in words[0]:
+            del words[0]
+    return words[0] if words else ""
+
+
+def _same_program(launched: str, running: str) -> bool:
+    """Do an absolute launch path and a process's argv[0] name the same file?"""
+    if not launched.startswith("/") or not running.startswith("/"):
+        return False
+    try:
+        return launched == running or os.path.samestat(os.stat(launched), os.stat(running))
+    except OSError:
+        return False
+
+
+def _disk_exe(path: str) -> Tuple[Optional[Tuple[str, os.stat_result]], str]:
+    """_proc_exe's answer for an executable known only by its path on disk."""
+    try:
+        resolved = Path(path).resolve(strict=True)
+        return (str(resolved), os.stat(resolved)), ""
+    except (OSError, RuntimeError, ValueError):
+        return None, "executable unreadable"
+
+
 EXE_OUTSIDE_ROOTS = "executable is outside every allowed install folder"
 
 
@@ -350,18 +436,20 @@ def _check_local_agent_exe(
     *,
     trusted_root_prefix: Optional[str] = None,
     versioned_roots: Optional[Dict[str, Tuple[Path, ...]]] = None,
+    disk_path: Optional[str] = None,
 ) -> Tuple[Optional[Tuple[str, Tuple[int, int]]], str]:
     """_verify_local_agent_exe's checks, in order, with the one that refused: (result, "") or (None, reason).
     Only EXE_OUTSIDE_ROOTS means every allowed folder was read and none holds it, every other check passed, and
     trusting the executable's own folder would let it through; an unreadable allowed folder is inconclusive.
-    Linux only (_proc_exe): the multi-user install check."""
+    Linux only (_proc_exe): the multi-user install check. disk_path judges that file by the same rules instead, for
+    a process whose own executable is hidden."""
     if app not in ALLOWED_LOCAL_APPS:
         return None, "app not allowed"
     allowed_roots = (prefixes or DEFAULT_LOCAL_AGENT_EXE_PREFIXES).get(app) or ()
     name_re = LOCAL_AGENT_EXE_BASENAME_RE.get(app)
     if not allowed_roots or name_re is None:
         return None, "no install folder allowed for this app"
-    exe_read, exe_why = _proc_exe(pid)
+    exe_read, exe_why = _proc_exe(pid) if disk_path is None else _disk_exe(disk_path)
     if exe_read is None:
         return None, exe_why
     raw_target, st_exe = exe_read
@@ -371,7 +459,7 @@ def _check_local_agent_exe(
         return None, "executable is owned by another user"
     if st_exe.st_mode & 0o002:
         return None, "executable is world-writable"
-    deleted = PROC_BACKEND == "procfs" and raw_target.endswith(" (deleted)")
+    deleted = disk_path is None and PROC_BACKEND == "procfs" and raw_target.endswith(" (deleted)")
     clean_target = raw_target[:-10] if deleted else raw_target
     try:
         target_path = Path(clean_target)
@@ -546,6 +634,7 @@ class HCTransport:
     foreground that is not a shell; with verify_local_proc, the foreground process is this user's and keeps the same
     start time through the pre-send re-check. verify_local_exe (default: a multi-user Linux install) adds the
     executable check: the foreground's binary must sit inside a reviewed install folder under its app's name.
+    A Codex whose foreground hc cannot report passes only through _verify_hidden_codex; unknown is never accepted.
     single_user only picks the route; a scheduled wake or rescue that copies this transport keeps its trust model.
     """
 
@@ -671,6 +760,14 @@ class HCTransport:
         app = normalize_local_app(status_obj.get("app"))
         if app not in self.local_apps:
             return None, ("error", f"unverified agent app={app if re.fullmatch(r'[a-z][a-z0-9_-]{0,31}', app) else 'unknown'}")
+        term_pid = term.get("pid")
+        if (PROC_BACKEND == "procfs" and app == "codex" and self.verify_local_proc and _foreground_unreported(term)
+                and type(term_pid) is int and term_pid > 1):
+            proven, err = self._verify_hidden_codex(term_pid, term.get("argv"))
+            refusal = self._readiness_refusal(app, "", state, oldest_age_sec) if proven and require_ready else None
+            if proven is None or refusal is not None:
+                return None, refusal or err
+            return (addr, *proven, app, state), ("ok", "")
         allowed_comms = ALLOWED_LOCAL_COMMS_BY_APP[app]
         versioned = (VERSIONED_LOCAL_AGENT_EXE_ROOTS if self.versioned_exe_roots is None
                      else self.versioned_exe_roots).get(app) if self.verify_local_exe else None
@@ -716,6 +813,30 @@ class HCTransport:
             if refusal is not None:
                 return None, refusal
         return (addr, fg_pid, fg_start, exe_path, exe_id, app, state), ("ok", "")
+
+    def _verify_hidden_codex(self, pid: int, launch_argv: Any) -> Tuple[
+            Optional[Tuple[int, str, Optional[str], Optional[Tuple[int, int]]]], Tuple[str, str]]:
+        """((pid, start time, executable, its id), ("ok", "")) for a terminal whose own process is a Codex that hides
+        its executable, else (None, refusal). With verify_local_exe, hc's launch argv must name the running binary and
+        that file must pass the same install rules as a readable one."""
+        seen, why = _hidden_codex_proc(pid)
+        if seen is None:
+            return None, ("error", f"unverified foreground=unknown for app=codex: pid {pid} {why}")
+        exe_path: Optional[str] = None
+        exe_id: Optional[Tuple[int, int]] = None
+        if self.verify_local_exe:
+            launched = _launched_program(launch_argv)
+            exe_res, why = (_check_local_agent_exe(pid, "codex", self.local_exe_prefixes,
+                                                   trusted_root_prefix=self.trusted_root_prefix,
+                                                   versioned_roots=self.versioned_exe_roots, disk_path=launched)
+                            if _same_program(launched, seen[1]) else
+                            (None, "the terminal's launch command does not name the running executable"))
+            if exe_res is None:
+                return None, ("error", f"foreground pid {pid} executable failed verification for codex: {why}")
+            exe_path, exe_id = exe_res
+        if _hidden_codex_proc(pid)[0] != seen:
+            return None, ("error", f"foreground pid {pid} changed during verification")
+        return (pid, seen[0], exe_path, exe_id), ("ok", "")
 
     @staticmethod
     def _readiness_refusal(app: str, fg_name: str, state: str, oldest_age_sec: float) -> Optional[Tuple[str, str]]:

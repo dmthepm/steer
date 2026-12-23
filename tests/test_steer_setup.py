@@ -985,6 +985,55 @@ class RemoteClientAndOneStepUpdateTests(SetupTestBase):
         self.assertTrue(any("restart each running agent" in n for n in first["next"]))
         self.assertFalse(any("restart each running agent" in n for n in again["next"]))  # nothing changed, nothing to do
 
+    def assert_hooks_only(self, env, **flags) -> None:
+        with mock.patch("builtins.input", side_effect=AssertionError("asked a question")):
+            res = self.init(env, **flags)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["steps"][0]["id"], "client")
+        self.assertLessEqual({s["id"] for s in res["steps"]}, {"client", "herdr.recovery"})
+        self.assertTrue((self.home / ".local/bin/hc-osc7577").is_file())
+        for path in (self.paths.config, self.paths.token, self.home / ".local/bin/steer", self.paths.state_dir):
+            self.assertFalse(os.path.lexists(path), path)
+        self.assertNotIn("steer doctor --phase core", res["next"])
+        self.assertFalse(any("host-pressure" in n for n in res["next"]))
+
+    def test_recovery_on_a_client_account_installs_only_the_hook(self) -> None:
+        release = Path(self.tmp.name) / "release"
+        release.symlink_to(ROOT)  # the shared release this account runs from
+        for label, make in (("remote laptop", self.client_env),
+                            ("shared release", lambda **kw: self.make_env(shared_release_dir=release, **kw))):
+            with self.subTest(account=label):
+                self.assert_hooks_only(make(interactive=True), herdr_recovery=True)
+                self.assert_hooks_only(make(), herdr_recovery=True)  # a rerun stays a client
+                shutil.rmtree(self.home)
+                self.home.mkdir(mode=0o755)
+        with mock.patch.object(steer_cli, "resolve_caller_identity", return_value=("shop-agent", "shop")):
+            self.assert_hooks_only(self.make_env(), herdr_recovery=True)
+
+    def test_a_first_single_user_init_with_recovery_still_creates_the_install(self) -> None:
+        res = self.init(herdr_recovery=True)
+        self.assertNotIn("client", {s["id"] for s in res["steps"]})
+        for path in (self.paths.config, self.paths.token, self.home / ".local/bin/steer", self.home / ".local/bin/hc-osc7577"):
+            self.assertTrue(os.path.lexists(path), path)
+
+    def test_a_setup_flag_or_a_local_install_is_never_a_hooks_only_client(self) -> None:
+        def client(**flags):
+            return steer_setup._hooks_only_client(_init_args(**flags), self.client_env())
+        for flag in ("herdr_recovery", "herdr_mods", "herdr_skill"):
+            self.assertTrue(client(**{flag: True}), flag)
+        self.assertFalse(client(), "a plain init sets this account up")
+        for flags in (dict(service=True), dict(workspace=["ops"]), dict(owner_name="Sam"), dict(copy_token=True),
+                      dict(vapid_contact="mailto:ops@example.com"), dict(host_pressure=True)):
+            with self.subTest(flags=flags):
+                self.assertFalse(client(herdr_recovery=True, **flags))
+        for marker in (self.paths.db, self.paths.config, self.paths.systemd_dir / steer_setup.SYSTEMD_DECK_UNIT,
+                       self.paths.launchd_dir / f"{steer_setup.LAUNCHD_DECK_LABEL}.plist"):
+            with self.subTest(marker=marker.name):
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_text("")
+                self.assertFalse(client(herdr_recovery=True))
+                marker.unlink()
+
 
 class DoctorExposePhoneHerdrTests(SetupTestBase):
     def _ts_run(self, serve):
@@ -1688,6 +1737,48 @@ class DoctorSkillsSyncTests(SetupTestBase):
         self.assertIn("steer-card missing", c["detail"])
         self.assertIn("steer-visual stale (sha256 ", c["detail"])
         self.assertIn("~/.agents/skills", c["fix"])
+
+    def _link_release(self):
+        """Install every skill as a symlink into a shared release reached through its own `current` symlink."""
+        release = Path(self.tmp.name) / "releases/v1"
+        shutil.copytree(self.repo / "skills", release / "skills")
+        current = Path(self.tmp.name) / "current"
+        current.symlink_to(release)
+        self.installed.mkdir(parents=True)
+        for name in ("steer-card", "steer-visual"):
+            (self.installed / name).symlink_to(current / "skills" / name)
+        return release, self.make_env(shared_release_dir=current)
+
+    def test_a_symlink_to_the_same_skill_in_the_shared_release_passes(self) -> None:
+        release, env = self._link_release()
+        self.assertEqual(steer_setup.check_skills_sync(env)["status"], "pass")
+        (release / "skills/steer-card/SKILL.md").write_text("older\n")
+        self.assertIn("steer-card stale", steer_setup.check_skills_sync(env)["detail"])
+
+    def test_any_other_skill_symlink_warns(self) -> None:
+        release, env = self._link_release()
+        link = self.installed / "steer-card"
+        copy = Path(self.tmp.name) / "copy/steer-card"
+        shutil.copytree(self.repo / "skills/steer-card", copy)
+        shutil.copytree(copy, release / "skills/steer-extra")
+        for label, target in (("outside", copy), ("the checkout itself", self.repo / "skills/steer-card"),
+                              ("another folder of the release", release / "skills/steer-extra"),
+                              ("dangling", release / "skills/none"), ("loop", link)):
+            with self.subTest(target=label):
+                link.unlink()
+                link.symlink_to(target)
+                c = steer_setup.check_skills_sync(env)
+                self.assertEqual(c["status"], "warn")
+                self.assertIn("steer-card missing", c["detail"])
+        link.unlink()
+        link.symlink_to(release / "skills/steer-card")
+        self.assertEqual(steer_setup.check_skills_sync(env)["status"], "pass")
+        self.assertEqual(steer_setup.check_skills_sync(self.make_env())["status"], "warn", "no shared release here")
+        (release / "skills/steer-card/notes.md").symlink_to(copy / "SKILL.md")  # a link inside the skill
+        self.assertIn("steer-card missing", steer_setup.check_skills_sync(env)["detail"])
+        shutil.rmtree(release / "skills/steer-card")
+        (release / "skills/steer-card").symlink_to(copy)  # the release's own folder leads outside
+        self.assertIn("steer-card missing", steer_setup.check_skills_sync(env)["detail"])
 
 
 class DoctorSharedReleaseTests(SetupTestBase):

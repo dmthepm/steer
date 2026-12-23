@@ -912,13 +912,18 @@ def _saved_vapid_contact(paths: "Paths") -> Optional[str]:
         return None
 
 
+def _serves_steer_here(env: Env) -> bool:
+    """Whether this account has a desk database or a Deck service file."""
+    return any(_lstat(p) is not None for p in (
+        env.paths.db, env.paths.systemd_dir / SYSTEMD_DECK_UNIT, env.paths.launchd_dir / f"{LAUNCHD_DECK_LABEL}.plist"))
+
+
 def is_remote_client(env: Env) -> bool:
     """True when this computer only controls a Steer that runs elsewhere: its Herdr app points at another machine's
     Steer, and nothing here serves one (no desk database, no Deck service). Any doubt means it is not a client."""
     import steer_cli
 
-    served_here = (env.paths.db, env.paths.systemd_dir / SYSTEMD_DECK_UNIT, env.paths.launchd_dir / f"{LAUNCHD_DECK_LABEL}.plist")
-    if any(_lstat(p) is not None for p in served_here):
+    if _serves_steer_here(env):
         return False
     try:
         home = env.herdr_app_home or steer_cli.default_herdr_app_home(environ=env.environ, home=env.paths.home)
@@ -926,6 +931,46 @@ def is_remote_client(env: Env) -> bool:
         return bool(url) and not steer_cli.validate_remote_url(str(url))["is_loopback"]
     except Exception:  # an unreadable or unsafe profile proves nothing
         return False
+
+
+def _hooks_only_client(args: argparse.Namespace, env: Env) -> bool:
+    """True when init was asked only for Herdr hooks, mods or the skill, on an account that uses a Steer served elsewhere:
+    a remote laptop, or a workspace account on the shared release or behind the gate. Nothing of a single-user install
+    belongs there: a steer.config.json would replace the shared one and a steer link would pin one version."""
+    import steer_cli
+
+    if not any(getattr(args, name, False) for name in ("herdr_recovery", "herdr_mods", "herdr_skill")):
+        return False
+    if any(getattr(args, name, None) for name in ("service", "workspace", "owner_name", "copy_token", "host_pressure")) \
+            or getattr(args, "vapid_contact", None) is not None:
+        return False
+    if _serves_steer_here(env) or _lstat(env.paths.config) is not None:
+        return False
+    return (is_remote_client(env) or _same_dir(env.paths.repo_dir, env.shared_release_dir)
+            or steer_cli.resolve_caller_identity()[1] is not None)
+
+
+def _init_herdr(args: argparse.Namespace, env: Env, cfg: Optional[Dict[str, Any]], *,
+                skip_recovery: bool) -> Tuple[List[Dict[str, str]], List[str]]:
+    """Install the Herdr parts init was asked for: (steps, next steps)."""
+    steps: List[Dict[str, str]] = []
+    next_steps: List[str] = []
+    if getattr(args, "herdr_mods", False):
+        steps.extend(install_herdr_mods(env))
+    if getattr(args, "herdr_skill", False):
+        steps.extend(install_herdr_core_skill(env, cfg))
+    if skip_recovery:
+        steps.append({"id": "herdr.recovery", "action": "skipped", "detail": f"not needed on {env.system}: the hook is Linux-only"})
+    elif getattr(args, "herdr_recovery", False):
+        import herdr_recovery
+        installed = herdr_recovery.install(env)
+        steps.extend(installed)
+        if any(s["action"] in ("created", "updated", "mode fixed") for s in installed):
+            next_steps.append("Codex: approve the new hc-osc7577 hook in Codex's hook-trust prompt (hooks feature on)")
+            next_steps.append("restart each running agent once (its next session start registers it); nothing was restarted")
+    if getattr(args, "herdr_mods", False) or getattr(args, "herdr_skill", False) or getattr(args, "herdr_recovery", False):
+        next_steps.append("steer doctor --phase herdr")
+    return steps, next_steps
 
 
 def _host_pressure_chosen(env: Env) -> bool:
@@ -960,8 +1005,9 @@ def offer_host_pressure(args: argparse.Namespace, env: Env) -> Optional[bool]:
 def run_init(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
     paths = env.paths
     contact = getattr(args, "vapid_contact", None)
+    hooks_only = _hooks_only_client(args, env)
     # A saved contact that already validates is kept without asking; --vapid-contact still replaces it.
-    if contact is None and env.interactive and not getattr(args, "json", False) and not _saved_vapid_contact(paths):
+    if contact is None and not hooks_only and env.interactive and not getattr(args, "json", False) and not _saved_vapid_contact(paths):
         contact = input("VAPID contact (mailto:ops@example.com or https://example.com; blank to keep): ").strip() or None
     if contact is not None:
         try:
@@ -980,6 +1026,14 @@ def run_init(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
     if getattr(args, "herdr_recovery", False) and env.system != "Linux" and not skip_recovery:
         import herdr_recovery  # refused before anything is written
         raise SetupError("herdr recovery: " + herdr_recovery.LINUX_ONLY.format(system=env.system))
+
+    if hooks_only:
+        steps, next_steps = _init_herdr(args, env, None, skip_recovery=skip_recovery)
+        steps.insert(0, {"id": "client", "action": "skipped",
+                         "detail": "this account uses a Steer that runs elsewhere: no config, token or steer link created"})
+        if is_remote_client(env):
+            next_steps.append("steer doctor --phase remote")
+        return {"ok": True, "steps": steps, "next": next_steps, "port": port}
 
     wt = inside_git_worktree(paths.state_dir.parent if not paths.state_dir.exists() else paths.state_dir)
     if wt is not None:
@@ -1086,21 +1140,9 @@ def run_init(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
             write_text_atomic(p, text, 0o644)
             steps.append({"id": "service", "action": "updated" if old is not None else "created", "detail": paths.show(p)})
         next_steps.extend(service_enable_commands(env))
-    if getattr(args, "herdr_mods", False):
-        steps.extend(install_herdr_mods(env))
-    if getattr(args, "herdr_skill", False):
-        steps.extend(install_herdr_core_skill(env, cfg))
-    if skip_recovery:
-        steps.append({"id": "herdr.recovery", "action": "skipped", "detail": f"not needed on {env.system}: the hook is Linux-only"})
-    elif getattr(args, "herdr_recovery", False):
-        import herdr_recovery
-        installed = herdr_recovery.install(env)
-        steps.extend(installed)
-        if any(s["action"] in ("created", "updated", "mode fixed") for s in installed):
-            next_steps.append("Codex: approve the new hc-osc7577 hook in Codex's hook-trust prompt (hooks feature on)")
-            next_steps.append("restart each running agent once (its next session start registers it); nothing was restarted")
-    if getattr(args, "herdr_mods", False) or getattr(args, "herdr_skill", False) or getattr(args, "herdr_recovery", False):
-        next_steps.append("steer doctor --phase herdr")
+    herdr_steps, herdr_next = _init_herdr(args, env, cfg, skip_recovery=skip_recovery)
+    steps.extend(herdr_steps)
+    next_steps.extend(herdr_next)
 
     watch = offer_host_pressure(args, env)
     if watch is not None:
@@ -1730,6 +1772,20 @@ def _skill_sha256(p: Path) -> Optional[str]:
         return None
 
 
+def _installed_skill_dir(env: Env, name: str) -> Path:
+    """The installed copy of a skill. A symlink is followed only when it lands exactly on that skill's own folder inside
+    the shared release (check_shared_release verifies its content); any other link stays one, which reads as missing."""
+    installed = env.paths.home / ".agents/skills" / name
+    if installed.is_symlink():
+        try:
+            target = installed.resolve(strict=True)
+            if target == env.shared_release_dir.resolve(strict=True) / "skills" / name:
+                return target
+        except (OSError, RuntimeError):  # Python 3.11/3.12 raise RuntimeError on a symlink loop
+            pass
+    return installed
+
+
 def check_skills_sync(env: Env) -> Optional[Dict[str, str]]:
     """Compare every bundled skill and its references with installed agent copies."""
     canon_dir = env.paths.repo_dir / "skills"
@@ -1742,7 +1798,7 @@ def check_skills_sync(env: Env) -> Optional[Dict[str, str]]:
         want = _skill_tree_sha256(canon_dir / name)
         if want is None:
             continue
-        have = _skill_tree_sha256(installed_dir / name)
+        have = _skill_tree_sha256(_installed_skill_dir(env, name))
         if have is None:
             drift.append(f"{name} missing")
         elif have != want:

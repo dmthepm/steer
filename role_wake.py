@@ -200,6 +200,9 @@ def incident_card(role: Dict[str, Any], episode: Dict[str, Any], now: float) -> 
     tried = {"sent": f"{episode.get('rescuer') or 'The recovery agent'} was asked once; no progress within ten minutes",
              "failed": "the recovery request could not be delivered"}.get(
                  str(episode.get("recovery")), str(episode.get("recovery_note") or "no recovery agent was available"))
+    # Only a confirmed delivery may be called sent.
+    woke = {"delivered": "sent once, no progress",
+            "uncertain": "delivery unconfirmed, no progress"}.get(str(episode.get("last_result")), "could not be delivered")
     return {
         "kind": "question",
         "subject": f"{name} hasn’t resumed",
@@ -214,7 +217,7 @@ def incident_card(role: Dict[str, Any], episode: Dict[str, Any], now: float) -> 
             f"- Next action: {_plain(checkpoint.get('next action'))}",
             "",
             "## What Steer tried",
-            "- Silent wake: sent once, no progress",
+            f"- Silent wake: {woke}",
             f"- Recovery: {tried}",
         ]),
         "options": [

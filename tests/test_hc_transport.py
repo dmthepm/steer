@@ -2,9 +2,11 @@
 import copy
 import ctypes
 import datetime as dt
+import errno
 import json
 import os
 from pathlib import Path
+import pty
 import shutil
 import socket
 import stat
@@ -24,6 +26,7 @@ if str(ROOT) not in sys.path:
 import desk_d
 import hc_transport
 import steer_paths
+import steer_guards
 import steer_setup
 
 requires_proc = unittest.skipUnless(
@@ -358,6 +361,310 @@ class SingleUserRouteTests(unittest.TestCase):
         ):
             with self.subTest(reply=label):
                 self.assertEqual(self.reply(body), "uncertain")
+
+
+class HiddenCodex:
+    """A fake /proc and install folder for a Codex that hides its executable (PR_SET_DUMPABLE=0), and hc's report of it:
+    a pid and a launch argv, no foreground. Tests change one fact at a time."""
+
+    PID = 4242
+
+    def __init__(self, test, *, name="ops-orchestrator"):
+        tmp = tempfile.TemporaryDirectory()
+        test.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.install = self.base / "install"
+        self.exe = self.program(self.install / "0.177.3/bin/codex")
+        self.name = name
+        self.exe_links = {}  # pid -> a readable /proc/<pid>/exe target, else EACCES
+        self.process()
+        readlink = os.readlink
+
+        def fake_readlink(path, *args, **kwargs):
+            p = Path(os.fsdecode(path))
+            if p.name == "exe" and p.parent.parent == self.base / "proc":
+                if p.parent.name in self.exe_links:
+                    return self.exe_links[p.parent.name]
+                raise PermissionError(errno.EACCES, "Permission denied", str(p))
+            return readlink(path, *args, **kwargs)
+
+        for patcher in (mock.patch.object(hc_transport, "PROC_BACKEND", "procfs"),
+                        mock.patch.object(hc_transport, "PROC_ROOT", self.base / "proc"),
+                        mock.patch.object(hc_transport.os, "readlink", fake_readlink)):
+            patcher.start()
+            test.addCleanup(patcher.stop)
+
+    @staticmethod
+    def program(path, mode=0o755):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"binary")
+        path.chmod(mode)
+        return path
+
+    def process(self, *, pid=PID, uids=None, pgrp=PID, tpgid=PID, start="777", comm="codex", argv0=None):
+        proc = self.base / "proc" / str(pid)
+        proc.mkdir(parents=True, exist_ok=True)
+        me = os.getuid()
+        (proc / "status").write_text("Name:\tcodex\nUid:\t" + "\t".join(map(str, uids or (me,) * 4)) + "\n")
+        rest = ["S", "1", pgrp, pgrp, "34816", tpgid, *["0"] * 13, start, "0"]
+        (proc / "stat").write_text(f"{pid} ({comm}) " + " ".join(map(str, rest)) + "\n")
+        (proc / "comm").write_text(comm + "\n")
+        (proc / "cmdline").write_bytes((str(self.exe) if argv0 is None else argv0).encode() + b"\0-m\0gpt\0")
+
+    def term(self, *, state="done", **fields):
+        term = copy.deepcopy(FIXTURE)
+        term.update(name=self.name, pid=self.PID, foreground=None, status={"app": "codex", "state": state, "msg": ""},
+                    argv=["/usr/bin/env", "-u", "OPENAI_API_KEY", "-i", "--", "LANG=C", str(self.exe), "-m", "gpt"])
+        term.update(fields)
+        return term
+
+    def transport(self, *, single_user=False, **kw):
+        kw.setdefault("local_exe_prefixes", {"codex": (self.install,)})
+        return hc_transport.HCTransport(single_user=single_user, verify_local_exe=not single_user,
+                                        trusted_root_prefix=kw.pop("trusted_root_prefix", ""), **kw)
+
+
+class HiddenCodexTests(unittest.TestCase):
+    """hc reports no foreground for a Codex that hides its executable. Unknown is never accepted: the terminal's own
+    process must prove itself, or nothing is sent."""
+
+    def setUp(self):
+        self.codex = HiddenCodex(self)
+
+    def deliver(self, transport, *terms):
+        fake = FakeHC(terms)
+        with mock.patch.object(hc_transport.subprocess, "run", fake):
+            return transport.deliver(LOCAL, "ops-orchestrator", "Check the queue"), fake
+
+    def refused(self, reason, *, single_user=False, transport=None, **fields):
+        transport = transport or self.codex.transport(single_user=single_user)
+        result, fake = self.deliver(transport, self.codex.term(**fields))
+        self.assertEqual((result.status, fake.sends), ("error", []))
+        self.assertIn(reason, result.detail)
+        with mock.patch.object(hc_transport.subprocess, "run", FakeHC([self.codex.term(**fields)])):
+            self.assertFalse(transport.probe(LOCAL, "ops-orchestrator").reachable)
+
+    def test_probe_guard_and_delivery_accept_a_proven_codex(self):
+        st = self.codex.exe.stat()
+        for single_user, exe in ((False, (str(self.codex.exe), (st.st_dev, st.st_ino))), (True, (None, None))):
+            for state in ("done", "idle"):
+                with self.subTest(single_user=single_user, state=state):
+                    transport = self.codex.transport(single_user=single_user)
+                    term = self.codex.term(state=state)
+                    with mock.patch.object(hc_transport.subprocess, "run", FakeHC([term])):
+                        result = transport.probe(LOCAL, "ops-orchestrator")
+                        found = steer_guards.verified_local(transport, "ops-orchestrator",
+                                                            {"address": "t1", "app": "codex", "state": state})
+                    self.assertEqual((result.reachable, result.ready, result.status), (True, True, "ready"))
+                    ident = result.identity
+                    self.assertEqual((ident.app, ident.pid, ident.process_start, ident.exe_path, ident.exe_id),
+                                     ("codex", 4242, "777", *exe))
+                    self.assertEqual(found, {"address": "t1", "app": "codex", "pid": 4242, "start": "777", "created_ms": 0})
+                    sent, fake = self.deliver(transport, term)
+                    self.assertEqual(sent, ("delivered", "t1"))
+                    self.assertEqual(fake.gets, ["ops-orchestrator", "t1"], "verified again just before the send")
+                    self.assertEqual(len(fake.sends), 1)
+
+    def test_readiness_still_applies(self):
+        for state, want in (("working", "busy"), ("blocked", "error")):
+            with self.subTest(state=state):
+                result, fake = self.deliver(self.codex.transport(), self.codex.term(state=state))
+                self.assertEqual((result.status, fake.sends), (want, []))
+
+    def test_a_process_that_is_not_a_hidden_foreground_codex_of_ours_is_refused(self):
+        me, other = os.getuid(), os.getuid() + 1
+        cases = (
+            ("foreign uid", "uid check failed", dict(uids=(other,) * 4)),
+            ("setuid effective", "uid check failed", dict(uids=(me, 0, me, me))),
+            ("setuid saved", "uid check failed", dict(uids=(me, me, 0, me))),
+            ("foreign real", "uid check failed", dict(uids=(other, me, me, me))),
+            ("foreground shell", "not the terminal's foreground", dict(tpgid=5151)),
+            ("no terminal", "not the terminal's foreground", dict(tpgid=-1)),
+            ("no group", "not the terminal's foreground", dict(pgrp=0, tpgid=0)),
+            ("wrong comm", "not named codex", dict(comm="bash")),
+            ("longer comm", "not named codex", dict(comm="codex-helper")),
+            ("wrong argv0", "not named codex", dict(argv0="/bin/bash")),
+            ("similar argv0", "not named codex", dict(argv0="/x/codex.sh")),
+            ("empty argv0", "not named codex", dict(argv0="")),
+        )
+        for single_user in (False, True):
+            for label, reason, facts in cases:
+                with self.subTest(case=label, single_user=single_user):
+                    self.codex.process(**facts)
+                    self.refused(reason, single_user=single_user)
+
+    def test_only_a_permission_error_means_hidden(self):
+        self.codex.exe_links["4242"] = str(self.codex.exe)
+        for single_user in (False, True):
+            self.refused("executable is not hidden", single_user=single_user)
+        self.codex.exe_links.clear()
+        for err in (errno.ENOENT, errno.EPERM):
+            with mock.patch.object(hc_transport.os, "readlink", side_effect=OSError(err, "x")):
+                self.assertEqual(hc_transport._hidden_codex_proc(4242), (None, "executable unreadable"))
+        shutil.rmtree(self.codex.base / "proc/4242")
+        self.refused("process unreadable")
+
+    def test_only_codex_with_no_reported_foreground_takes_the_fallback(self):
+        proof = mock.patch.object(hc_transport, "_hidden_codex_proc", side_effect=AssertionError("fallback used"))
+        with proof:
+            for app in ("claude-code", "antigravity"):
+                self.refused("unverified foreground=unknown", status={"app": app, "state": "done"})
+            for foreground in ({"name": "bash", "pid": 4242}, {"name": "", "pid": 4242}, {"name": "bash"}, "bash", []):
+                for single_user in (False, True):
+                    with self.subTest(foreground=foreground, single_user=single_user):
+                        self.refused("unverified foreground=", single_user=single_user, foreground=foreground)
+            for pid in (None, 0, 1, -5, True, "4242", 4242.0):
+                with self.subTest(pid=pid):
+                    self.refused("unverified foreground=unknown", pid=pid)
+            self.refused("unverified foreground=unknown", transport=self.codex.transport(verify_local_proc=False))
+            with mock.patch.object(hc_transport, "PROC_BACKEND", "libproc"):
+                self.refused("unverified foreground=unknown")
+
+    def test_a_multi_user_install_proves_the_launched_binary(self):
+        outside = self.codex.program(self.codex.base / "elsewhere/codex")
+        writable = self.codex.program(self.codex.install / "0.177.4/bin/codex", mode=0o757)
+        plain = self.codex.program(self.codex.install / "0.177.5/bin/codex", mode=0o644)
+        renamed = self.codex.program(self.codex.install / "other")
+        alias = self.codex.base / "codex"
+        alias.symlink_to(renamed)
+        prefix = "executable failed verification for codex: "
+        for label, exe, reason in (("outside", outside, hc_transport.EXE_OUTSIDE_ROOTS),
+                                   ("world-writable", writable, "executable is world-writable"),
+                                   ("not executable", plain, "executable is not a regular executable file"),
+                                   ("another program", alias, "executable name is not codex"),
+                                   ("missing", self.codex.install / "gone/codex", "executable unreadable")):
+            with self.subTest(binary=label):
+                self.codex.process(argv0=str(exe))
+                self.refused(prefix + reason, argv=["env", str(exe)])
+        self.codex.process()
+        if os.getuid() != 0:
+            self.refused(prefix + "executable under the trusted root must be root's",
+                         transport=self.codex.transport(trusted_root_prefix=str(self.codex.base)))
+
+    def test_the_launch_command_must_name_the_running_binary(self):
+        exe, other = str(self.codex.exe), str(self.codex.program(self.codex.install / "0.170.0/bin/codex"))
+        reason = "launch command does not name the running executable"
+        for argv in (["/bin/bash"], ["codex"], [other], ["env", other], ["env", "-S", exe], ["env", "--split-string", exe],
+                     ["env", "-u"], ["env"], [], None, exe, ["/bin/sh", "-c", exe], [exe, 7]):
+            with self.subTest(argv=argv):
+                self.refused(reason, argv=argv)
+        self.codex.process(argv0="codex")
+        for argv in (["codex"], [exe]):  # a bare name proves no file
+            self.refused(reason, argv=argv)
+        self.codex.process()
+        for argv in ([exe], ["env", exe], ["env", "A=b", "C=", exe], ["/usr/bin/env", "-u", "A", "--", exe]):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.deliver(self.codex.transport(), self.codex.term(argv=argv))[0].status, "delivered")
+        link = self.codex.base / "bin/codex"
+        link.parent.mkdir()
+        link.symlink_to(self.codex.exe)  # another path to the very same file
+        self.assertEqual(self.deliver(self.codex.transport(), self.codex.term(argv=[str(link)]))[0].status, "delivered")
+
+    def test_a_process_that_changes_during_the_check_is_refused(self):
+        real = hc_transport._hidden_codex_proc
+        for label, change in (("pid reuse", lambda: self.codex.process(start="778")),
+                              ("foreground shell", lambda: self.codex.process(tpgid=5151)),
+                              ("new program", lambda: self.codex.exe_links.update({"4242": "/bin/bash"}))):
+            with self.subTest(change=label):
+                self.codex.process()
+                self.codex.exe_links.clear()
+
+                def once(pid):
+                    seen = real(pid)
+                    change()
+                    return seen
+                with mock.patch.object(hc_transport, "_hidden_codex_proc", side_effect=once):
+                    binding, err = self.codex.transport()._verify_local_term("ops-orchestrator", self.codex.term(),
+                                                                             oldest_age_sec=0)
+                self.assertIsNone(binding)
+                self.assertEqual(err, ("error", "foreground pid 4242 changed during verification"))
+
+    def test_a_swap_between_the_check_and_the_send_is_refused(self):
+        self.codex.process(pid=5151, pgrp=5151, tpgid=5151)
+        term = self.codex.term()
+        shell = self.codex.term(foreground={"name": "bash", "pid": 5151, "argv": ["bash"], "cwd": "/tmp"})
+        cases = (
+            ("pid reuse", term, dict(start="778"), "busy", "binding changed before send"),
+            ("shell unseen by hc", term, dict(tpgid=5151), "error", "not the terminal's foreground"),
+            ("shell reported by hc", shell, {}, "error", "unverified foreground=bash"),
+            ("other process", self.codex.term(pid=5151), {}, "busy", "binding changed before send"),
+        )
+        for single_user in (False, True):
+            for label, fresh, facts, status, reason in cases:
+                with self.subTest(swap=label, single_user=single_user):
+                    self.codex.process()
+                    fake = FakeHC([term, fresh])
+
+                    def run(argv, **kwargs):
+                        if argv[1] == "get" and fake.gets:
+                            self.codex.process(**facts)
+                        return fake(argv, **kwargs)
+                    with mock.patch.object(hc_transport.subprocess, "run", run):
+                        result = self.codex.transport(single_user=single_user).deliver(LOCAL, "ops-orchestrator", "x")
+                    self.assertEqual((result.status, fake.sends), (status, []))
+                    self.assertIn(reason, result.detail)
+
+
+@requires_procfs_exe
+class HiddenCodexProcessTests(unittest.TestCase):
+    """The same proof against real processes and the real /proc."""
+
+    @classmethod
+    def setUpClass(cls):
+        compiler = shutil.which("cc")
+        if not compiler:
+            raise unittest.SkipTest("the hidden agent fixture needs a C compiler")
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.install = Path(tmp.name).resolve()
+        cls.exe = cls.install / "codex"
+        subprocess.run([compiler, "-x", "c", "-o", str(cls.exe), "-"], check=True, capture_output=True, text=True,
+                       input="#include <sys/prctl.h>\n#include <unistd.h>\n"
+                             "int main(int c, char **v) { if (c < 2) prctl(PR_SET_DUMPABLE, 0); write(1, \"up\", 2);"
+                             " for (;;) pause(); }\n")
+        cls.exe.chmod(0o755)
+
+    def spawn(self, *argv):
+        pid, fd = pty.fork()
+        if pid == 0:
+            try:
+                os.execv(argv[0], argv)
+            finally:
+                os._exit(127)
+
+        def stop():
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+            os.close(fd)
+        self.addCleanup(stop)
+        self.assertEqual(os.read(fd, 2), b"up")
+        return pid
+
+    def verify(self, pid, argv, single_user=False):
+        term = copy.deepcopy(FIXTURE)
+        term.update(pid=pid, argv=list(argv), foreground=None, status={"app": "codex", "state": "done"})
+        transport = hc_transport.HCTransport(single_user=single_user, verify_local_exe=not single_user,
+                                             local_exe_prefixes={"codex": (self.install,)}, trusted_root_prefix="")
+        return transport._verify_local_term("ops-orchestrator", term, oldest_age_sec=0)
+
+    def test_a_real_hidden_process_passes_and_a_readable_or_background_one_does_not(self):
+        launch = ("/usr/bin/env", "-u", "OPENAI_API_KEY", str(self.exe))
+        pid = self.spawn(*launch)
+        try:
+            os.readlink(f"/proc/{pid}/exe")
+        except PermissionError:
+            pass
+        else:
+            self.skipTest("this user can read a non-dumpable process")
+        start = hc_transport._proc_uid_and_start(pid)[1]
+        self.assertEqual(self.verify(pid, launch)[0][:4], ("t1", pid, start, str(self.exe)))
+        self.assertEqual(self.verify(pid, launch, single_user=True)[0][:4], ("t1", pid, start, None))
+        readable = self.spawn(str(self.exe), "readable")
+        self.assertIn("executable is not hidden", self.verify(readable, [str(self.exe)])[1][1])
+        background = subprocess.Popen([str(self.exe)], stdout=subprocess.PIPE, start_new_session=True)
+        self.addCleanup(lambda: (background.kill(), background.wait(timeout=5), background.stdout.close()))
+        self.assertEqual(background.stdout.read(2), b"up")
+        self.assertIn("not the terminal's foreground", self.verify(background.pid, [str(self.exe)])[1][1])
 
 
 class GateRouteTests(unittest.TestCase):

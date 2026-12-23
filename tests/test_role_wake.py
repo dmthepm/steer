@@ -1,12 +1,14 @@
 """The silent wake's recovery request leaves a tamper-evident rescue record on the role's episode."""
 from __future__ import annotations
 
+import datetime as dt
 import math
 import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -14,10 +16,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import desk_d
+import hc_transport
 import role_contract
 import role_wake
 import steer_guards
 import steer_presets
+from test_hc_transport import FakeHC, HiddenCodex
 from test_role_contract import CONFIG, ROLE, T0, stamp, write_role
 
 RESCUER = "ops-rescuer"
@@ -182,6 +186,80 @@ class RescueRecordTests(unittest.TestCase):
             self.assertNotIn(name, fresh)
         self.assertEqual(role_wake._fresh({"progress": 1.0}, 2.0, hold_until=3.0),
                          {"seen_at": 2.0, "idle_sec": 0.0, "progress": 1.0, "hold_until": 3.0})
+
+
+class IncidentWordingTests(unittest.TestCase):
+    def test_only_a_confirmed_wake_is_called_sent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            write_role(Path(tmp))
+            role = role_contract.read_role(Path(tmp), ROLE)
+        failed = "- Silent wake: could not be delivered"
+        for result, line in (("delivered", "- Silent wake: sent once, no progress"),
+                             ("uncertain", "- Silent wake: delivery unconfirmed, no progress"),
+                             ("failed", failed), ("held", failed), ("missed", failed), ("dismissed", failed), (None, failed)):
+            with self.subTest(last_result=result):
+                context = role_wake.incident_card(role, {"last_result": result, "recovery": "failed"}, T0)["context"]
+                self.assertEqual([ln for ln in context.splitlines() if ln.startswith("- Silent wake")], [line])
+        self.assertIn(failed, role_wake.incident_card(role, {}, T0)["context"])
+
+
+class HiddenCodexWakeTests(unittest.TestCase):
+    """The whole ladder against a Codex that hides its executable: only hc and /proc are faked."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name).resolve() / "desk.db"
+        self.root = Path(tmp.name).resolve() / "roles"
+        self.codex = HiddenCodex(self, name=ROLE)
+        self.now = T0
+        self.drain = desk_d.DeskDaemon(self.path, transport=self.codex.transport(),
+                                       now_fn=lambda: dt.datetime.fromtimestamp(self.now, dt.timezone.utc))
+        self.addCleanup(self.drain.close)
+        for patcher in (mock.patch.object(steer_presets, "preset_timezone", return_value="UTC"),
+                        mock.patch.dict(os.environ, {role_contract.ROLES_ENV: str(self.root)}),
+                        mock.patch.object(desk_d.DeskDaemon, "scheduled_wake_config_fn", staticmethod(lambda: CONFIG))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        write_role(self.root)
+
+    def tick(self, minutes: float = 0) -> None:
+        self.now += minutes * 60
+        role_wake.check(CONFIG, db_path=self.path, now=self.now, root=self.root,
+                        agents={ROLE: {"state": "done", "app": "codex", "address": "t1"}},
+                        recover=lambda *a: ("unavailable", "no recovery agent is configured"))
+
+    def wake(self, hc: FakeHC, drains: int = 1) -> str:
+        """Stall, drain the queued wake through the real transport, and return the incident card's wake line."""
+        self.tick()
+        for _ in range(4):
+            self.tick(15)
+        with mock.patch.object(hc_transport.subprocess, "run", hc):
+            for _ in range(drains):
+                self.drain.drain_deliveries()
+                self.now += desk_d.RETRY_BACKOFF_SECONDS + 1
+        for _ in range(20):
+            self.tick(1)
+        context, = [row[0] for row in self.drain.conn.execute("SELECT context FROM items WHERE kind = 'question'")]
+        return next(line for line in context.splitlines() if line.startswith("- Silent wake"))
+
+    def test_the_wake_reaches_the_terminal_and_the_card_says_sent(self) -> None:
+        hc = FakeHC([self.codex.term()])
+        self.assertEqual(self.wake(hc), "- Silent wake: sent once, no progress")
+        (_, request), = hc.sends
+        self.assertEqual(request["params"]["terminal"], "t1")
+        self.assertIn(f"You are {ROLE}. Resume from", request["params"]["text"])
+
+    def test_a_foreground_shell_gets_nothing_and_the_card_says_so(self) -> None:
+        self.codex.process(tpgid=5151)
+        hc = FakeHC([self.codex.term()])
+        self.assertEqual(self.wake(hc, drains=desk_d.MAX_DELIVERY_ATTEMPTS), "- Silent wake: could not be delivered")
+        self.assertEqual(hc.sends, [])
+
+    def test_an_ambiguous_send_is_never_called_sent(self) -> None:
+        hc = FakeHC([self.codex.term()], connect=lambda req: SimpleNamespace(returncode=1, stdout="", stderr=""))
+        self.assertEqual(self.wake(hc), "- Silent wake: delivery unconfirmed, no progress")
+        self.assertEqual(len(hc.sends), 1)
 
 
 if __name__ == "__main__":
