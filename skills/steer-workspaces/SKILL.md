@@ -36,7 +36,7 @@ Start with one workspace for a shared workflow. Add a workspace when priorities,
 - Use one Herdr space per workspace, named with the workspace id. Its orchestrator tab has the exact delivery name; each workspace maps to a different terminal. Visible tab labels do not replace live `hc` names.
 - Project PM tabs can use `<ws>-proj-<slug>`; disposable tabs can use `<ws>-lane-<task>`. Keep each name unique and short enough for `hc`. PMs and lanes report to the orchestrator; cards use the workspace default unless a deliberately live `--target-agent` is needed.
 - Launch the orchestrator with a supported agent, for example `hc run --bg --name ops-orchestrator claude`. Check `hc ls` and the matching Steer config entry before sending a test card.
-- **Keep disposable lanes thin (zero MCPs by default):** Give standing roles only the MCP servers they actively use, and launch disposable build, test, and review lanes with zero MCP servers by default (using each CLI's native opt-in flags, such as `--strict-mcp-config` or disabled-by-default MCP profiles, plus bounded test-worker concurrency).
+- **Keep disposable lanes thin:** Give standing roles only the MCP servers they use, and launch disposable lanes with zero MCPs by default (e.g. `--strict-mcp-config`) plus bounded test concurrency.
 - Run `steer doctor --phase herdr` and `steer doctor --all`. Resolve any missing-terminal, process identity or delivery warnings; a missing target can queue phone replies even when the phone looks healthy.
 
 Recommend one recovery agent per account; it is opt-in, set with `steer recovery set NAME` once the operator chooses it. Prefer a subscription on an independent provider. A configured fallback can take a new episode if the primary is unavailable. Follow [setup](../steer-setup/references/day-2.md#blocked-agents-and-quota) to enable the guard and verify health.
@@ -48,8 +48,7 @@ Live > Teams is drawn from evidence, never from a report. A team reads `waiting 
 `steer focus` still records a workspace's goal and queue for `steer focus show` and the workspace snapshot; Live > Teams no longer draws it. If your workspace keeps one, the orchestrator owns it. Each set replaces the whole entry; PMs and lanes report changes to their orchestrator so competing writers do not overwrite its queue.
 
 ```bash
-steer focus set --headline "Release checkout" --summary "Verification underway" --running "Verify checkout|5m|Codex" --queued "Review rollout" --shipped "Prepare release" --jobs-cap 2 --dry-run --json
-steer focus set --headline "Release checkout" --stalled "Waiting for capacity" --queued "Verify checkout" --send
+steer focus set --headline "Release checkout" --running "Verify|5m|Codex" --queued "Review" --dry-run --json
 steer focus show --json
 steer focus clear --send
 ```
