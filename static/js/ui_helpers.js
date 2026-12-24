@@ -788,7 +788,7 @@ function composerPillHtml({ id, sendId, placeholder, label, sendLabel, targets =
     </div>`;
 }
 
-// Grow from one 34px row, capped to ~42% of the visual viewport (and below its chrome) so the pill never crowds the keyboard or status bar.
+// Grow from one 34px row to at most ~42% of the visual viewport; the dock CSS trims it to fit.
 function growComposerInput(ta, expanded) {
   if (!ta || !ta.style) return;
   if (expanded) { ta.style.height = ""; return; }
@@ -1027,11 +1027,11 @@ function updateDockKeyboardOffset(opts) {
   const root = document.documentElement;
   const layoutH = Math.max(innerH, (root && root.clientHeight) || 0);
   const vvTop = Math.max(0, Math.round(vv.offsetTop || 0));
-  const vvHeight = Math.max(220, Math.round(vv.height || innerH || 700));
   // >140px short (a chin is less), no focus, no zoom: a stale iOS reopen height, not a keyboard.
   const ghost = innerH - vv.height > 140 && (vv.scale || 1) <= 1.02 && !_isEditableActive(document.activeElement);
   const rawKb = Math.max(0, Math.round(innerH - vv.height - vv.offsetTop));
   const kbOpen = !ghost && (rawKb > 60 || Math.max(0, Math.round(layoutH - vv.height)) > 120);
+  const vvHeight = Math.max(kbOpen ? 1 : 220, Math.round(vv.height || innerH || 700));
   const rootKb = kbOpen ? rawKb : 0;
   const visBottom = vvTop + vvHeight;
   if (root) {
@@ -1041,6 +1041,7 @@ function updateDockKeyboardOffset(opts) {
     root.style.setProperty("--sheet-max-height", (ghost ? innerH : vvHeight) + "px");
     root.style.setProperty("--vv-bottom", visBottom + "px");
     root.classList.toggle("kb-open", kbOpen);
+    root.classList.toggle("kb-tight", kbOpen && vvHeight < 340);
   }
   for (const dock of document.querySelectorAll(".composer-dock")) {
     const sheet = typeof dock.closest === "function" ? dock.closest(".detail-page.open") : null;

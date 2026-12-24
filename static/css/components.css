@@ -257,14 +257,20 @@ header {
   background: linear-gradient(to top, var(--bg) 48%, rgba(0, 0, 0, 0));
   pointer-events: none;
   transition: bottom 0.14s ease-out;
+  /* One fit rule for every composer: the dock is a column no taller than what is visible above its bottom edge.
+     Only the pill gives way, and inside it the text scrolls first, so + and the send arrow always stay whole.
+     flex-end: if even one line is too tall, the top goes out of view, never the buttons. */
+  display: flex; flex-direction: column; justify-content: flex-end;
+  max-height: calc(100% - var(--kb-offset, 0px) - env(safe-area-inset-top));
 }
+.composer-dock > * { flex-shrink: 0; }
 .composer-dock.kb-open { padding-bottom: 8px; }
 .composer-dock.is-expanded {
   inset: 0;
   padding: calc(var(--vv-top, 0px) + env(safe-area-inset-top) + 8px) 12px calc(env(safe-area-inset-bottom) + 10px);
   background: var(--bg);
   pointer-events: auto;
-  display: flex; flex-direction: column;
+  max-height: none;
   z-index: var(--z-dock-expanded);
   transition: none;
 }
@@ -276,6 +282,7 @@ html.kb-open #composerDock:not(.is-expanded),
 html.kb-open .reply-dock.is-home:not(.is-expanded) {
   top: var(--vv-bottom, auto);
   bottom: auto;
+  max-height: calc(var(--vv-height, 100%) - env(safe-area-inset-top));
   transform: translateY(-100%);
   transition: none;
 }
@@ -290,6 +297,7 @@ html.kb-open .reply-dock.is-home.is-expanded {
 html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .composer {
   width: 100%; max-width: 540px; margin: 0 auto; pointer-events: auto;
+  flex: 0 1 auto; min-height: 52px; display: flex; flex-direction: column; justify-content: flex-end;
   background: var(--composer-bg);
   border: 1px solid var(--border); border-radius: 24px;
   padding: 8px 10px; box-shadow: var(--composer-shadow);
@@ -299,7 +307,7 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .composer:focus-within, .composer.is-active { border-color: var(--approve); border-radius: 22px; }
 .composer.drag-over { border-color: var(--approve); box-shadow: 0 0 0 2px var(--accent-line); }
 .composer-dock.is-expanded .composer {
-  flex: 1; min-height: 0; display: flex; flex-direction: column;
+  flex: 1; min-height: 0;
   border-radius: 20px; padding: 12px 12px 10px;
 }
 .composer-top {
@@ -368,7 +376,7 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .expand-btn:active { transform: scale(0.92); color: var(--ink); }
 .composer-attach-bar {
   display: none; flex-wrap: wrap; align-items: center; gap: 8px; padding-bottom: 8px;
-  flex-shrink: 0; max-height: 120px; overflow-y: auto;
+  flex: 0 1 auto; min-height: 0; max-height: 120px; overflow-y: auto;
 }
 .composer-attach-bar.has-files { display: flex; }
 /* Shared attachment strip: an image is a 64px tile that opens the Lightbox; × sits in its corner (34px hit area). */
@@ -421,17 +429,22 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .att-link-lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .att-link .att-rm { background: var(--pill); color: var(--muted); }
 .reply-links { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+/* The row gives way long before the attachment tiles do, down to one line of text beside the buttons. */
 .composer-row {
-  display: grid; grid-template-columns: auto 1fr auto; align-items: end; gap: 8px;
+  display: grid; grid-template-columns: auto 1fr auto; grid-template-rows: minmax(0, 1fr); align-items: end; gap: 8px;
+  flex: 0 1000 auto; min-height: 34px;
 }
-.composer-dock.is-expanded .composer-row {
-  flex: 1; min-height: 0; overflow: hidden; grid-template-rows: minmax(60px, 1fr) auto; align-items: stretch; gap: 10px;
+/* Expanded, the text takes the full width over the buttons. Beside a very tall keyboard (kb-tight) there is no
+   height for a second row, so it stays next to them and only grows. */
+.composer-dock.is-expanded .composer-row { flex-grow: 1; }
+html:not(.kb-tight) .composer-dock.is-expanded .composer-row {
+  flex: 1; min-height: 78px; overflow: hidden; grid-template-rows: minmax(34px, 1fr) auto; align-items: stretch; gap: 10px;
 }
 /* A dock without the + attach button keeps the same pill on two columns. */
 .composer-row:not(:has(> .attach-circle)) { grid-template-columns: 1fr auto; }
 .composer-dock.is-expanded .composer-row:not(:has(> .attach-circle)) .send-circle { grid-column: 2; }
-.composer-input-wrap { min-width: 0; display: flex; }
-.composer-dock.is-expanded .composer-input-wrap {
+.composer-input-wrap { min-width: 0; min-height: 0; align-self: stretch; display: flex; flex-direction: column; justify-content: flex-end; }
+html:not(.kb-tight) .composer-dock.is-expanded .composer-input-wrap {
   grid-column: 1 / -1; grid-row: 1; min-height: 0; overflow: hidden;
 }
 .composer textarea {
@@ -441,7 +454,7 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
   min-height: 34px; max-height: 44dvh; overflow-y: auto;
 }
 .composer-dock.is-expanded textarea {
-  flex: 1; height: 100% !important; min-height: 60px; max-height: none; padding: 4px 2px;
+  flex: 1; height: 100% !important; min-height: 0; max-height: none; padding: 4px 2px;
   -webkit-overflow-scrolling: touch;
 }
 .composer textarea::placeholder { color: var(--muted); }
@@ -451,7 +464,7 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
   display: grid; place-items: center; cursor: pointer;
   transition: background 0.12s ease, color 0.12s ease, transform 0.1s ease;
 }
-.composer-dock.is-expanded .attach-circle { grid-column: 1; grid-row: 2; }
+html:not(.kb-tight) .composer-dock.is-expanded .attach-circle { grid-column: 1; grid-row: 2; }
 .attach-circle:active { transform: scale(0.92); color: var(--ink); }
 .send-circle {
   width: 34px; height: 34px; flex-shrink: 0; border-radius: 999px; border: none;
@@ -459,7 +472,7 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
   display: grid; place-items: center; cursor: pointer;
   transition: background 0.15s ease, color 0.15s ease, transform 0.1s ease;
 }
-.composer-dock.is-expanded .send-circle { grid-column: 3; grid-row: 2; justify-self: end; }
+html:not(.kb-tight) .composer-dock.is-expanded .send-circle { grid-column: 3; grid-row: 2; justify-self: end; }
 .send-circle.ready { background: var(--approve); color: var(--on-approve); }
 .send-circle:active { transform: scale(0.92); }
 .send-circle:disabled { opacity: 0.4; }
@@ -1320,6 +1333,8 @@ html.kb-open .detail-page.open:has(.composer-dock) {
   overflow: hidden;
   box-shadow: 0 50vh 0 100vh var(--bg);
 }
+/* Only where the dock is part of the column: with too little height the sheet's header goes, not the buttons. */
+html.kb-open .detail-page.open:has(> .ctx-dock) { justify-content: flex-end; }
 /* One row, three parts, and no part paints over another (`>_` + DELIVERED needed 113px of a 99px
    column and sat on the ALERT tag). The right-hand control keeps the width it needs. The side columns stay
    equal while there is room, so the title sits on the page's centre line; when the title needs more, Back
@@ -1402,7 +1417,8 @@ html.kb-open .detail-page.open:has(.composer-dock) {
   flex: 1 1 auto; min-width: 0; min-height: 0; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch;
   padding: 18px 18px calc(env(safe-area-inset-bottom) + 42px + var(--kb-offset, 0px));
 }
-.detail-page:has(.ctx-dock) .detail-scroll { padding-bottom: 18px; }
+/* Basis 0: the page behind gives up all its room before the dock below it loses any. */
+.detail-page:has(.ctx-dock) .detail-scroll { flex-basis: 0; padding-bottom: 18px; }
 .detail-age-row {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0 0 8px;
   font-size: 12.5px; font-weight: 600; color: var(--muted);
@@ -3164,7 +3180,7 @@ a.team-role-meta { color: var(--ink); text-decoration: underline; text-decoratio
    and step aside while the dock is expanded. */
 .routine-dock:not(.is-expanded) { padding-top: 10px; background: var(--bg); border-top: 1px solid var(--border); }
 .routine-chips {
-  max-width: 540px; margin: 0 auto 4px; padding: 4px 16px 4px 0;
+  width: 100%; max-width: 540px; margin: 0 auto 4px; padding: 4px 16px 4px 0;
   display: flex; align-items: center; flex-wrap: nowrap;
   overflow-x: auto; overflow-y: hidden; scrollbar-width: none; pointer-events: auto;
   -webkit-overflow-scrolling: touch; touch-action: pan-x; overscroll-behavior-x: contain;
@@ -3183,8 +3199,9 @@ a.team-role-meta { color: var(--ink); text-decoration: underline; text-decoratio
    System's segment bar), so it never covers the nav or the last rows and needs no scroll padding; the sheet pins to
    the visual viewport while the keyboard is up, so the dock lifts with no new code. No scrim, non-modal. Its
    top line always shows the target chip and the ↳ context pill; it rises on transform + opacity only. */
+/* 111px: its padding, the pill's top row and one line of text. */
 .ctx-dock {
-  position: relative; bottom: auto; left: auto; right: auto; z-index: 1; flex-shrink: 0;
+  position: relative; bottom: auto; left: auto; right: auto; z-index: 1; flex: 0 1 auto; min-height: 111px;
   padding: 4px 12px max(10px, calc(env(safe-area-inset-bottom) - 12px));
   background: var(--bg); border-top: 1px solid var(--border); pointer-events: auto;
   animation: ctx-rise var(--dur-page) var(--ease-out);
@@ -3197,9 +3214,11 @@ html.kb-open .sys-page:has(.ctx-dock) .sys-seg-bar { display: none; }
 .ctx-grab { display: flex; justify-content: center; padding: 4px 0 8px; touch-action: none; cursor: grab; }
 .ctx-grab span { width: 36px; height: 4px; border-radius: var(--r-pill); background: var(--border); }
 .ctx-dock .composer-top { display: flex; }
-.composer-dock.is-expanded .ctx-chips, .composer-dock.is-expanded .ctx-grab { display: none; }
+/* kb-tight: a real keyboard leaves under 340px, so the quick chips step aside for the text. */
+.composer-dock.is-expanded .ctx-chips, .composer-dock.is-expanded .ctx-grab,
+html.kb-tight .ctx-chips, html.kb-tight .ctx-grab, html.kb-tight .routine-chips { display: none; }
 .ctx-chips {
-  max-width: 540px; margin: 0 auto 4px; padding: 6px 16px 6px 0;
+  width: 100%; max-width: 540px; margin: 0 auto 4px; padding: 6px 16px 6px 0;
   display: flex; align-items: center; flex-wrap: nowrap;
   overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
   -webkit-overflow-scrolling: touch; touch-action: pan-x; overscroll-behavior-x: contain;
@@ -3240,7 +3259,7 @@ html.kb-open .sys-page:has(.ctx-dock) .sys-seg-bar { display: none; }
 body:has(> .reply-dock) #composerDock { display: none; }
 body:has(> .reply-dock) { padding-bottom: calc(var(--dock-h, 160px) + var(--kb-offset, 0px) + var(--space-4)); }
 body:has(> .reply-dock) .card { scroll-margin-bottom: calc(var(--dock-h, 160px) + var(--space-3)); }
-.reply-dock .fu-stashed-bar { max-width: 540px; margin: 0 auto 8px; }
+.reply-dock .fu-stashed-bar { width: 100%; max-width: 540px; margin: 0 auto 8px; }
 .composer-dock.is-expanded .fu-stashed-bar { display: none; }
 
 /* Live vitals: the host column's head expands the Host tiles; each Mem · Disk · Swap · Load row is its own button. */
