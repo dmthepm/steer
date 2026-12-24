@@ -38,6 +38,7 @@ const h = {
     this.files = new Map();
     this.runCalls = [];
     this.notifyCalls = [];
+    this.closedOverlays = [];
     this.badgeCalls = [];
     this.sharedStore = Object.create(null);
     this.overlayCalls = [];
@@ -134,10 +135,10 @@ export const focused = () => h.focusedState;
 export const shared = (k) => (Object.prototype.hasOwnProperty.call(h.sharedStore, k) ? h.sharedStore[k] : null);
 export const setShared = (k, v) => { if (v === null) delete h.sharedStore[k]; else h.sharedStore[k] = v; };
 export const setBadge = (t) => { h.badgeCalls.push(t); };
-export const notify = (o) => { h.notifyCalls.push(o); };
+export const notify = (o) => { const id = "toast-" + (h.notifyCalls.length + 1); h.notifyCalls.push({ ...o, id }); return id; };
 export const run = (c, a = {}) => { h.runCalls.push([c, a]); };
 export const openOverlay = (o) => { h.overlayCalls.push(o); return "ov-1"; };
-export const closeOverlay = () => {};
+export const closeOverlay = (id) => { h.closedOverlays.push(id); };
 export const nextCommand = () => new Promise((resolve) => { h.pendingCommands.push(resolve); });
 export const readTextFile = async (p) => { if (!h.files.has(p)) throw new Error("ENOENT"); return h.files.get(p); };
 export const writeTextFile = async (p, text) => { h.files.set(p, text); };
@@ -188,7 +189,7 @@ function makeCx() {
       return fh;
     },
     spawn(fn) { Promise.resolve().then(() => fn(cx)).catch(() => {}); },
-    timer: { every: () => {}, after: (ms, fn) => { after.push({ ms, fn }); } },
+    timer: { every: () => {}, after: (ms, fn) => { const task = { ms, fn, cancelled: false, cancel() { task.cancelled = true; } }; after.push(task); return task; } },
     async flush() {
       for (let i = 0; i < 16; i += 1) {
         await new Promise((r) => setTimeout(r, 0));
@@ -1528,7 +1529,7 @@ test("V04-12. 1-Click 'Do in <pinned>' card handoff + x shortcut: strict allowli
 
   // Click once -> starts exec; immediate second click while in-flight MUST NOT double-send!
   handoffBtn.handlers.click({}, cx);
-  assert.equal(mod.handoffBusyCode, "HS289");
+  assert.deepEqual([...mod.handoffBusy.keys()], ["HS289"]);
   assert.equal(mod.handleCardHandoff(hostileAction, cx), false, "double-click blocked while sending");
   await Promise.resolve();
   assert.equal(h.execCalls.length, 1, "exec invoked strictly once");
@@ -1540,7 +1541,7 @@ test("V04-12. 1-Click 'Do in <pinned>' card handoff + x shortcut: strict allowli
   h.notifyCalls = [];
   resolveExec({ code: 0, stdout: "", stderr: "" });
   await cx.flush();
-  assert.equal(mod.handoffBusyCode, null);
+  assert.equal(mod.handoffBusy.size, 0);
   assert.deepEqual(h.runCalls, [["pane.focus", { terminal: "t2" }]], "focuses pinned terminal after handoff");
   assert.match(h.notifyCalls.at(-1).body, /Sent HS289 → Orchestrator/);
   assert.match(texts(byId(mod.render(cx), "detail-handoff-HS289")), /Sent ✓/);
@@ -1568,6 +1569,7 @@ test("V04-12. 1-Click 'Do in <pinned>' card handoff + x shortcut: strict allowli
   await cx.flush();
   assert.equal(h.runCalls.length, 0, "failed handoff does not call pane.focus");
   assert.equal(h.notifyCalls.at(-1).level, "error");
+  assert.equal(h.notifyCalls.at(-1).body, "Could not send HS289 to Orchestrator: offline");
 
   // 6. Follow mode with a stale pre-reboot pin never sends to the dead terminal:
   //    falls back to the live focused terminal, or returns null when no live target exists.
@@ -1604,6 +1606,208 @@ test("V04-12. 1-Click 'Do in <pinned>' card handoff + x shortcut: strict allowli
   h.focusedState = null;
   assert.deepEqual(mission.resolveHandoffTarget(mod), { terminal: "t2", label: "Orchestrator" });
   await mod.close(cx);
+});
+
+const HANDOFF_ITEMS = [
+  { code: "A20", kind: "action", owner: "ops", subject: "Rotate key", created_at: isoAgo(1000) },
+  { code: "D10", kind: "question", owner: "ops", subject: "Ship?", options: [{ key: "A", label: "Yes" }], created_at: isoAgo(2000) },
+];
+
+/** Boot Mission with a live pinned terminal and sends that settle only when the test says so. */
+async function bootHandoff() {
+  h.reset();
+  setStage("triage");
+  h.spacesList = [{ id: "s0", name: "Workstation" }];
+  h.agentsList = [{ address: "t2", tab_name: "Orchestrator", status: "idle", space: "s0" }];
+  h.focusedState = { terminal: "t2", space: "s0" };
+  const { mod, cx } = await bootMod("mission", { config: { workspaces: [{ id: "ops", label: "Ops" }] }, items: HANDOFF_ITEMS });
+  const sends = [];
+  h.execCalls = [];
+  h.execHandler = () => new Promise((resolve, reject) => { sends.push({ resolve, reject }); });
+  h.runCalls = [];
+  h.notifyCalls = [];
+  h.closedOverlays = [];
+  cx.after.length = 0;
+  const slowTimers = () => cx.after.filter((task) => task.ms === mission.HANDOFF_SLOW_MS);
+  /** What the app does at 3s: a cancelled timer never fires. */
+  const passSlowMark = () => { for (const task of slowTimers()) if (!task.cancelled) task.fn(cx); };
+  return { mod, cx, sends, slowTimers, passSlowMark, action: HANDOFF_ITEMS[0], decision: HANDOFF_ITEMS[1] };
+}
+
+test("V04-12b. A handoff outlasts hc's 60s hold, and a quick send shows no waiting toast", async () => {
+  const { mod, cx, sends, slowTimers, passSlowMark, action } = await bootHandoff();
+  assert.equal(mod.handleCardHandoff(action, cx), true);
+  await cx.flush();
+  assert.equal(h.execCalls[0].opts.timeout, mission.HANDOFF_TIMEOUT_MS);
+  assert.ok(mission.HANDOFF_TIMEOUT_MS >= 70000, "longer than the 60s hold plus the send itself");
+  assert.equal(slowTimers().length, 1);
+  assert.equal(h.notifyCalls.length, 0, "nothing is said before the slow mark");
+
+  sends[0].resolve({ code: 0, stdout: "", stderr: "" });
+  await cx.flush();
+  assert.equal(slowTimers()[0].cancelled, true, "a settled send cancels its waiting notice");
+  passSlowMark();
+  assert.deepEqual(h.notifyCalls.map((n) => n.body), ["Sent A20 → Orchestrator"]);
+  assert.equal(h.notifyCalls[0].action, undefined);
+  assert.deepEqual(h.runCalls, [["pane.focus", { terminal: "t2" }]]);
+
+  // Even a timer that fires late (its cancel lost the race) stays silent.
+  slowTimers()[0].fn(cx);
+  assert.equal(h.notifyCalls.length, 1);
+  await mod.close(cx);
+});
+
+test("V04-12c. A slow handoff says it is waiting, then takes that toast down and does not take focus", async () => {
+  const { mod, cx, sends, passSlowMark, action } = await bootHandoff();
+  mod.handleCardHandoff(action, cx);
+  await cx.flush();
+  passSlowMark();
+  const waiting = h.notifyCalls.at(-1);
+  assert.equal(waiting.body, "Still sending A20. Waiting for the text box in Orchestrator to clear…");
+  assert.equal(waiting.level, "info");
+  assert.equal(waiting.timeout, mission.HANDOFF_TIMEOUT_MS, "stays up for the whole wait");
+  assert.deepEqual(h.closedOverlays, []);
+  mod.openDetail("A20", cx);
+  await cx.flush();
+  assert.match(texts(byId(mod.render(cx), "detail-handoff-A20")), /Sending…/);
+
+  h.runCalls = [];
+  sends[0].resolve({ code: 0, stdout: "", stderr: "" });
+  await cx.flush();
+  assert.deepEqual(h.closedOverlays, [waiting.id], "the waiting toast goes when the send settles");
+  assert.equal(h.runCalls.filter(([name]) => name === "pane.focus").length, 0, "no focus jump a minute after the click");
+  const sent = h.notifyCalls.at(-1);
+  assert.equal(sent.body, "Sent A20 → Orchestrator");
+  assert.deepEqual(sent.action, { name: "pane.focus", args: { terminal: "t2" } }, "the toast offers the jump instead");
+  await mod.close(cx);
+});
+
+test("V04-12d. The double-click guard holds for the whole wait, per card, and lifts after any outcome", async () => {
+  const { mod, cx, sends, passSlowMark, action, decision } = await bootHandoff();
+  mod.handleCardHandoff(action, cx);
+  assert.equal(mod.handleCardHandoff(action, cx), false, "at once");
+  await cx.flush();
+  passSlowMark();
+  assert.equal(mod.handleCardHandoff(action, cx), false, "while waiting");
+
+  // Sending another card meanwhile must not unlock the first one.
+  assert.equal(mod.handleCardHandoff(decision, cx), true);
+  await cx.flush();
+  assert.equal(mod.handleCardHandoff(action, cx), false, "after another card was sent");
+  sends[1].resolve({ code: 0, stdout: "", stderr: "" });
+  await cx.flush();
+  assert.equal(mod.handleCardHandoff(action, cx), false, "after the other card settled");
+  assert.deepEqual([...mod.handoffBusy.keys()], ["A20"]);
+  assert.equal(h.execCalls.length, 2);
+
+  // Each outcome lifts the guard, so a deliberate second try works.
+  const outcomes = [
+    (send) => send.resolve({ code: 9, stdout: "", stderr: "blocked" }),
+    (send) => send.reject(new Error("env took longer than 75 s and was stopped")),
+    (send) => send.reject(new Error("cannot run env: No such file or directory (os error 2)")),
+    (send) => send.resolve({ code: 0, stdout: "", stderr: "" }),
+  ];
+  let current = sends[0];
+  for (const settle of outcomes) {
+    settle(current);
+    await cx.flush();
+    assert.equal(mod.handoffBusy.size, 0);
+    assert.equal(mod.handleCardHandoff(action, cx), true);
+    await cx.flush();
+    current = sends.at(-1);
+  }
+  await mod.close(cx);
+});
+
+test("V04-12e. A timeout warns that the send may have landed; any other failure says why", async () => {
+  const { mod, cx, sends, passSlowMark, action } = await bootHandoff();
+  const settle = async (fn) => {
+    mod.handleCardHandoff(action, cx);
+    await cx.flush();
+    fn(sends.at(-1));
+    await cx.flush();
+    return h.notifyCalls.at(-1);
+  };
+  const TIMED_OUT = "Timed out waiting for Orchestrator; check the terminal before trying A20 again.";
+
+  mod.handleCardHandoff(action, cx);
+  await cx.flush();
+  passSlowMark();
+  const waiting = h.notifyCalls.at(-1);
+  h.runCalls = [];
+  sends[0].reject(new Error("env took longer than 75 s and was stopped"));
+  await cx.flush();
+  assert.equal(h.notifyCalls.at(-1).body, TIMED_OUT);
+  assert.equal(h.notifyCalls.at(-1).level, "warning");
+  assert.deepEqual(h.closedOverlays, [waiting.id]);
+  assert.equal(h.runCalls.length, 0);
+  assert.equal(mod.handoffSentKey, null, "a timeout is never shown as sent");
+
+  // The app's wording is not a contract: the elapsed time alone is enough.
+  const realNow = Date.now;
+  try {
+    const n = await settle((send) => {
+      const at = realNow();
+      Date.now = () => at + mission.HANDOFF_TIMEOUT_MS + 5;
+      send.reject(new Error("stopped"));
+    });
+    assert.equal(n.body, TIMED_OUT);
+  } finally {
+    Date.now = realNow;
+  }
+
+  const refused = await settle((send) => send.reject(new Error("cannot run env: No such file or directory (os error 2)")));
+  assert.equal(refused.body, "Could not send A20 to Orchestrator: cannot run env: No such file or directory (os error 2)");
+  assert.equal(refused.level, "error");
+  const bare = await settle((send) => send.reject());
+  assert.equal(bare.body, "Could not send A20 to Orchestrator: the command did not run");
+  const failed = await settle((send) => send.resolve({
+    code: 3, stdout: "", stderr: '{"error":{"hint":"see `hc ls --all`","kind":"not_found","message":"no terminal \\"t2\\""}}\n',
+  }));
+  assert.equal(failed.body, 'Could not send A20 to Orchestrator: no terminal "t2"');
+  assert.equal(failed.level, "error");
+  await mod.close(cx);
+});
+
+test("V04-12f. Closing Steer mid-send takes the waiting toast down and says nothing afterwards", async () => {
+  for (const settle of [
+    (send) => send.resolve({ code: 0, stdout: "", stderr: "" }),
+    (send) => send.reject(new Error("env took longer than 75 s and was stopped")),
+  ]) {
+    const { mod, cx, sends, slowTimers, passSlowMark, action, decision } = await bootHandoff();
+    mod.handleCardHandoff(action, cx);
+    await cx.flush();
+    passSlowMark();
+    mod.handleCardHandoff(decision, cx);
+    await cx.flush();
+    const waiting = h.notifyCalls.at(-1);
+    h.runCalls = [];
+    await mod.close(cx);
+    assert.deepEqual(h.closedOverlays, [waiting.id]);
+    slowTimers().at(-1).fn(cx);
+    sends.forEach(settle);
+    await cx.flush();
+    assert.equal(h.notifyCalls.length, 1, "no toast after close");
+    assert.equal(h.runCalls.length, 0, "no focus change after close");
+    assert.deepEqual(h.closedOverlays, [waiting.id], "closed once");
+    assert.equal(mod.handleCardHandoff(action, cx), false);
+  }
+});
+
+test("V04-12g. handoffFailureReason: hc's message, else the first line with words, one short plain line", () => {
+  const why = mission.handoffFailureReason;
+  assert.equal(why({ code: 4, stdout: "", stderr: 'warning: old config\n{"error":{"message":"unknown machine \\"box\\"","hint":"x"}}\n' }), 'unknown machine "box"');
+  assert.equal(why({ code: 1, stdout: "later", stderr: "\n  \n----\nfirst real line\nsecond" }), "first real line");
+  assert.equal(why({ code: 1, stdout: "only stdout\n", stderr: "" }), "only stdout");
+  assert.equal(why({ code: 1, stdout: "", stderr: "\u001b[31mred\u001b[0m \u001b]0;title\u0007a\u0000b\u202ec\u200bd\tend" }), "red a b c d end");
+  assert.equal(why({ code: 1, stdout: "", stderr: '{"error":{"message":"two\\nlines \\u001b[1mbold\\u202e"}}' }), "two lines bold");
+  const long = why({ code: 1, stdout: "", stderr: "😀".repeat(500) });
+  assert.equal(Array.from(long).length, 140);
+  assert.match(long, /^(?:😀)+…$/u, "cut between characters");
+  for (const empty of [{ code: 7, stdout: "", stderr: "" }, { code: 7 }, { code: 7, stdout: "{}", stderr: "...\n" }]) {
+    assert.equal(why(empty), "exit code 7");
+  }
+  assert.equal(why(null), "exit code unknown");
 });
 
 test("V04-13. keys.json mod:steer never intercepts bare printable keys & GPUI Inputs avoid double-border / h(30) clipping", async () => {

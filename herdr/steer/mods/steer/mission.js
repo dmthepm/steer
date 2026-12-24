@@ -423,6 +423,51 @@ export function buildCardHandoffExec(targetTerminal, item) {
   };
 }
 
+/** `hc send` holds for up to 60s after the last key typed in the target's text box, so allow longer. */
+export const HANDOFF_TIMEOUT_MS = 75000;
+/** A send still running after this long says so. */
+export const HANDOFF_SLOW_MS = 3000;
+const HANDOFF_REASON_MAX = 140;
+const ANSI_RE = /\u001B(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001B]*(?:\u0007|\u001B\\)?|.)/g;
+// Control characters, line separators, and the invisible or direction-changing ones.
+const UNPRINTABLE_RE = /[\u0000-\u001F\u007F-\u009F\u061C\u200B-\u200F\u2028-\u202E\u2060-\u206F\uFEFF]+/g;
+
+function plainLine(value) {
+  const text = String(value ?? "").replace(ANSI_RE, "").replace(UNPRINTABLE_RE, " ").replace(/\s+/g, " ").trim();
+  const chars = Array.from(text);
+  return chars.length > HANDOFF_REASON_MAX ? `${chars.slice(0, HANDOFF_REASON_MAX - 1).join("").trimEnd()}…` : text;
+}
+
+/**
+ * Why a finished send failed, as one short plain line. `hc` prints `{"error":{"message"}}` on
+ * stderr; anything else falls back to the first line with words in it, then to the exit code.
+ */
+export function handoffFailureReason(res) {
+  const lines = [res?.stderr, res?.stdout].flatMap((s) => String(s ?? "").slice(0, 8192).split(/\r?\n/));
+  for (const line of lines) {
+    try {
+      const message = plainLine(JSON.parse(line)?.error?.message);
+      if (message) return message;
+    } catch {
+      // Not a JSON line.
+    }
+  }
+  return lines.map(plainLine).find((line) => /[^\s!-/:-@[-`{-~]/.test(line)) || `exit code ${res?.code ?? "unknown"}`;
+}
+
+/** Short plain text of a rejected `exec` (the program could not start). */
+export function handoffErrorText(err) {
+  return plainLine(err?.message ?? err) || "the command did not run";
+}
+
+/**
+ * `exec` rejects both on a timeout and when the program cannot start, with no field to tell them
+ * apart. The elapsed time decides; the message is a second hint.
+ */
+export function isHandoffTimeout(err, elapsedMs) {
+  return elapsedMs >= HANDOFF_TIMEOUT_MS || /took longer than|timed out/i.test(String(err?.message ?? err ?? ""));
+}
+
 /** Compact label for the 1-click handoff button (`Do in <pinned>` / `Send to <pinned>`). */
 export function handoffButtonLabel(item, target, { compact = false } = {}) {
   const verb = item?.kind === "action" ? "Do in" : "Send to";

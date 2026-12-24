@@ -579,7 +579,7 @@ function renderHandoffButton(v, t, sc, idPrefix, item) {
   if (!isValidHandoffCode(code)) return null;
   const target = resolveHandoffTarget(v);
   if (!target) return null;
-  const sending = v.handoffBusyCode === code;
+  const sending = v.handoffBusy.has(code);
   const sent = v.handoffSentKey === `${code}:${target.terminal}`;
   const compact = isCompactMissionWidth(v.missionWidth);
   const label = sending ? "Sending…" : sent ? "Sent ✓" : handoffButtonLabel(item, target, { compact });

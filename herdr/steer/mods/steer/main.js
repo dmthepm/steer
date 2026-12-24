@@ -34,10 +34,15 @@ import { LightboxState, renderLightbox, runLightboxCommand } from "./lightbox.js
 import { publishNav } from "./link.js";
 import { MediaCache, hasImageMedia, mediaOrigin, openLightboxAtThumb, openLightboxForItem, purgeOriginCache } from "./media.js";
 import {
+  HANDOFF_SLOW_MS,
+  HANDOFF_TIMEOUT_MS,
   actionFocusItems,
   buildCardHandoffExec,
   ensurePinnedTerminal,
+  handoffErrorText,
+  handoffFailureReason,
   isCompactMissionWidth,
+  isHandoffTimeout,
   isMissionView,
   missionJob,
   pinCurrentTerminal,
@@ -239,7 +244,8 @@ export default class SteerMod extends View {
     this.replyOpenCode = null;
     this.snoozeOpenCode = null;
     this.busyCode = null;
-    this.handoffBusyCode = null;
+    // Card code -> { toast, slow }: one entry per send in flight, whichever card is clicked next.
+    this.handoffBusy = new Map();
     this.handoffSentKey = null;
     // 1-click setup / audit prompts (empty states, alerts): busy key, sent key (both "<kind>:<id>").
     this.promptBusyKeys = new Set();
@@ -346,6 +352,7 @@ export default class SteerMod extends View {
     // Persist the Quick Dump draft from a handler, never from render().
     this.dumpComposer?.sync();
     this.media?.forget();
+    for (const send of this.handoffBusy.values()) this.closeHandoffToast(send);
     if (this.role !== "dump" && this.role !== "lightbox" && ownsBadge) {
       // Quick Dump, Lightbox and secondary copies never wipe the live Dock badge.
       try {
@@ -1080,34 +1087,59 @@ export default class SteerMod extends View {
   /**
    * 1-click handoff of a Steer card to the pinned (or focused) agent terminal via direct argv
    * `exec("env", ["-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "hc", "send", terminal, message])`.
-   * Fixed code-only prompt (zero untrusted card text, zero shell), double-click guarded.
+   * Fixed code-only prompt (zero untrusted card text, zero shell), double-click guarded per card
+   * until the send settles. `hc send` waits for unsent text in the target's text box, so a slow
+   * send says it is waiting, and a timeout never claims the message did not arrive.
    */
   handleCardHandoff(item, cx) {
     const code = String(item?.code || "").trim();
-    if (!code || this.closed || this.handoffBusyCode === code) return false;
+    if (!code || this.closed || this.handoffBusy.has(code)) return false;
     const target = resolveHandoffTarget(this);
     const spec = buildCardHandoffExec(target?.terminal, item);
     if (!target || !spec) {
       notify({ title: "Steer", body: "Pin or focus a valid terminal before handing off a card.", level: "info", timeout: 2500 });
       return false;
     }
-    this.handoffBusyCode = spec.code;
+    const send = { toast: null, slow: false };
+    this.handoffBusy.set(spec.code, send);
     cx?.notify?.();
     const sentKey = `${spec.code}:${spec.terminal}`;
     const targetLabel = target.label || spec.terminal;
     cx.spawn(async (cx) => {
-      let ok = false;
+      const startedAt = Date.now();
+      const slowTimer = cx.timer.after(HANDOFF_SLOW_MS, () => {
+        if (this.closed || this.handoffBusy.get(spec.code) !== send) return;
+        send.slow = true;
+        send.toast = notify({
+          title: "Steer",
+          body: `Still sending ${spec.code}. Waiting for the text box in ${targetLabel} to clear…`,
+          level: "info",
+          timeout: HANDOFF_TIMEOUT_MS,
+        });
+      });
+      let res = null;
+      let failure = null;
       try {
-        const res = await exec(spec.cmd, spec.args, { timeout: 10000 });
-        ok = Boolean(res && res.code === 0);
-      } catch {
-        ok = false;
+        res = await exec(spec.cmd, spec.args, { timeout: HANDOFF_TIMEOUT_MS });
+      } catch (err) {
+        failure = err || new Error("");
+      } finally {
+        slowTimer?.cancel?.();
+        this.handoffBusy.delete(spec.code);
+        this.closeHandoffToast(send);
       }
       if (this.closed) return;
-      if (this.handoffBusyCode === spec.code) this.handoffBusyCode = null;
-      if (ok) {
-        if (isLiveAddress(spec.terminal)) run("pane.focus", { terminal: spec.terminal });
-        notify({ title: "Steer", body: `Sent ${spec.code} → ${targetLabel}`, level: "info", timeout: 2500 });
+      if (res?.code === 0) {
+        const live = isLiveAddress(spec.terminal);
+        // After a wait the operator may be typing elsewhere: offer the jump instead of taking focus.
+        if (live && !send.slow) run("pane.focus", { terminal: spec.terminal });
+        notify({
+          title: "Steer",
+          body: `Sent ${spec.code} → ${targetLabel}`,
+          level: "info",
+          timeout: 2500,
+          ...(live && send.slow ? { action: { name: "pane.focus", args: { terminal: spec.terminal } } } : {}),
+        });
         this.handoffSentKey = sentKey;
         cx.timer.after(2500, (cx) => {
           if (!this.closed && this.handoffSentKey === sentKey) {
@@ -1115,12 +1147,21 @@ export default class SteerMod extends View {
             cx.notify();
           }
         });
+      } else if (failure && isHandoffTimeout(failure, Date.now() - startedAt)) {
+        notify({ title: "Steer", body: `Timed out waiting for ${targetLabel}; check the terminal before trying ${spec.code} again.`, level: "warning", timeout: 8000 });
       } else {
-        notify({ title: "Steer", body: `Could not send ${spec.code} to ${targetLabel}.`, level: "error", timeout: 3500 });
+        const reason = failure ? handoffErrorText(failure) : handoffFailureReason(res);
+        notify({ title: "Steer", body: `Could not send ${spec.code} to ${targetLabel}: ${reason}`, level: "error", timeout: 8000 });
       }
       cx.notify();
     });
     return true;
+  }
+
+  /** Take down a send's waiting toast once the send settles or the view closes. */
+  closeHandoffToast(send) {
+    if (send.toast) closeOverlay(send.toast);
+    send.toast = null;
   }
 
   /**
