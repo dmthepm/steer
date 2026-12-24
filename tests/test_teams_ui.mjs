@@ -377,8 +377,8 @@ test("open row: Edit or Add priority, the waiting cards, the roles with model an
     .map((m) => m.slice(1));
   assert.deepEqual(shown, [
     ["stalled", "north-orchestrator", "Orchestrator", "Claude", undefined, "stalled", "span", "1h 12m"],
-    ["working", "north-draft", "Drafts", "Neon", undefined, "working", "span", "6m"],
-    ["working", "north-review", "Reviewer", "Sol", undefined, "working", "a", "HS42"],
+    ["working", "north-draft", "Drafts", "Neon 4", undefined, "working", "span", "6m"],
+    ["working", "north-review", "Reviewer", "Sol 6", undefined, "working", "a", "HS42"],
   ]);
   assert.match(north, /<a class="team-role-meta" href="https:\/\/tracker\.example\/HS42" target="_blank" rel="noopener noreferrer">HS42<\/a>/);
   assert.deepEqual(["claude", "codex", "antigravity", "agy", "bash", ""].map((app) => core.roleRowModel({ app }).mark?.word), ["Claude", "Codex", "Antigravity", "Antigravity", "shell", undefined]);

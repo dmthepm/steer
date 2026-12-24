@@ -702,19 +702,23 @@ function modelProviderKey(model) {
 
 /**
  * { name, effort } read from a model id's own shape, with no per-model table, so a new codename needs no
- * change here: "gemini-4-neon-high" is Neon + high, "claude-opus-5-6" is Opus 5.6. Only Claude keeps its
- * version. An id with no name in it ("gpt-5.4", "o3-mini") takes the provider's; an unknown id gives "".
+ * change here: "gemini-4-neon-high" is Neon 4 + high, "gpt-6.2-sol" is Sol 6.2, "claude-opus-5-6" is Opus 5.6.
+ * An id with no name in it takes the provider's ("gpt-5.4" is Codex 5.4, "o3-mini" is Codex); an unknown id gives "".
  */
 export function modelParts(model) {
   const key = typeof model === "string" ? modelProviderKey(model) : "";
   if (!key) return { name: "", effort: "" };
   // "gpt-5.1-codex-max" is a model of that name, not a reasoning level.
   const tail = model.endsWith("codex-max") ? null : /-(minimal|low|medium|high|xhigh|max)$/.exec(model);
-  const name = (tail ? model.slice(0, tail.index) : model)
-    .replace(/^(?:claude|gpt|codex|gemini|o\d.*)(?:-|$)/, "").replace(/(\d)-(\d{1,2})(?=-|$)/, "$1.$2").split("-")
+  const rest = (tail ? model.slice(0, tail.index) : model)
+    .replace(/^(?:claude|gpt|codex|gemini|o\d.*)(?:-|$)/, "").replace(/(\d)-(\d{1,2})(?=-|$)/, "$1.$2");
+  // Claude ids carry the version among the words; the others lead with it, so it moves behind the name.
+  const version = key === "claude" ? "" : /^\d{1,2}(?:\.\d{1,2})?(?=-|$)/.exec(rest)?.[0] || "";
+  const name = rest.split("-")
     .filter((w) => /^(?!(?:preview|latest|exp)$)[a-z]+$/.test(w) || (key === "claude" && /^\d{1,2}(?:\.\d{1,2})?$/.test(w)))
     .map((w) => w[0].toUpperCase() + w.slice(1)).join(" ");
-  return { name: /[a-z]/i.test(name) ? name : ownValue(PROVIDER_MARK_LABELS, key), effort: tail ? tail[1] : "" };
+  const word = /[a-z]/i.test(name) ? name : ownValue(PROVIDER_MARK_LABELS, key);
+  return { name: version ? `${word} ${version}` : word, effort: tail ? tail[1] : "" };
 }
 
 // Recorded reasoning effort: [chip word, spoken word]. Anything else is not shown.

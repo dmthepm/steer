@@ -64,13 +64,13 @@ test("a live Herdr label wins over the no-ack line (the agent is visibly working
 test("a request in flight names the model on it before the agent's first update, and an update's own model wins", () => {
   const { renderWaitingRow } = loadActivity();
   const agent_model = { model: "gemini-4-neon-high" };
-  const neon = /<span class="prov-word">Neon<\/span><span class="prov-effort">High<\/span>/;
+  const neon = /<span class="prov-word">Neon 4<\/span><span class="prov-effort">High<\/span>/;
   const live = renderWaitingRow(row({ live_label: "Running tests", agent_model }));
   assert.match(live, neon);
-  assert.match(live, /aria-label="Gemini Neon \(gemini-4-neon-high\), high reasoning"/);
+  assert.match(live, /aria-label="Gemini Neon 4 \(gemini-4-neon-high\), high reasoning"/);
   assert.match(renderWaitingRow(row({ active_working_since: minsAgo(3), agent_model })), neon, "working, with nothing said yet");
   const acked = renderWaitingRow(row({ agent_model, waiting_ack: { status: "On it", at: minsAgo(3), model: "gpt-6-sol", effort: "xhigh" } }));
-  assert.match(acked, /<span class="prov-word">Sol<\/span><span class="prov-effort">X-High<\/span>/);
+  assert.match(acked, /<span class="prov-word">Sol 6<\/span><span class="prov-effort">X-High<\/span>/);
   assert.doesNotMatch(acked, neon);
   assert.doesNotMatch(renderWaitingRow(row({ live_label: "Running tests", agent_model: null })), /prov-mark/);
 });

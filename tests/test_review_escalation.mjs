@@ -100,7 +100,7 @@ test("model marks cover recorded models, unknown Antigravity and legacy rows in 
     assert.deepEqual(opus, { key: "claude", label: "Claude Opus 5.5 (claude-opus-5-5-medium), medium reasoning", word: "Opus 5.5", effort: "Medium", color: "#D97757" });
     assert.match(providerMarkSvg(opus.key, "prov-mark", opus), /aria-hidden="true".*#D97757/);
     assert.equal(providerMark({ model: "o3-mini" }).word, "Codex");
-    assert.equal(providerMark({ model: "gemini-2.5-pro" }).word, "Pro");
+    assert.equal(providerMark({ model: "gemini-2.5-pro" }).word, "Pro 2.5");
     const unknown = providerMark({ provider: "agy" });
     assert.deepEqual(unknown, { key: "agy", label: "Model not recorded", word: "", color: "" });
     assert.match(providerMarkSvg(unknown.key, "prov-mark", unknown), /<circle.*currentColor/);
@@ -122,7 +122,7 @@ test("model marks: model short name plus an allowlisted effort chip, never 'Writ
     const high = providerMark({ provider: "claude", model: "claude-opus-5-5", effort: "high" });
     assert.deepEqual(high, { key: "claude", label: "Claude Opus 5.5 (claude-opus-5-5), high reasoning", word: "Opus 5.5", effort: "High", color: "#D97757" });
     const codex = providerMark({ provider: "codex", model: "gpt-6-sol", effort: "xhigh" });
-    assert.deepEqual([codex.word, codex.effort, codex.label], ["Sol", "X-High", "Codex Sol (gpt-6-sol), extra high reasoning"]);
+    assert.deepEqual([codex.word, codex.effort, codex.label], ["Sol 6", "X-High", "Codex Sol 6 (gpt-6-sol), extra high reasoning"]);
     assert.equal(providerMark({ model: "gemini-2.5-pro", effort: "minimal" }).effort, "Minimal");
     for (const junk of ["turbo", "HIGH", " high", "__proto__", "constructor", "", null, 3, ["high"], { high: 1 }]) {
       const m = providerMark({ provider: "claude", model: "claude-opus-5-5", effort: junk });
@@ -146,8 +146,11 @@ test("modelParts: every recorded id names its model and level in both clients, w
     // An agent row names the model only; the same record keeps its reasoning level on cards and in Working.
     for (const [app, model, effort, key, word, spoken] of [
       ["claude-code", "claude-opus-5-6", "high", "claude", "Opus 5.6", "Claude Opus 5.6 (claude-opus-5-6)"],
-      ["codex", "gpt-6.2-sol", "low", "codex", "Sol", "Codex Sol (gpt-6.2-sol)"],
-      ["antigravity", "gemini-4-neon-high", undefined, "gemini", "Neon", "Gemini Neon (gemini-4-neon-high)"],
+      ["codex", "gpt-6.2-sol", "low", "codex", "Sol 6.2", "Codex Sol 6.2 (gpt-6.2-sol)"],
+      ["codex", "gpt-6.3-astra", "high", "codex", "Astra 6.3", "Codex Astra 6.3 (gpt-6.3-astra)"],
+      ["antigravity", "gemini-4-neon-high", undefined, "gemini", "Neon 4", "Gemini Neon 4 (gemini-4-neon-high)"],
+      ["antigravity", "gemini-4-neon-medium", undefined, "gemini", "Neon 4", "Gemini Neon 4 (gemini-4-neon-medium)"],
+      ["claude-code", "claude-opus-5-5", "high", "claude", "Opus 5.5", "Claude Opus 5.5 (claude-opus-5-5)"],
       ["antigravity", "claude-opus-5-6", "high", "claude", "Opus 5.6", "Claude Opus 5.6 (claude-opus-5-6)"],
     ]) {
       const { mark } = roleRowModel({ app, model, effort, state: "working" });
@@ -170,7 +173,8 @@ test("modelParts: every recorded id names its model and level in both clients, w
       if (name) assert.equal(providerMark({ model, effort: "low" }).effort, "Low", model);
     }
     for (const junk of ["", "../x", "GPT-6", "__proto__", null, 7, ["gpt-6-sol"], {}]) assert.deepEqual(modelParts(junk), { name: "", effort: "" });
-    assert.equal(providerMark({ provider: "gemini", model: "gemini-4-neon-high" }).label, "Gemini Neon (gemini-4-neon-high), high reasoning");
+    assert.equal(providerMark({ provider: "gemini", model: "gemini-4-neon-high" }).label, "Gemini Neon 4 (gemini-4-neon-high), high reasoning");
+    assert.equal(providerMark({ provider: "codex", model: "gpt-5.4" }).label, "Codex 5.4 (gpt-5.4)", "the provider is not named twice");
     assert.equal(providerMark({ provider: "jev", model: "gpt-6-sol" }).word, "Jev", "a model of another provider lends no name");
   }
 });
