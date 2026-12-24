@@ -284,6 +284,16 @@ class DownGuardTests(unittest.TestCase):
         row = self.daemon.conn.execute("SELECT context, alert_meta_json FROM items WHERE alert_key=?", (key,)).fetchone()
         return row and (row[0], json.loads(row[1])["severity"])
 
+    def front(self, key=DOWN_KEY):
+        return tuple(self.daemon.conn.execute("SELECT subject, body FROM items WHERE alert_key=?", (key,)).fetchone())
+
+    def test_a_name_too_long_for_a_headline_falls_back_to_the_role(self):
+        name = "harbor-" + "x" * 120
+        with mock.patch.object(system_status, "_WORKSPACES_BY_ID", {"harbor": {"id": "harbor", "orchestrator": name}}):
+            self.go_down([role(name, "finished", kind="orchestrator")])
+        self.assertEqual(self.front(steer_guards.role_down_key("harbor", name))[0],
+                         "Harbor orchestrator has stopped and needs you")
+
     def go_down(self, fleet=(ORCH_FINISHED, LANE_FINISHED), start=0):
         for offset in range(start, start + 360, 60):
             self.sample(list(fleet), offset)
@@ -297,6 +307,10 @@ class DownGuardTests(unittest.TestCase):
         details, severity = self.card()
         self.assertIn("Harbor orchestrator down (finished)", details)
         self.assertEqual((severity, self.push.call_count), ("watch", 1))
+        self.assertEqual(self.front(), ("harbor-orchestrator has stopped and needs you",
+                                        "harbor-orchestrator is not running, so its messages and work are waiting. Steer "
+                                        "does not restart agents by itself. Please start it again in Herdr, or retire the "
+                                        "workspace if you no longer need it."))
         self.sample([ORCH_LIVE], 480)
         self.assertEqual(self.card()[1], "resolved")
 

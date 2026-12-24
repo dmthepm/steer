@@ -53,6 +53,11 @@ and list state alone never closes a rescue. An unavailable rescuer, an out-of-ac
 HC, or an expired attempt produces the operator's existing living alert. With
 `runtime.rescuers` empty (alerts only), the playbook alerts the operator after the threshold.
 
+Claude may stop once to offer auto-mode setup after auto mode blocks several actions. Suggest the
+operator run `/auto-mode-setup` once, or turn the offer off for the whole account with
+`"skillOverrides": {"auto-mode-setup": "off"}` in `~/.claude/settings.json`. Both are the
+operator's choice; Steer never sets that key.
+
 Use `runtime.agent_blocked_seconds` to adjust the 300-second threshold
 (60–86400). Sampling gaps over three minutes restart the sustained timer, and
 missing or unknown observations never count as a clear.

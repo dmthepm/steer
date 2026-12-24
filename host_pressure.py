@@ -302,6 +302,15 @@ def alert_front(signals):
     return "Your computer is under strain", "Agents may be slow until it eases."
 
 
+def operator_step(signals):
+    """The one thing the operator can do about this cause, when no agent could be asked."""
+    if signals == ["disk_used_pct"]:
+        return "Please delete or move files you do not need."
+    if signals == ["thermal_limit"]:
+        return "Please check that its fans and vents are clear."
+    return "Please check what is running and close what you do not need."
+
+
 def alert_details(result, proc_root=Path("/proc"), *, processes=True):
     """The numbers behind the alert, for the card's Details and for the agent asked to act."""
     profile = result["profile"]
@@ -472,7 +481,7 @@ def deliver(result, *, config, db_path, heavy=None, transport=None):
         elif queued:
             action = "System is looking into it and will ask before changing anything. Nothing for you to do."
         else:
-            action = "No agent could be asked to help. Please check what is running and close what you do not need."
+            action = f"No agent could be asked to help. {operator_step(signals)}"
         quiet = bool(asked or queued)
         alert = {
             "alert_key": "host-pressure", "severity": "watch", "urgency": "normal",

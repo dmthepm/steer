@@ -317,6 +317,11 @@ function isSentryAlert(meta) {
   return src === "sentry" || src === "incident-watch";
 }
 
+/* A `steer alert` monitor card that is still open: `quiet` alone says whether it needs the operator. */
+function isOpenMonitorAlert(meta) {
+  return Boolean(meta && meta.source === "monitor") && alertSeverityInfo(meta).key !== "resolved";
+}
+
 // A closeout is (workspace, code). A card whose stored code storedCardCode refuses, or with no workspace,
 // could send nothing, so the deck card and Detail leave "Ask agent to close" out.
 function canAskAlertCloseout(item) {
@@ -353,9 +358,9 @@ function alertOwnerStatus(meta, item) {
   const hasBreakdown = !!(meta && meta.breakdown && typeof meta.breakdown === "object" && String(meta.breakdown.body || "").trim());
   const ws = String((meta && meta.wake_status) || "").toLowerCase();
   if (sev === "resolved" || ws === "resolved") return { who, state: "Resolved", cls: "is-resolved" };
-  if (meta?.alert_key === "host-pressure") {
-    if (ws === "queued") return { who, state: "Working on it", cls: "" };
-    if (ws === "action_needed") return { who, state: "Needs your review", cls: "" };
+  if (isOpenMonitorAlert(meta)) {
+    if (meta.alert_key === "host-pressure" && ws === "queued") return { who, state: "Working on it", cls: "" };
+    return { who, state: meta.quiet ? "Nothing needed" : "Needs you", cls: "" };
   }
   if (hasBreakdown || ws === "breakdown_posted") return { who, state: "Breakdown posted", cls: "is-posted" };
   if (ws === "quota_exhausted") return { who, state: "Quota at 100%", cls: "is-urgent" };
@@ -389,7 +394,7 @@ function renderAlertBreakdownHtml(item, meta, inDetail) {
   const bdBody = bd ? String(bd.body || "").trim() : "";
   if (bdBody) {
     const byWho = String(bd.sender_label || meta.owner_label || ownerName(item.owner));
-    const byWhen = bd.updated_at ? formatAlertPtTime(bd.updated_at, false) : "";
+    const byWhen = bd.updated_at ? formatAlertPtTime(bd.updated_at, true) : "";
     const byLine = inDetail ? (byWhen ? `${byWho} · ${byWhen}` : byWho) : (byWhen || byWho);
     const bodyInner = inDetail
       ? renderBodyHtml(bdBody, item)
@@ -414,7 +419,7 @@ function renderAlertBreakdownHtml(item, meta, inDetail) {
       </div>`;
   }
   const ownerSt = alertOwnerStatus(meta, item);
-  const wokePt = meta && meta.woke_at ? formatAlertPtTime(meta.woke_at, false) : "";
+  const wokePt = meta && meta.woke_at ? formatAlertPtTime(meta.woke_at, true) : "";
   const sev = alertSeverityInfo(meta).key;
   let pendingMsg = "";
   if (sev === "resolved") {
@@ -428,7 +433,7 @@ function renderAlertBreakdownHtml(item, meta, inDetail) {
     <div class="alert-breakdown is-pending">
       <div class="alert-breakdown-head">
         <span>Plain-English breakdown</span>
-        ${meta?.alert_key === "host-pressure" && sev !== "resolved" ? "" : `<span class="alert-breakdown-by">${esc(sev === "resolved" ? "Resolved" : "Awaiting triage")}</span>`}
+        ${isOpenMonitorAlert(meta) ? "" : `<span class="alert-breakdown-by">${esc(sev === "resolved" ? "Resolved" : "Awaiting triage")}</span>`}
       </div>
       <p class="alert-breakdown-body">${esc(pendingMsg)}</p>
     </div>`;
@@ -441,7 +446,7 @@ function renderAlertTimelineHtml(meta) {
     if (!ev || typeof ev !== "object") return "";
     const sev = String(ev.severity || "").toLowerCase();
     const dotCls = sev === "urgent" ? "is-urgent" : (sev === "resolved" ? "is-resolved" : "");
-    const when = formatAlertPtTime(ev.at, false) || "";
+    const when = formatAlertPtTime(ev.at, true) || "";
     const label = String(ev.label || ev.event || "Updated");
     return `<li class="alert-timeline-item">
       <span class="alert-tl-dot ${dotCls}" aria-hidden="true"></span>

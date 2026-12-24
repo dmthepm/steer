@@ -3361,8 +3361,10 @@ def _held_delivery_reason(status: str, last_error: str, attempts: int) -> str:
         return "Expired before it could be sent"
     if "timeout" in err or "timed out" in err:
         return "The agent didn't answer in time"
+    if "blocked" in err or "agent is error" in err or "state=error" in err:
+        return "The agent is stuck on a question or error. Open it, then tap Retry."
     if "not_found" in err or "not found" in err or "no such" in err or "unknown" in err:
-        return "The agent's pane wasn't found"
+        return "The agent is not running. Start it, then tap Retry."
     if "busy" in err:
         return "The agent stayed busy"
     if status == "failed":

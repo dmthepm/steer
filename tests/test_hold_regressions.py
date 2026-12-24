@@ -135,7 +135,7 @@ class RescueRegressionTests(RescueFixture):
         target = self.tracked()["agents"]["worker"].get("target") or {}
         self.assertEqual((target.get("address"), target.get("app"), target.get("created_ms")), ("t1", "codex", 1000))
         self.tick(900)
-        self.assertIn("could not get it going within ten minutes", self.alert("agent:worker:blocked")["body"])
+        self.assertIn("did not get it going within ten minutes", self.alert("agent:worker:blocked")["body"])
         self.push.assert_called_once()
 
     def test_original_target_or_verified_successor_closes_quietly(self):
@@ -259,6 +259,154 @@ class RescueRegressionTests(RescueFixture):
         self.assertEqual(ranked(now), ("out", ["fresh-agent"]))
         (quota / "claude.v1.json").unlink()
         self.assertEqual(steer_guards.provider_availability(self.config, NOW).get("claude"), "unknown")
+
+
+class StuckAgentReplyTests(RescueFixture):
+    """A reply on a stuck-agent card reaches a live helper, never the agent that cannot read it."""
+
+    def setUp(self):
+        super().setUp()
+        self.terms.append({"name": "backup-agent", "address": "t6", "app": "claude", "state": "idle", "created_ms": 1})
+        self.config["runtime"]["rescuers"] = ["recovery-agent", "backup-agent"]
+        self.default = desk_d.OWNERS[steer_cli.LOCAL_OWNER][1]
+
+    def row(self, name="worker"):
+        return dict(self.desk.conn.execute("SELECT * FROM items WHERE alert_key=?", (f"agent:{name}:blocked",)).fetchone())
+
+    def prompt(self):
+        return self.hc.transport._deliver_local_hc.call_args.args[1]
+
+    def command(self):
+        """The `steer alert` command inside the helper's prompt, read by the real parser."""
+        text = self.prompt()
+        argv = shlex.split(text[text.index("steer alert "):text.index(" --send. ") + len(" --send")])
+        return steer_cli.build_parser().parse_args(argv[1:])
+
+    def test_the_asked_helper_gets_the_replies_and_so_does_its_own_update(self):
+        self.stuck()
+        args = self.command()
+        self.assertEqual((args.target_agent, args.subject), ("recovery-agent", "worker is stuck and needs you"))
+        self.tick(900)
+        row = self.row()
+        self.assertEqual((row["target_agent"], row["subject"]), ("recovery-agent", "worker is stuck and needs you"))
+        self.assertEqual(row["body"], "worker has stopped and its work is waiting. recovery-agent was asked to help but "
+                         "did not get it going within ten minutes. Reply here to tell recovery-agent what to do, or open "
+                         "worker in Herdr and answer what is on its screen.")
+        # The reply itself is queued for the helper, and names the stuck agent.
+        self.desk.decide_item(row["code"], "steer", "skip")
+        sent = self.desk.conn.execute("SELECT target_agent, prompt_text FROM deliveries ORDER BY id DESC").fetchone()
+        self.assertEqual(sent["target_agent"], "recovery-agent")
+        self.assertIn("worker is stuck and needs you", sent["prompt_text"])
+
+    def test_the_helper_reports_a_question_at_once_and_never_answers_it(self):
+        self.stuck()
+        text = self.prompt()
+        for part in ("shows a question, a choice or a permission request, do not answer it",
+                     "Send the finding now rather than at the deadline", "which one you suggest",
+                     "Leave out file paths, links, commands and secrets",
+                     "The operator's reply comes to you. Before acting on it, read the screen again",
+                     "If the question has changed, do nothing and report back",
+                     "You may carry out a choice that declines or cancels",
+                     "grants access, signs in or changes trust is for the operator to make in the terminal",
+                     "If it clears, do not send an alert"):
+            self.assertIn(part, text)
+
+    def test_a_dead_helper_hands_replies_to_the_next_live_one(self):
+        self.stuck()
+        self.term("recovery-agent")["state"] = "blocked"
+        self.tick(900)
+        row = self.row()
+        self.assertEqual(row["target_agent"], "backup-agent")
+        self.assertIn("recovery-agent was asked to help", row["body"])
+        self.assertIn("Reply here to tell backup-agent what to do", row["body"])
+
+    def test_no_live_helper_keeps_the_default_and_promises_no_reply(self):
+        for name in ("recovery-agent", "backup-agent"):
+            self.term(name)["state"] = "error"
+        self.stuck()
+        self.hc.transport._deliver_local_hc.assert_not_called()
+        row = self.row()
+        self.assertEqual(row["target_agent"], self.default)
+        self.assertEqual(row["body"], "worker has stopped and its work is waiting. No helper agent is free right now. "
+                         "Please open worker in Herdr and answer what is on its screen, or restart it.")
+
+    def test_a_stuck_helper_is_never_the_target_of_its_own_card(self):
+        # hc lists it as blocked, but its own check answers idle: it must still be left out.
+        self.config["runtime"]["rescuers"] = ["worker", "backup-agent"]
+        lookup = self.hc.transport._verify_local_term.side_effect
+
+        def verify(name, term, **kwargs):
+            return lookup(name, {**term, "state": "idle"} if name == "worker" else term, **kwargs)
+
+        states = {**self.hc.states(), "worker": {"state": "idle", "app": "codex", "address": "t1"}}
+        self.hc.transport._verify_local_term.side_effect = verify
+        self.assertEqual(steer_guards.reply_helper(self.config, states, self.hc.transport, {}, excluded={"worker"}),
+                         "backup-agent")
+        self.hc.transport._verify_local_term.side_effect = lookup
+        self.stuck()
+        row = self.row()
+        self.assertEqual(row["target_agent"], "backup-agent")
+        self.assertIn("normally helps the others. Reply here to tell backup-agent", row["body"])
+
+    def test_a_helper_that_could_not_be_reached_is_not_offered(self):
+        self.hc.transport._deliver_local_hc.return_value = ("error", "")
+        self.stuck()
+        row = self.row()
+        self.assertEqual(row["target_agent"], "backup-agent")
+        self.assertIn("Steer asked recovery-agent to help but could not reach it. Reply here to tell backup-agent",
+                      row["body"])
+
+    def test_live_helpers_at_their_limit_are_called_busy_not_missing(self):
+        attempts = [{"at": NOW - 120 * i, "agent": f"earlier-{i}", "rescuer": name}
+                    for i in range(3) for name in ("recovery-agent", "backup-agent")]
+        steer_guards._meta_write(self.desk.conn, "agent_blocked", {"rescue_attempts": attempts})
+        self.stuck()
+        row = self.row()
+        self.assertEqual(row["target_agent"], "recovery-agent")
+        self.assertIn("The helper agents have been busy with other stuck agents. Reply here", row["body"])
+        self.assertNotIn("No helper agent is free", row["body"])
+
+    def test_an_unreadable_terminal_list_keeps_the_asked_helper_and_promises_nothing(self):
+        self.stuck()
+        steer_guards.agent_states.side_effect = lambda *_a, **_k: None
+        self.tick(900)
+        row = self.row()
+        self.assertEqual(row["target_agent"], "recovery-agent")
+        self.assertNotIn("Reply here", row["body"])
+
+    def test_a_reopened_card_moves_to_the_second_helper(self):
+        self.stuck()
+        self.tick(900)
+        self.assertEqual(self.row()["target_agent"], "recovery-agent")
+        self.term("worker")["state"] = "idle"
+        self.tick(960)
+        self.assertEqual((json.loads(self.row()["alert_meta_json"])["severity"], self.row()["target_agent"]),
+                         ("resolved", self.default))
+        self.term("worker")["state"] = "blocked"
+        self.term("recovery-agent")["state"] = "blocked"
+        self.stuck_from(6000)
+        self.assertEqual(self.hc.transport._deliver_local_hc.call_args.args[0], "backup-agent")
+        self.tick(6900)
+        row = self.row()
+        self.assertEqual((json.loads(row["alert_meta_json"])["severity"], row["target_agent"]), ("watch", "backup-agent"))
+
+    def stuck_from(self, start):
+        for step in range(start, start + 301, 60):
+            self.tick(step)
+
+    def test_a_workspace_behind_the_gate_never_gets_a_local_helper(self):
+        other = next(owner for owner in desk_d.OWNERS if owner != steer_cli.LOCAL_OWNER)
+        self.config["system_owner"] = other
+        self.config["runtime"]["single_user"] = False
+        self.stuck()
+        self.assertIsNone(self.command().target_agent)
+        self.assertNotIn("reply comes to you", self.prompt())
+        self.assertIn("Before acting on any reply, read the screen again", self.prompt())
+        self.tick(900)
+        row = self.row()
+        self.assertEqual((row["owner"], row["target_agent"]), (other, desk_d.OWNERS[other][1]))
+        self.assertNotIn("Reply here", row["body"])
+        self.assertIn("Please open worker in Herdr", row["body"])
 
 
 class ProviderEvidenceTests(RescueFixture):

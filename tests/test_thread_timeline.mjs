@@ -339,6 +339,53 @@ test("PWA: an alert card's 'Ask agent to close' sends the card's own workspace w
   assert.equal(posted.length, 2, "no code the server would find, or no workspace: nothing is sent, never the code alone");
 });
 
+/** The deck card and Detail of one alert, as text. */
+function alertText(over) {
+  const at = "2026-12-13T15:53:00Z";
+  const item = { code: "AL7", owner: "product", kind: "notice", status: "open", subject: "worker is stuck and needs you",
+    body: "worker has stopped.", created_at: at, alert_key: "agent:worker:blocked",
+    alert_meta: { alert_key: "agent:worker:blocked", severity: "watch", source: "monitor", ...over } };
+  const { ctx, dom, open } = loadPwa([item]);
+  open(item.code);
+  const holder = dom.node("div");
+  ctx.__item = item;
+  holder.innerHTML = vm.runInContext("renderAlertCard(globalThis.__item, false)", ctx);
+  return { deck: holder, detail: dom.page, pills: [holder, dom.page].map((el) => el.querySelector(".alert-owner-pill").textContent.trim()) };
+}
+
+test("PWA: an open monitor alert says whether it needs you, never that somebody else has it", () => {
+  const hp = { alert_key: "host-pressure", owner_label: "System" };
+  for (const [over, state] of [
+    [{}, "Product · Needs you"],
+    [{ severity: "urgent" }, "Product · Needs you"],
+    [{ quiet: true }, "Product · Nothing needed"],
+    [{ ...hp, quiet: true, wake_status: "queued" }, "System · Working on it"],
+    [{ ...hp, wake_status: "action_needed" }, "System · Needs you"],
+  ]) {
+    const { deck, detail, pills } = alertText(over);
+    assert.deepEqual(pills, [state, state], JSON.stringify(over));
+    for (const el of [deck, detail]) assert.doesNotMatch(el.textContent, /Monitoring|Awaiting triage/, JSON.stringify(over));
+  }
+  assert.deepEqual(alertText({ severity: "resolved" }).pills, ["Product · Resolved", "Product · Resolved"]);
+  // A Sentry alert nobody has looked at yet really is waiting for an agent: it keeps its words.
+  const sentry = alertText({ source: "sentry" });
+  assert.deepEqual(sentry.pills, ["Product · Monitoring", "Product · Monitoring"]);
+  assert.match(sentry.deck.textContent, /Awaiting triage/);
+});
+
+test("PWA: every Timeline row, breakdown and wake time carries its date", () => {
+  const { detail } = alertText({ history: [
+    { at: "2026-12-13T15:53:00Z", event: "opened", label: "Opened as Watch", severity: "watch" },
+    { at: "2026-12-14T15:53:00Z", event: "resolved", label: "Marked resolved", severity: "resolved" }] });
+  const times = detail.querySelector(".alert-timeline-list").children.map((li) => li.querySelector(".alert-tl-time").textContent.trim());
+  assert.deepEqual(times, ["Dec 13, 7:53 AM PT", "Dec 14, 7:53 AM PT"], "the same clock time on two days reads as two days");
+  const posted = alertText({ source: "sentry", breakdown: { body: "Fixed.", sender_label: "Ops", updated_at: "2026-12-13T15:53:00Z" } });
+  assert.equal(posted.deck.querySelector(".alert-breakdown-by").textContent.trim(), "Dec 13, 7:53 AM PT");
+  assert.equal(posted.detail.querySelector(".alert-breakdown-by").textContent.trim(), "Ops · Dec 13, 7:53 AM PT");
+  const woken = alertText({ source: "sentry", wake_status: "woken", woke_at: "2026-12-13T15:53:00Z" });
+  assert.match(woken.deck.textContent, /was woken at Dec 13, 7:53 AM PT/);
+});
+
 test("PWA CSS: the toggle is a quiet 44px button with a focus ring, hidden rows stay hidden, tokens only", () => {
   const css = read("static/css/components.css");
   const rule = css.match(/\.thread-more-btn \{[^}]*\}/)[0];

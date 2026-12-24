@@ -145,7 +145,7 @@ class LocalDeliveryTests(unittest.TestCase):
     def test_missing_terminal_normalized(self):
         with mock.patch('desk_d.subprocess.run', return_value=SimpleNamespace(returncode=1, stderr='not_found', stdout='')):
             self.assertEqual(self.transport._lookup_local_term('ops-orchestrator', {})[1], ('error', 'terminal not found'))
-        self.assertIn("wasn't found", system_status._held_delivery_reason('held', 'not_found', 3))
+        self.assertIn("is not running", system_status._held_delivery_reason('held', 'not_found', 3))
 
     @requires_proc
     def test_verification_errors_reach_held_but_busy_does_not_burn_attempts(self):

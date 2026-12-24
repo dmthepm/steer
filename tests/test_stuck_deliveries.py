@@ -554,6 +554,20 @@ class HeldDeliveriesListTests(unittest.TestCase):
             self.assertNotIn(leak, blob)
         self.assertTrue(all(r["status"] in ("held", "failed") for r in rows))
 
+    def test_a_held_reason_says_what_is_wrong_and_what_to_do(self) -> None:
+        stuck = "The agent is stuck on a question or error. Open it, then tap Retry."
+        gone = "The agent is not running. Start it, then tap Retry."
+        for error, want in (("agent is blocked", stuck), ("agent state=blocked", stuck), ("agent is error", stuck),
+                            ("business agent state=blocked", stuck), ("business agent state=error", stuck),
+                            ("not_found", gone), ("terminal not found", gone),
+                            ("agent state=working", "Still not delivered after 30 tries"),
+                            ("agent busy", "The agent stayed busy")):
+            with self.subTest(error=error):
+                reason = system_status._held_delivery_reason("held", error, 30)
+                self.assertEqual(reason, want)
+                self.assertNotIn("pane", reason)
+                self.assertLessEqual(len(reason), system_status.HELD_PREVIEW_CHARS)
+
     def test_alert_text_is_plain_english(self) -> None:
         self.assertEqual(system_status.stuck_deliveries_alert_text(1), "1 message couldn't be delivered")
         self.assertEqual(system_status.stuck_deliveries_alert_text(3), "3 messages couldn't be delivered")

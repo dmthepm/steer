@@ -55,6 +55,8 @@ class PlainAlertTests(unittest.TestCase):
                 self.assertNotRegex(row["subject"] + row["body"], r"\d")
                 self.assertIn("- Measured: 96% used, 4% left", row["context"])
                 self.assertIn("- Refills: 2027-01-15 08:00 UTC", row["context"])
+                self.assertEqual("reply here and ask to move it to another provider" in row["body"],
+                                 state in ("critical", "exhausted"))
         steer_guards.quota_clear(CONFIG, self.db, "quota:codex-critical:weekly", "codex")
         self.check("quota:codex-critical:weekly", pushed=False)
         steer_guards.auth_alert(CONFIG, self.db, "agy", False)

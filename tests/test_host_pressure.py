@@ -264,6 +264,24 @@ class PressureTests(unittest.TestCase):
                 push.assert_called_once()
                 self.assertEqual(json.loads(row["alert_meta_json"])["wake_status"], "action_needed")
 
+    def test_the_operator_step_matches_the_cause(self):
+        busy = "Please check what is running and close what you do not need."
+        for signals, metrics, step in (
+                (["disk_used_pct"], {"disk_used_pct": 95}, "Please delete or move files you do not need."),
+                (["thermal_limit"], {}, "Please check that its fans and vents are clear."),
+                (["ram_free_pct"], {"ram_free_pct": 9}, busy),
+                (["disk_used_pct", "thermal_limit"], {"disk_used_pct": 95}, busy)):
+            with self.subTest(signals=signals), tempfile.TemporaryDirectory() as td, \
+                    mock.patch.dict(os.environ, {"STEER_STATE_DIR": td}), \
+                    mock.patch.object(desk_d.DeskDaemon, "submit_pwa_dump", return_value={"status": "held"}), \
+                    mock.patch.object(steer_cli, "push_new_local_card"):
+                path = Path(td) / "desk.db"
+                hp.deliver({"profile": "workstation", "sampled_at": 1060, "sustained_signals": signals,
+                            "metrics": metrics}, config={"local_owner": desk_d.LOCAL_OWNER}, db_path=path)
+                with closing(desk_d.DeskDaemon(path)) as daemon:
+                    body = daemon.conn.execute("SELECT body FROM items WHERE alert_key='host-pressure'").fetchone()[0]
+                self.assertTrue(body.endswith(f"No agent could be asked to help. {step}"), body)
+
     def test_memory_goes_to_the_heaviest_team_and_reaches_the_phone_only_when_no_agent_took_it(self):
         import hc_transport
         config = {"local_owner": desk_d.LOCAL_OWNER, "runtime": {}}
