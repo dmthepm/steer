@@ -20,6 +20,7 @@ import json
 import os
 import re
 import stat
+import time
 import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -40,6 +41,9 @@ ROLE_FIELDS = ("role", "workspace", "mandate", "authority limits", "definition o
                "escalation owner")
 CHECKPOINT_FIELDS = ("role", "task", "last verified result", "evidence", "progress", "next action", "next check due")
 NO_VALUE = frozenset({"", "none", "-", "n/a", "idle"})
+# A Task that means "nothing to do" in more words than NO_VALUE, so it counts as unfinished work ("none; standing by").
+# Real tasks may open with the same words: "None of the alerts fire", "Idle timeout fix", "Waiting list page".
+_IDLE_TASK_RE = re.compile(r"none\b(?!\s+of\b)|standing by\b|on standby\b|(?:idle|waiting)(?:\s*(?:$|[;,.:(\u2013\u2014])|\s+(?:-|(?:on|for|until|now)\b))", re.I)
 CARD_CODE_RE = re.compile(r"[A-Z]{1,3}[1-9][0-9]{0,4}")
 # Silent wake defaults (minutes), each adjustable per role with `- Wake: check 15m, stall 60m, recover 15m, acked 30m`.
 WAKE_DEFAULTS = {"check": 15, "stall": 60, "recover": 15, "acked": 30}
@@ -942,15 +946,19 @@ def doctor_checks(env: Any) -> List[Dict[str, Any]]:
             out.append(check(cid, "fail", f"Check {name if cid != 'role.unnamed' else 'this role'} handoff: "
                              + "; ".join(problems), f"fix {ROLE_FILE} and {CHECKPOINT_FILE} in its directory ({SETUP_FIX})"))
             continue
-        notes = []
+        notes, fixes = [], []
         if role["extra_checkpoints"]:
             notes.append(f"{len(role['extra_checkpoints'])} other checkpoint file(s) beside the one fixed {CHECKPOINT_FILE}")
         if role["role_lines"] > ROLE_LINE_BUDGET:
             notes.append(f"{ROLE_FILE} is {role['role_lines']} lines (keep it near 40)")
+        if notes:
+            fixes.append(f"keep one {CHECKPOINT_FILE}, replaced in place, and a short {ROLE_FILE}")
+        if _IDLE_TASK_RE.match(role["task"]) and not role["blocker"] and (role["pause_until"] or 0) <= time.time():
+            notes.append("Task describes an empty queue in words, so Steer counts it as unfinished work and wakes the role")
+            fixes.append("with nothing to do, write exactly `- Task: none`; to wait, name the card in Blocker or set Pause until")
         task = role["task"] or "empty queue"
         if notes:
-            out.append(check(cid, "warn", f"handoff readable ({task}), but " + "; ".join(notes),
-                             f"keep one {CHECKPOINT_FILE}, replaced in place, and a short {ROLE_FILE}"))
+            out.append(check(cid, "warn", f"handoff readable ({task}), but " + "; ".join(notes), "; ".join(fixes)))
         else:
             out.append(check(cid, "pass", f"handoff ready: {ROLE_FILE} and {CHECKPOINT_FILE} name this role ({task})"))
         if role["window"] is None:

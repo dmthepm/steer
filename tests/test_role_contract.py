@@ -7,6 +7,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -224,6 +225,39 @@ class RolesDoctorTests(SetupTestBase):
         self.assertEqual((rows["role.ops-orchestrator.launch"]["status"], rows["role.ops-orchestrator.launch"]["detail"]),
                          ("pass", "hc-boot launches codex (CODEX_HOME)"))
         self.assertEqual(rows["role.ops-keeper"]["status"], "warn", "an hc-boot role is a standing role too")
+
+    def test_an_idle_task_with_extra_words_warns_because_it_wakes_the_role(self) -> None:
+        def row(**checkpoint):
+            write_role(self.root, "ops-orchestrator", **checkpoint)
+            return self.rows()["role.ops-orchestrator"]
+
+        for task in ("none; standing by for work", "None - release is live", "none (nothing queued)", "none right now",
+                     "idle; waiting on the next request", "Idle until Monday", "idle for now", "Standing by", "On standby",
+                     "waiting", "Waiting on a review", "waiting for the next release"):
+            with self.subTest(task=task):
+                got = row(task=task)
+                self.assertEqual(got["status"], "warn", got)
+                self.assertIn("counts it as unfinished work and wakes the role", got["detail"])
+                self.assertIn("write exactly `- Task: none`", got["fix"])
+                self.assertNotIn("replaced in place", got["fix"], "only the advice that applies")
+                self.assertTrue(role_contract.read_role(self.root, "ops-orchestrator")["task"], "the wake does see work here")
+        for task in ("none", "None", "idle", "n/a", "OPS-12", "None of the alerts fire: find out why", "Nonessential mail filter",
+                     "Idle timeout fix", "idle-timeout fix", "Waiting list page", "Move the export; none left behind"):
+            with self.subTest(task=task):
+                self.assertEqual(row(task=task)["status"], "pass")
+
+        # A role that recorded what it waits on is not woken, so its wording is fine.
+        waiting = "waiting on a review"
+        self.assertEqual(row(task=waiting, blocker="OP12")["status"], "pass")
+        self.assertEqual(row(task=waiting, pause_until=stamp(time.time() + 3600))["status"], "pass")
+        self.assertEqual(row(task=waiting, pause_until=stamp(time.time() - 3600))["status"], "warn", "the pause is over")
+
+        (self.root / "ops-orchestrator" / "checkpoint-old.md").write_text("old")
+        both = row(task="none; standing by")
+        self.assertIn("other checkpoint file", both["detail"])
+        self.assertIn("unfinished work", both["detail"])
+        self.assertIn("replaced in place", both["fix"])
+        self.assertIn("write exactly `- Task: none`", both["fix"])
 
     def test_a_broken_handoff_fails_with_the_launch_stop_wording(self) -> None:
         write_role(self.root, "ops-orchestrator", named="ops-other")

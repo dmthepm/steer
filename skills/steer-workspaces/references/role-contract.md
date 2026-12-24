@@ -68,7 +68,7 @@ One fixed filename. Never date it, never keep copies beside it. Write a temp fil
 ```
 
 - **Progress** moves only when verified work moved. A heartbeat, a wake or a reread never advances it.
-- **Task** is `none` when the queue is empty. Then **Next check due** is the only deadline.
+- **Task** is exactly `none` when the queue is empty. Then **Next check due** is the only deadline. Anything more, such as `none; standing by`, counts as unfinished work and gets the role woken; `steer doctor` warns about it.
 - **Blocker** is the code of the open Steer card, in the role's own workspace, that it waits on. **Pause until** is a time. Either one stops the wake.
 - Times are ISO-8601 with a zone.
 
