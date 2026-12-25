@@ -1,14 +1,18 @@
 # Steer
 
-Steer helps you run a team of AI agents on your own computer, and keeps that computer healthy too.
+**Stop walking back to your desk for five-second questions.**
 
-When an agent needs a decision, your phone gets one short card. You tap an answer, and the agent carries on.
+You put your AI agents to work and go make lunch. Two minutes later one of them hits a yes-or-no question, and there it sits until you come back. Another froze an hour ago. You'd have to click through ten terminal windows to find out which, and your weekly limit has been draining the whole time.
 
-Runs on Linux and macOS · Python and SQLite, no build step · MIT
+With Steer, an agent that needs you sends one short card to your phone. Tap an answer and it gets back to work. You can finish your sandwich.
 
-## Try the demo
+Free and open source. It runs on your own Linux or macOS computer.
 
-You need Git and Python 3.11 or newer. Nothing else is installed, and no agents are needed.
+<img src="docs/screenshots/demo-deck-dither.png" alt="A decision card with A, B and C options, one of them recommended" width="320">
+
+## Try it with pretend agents
+
+You need Git and Python 3.11 or newer. The demo installs nothing else.
 
 ```bash
 git clone https://github.com/dmthepm/steer.git
@@ -17,37 +21,39 @@ python3 deck_pwa.py --demo
 # Wait for "Steer demo ready", then open http://127.0.0.1:8787 and answer a sample card
 ```
 
-The demo stays on your own computer and uses throwaway sample data.
+It stays on your computer and uses sample data that's thrown away afterward.
 
-<img src="docs/screenshots/demo-deck-dither.png" alt="A decision card with A, B and C options, one of them recommended" width="320">
+## What gets easier
 
-## What it does
-
-- **Asks you only what needs you.** Agents send four kinds of card: a decision, a step only you can do, news, and an alert that updates in place. Tap, dictate, attach a screenshot, or snooze.
-- **Works from your phone, even offline.** It installs on your Home Screen, and answers you give without a signal are sent when you reconnect.
-- **Shows how every team is doing.** One screen lists your agent teams, worst first: waiting on you, down, stalled, working, or quiet, with how much of your AI subscriptions is left.
-- **Watches the computer.** Turn on Host pressure watch and agents are asked to act when memory or storage runs low. You hear about it only when no agent can help. On a Mac it watches storage and load.
-- **Finds finished sessions.** `steer sessions stale` lists agent sessions that look done, with their age, memory and owner. It never closes anything.
-- **Stays yours.** Cards, replies and settings live in one SQLite file on your hardware.
+- **Answering.** A card is a decision, a step only you can do, some news, or an alert that keeps itself current. Tap a choice, dictate a reply, attach a screenshot, or snooze it until later. If you lose signal, your answer sends when you reconnect.
+- **Spotting the stuck one.** One screen lists your agent teams with the worst at the top. During setup you can also pick a helper agent to check on a frozen one before you get involved.
+- **Pacing your limits.** See how much of your AI subscriptions is left while there's still time to slow down.
+- **Looking after the computer.** Turn on Host pressure watch and Steer asks an agent to step in when memory or storage runs low. You hear about it if no agent can help. On a Mac it watches storage and load.
+- **Clearing out old sessions.** `steer sessions stale` lists the ones that look finished, with the memory each is holding. Closing them is your call.
+- **Keeping it yours.** Your cards, replies and settings live in one file on your own hardware.
 
 | Teams | Card and reply | Reader |
 | :---: | :---: | :---: |
 | ![Your agent teams, each with its status and priority](docs/screenshots/demo-live-teams.png) | ![A card open with the reply box below it](docs/screenshots/demo-detail-dock.png) | ![An article open in the reader](docs/screenshots/demo-reader.png) |
 
-## Set it up
+When nothing needs you, the deck can show an article to read or a nudge to go outside.
+
+## Put your own agents on it
 
 **Steer requires Herdr (`hc`).** [Herdr](https://github.com/herdrdev/herdr-core) keeps your agents running and carries your replies back to them.
 
-The easiest way is to give your coding agent [`skills/steer-setup/SKILL.md`](skills/steer-setup/SKILL.md) and let it interview you. By hand, `./steer init` creates everything and `steer doctor` tells you what to fix; the steps are in the [manual setup](docs/REFERENCE.md#manual-setup).
+The easiest way in is to hand [`skills/steer-setup/SKILL.md`](skills/steer-setup/SKILL.md) to your coding agent. It asks you a few questions and does the typing. If you'd rather do it yourself, `./steer init` creates everything, `steer doctor` tells you what to fix, and the [manual setup](docs/REFERENCE.md#manual-setup) has every step.
 
-A Mac is fine for trying it. For agents that stay up all day, use a small Linux computer at home: [Try It on Your Mac. Live on a Home Lab.](docs/HOME-LAB.md)
+Your Mac is fine for a trial, but agents pause when the lid closes. To keep them working all day, put them on a small Linux computer at home: [Try It on Your Mac. Live on a Home Lab.](docs/HOME-LAB.md)
 
-## Learn more
+## What a tap can approve
 
-- [Reference](docs/REFERENCE.md): every feature, the CLI and skills, Herdr Desktop, and the [security model](docs/REFERENCE.md#security-model)
-- [Operator notes](docs/OPERATIONS.md) and [design guide](docs/DESIGN.md)
-- [Contributing and tests](CONTRIBUTING.md) and [reporting a vulnerability](SECURITY.md)
+A tap approves only the work on that card. Spending, messages to other people, deletion, releases and price changes each need their own approval.
 
-A tap approves only the work on that card. Spending, messages to other people, deletion, releases and price changes need their own approval.
+## The details
 
-Built by Devon, who was tired of walking back to the desk for five-second questions. MIT licensed.
+- [Reference](docs/REFERENCE.md): every feature, the commands and skills, Herdr Desktop, and the [security model](docs/REFERENCE.md#security-model)
+- [Operator notes](docs/OPERATIONS.md) for running it day to day, and the [design guide](docs/DESIGN.md)
+- [Contributing and tests](CONTRIBUTING.md), and [how to report a vulnerability](SECURITY.md)
+
+Built by Devon, who got tired of the walk. [MIT licensed](LICENSE).
