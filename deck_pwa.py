@@ -1011,6 +1011,9 @@ class DeckApp:
     def read_mix_photo(self, photo_id: str) -> Optional[Tuple[bytes, str]]:
         return mix_photos.read_photo_bytes(self.db_path.parent, photo_id)
 
+    def read_mix_photo_preview(self, photo_id: str) -> Optional[Tuple[bytes, str]]:
+        return mix_photos.read_photo_preview(self.db_path.parent, photo_id)
+
     def delete_mix_photo(self, photo_id: str) -> Tuple[bool, int]:
         with self.lock:
             return mix_photos.delete_photo(self.db_path.parent, photo_id)
@@ -2642,10 +2645,15 @@ def make_handler(app: DeckApp):
                 if not valid:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid image id" if is_reading_image else "invalid photo id"})
                     return
+                variant = "original"
                 if is_reading_image:
                     found = reading_images.read_image(app.db_path.parent, image_id)
                 else:
-                    found = app.read_mix_photo(image_id)
+                    found = app.read_mix_photo_preview(image_id) if media_preview.wants_preview(parsed.query) else None
+                    if found is not None:
+                        variant = "preview"
+                    else:
+                        found = app.read_mix_photo(image_id)
                 if found is None:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                     return
@@ -2657,6 +2665,7 @@ def make_handler(app: DeckApp):
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Cache-Control", "private, no-store")
                 self.send_header("Content-Disposition", "inline")
+                self.send_header("X-Steer-Media-Variant", variant)
                 self.end_headers()
                 self.wfile.write(img_bytes)
                 return

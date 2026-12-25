@@ -28,6 +28,7 @@ if str(ROOT) not in sys.path:
 
 import deck_pwa
 import demo_mode
+import media_preview
 import mix_photos
 import reading_images
 
@@ -597,6 +598,64 @@ class MixPhotosHttpTests(unittest.TestCase):
         self.assertEqual(json.loads(raw_del)["count"], 1)
         st_gone, _, _ = self._req("GET", f"/api/photos/{pid}")
         self.assertEqual(st_gone, 404)
+
+    def _store_large_photo(self) -> tuple[str, bytes]:
+        noise = mix_photos.Image.effect_noise((1600, 1200), 60).convert("RGB")
+        with io.BytesIO() as out:
+            noise.save(out, "JPEG", quality=92)
+            photo, _ = mix_photos.store_photo(self.state_dir, out.getvalue())
+        stored = (self.state_dir / "photos" / f"{photo['id']}.jpg").read_bytes()
+        self.assertGreater(len(stored), media_preview.MIN_SOURCE_BYTES)
+        return photo["id"], stored
+
+    @unittest.skipUnless(media_preview.HAS_WEBP, "Pillow with WebP absent")
+    def test_photo_preview_is_a_small_private_webp_and_the_plain_url_stays_full(self) -> None:
+        pid, stored = self._store_large_photo()
+        status, headers, body = self._req("GET", f"/api/photos/{pid}?v=preview")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "image/webp")
+        self.assertEqual(headers["X-Steer-Media-Variant"], "preview")
+        self.assertEqual(headers["Cache-Control"], "private, no-store")
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(int(headers["Content-Length"]), len(body))
+        self.assertLess(len(body), len(stored) / 2)
+        with mix_photos.Image.open(io.BytesIO(body)) as im:
+            self.assertEqual((im.format, im.size), ("WEBP", (780, 585)))
+        for query in ("", "?v=evil", "?v=preview&v=preview"):
+            status, headers, body = self._req("GET", f"/api/photos/{pid}{query}")
+            self.assertEqual((status, headers["X-Steer-Media-Variant"], body), (200, "original", stored), query)
+        self.assertEqual(self._req("GET", f"/api/photos/{pid}?v=preview", auth=False)[0], 401)
+        self.assertEqual(self._req("GET", f"/api/photos/{'f' * 24}?v=preview")[0], 404)
+
+    @unittest.skipUnless(mix_photos._HAS_PIL, "Pillow absent")
+    def test_photo_preview_falls_back_to_the_stored_photo(self) -> None:
+        pid, stored = self._store_large_photo()
+        with mock.patch.object(media_preview, "HAS_WEBP", False):
+            status, headers, body = self._req("GET", f"/api/photos/{pid}?v=preview")
+        self.assertEqual((status, headers["Content-Type"], body), (200, "image/jpeg", stored))
+        self.assertEqual(headers["X-Steer-Media-Variant"], "original")
+
+    @unittest.skipUnless(media_preview.HAS_WEBP, "Pillow with WebP absent")
+    def test_deleting_a_photo_leaves_no_preview_of_it_on_disk(self) -> None:
+        cache = self.state_dir / media_preview.CACHE_DIRNAME
+        pid, _ = self._store_large_photo()
+        self._req("GET", f"/api/photos/{pid}?v=preview")
+        self.assertEqual(len(list(cache.iterdir())), 1)
+        self.assertEqual(self._req("DELETE", f"/api/photos/{pid}")[0], 200)
+        self.assertEqual(list(cache.iterdir()), [])
+
+        # Deleted while its preview is being made: the request still leaves nothing behind.
+        pid, _ = self._store_large_photo()
+        encode = media_preview._encode
+
+        def delete_midway(fd: int, size: int):
+            data = encode(fd, size)
+            mix_photos.delete_photo(self.state_dir, pid)
+            return data
+
+        with mock.patch.object(media_preview, "_encode", side_effect=delete_midway):
+            self.assertEqual(self._req("GET", f"/api/photos/{pid}?v=preview")[0], 404)
+        self.assertEqual(list(cache.iterdir()), [])
 
     def test_photo_vote_hides_everywhere_undo_clears_and_unknown_ids_are_refused(self) -> None:
         def upload(name: str) -> str:

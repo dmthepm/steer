@@ -28,6 +28,8 @@ from email.policy import default as email_policy
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
+import media_preview
+
 MAX_IMAGE_PIXELS = 40_000_000
 
 try:
@@ -558,8 +560,8 @@ def store_photo(
     return commit_prepared_photo(state_dir, prepared, now_dt=now_dt)
 
 
-def read_photo_bytes(state_dir: Path, photo_id: str) -> Optional[Tuple[bytes, str]]:
-    """Read photo bytes and strict Content-Type safely via O_NOFOLLOW; returns None if not found."""
+def _open_photo(state_dir: Path, photo_id: str) -> Optional[Tuple[int, os.stat_result, str]]:
+    """Open one stored photo via O_NOFOLLOW as (fd, stat, ext); None if absent or not a safe file of ours."""
     pid = valid_photo_id(photo_id)
     if not pid:
         return None
@@ -570,25 +572,54 @@ def read_photo_bytes(state_dir: Path, photo_id: str) -> Optional[Tuple[bytes, st
     if pfd is None:
         return None
     try:
-        for ext, ctype in EXT_TO_CTYPE.items():
-            filename = f"{pid}.{ext}"
+        for ext in EXT_TO_CTYPE:
             try:
-                fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=pfd)
+                fd = os.open(f"{pid}.{ext}", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=pfd)
             except FileNotFoundError:
                 continue
             except OSError:
                 return None
-            with os.fdopen(fd, "rb") as fh:
-                st = os.fstat(fh.fileno())
-                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o022):
-                    return None
-                data = fh.read(MAX_RAW_IMAGE_BYTES + 1)
-                if not data or len(data) > MAX_RAW_IMAGE_BYTES:
-                    return None
-                return data, ctype
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o022):
+                os.close(fd)
+                return None
+            return fd, st, ext
         return None
     finally:
         os.close(pfd)
+
+
+def read_photo_bytes(state_dir: Path, photo_id: str) -> Optional[Tuple[bytes, str]]:
+    """Read photo bytes and strict Content-Type; returns None if not found."""
+    opened = _open_photo(state_dir, photo_id)
+    if opened is None:
+        return None
+    fd, _, ext = opened
+    with os.fdopen(fd, "rb") as fh:
+        data = fh.read(MAX_RAW_IMAGE_BYTES + 1)
+    if not data or len(data) > MAX_RAW_IMAGE_BYTES:
+        return None
+    return data, EXT_TO_CTYPE[ext]
+
+
+def read_photo_preview(state_dir: Path, photo_id: str) -> Optional[Tuple[bytes, str]]:
+    """The photo's small WebP preview, or None when the stored photo itself should be served."""
+    opened = _open_photo(state_dir, photo_id)
+    if opened is None:
+        return None
+    fd, st, ext = opened
+    try:
+        preview_fd = media_preview.open_preview(fd, st, f".{ext}", state_dir)
+        if preview_fd is None:
+            return None
+        with os.fdopen(preview_fd, "rb") as fh:
+            data = fh.read()
+        if os.fstat(fd).st_nlink == 0:  # deleted while it was being encoded: leave no copy behind
+            media_preview.forget(st, state_dir)
+            return None
+        return data, "image/webp"
+    finally:
+        os.close(fd)
 
 
 def delete_photo(state_dir: Path, photo_id: str) -> Tuple[bool, int]:
@@ -610,6 +641,7 @@ def delete_photo(state_dir: Path, photo_id: str) -> Tuple[bool, int]:
             if not stat.S_ISREG(st.st_mode):
                 raise PhotoStoreError("refusing to delete non-regular photo entry")
             os.unlink(filename, dir_fd=pfd)
+            media_preview.forget(st, state_dir)
             deleted = True
             break
         remaining = _scan_photos(pfd)

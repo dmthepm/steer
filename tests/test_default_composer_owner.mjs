@@ -36,7 +36,7 @@ function boot({ offline = false, deferredCore = false, realPost = false } = {}) 
   ctx.window = ctx;
   if (!deferredCore) ctx.SteerCore = core;
   vm.createContext(ctx);
-  for (const f of ["owner_chip", "state", "ui_helpers", "dump_delivery", "api"]) vm.runInContext(read(f), ctx);
+  for (const f of ["owner_chip", "state", "image_files", "ui_helpers", "dump_delivery", "api"]) vm.runInContext(read(f), ctx);
   vm.runInContext("steerOpenConfirmed = true;", ctx); // past its sign-in check (D441): the composer is live
   // Exercise the actual pill handlers without the rest of app.js's page event wiring.
   const app = read("app");

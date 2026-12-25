@@ -189,7 +189,8 @@ function _rdBind(st) {
     const t = ev.target && typeof ev.target.closest === "function" ? ev.target : null;
     if (!t) return;
     if (t.closest("[data-ctx-x]")) { ev.preventDefault(); closeReplyDock(); return; }
-    if (t.closest("[data-reply-attach]") && files) { ev.preventDefault(); files.click(); }
+    const plus = t.closest("[data-reply-attach]");
+    if (plus && files) { ev.preventDefault(); openAttachPicker(files, plus); }
   });
   if (files) {
     files.addEventListener("change", () => {

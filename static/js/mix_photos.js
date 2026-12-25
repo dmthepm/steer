@@ -49,7 +49,7 @@ function _cleanMixPhoto(raw) {
   if (!MIX_PHOTO_ID_RE.test(id)) return null;
   return {
     id,
-    url: `/api/photos/${id}`,
+    url: `/api/photos/${id}?v=preview`, // the small WebP: neither the card nor a tile needs the stored photo
     width: typeof raw.width === "number" && Number.isFinite(raw.width) && raw.width > 0 ? Math.round(raw.width) : null,
     height: typeof raw.height === "number" && Number.isFinite(raw.height) && raw.height > 0 ? Math.round(raw.height) : null,
     created_at: String(raw.created_at || "").trim(),
@@ -126,7 +126,6 @@ function renderMixPhotosSectionHtml(draft) {
     + `<div class="mix-photos-head">`
     + `<span class="mix-photos-kicker">YOUR PHOTOS${n ? ` (${n})` : ""}</span>`
     + `<button class="mix-photo-add" id="mixPhotoAddBtn" type="button" onclick="triggerMixPhotoPicker()"${mixPhotoUploading || atCap ? " disabled" : ""}>${esc(btnLabel)}</button>`
-    + `<input class="mix-photo-input" id="mixPhotoInput" type="file" accept="image/*" multiple onchange="onMixPhotoFilesSelected(this)">`
     + `</div>`
     + `${hintHtml}${errHtml}${thumbsHtml}`
     + `</section>`;
@@ -141,70 +140,19 @@ function triggerMixPhotoPicker() {
   }
 }
 
-function _readFileAsDataUrl(file) {
-  return new Promise((resolve, reject) => {
-    if (typeof FileReader === "undefined") {
-      reject(new Error("FileReader unavailable"));
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = () => reject(new Error("Couldn't read photo"));
-    reader.readAsDataURL(file);
-  });
-}
-
-async function _downscaleLargePhoto(file) {
-  if (typeof document === "undefined") return null;
-  let img = null, objUrl = "";
-  try {
-    if (typeof createImageBitmap === "function") {
-      try { img = await createImageBitmap(file); } catch (_) {}
-    }
-    if (!img) {
-      if (typeof Image === "undefined" || typeof URL.createObjectURL !== "function") return null;
-      objUrl = URL.createObjectURL(file);
-      img = await new Promise((res, rej) => {
-        const el = new Image();
-        el.onload = () => res(el);
-        el.onerror = () => rej(new Error("Couldn't decode image"));
-        el.src = objUrl;
-      });
-    }
-    const width = img.naturalWidth || img.width, height = img.naturalHeight || img.height;
-    if (!width || !height) return null;
-    const scale = Math.min(1, 1600 / Math.max(width, height));
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, Math.round(width * scale));
-    canvas.height = Math.max(1, Math.round(height * scale));
-    const ctx2d = canvas.getContext && canvas.getContext("2d");
-    if (!ctx2d) return null;
-    ctx2d.drawImage(img, 0, 0, canvas.width, canvas.height);
-    const jpeg = canvas.toDataURL("image/jpeg", 0.88);
-    return jpeg.startsWith("data:image/jpeg;base64,") ? jpeg : null;
-  } catch (_) {
-    return null;
-  } finally {
-    if (img && typeof img.close === "function") img.close();
-    if (objUrl) URL.revokeObjectURL(objUrl);
-  }
-}
-
 async function _fileToPhotoB64(file) {
-  let dataUrl = "", filename = String(file.name || "photo");
+  let filename = String(file.name || "photo");
+  // The first bytes, not the name: iOS can hand over a HEIC called .jpg.
   const head = new Uint8Array(await file.slice(0, 12).arrayBuffer());
   const matches = (offset, bytes) => bytes.every((byte, i) => head[offset + i] === byte);
-  const supported = matches(0, [255, 216, 255])
+  const web = matches(0, [255, 216, 255])
     || matches(0, [137, 80, 78, 71, 13, 10, 26, 10])
     || (matches(0, [82, 73, 70, 70]) && matches(8, [87, 69, 66, 80]));
-  const needsConversion = !supported;
-  if (needsConversion || file.size > MIX_PHOTO_MAX_JSON_BYTES) {
-    dataUrl = await _downscaleLargePhoto(file) || "";
-    if (dataUrl) filename = filename.replace(/\.[^.]*$/, "") + ".jpg";
-    else if (file.size > MIX_PHOTO_MAX_CLIENT_BYTES) throw new Error("Photo is too large; choose a smaller photo.");
-  }
-  if (!dataUrl && file.size > MIX_PHOTO_MAX_JSON_BYTES) return { filename, rawFile: file };
-  if (!dataUrl) dataUrl = await _readFileAsDataUrl(file);
+  let dataUrl = await shrinkImageFile(file, { web });
+  if (dataUrl) filename = filename.replace(/\.[^.]*$/, "") + ".jpg";
+  else if (file.size > MIX_PHOTO_MAX_CLIENT_BYTES) throw new Error("Photo is too large; choose a smaller photo.");
+  else if (file.size > MIX_PHOTO_MAX_JSON_BYTES) return { filename, rawFile: file };
+  else dataUrl = await readFileDataUrl(file);
   const comma = dataUrl.indexOf(",");
   return { filename, dataB64: (comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl).trim() };
 }
@@ -314,7 +262,7 @@ function renderMixPhotoCardHtml(photo, entering = false, forceNewBrow = false) {
     + `<div class="empty-head"><div class="empty-kicker">${esc(brow)}</div>`
     + `<div class="empty-actions"><button class="empty-act qz-photo-hide" type="button" data-photo-id="${esc(photo.id)}" aria-label="${label}" title="${label}" onclick="hideMixPhoto(this.dataset.photoId)">${svg}</button></div></div>`
     + `<div class="qz-photo-frame ${portrait ? "is-portrait" : "is-landscape"}">`
-    + `<img class="qz-photo-img" src="${esc(photo.url)}" alt="${esc(_mixPhotoAlt(photo))}" decoding="async"></div>`
+    + `<img class="qz-photo-img" src="${esc(photo.url)}" alt="${esc(_mixPhotoAlt(photo))}" loading="lazy" decoding="async"></div>`
     + `${strip}</div>`;
 }
 

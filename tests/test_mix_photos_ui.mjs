@@ -99,7 +99,7 @@ function loadPhotoMixEnv(fetchImpl) {
     renderEmptyFamilyCard() {},
   };
   vm.createContext(ctx);
-  vm.runInContext(read("static/js/ui_helpers.js"), ctx, { filename: "ui_helpers.js" });
+  for (const f of ["image_files.js", "ui_helpers.js"]) vm.runInContext(read(`static/js/${f}`), ctx, { filename: f });
   vm.runInContext(read("static/js/mix_photos.js"), ctx, { filename: "mix_photos.js" });
   vm.runInContext(read("static/js/mix_photo_remove.js"), ctx, { filename: "mix_photo_remove.js" });
   for (const module of ["reader_markdown", "feed_feedback", "reading_mix"]) {
@@ -149,7 +149,9 @@ test("Settings & Mix sheet use plain-English copy, show + Add photos, upload & d
   assert.match(body, /0 photos added · Add from your phone below/);
   assert.match(body, /Add at least 1 photo below so photos appear when caught up\./);
   assert.match(body, /\+ Add photos/);
-  assert.match(body, /id="mixPhotoInput"[^>]*accept="image\/\*"[^>]*multiple/);
+  // Every poll redraws the sheet body. The picker's input lives outside it, so an open photo picker keeps its input.
+  assert.doesNotMatch(body, /type="file"/);
+  assert.match(read("static/index.html"), /id="mixSheetBody"><\/div>[^]{0,200}<input[^>]*id="mixPhotoInput" type="file" accept="image\/\*" multiple[^>]*onchange="onMixPhotoFilesSelected\(this\)"/);
 
   // Upload 1 photo -> updates thumbnail strip & count description live
   const res = await ctx.uploadMixPhotoFiles([{ name: "trail.png", type: "image/png", size: 1024, _b64: "iVBORw0KGgo=" }]);
@@ -158,7 +160,7 @@ test("Settings & Mix sheet use plain-English copy, show + Add photos, upload & d
   body = els.get("mixSheetBody").innerHTML;
   assert.match(body, /1 photo · Stored privately on your server/);
   assert.match(body, /YOUR PHOTOS \(1\)/);
-  assert.match(body, /class="mix-photo-thumb" src="\/api\/photos\/a{22}01"/);
+  assert.match(body, /class="mix-photo-thumb" src="\/api\/photos\/a{22}01\?v=preview" alt="Photo 1" loading="lazy" decoding="async"/);
   assert.doesNotMatch(body, /Add at least 1 photo below/);
   assert.ok(toasts.includes("Photo added"));
 
@@ -196,7 +198,7 @@ test("Photo card is one calm photo in the quote frame: no counter, no Next, no v
     assert.doesNotMatch(html, / OF |Next|qz-photo-btn|qz-photo-next|Lightbox|View photo|<button[^>]*qz-photo-img/);
     assert.equal((html.match(/<button/g) || []).length, 1);
     assert.match(html, /<button class="empty-act qz-photo-hide" type="button" data-photo-id="\d{24}" aria-label="Don't show this photo again" title="Don't show this photo again" onclick="hideMixPhoto\(this\.dataset\.photoId\)"><svg/);
-    assert.match(html, new RegExp(`<div class="qz-photo-frame ${id === PID1 ? "is-portrait" : "is-landscape"}"><img class="qz-photo-img" src="/api/photos/${id}" alt="Photo you added on 9 Dec" decoding="async"></div><div class="quiet-strip-stub"></div></div>$`));
+    assert.match(html, new RegExp(`<div class="qz-photo-frame ${id === PID1 ? "is-portrait" : "is-landscape"}"><img class="qz-photo-img" src="/api/photos/${id}\\?v=preview" alt="Photo you added on 9 Dec" loading="lazy" decoding="async"></div><div class="quiet-strip-stub"></div></div>$`));
   }
   assert.equal(typeof ctx.openMixPhotoLightbox, "undefined");
   assert.equal(typeof ctx.nextMixPhotoCard, "undefined");
@@ -670,7 +672,7 @@ test("small HEIC and unknown photo formats convert to JPEG before uploading", as
   };
   ctx.document.createElement = tag => {
     assert.equal(tag, 'canvas');
-    return { width: 0, height: 0, getContext: () => ({ drawImage: (...args) => drawn.push(args.slice(1)) }),
+    return { width: 0, height: 0, getContext: () => ({ fillRect() {}, drawImage: (...args) => drawn.push(args.slice(1)) }),
       toDataURL: (...args) => { encoded.push(args); return 'data:image/jpeg;base64,/9j/converted'; } };
   };
   const files = [
@@ -683,7 +685,7 @@ test("small HEIC and unknown photo formats convert to JPEG before uploading", as
   assert.deepEqual(decoded, files.map(file => file.name));
   assert.equal(closed, 4);
   assert.ok(drawn.every(args => JSON.stringify(args) === '[0,0,1600,1200]'));
-  assert.ok(encoded.every(args => JSON.stringify(args) === '["image/jpeg",0.88]'));
+  assert.ok(encoded.every(args => JSON.stringify(args) === '["image/jpeg",0.82]'));
   assert.deepEqual(calls.map(call => call.body), ['IMG_1234.jpg', 'photo.jpg', 'unknown.jpg', 'mislabeled.jpg']
     .map(filename => ({ filename, data_b64: '/9j/converted' })));
 });
@@ -697,7 +699,7 @@ test("HEIC falls back to Image decoding and releases the object URL", async () =
     naturalWidth = 800; naturalHeight = 1200;
     set src(url) { assert.equal(url, 'blob:photo'); queueMicrotask(() => this.onload()); }
   };
-  ctx.document.createElement = () => ({ getContext: () => ({ drawImage() {} }),
+  ctx.document.createElement = () => ({ getContext: () => ({ fillRect() {}, drawImage() {} }),
     toDataURL: () => 'data:image/jpeg;base64,/9j/fallback' });
   assert.deepEqual({ ...await ctx.uploadMixPhotoFiles([{ name: 'photo.heic', type: 'image/heic', size: 1000 }]) }, { added: 1, failed: 0 });
   assert.deepEqual(calls[0].body, { filename: 'photo.jpg', data_b64: '/9j/fallback' });
@@ -715,7 +717,7 @@ test("small supported formats keep their original bytes and names; oversized JPE
   const { ctx, calls } = loadPhotoMixEnv();
   let decodes = 0;
   ctx.createImageBitmap = async () => { decodes++; return { width: 600, height: 400, close() {} }; };
-  ctx.document.createElement = () => ({ getContext: () => ({ drawImage() {} }),
+  ctx.document.createElement = () => ({ getContext: () => ({ fillRect() {}, drawImage() {} }),
     toDataURL: () => 'data:image/jpeg;base64,/9j/resized' });
   const files = ['jpeg', 'png', 'webp'].map(ext => ({ name: `small.${ext}`, type: `image/${ext}`, size: 1000, _b64: 'original' }));
   await ctx.uploadMixPhotoFiles(files);

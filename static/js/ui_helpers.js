@@ -621,51 +621,6 @@ function normalizeTextAttachmentName(rawName, mime) {
   return name;
 }
 
-async function encodeImageFile(file) {
-  const dataUrl = await new Promise((resolve, reject) => {
-    const fr = new FileReader();
-    fr.onload = () => resolve(String(fr.result || ""));
-    fr.onerror = () => reject(new Error("read failed"));
-    fr.readAsDataURL(file);
-  });
-  // Downscale huge camera/screenshot PNGs cleanly on mobile so uploads stay crisp & fast
-  if (file.size <= 450 * 1024 && /^image\/(png|jpeg|webp)$/i.test(file.type || "")) {
-    const b64 = dataUrl.split(",")[1] || "";
-    return { data_b64: b64, mime: file.type || "image/png", previewUrl: dataUrl, size: file.size, ext: null };
-  }
-  try {
-    const img = await new Promise((resolve, reject) => {
-      const im = new Image();
-      im.onload = () => resolve(im);
-      im.onerror = () => reject(new Error("decode failed"));
-      im.src = dataUrl;
-    });
-    const renderJpeg = (maxSide, quality) => {
-      let w = img.naturalWidth || img.width;
-      let h = img.naturalHeight || img.height;
-      if (w > maxSide || h > maxSide) {
-        const scale = maxSide / Math.max(w, h);
-        w = Math.round(w * scale);
-        h = Math.round(h * scale);
-      }
-      const cv = document.createElement("canvas");
-      cv.width = w; cv.height = h;
-      cv.getContext("2d").drawImage(img, 0, 0, w, h);
-      const outUrl = cv.toDataURL("image/jpeg", quality);
-      const b64 = outUrl.split(",")[1] || "";
-      return { data_b64: b64, mime: "image/jpeg", previewUrl: outUrl, size: Math.round(b64.length * 0.75), ext: ".jpg" };
-    };
-    let encoded = renderJpeg(2048, 0.86);
-    if (encoded.size > 4.2 * 1024 * 1024) {
-      encoded = renderJpeg(1440, 0.72);
-    }
-    return encoded;
-  } catch (_) {
-    const b64 = dataUrl.split(",")[1] || "";
-    return { data_b64: b64, mime: file.type || "image/png", previewUrl: dataUrl, size: file.size, ext: null };
-  }
-}
-
 const attachmentReads = new WeakMap();
 // Files picked, pasted or dropped into any dock that are not in its draft yet: a read is queued behind the
 // dock's earlier ones and a file joins the list only once it has been read. Counted here, before anything is
@@ -703,30 +658,22 @@ async function _readDumpFiles(fileList, attachments) {
       toast("Use PNG, JPG, WebP, HEIC, MD, TXT, CSV, JSON, PDF, DOCX, XLSX or PPTX");
       continue;
     }
-    if (f.size > 10 * 1024 * 1024) {
-      toast(`${rawName || "File"} exceeds 10 MiB limit`);
-      continue;
-    }
-    if (attachments.reduce((n, a) => n + a.size, 0) + f.size > 20 * 1024 * 1024) {
-      toast("Attachments exceed 20 MiB total limit");
-      continue;
-    }
     try {
+      // An image is measured as it will be sent: a large camera photo is shrunk first (image_files.js).
+      const enc = isImg ? await encodeImageFile(f) : null, size = enc ? enc.size : f.size;
+      if (size > ATTACH_FILE_MAX) {
+        toast(`${rawName || "File"} exceeds 10 MiB limit`);
+        continue;
+      }
+      if (attachments.reduce((n, a) => n + a.size, 0) + size > 20 * 1024 * 1024) {
+        toast("Attachments exceed 20 MiB total limit");
+        continue;
+      }
       if (isImg) {
-        const enc = await encodeImageFile(f);
-        if (enc.size > 10 * 1024 * 1024) {
-          toast(`${rawName || "Image"} exceeds 10 MiB limit — try a smaller photo`, null, 4200);
-          continue;
-        }
         const name = normalizeImageAttachmentName(rawName, enc);
         attachments.push({ name, mime: enc.mime, data_b64: enc.data_b64, previewUrl: enc.previewUrl, size: enc.size, isImage: true });
       } else {
-        const dataUrl = await new Promise((resolve, reject) => {
-          const fr = new FileReader();
-          fr.onload = () => resolve(String(fr.result || ""));
-          fr.onerror = () => reject(new Error("read failed"));
-          fr.readAsDataURL(f);
-        });
+        const dataUrl = await readFileDataUrl(f);
         const b64 = dataUrl.split(",")[1] || "";
         const name = normalizeTextAttachmentName(rawName, mime);
         attachments.push({ name, mime: mime || "application/octet-stream", data_b64: b64, previewUrl: "", size: f.size, isImage: false });
@@ -1135,7 +1082,8 @@ function bindComposerAttachments(dock, source) {
     }).finally(() => { target.reading--; });
     return target.pending;
   };
-  dock.querySelector("[data-composer-attach]").addEventListener("click", () => input.click());
+  const plus = dock.querySelector("[data-composer-attach]");
+  plus.addEventListener("click", () => openAttachPicker(input, plus));
   input.addEventListener("change", () => { add(input.files); input.value = ""; });
   ta.addEventListener("paste", e => {
     const files = clipboardFiles(e.clipboardData);

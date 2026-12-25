@@ -115,7 +115,7 @@
       <div class="composer-attach-bar" id="composerAttachBar"></div>
       <div class="composer-row">
         <input id="dumpFileInput" type="file" accept="image/*,.md,.markdown,.txt,.pdf,.docx,.xlsx,.pptx,.csv,.json,application/pdf,text/csv,application/json,text/markdown,text/plain" multiple style="display:none" />
-        <button class="attach-circle" id="attachBtn" type="button" aria-label="Attach image or file" title="Attach image or file" onclick="document.getElementById('dumpFileInput').click()">
+        <button class="attach-circle" id="attachBtn" type="button" aria-label="Attach image or file" title="Attach image or file" onclick="openAttachPicker(document.getElementById('dumpFileInput'), this)">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
         </button>
         <div class="composer-input-wrap">
@@ -288,6 +288,8 @@
         <button class="mix-close-x" type="button" aria-label="Close" onclick="closeMixSheet()">×</button>
       </div>
       <div class="mix-body" id="mixSheetBody"></div>
+      <!-- Outside the body above: every state poll redraws that, and a picker whose input is gone loses its photos. -->
+      <input class="mix-photo-input" id="mixPhotoInput" type="file" accept="image/*" multiple tabindex="-1" aria-hidden="true" onchange="onMixPhotoFilesSelected(this)">
     </div>
   </div>
 
@@ -306,6 +308,7 @@
   <script src="/static/js/owner_chip.js"></script>
   <script src="/static/js/state.js"></script>
   <script src="/static/js/primitives.js"></script>
+  <script src="/static/js/image_files.js"></script>
   <script src="/static/js/ui_helpers.js"></script>
   <script src="/static/js/undo.js"></script>
   <script src="/static/js/decided.js"></script>

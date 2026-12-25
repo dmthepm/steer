@@ -72,7 +72,7 @@ function load(workspaces = WS, extra = {}) {
     ...extra,
   };
   vm.createContext(ctx);
-  for (const f of ["owner_chip.js", "ui_helpers.js", "deck.js", "system.js", "routines.js", "playbooks.js", "setup_rows.js", "stuck_deliveries.js", "dump_delivery.js", "message_team.js", "context_composer.js"]) {
+  for (const f of ["owner_chip.js", "image_files.js", "ui_helpers.js", "deck.js", "system.js", "routines.js", "playbooks.js", "setup_rows.js", "stuck_deliveries.js", "dump_delivery.js", "message_team.js", "context_composer.js"]) {
     vm.runInContext(read(`static/js/${f}`), ctx, { filename: f });
   }
   ctx.toast = (msg) => log.toasts.push(msg);

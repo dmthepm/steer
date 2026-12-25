@@ -14,7 +14,7 @@ function helpers() {
     },
     document: { getElementById: () => null },
   });
-  vm.runInContext(read('static/js/ui_helpers.js'), ctx);
+  for (const f of ['image_files.js', 'ui_helpers.js']) vm.runInContext(read('static/js/' + f), ctx);
   ctx.toast = m => messages.push(m);
   return { ctx, messages };
 }

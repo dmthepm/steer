@@ -466,6 +466,17 @@ html:not(.kb-tight) .composer-dock.is-expanded .composer-input-wrap {
 }
 html:not(.kb-tight) .composer-dock.is-expanded .attach-circle { grid-column: 1; grid-row: 2; }
 .attach-circle:active { transform: scale(0.92); color: var(--ink); }
+/* Photos or Files, above the + on a phone (openAttachPicker). A popover: the top layer clears every dock and sheet. */
+.attach-menu {
+  position: fixed; inset: auto; margin: 0; padding: 4px; min-width: 148px; box-sizing: border-box;
+  border: 1px solid var(--accent-line); border-radius: var(--r-sys); background: var(--surface); color: var(--ink);
+}
+.attach-menu button {
+  display: block; width: 100%; min-height: 44px; padding: 0 14px; border: 0; border-radius: var(--r-btn);
+  background: transparent; color: inherit; font: inherit; font-size: 15px; font-weight: 600; text-align: left; cursor: pointer;
+}
+.attach-menu button:active { background: var(--accent-wash); }
+.attach-menu button:focus-visible { outline: 2px solid var(--approve); outline-offset: -2px; }
 .send-circle {
   width: 34px; height: 34px; flex-shrink: 0; border-radius: 999px; border: none;
   background: var(--pill); color: var(--muted);

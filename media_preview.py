@@ -1,6 +1,7 @@
-"""Smaller WebP previews of large raster attachments, for /media/<id>[/<idx>]?v=preview.
+"""Smaller WebP previews of large rasters: attachments (/media/<id>[/<idx>]?v=preview) and the operator's
+Empty-deck photos (/api/photos/<id>?v=preview).
 
-The attachment on disk is never changed, and every other request gets it untouched. A preview exists only
+The original on disk is never changed, and every other request gets it untouched. A preview exists only
 with Pillow and its WebP codec installed (Steer has no required third-party dependency). Any problem (no
 Pillow, a corrupt or oversized image, an unsafe cache directory or file, a preview not clearly smaller)
 answers None and the caller serves the original.
@@ -135,6 +136,20 @@ def _store(dfd: int, name: str, data: bytes) -> int:
             pass
         raise
     return _open_regular(name, dfd)
+
+
+def forget(st: os.stat_result, root: Any) -> None:
+    """Drop the cached preview of a deleted original (`st` is that file's own stat)."""
+    try:
+        dfd = _open_cache_dir(root)
+        if dfd is None:
+            return
+        try:
+            os.unlink(cache_name(st), dir_fd=dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
 
 
 def prune(dfd: int, keep: str = "") -> None:
