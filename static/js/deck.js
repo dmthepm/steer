@@ -637,6 +637,27 @@ function collapseHomeDrawersAndFocusQuote() {
   }
 }
 
+// Most 10 s polls change nothing. Writing the same cards back would still rebuild every node: a press or a text
+// selection is dropped and every image is laid out again. So the deck is left alone when the new markup equals what
+// was last painted AND nothing has touched it since: the observer sees any other writer (the empty card, a sign-out).
+// #deck's own attributes are not its cards: every poll sets aria-busy on it (paintDeckRefreshing).
+let _deckPaint = null; // { deck, html, watch, note, touched }
+function paintDeck(deck, html) {
+  const p = _deckPaint;
+  if (p) p.note(p.watch.takeRecords());
+  if (p && p.deck === deck && p.html === html && !p.touched) return false;
+  if (p) p.watch.disconnect();
+  _deckPaint = null;
+  deck.innerHTML = html;
+  if (typeof MutationObserver === "undefined") return true;
+  const next = { deck, html, touched: false };
+  next.note = recs => { if (recs.some(r => r.type !== "attributes" || r.target !== deck)) next.touched = true; };
+  next.watch = new MutationObserver(next.note);
+  next.watch.observe(deck, { childList: true, subtree: true, attributes: true, characterData: true });
+  _deckPaint = next;
+  return true;
+}
+
 function renderDeck() {
   updateHeaderStatus();
   const isUrg = u => u === "urgent" ? 0 : 1;
@@ -671,7 +692,7 @@ function renderDeck() {
   }
   currentFamilyNote = null;
   currentClearBrow = null;
-  deck.innerHTML = shown.map(item => {
+  paintDeck(deck, shown.map(item => {
     const isNew = newlyArrivedCodes.has(item.code);
     // HS111: Dedicated Living Alert card (Urgent / Watch / Resolved)
     if (isAlertItem(item)) {
@@ -721,7 +742,7 @@ function renderDeck() {
       ${renderActionControls(item, false)}
       ${skillRefFooterHtml(item)}
     </article>`;
-  }).join("");
+  }).join(""));
   if (typeof syncReplyDock === "function") syncReplyDock();
 }
 

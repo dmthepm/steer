@@ -537,7 +537,7 @@ class RoundTwoTests(LedgerFixture):
             self.threads(window="today", limit=4)
         finally:
             self.d.conn = real
-        self.assertEqual(seen, [True, True, True], "the page, its numbers and today's tab count are read in one transaction")
+        self.assertEqual(seen, [True, True], "the page with its numbers, and today's tab count, are read in one transaction")
         self.assertFalse(real.in_transaction)
 
     def test_the_http_route_passes_the_cursor_and_the_exact_owner(self) -> None:

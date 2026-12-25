@@ -749,7 +749,8 @@ def attach_thread(d: desk_d.DeskDaemon, item: Dict[str, Any]) -> Dict[str, Any]:
         seen.add(parent["id"])
         rows.append(dict(parent))
     # Visit the opened card's children and folded siblings first, then fill the remaining slots from its ancestors.
-    # Each indexed lookup reads at most the remaining budget and skips previously visited rows.
+    # Each lookup is two index searches (an OR of the two would read the whole workspace), skips previously visited
+    # rows and returns at most the remaining budget.
     for node in rows:
         remaining = 25 - len(rows)
         if remaining == 0:
@@ -758,11 +759,13 @@ def attach_thread(d: desk_d.DeskDaemon, item: Dict[str, Any]) -> Dict[str, Any]:
         children = d.conn.execute(
             f"""SELECT {_THREAD_COLS}
                 FROM items
-                WHERE owner = ?
-                  AND (UPPER(parent_code) = UPPER(?) OR UPPER(folded_into) = UPPER(?))
+                WHERE id IN (
+                    SELECT child.id FROM items i JOIN items child ON {desk_d.WAITING_CHILD_SQL} WHERE i.id = ?
+                    UNION ALL
+                    SELECT id FROM items WHERE owner = ? AND folded_into IS NOT NULL AND UPPER(folded_into) = UPPER(?))
                   AND id NOT IN ({visited_params})
                 ORDER BY created_at DESC, id DESC LIMIT ?""",
-            (owner, node["code"], node["code"], *seen, remaining),
+            (node["id"], owner, node["code"], *seen, remaining),
         ).fetchall()
         for child in children:
             rows.append(dict(child))
@@ -832,26 +835,19 @@ def local_today_start_iso(now_dt: dt.datetime, *, tz_name: str = LOCAL_TZ_NAME) 
 def recent_stats(d: desk_d.DeskDaemon, *, tz_name: str = LOCAL_TZ_NAME) -> Dict[str, int]:
     """Today's counts. `cleared_today` counts cards; `threads_today` counts threads, exactly as History › Today does."""
     today_iso = local_today_start_iso(d.now_fn(), tz_name=tz_name)
-    threads_today = sum(_history_thread_tally(
-        d.conn, ["status != 'open'", "COALESCE(resolved_at, created_at) >= ?"], [today_iso])[0].values())
+    # Every state poll reads these. Two statements, so idx_items_archived_at answers both without reading the ledger.
+    today = ["status != 'open'", "COALESCE(resolved_at, created_at) >= ?"]
+    total = d.conn.execute("SELECT COUNT(*) FROM items WHERE status != 'open'").fetchone()[0]
     row = d.conn.execute(
-        """
-        SELECT
-            COUNT(*) AS total_recent,
-            SUM(CASE WHEN COALESCE(resolved_at, created_at) >= ? THEN 1 ELSE 0 END) AS cleared_today,
-            SUM(CASE WHEN COALESCE(resolved_at, created_at) >= ? AND kind != 'dump' THEN 1 ELSE 0 END) AS decisions_today,
-            SUM(CASE WHEN COALESCE(resolved_at, created_at) >= ? AND kind = 'dump' THEN 1 ELSE 0 END) AS dumps_today
-        FROM items
-        WHERE status != 'open'
-        """,
-        (today_iso, today_iso, today_iso),
+        f"SELECT COUNT(*) AS cleared, COALESCE(SUM(kind = 'dump'), 0) AS dumps FROM items WHERE {' AND '.join(today)}",
+        (today_iso,),
     ).fetchone()
     return {
-        "total_recent": int((row["total_recent"] if row else 0) or 0),
-        "cleared_today": int((row["cleared_today"] if row else 0) or 0),
-        "decisions_today": int((row["decisions_today"] if row else 0) or 0),
-        "dumps_today": int((row["dumps_today"] if row else 0) or 0),
-        "threads_today": threads_today,
+        "total_recent": int(total),
+        "cleared_today": int(row["cleared"]),
+        "decisions_today": int(row["cleared"]) - int(row["dumps"]),
+        "dumps_today": int(row["dumps"]),
+        "threads_today": sum(_history_thread_tally(d.conn, today, [today_iso])[0].values()),
     }
 
 
@@ -1312,6 +1308,31 @@ def _history_thread_tally(
     return counts, older, gens
 
 
+def _history_thread_page(
+    conn: Any, where: List[str], params: List[Any], terms: List[str], cursor: Optional[tuple], lim: int, off: int
+) -> tuple:
+    """(page rows, counts, older, gens): one page of threads and _history_thread_tally's numbers for the same range.
+
+    One statement, so the roll-up (the whole cost, whatever the page) runs once: `hits` is read by the page and by the
+    tally, and only the page's rows leave SQLite, each carrying the tally as JSON. An empty page has no row to carry it."""
+    ctes, conds, cond_params = _history_thread_sql(where, terms)
+    conn.create_aggregate("steer_history_gen", 4, _HistoryGen)
+    rows = conn.execute(f"""{ctes},
+        hits AS (SELECT owner, root, turns, last_at, last_id FROM t {'WHERE ' + ' AND '.join(conds) if conds else ''}),
+        page AS (SELECT * FROM hits {'WHERE ' + _HISTORY_OLDER_SQL if cursor else ''}
+                 ORDER BY last_at DESC, last_id DESC LIMIT ? OFFSET ?),
+        edge AS (SELECT last_at AS at, last_id AS id FROM page ORDER BY last_at, last_id LIMIT 1),
+        tally AS (SELECT owner, COUNT(*) AS n, SUM(last_at < edge.at OR (last_at = edge.at AND last_id < edge.id)) AS older,
+                         steer_history_gen(root, last_at, last_id, turns) AS gen FROM hits, edge GROUP BY owner)
+        SELECT page.*, (SELECT json_group_array(json_array(owner, n, older, gen)) FROM tally) AS tally
+        FROM page ORDER BY last_at DESC, last_id DESC
+    """, [*params, *cond_params, *((cursor[0], cursor[0], cursor[1]) if cursor else ()), lim, off]).fetchall()
+    if not rows:
+        return ([], *_history_thread_tally(conn, where, params, terms))
+    tally = json.loads(rows[0]["tally"])
+    return ([dict(r) for r in rows], {t[0]: t[1] for t in tally}, {t[0]: t[2] for t in tally if t[2]}, {t[0]: t[3] for t in tally})
+
+
 def _query_history_threads(
     d: desk_d.DeskDaemon, where: List[str], params: List[Any], terms: List[str], off: int, lim: int,
     now_dt: dt.datetime, cursor: Optional[tuple] = None,
@@ -1325,17 +1346,9 @@ def _query_history_threads(
     never skip, repeat or strand a thread, and never mixes two days of a range.
     Each thread's latest turn is ONE row, ranked by (at DESC, id DESC), so its time, code and outcome always agree.
     Root/fold/follow-up/ack lookups are keyed by (owner, CODE) so legacy duplicate codes never cross workspaces."""
-    ctes, conds, cond_params = _history_thread_sql(where, terms)
-    if cursor:
-        conds = [*conds, _HISTORY_OLDER_SQL]
-        cond_params = [*cond_params, cursor[0], cursor[0], cursor[1]]
-    page = [dict(r) for r in d.conn.execute(f"""{ctes}
-        SELECT owner, root, turns, last_at, last_id FROM t {'WHERE ' + ' AND '.join(conds) if conds else ''}
-        ORDER BY last_at DESC, last_id DESC LIMIT ? OFFSET ?
-    """, [*params, *cond_params, lim, off]).fetchall()]
+    page, counts, older, gens = _history_thread_page(d.conn, where, params, terms, cursor, lim, off)
     # An empty page means nothing lies at or past this position, so nothing is left to load from it.
     boundary = (page[-1]["last_at"], page[-1]["last_id"]) if page else None
-    counts, older, gens = _history_thread_tally(d.conn, where, params, terms, boundary)
     if cursor and set(gens.values()) != {cursor[2]}:
         return [], counts, {}, True
     more = {own: {"left": n, "before": f"{boundary[0]}~{boundary[1]}~{gens[own]}"} for own, n in older.items()} if boundary else {}
@@ -1607,11 +1620,12 @@ def load_owed(conn: Any, *, now_dt: dt.datetime, owner: Optional[str] = None, ma
     # both together), then they are merged newest first with a fixed tie order and cut once. A card close is dated
     # by waiting_closed_at, the moment it was recorded (desk_d._stamp_closed_by_in_tx), never by the age of the
     # card that closed it: a day-old topic card refreshed with --closes closed its row now.
+    # Both start from their meta keys (CROSS JOIN keeps that order): there are far fewer closes than cards.
     for r in conn.execute(
         f"""
         SELECT i.id, i.code, i.owner, i.kind, SUBSTR(i.subject, 1, 120) AS subject, m.value AS ack_json,
                json_extract(m.value, '$.closed_at') AS closed_at
-        FROM items i JOIN meta m ON m.key = {desk_d.code_meta_key_sql('waiting_ack:', 'i.code')}
+        FROM meta m CROSS JOIN items i ON {desk_d.code_meta_first_sql('waiting_ack:', 'i.code', 'm')}
         WHERE (? IS NULL OR i.owner = ?) AND json_valid(m.value)
           AND COALESCE(json_extract(m.value, '$.done'), 0) = 1 AND json_extract(m.value, '$.closed_at') >= ?
         ORDER BY json_extract(m.value, '$.closed_at') DESC, i.id DESC LIMIT ?
@@ -1625,8 +1639,8 @@ def load_owed(conn: Any, *, now_dt: dt.datetime, owner: Optional[str] = None, ma
     for r in conn.execute(
         f"""
         SELECT i.id, i.code, i.owner, i.kind, SUBSTR(i.subject, 1, 120) AS subject, c.code AS by_code, t.value AS at
-        FROM items i JOIN meta m ON m.key = {desk_d.code_meta_key_sql('waiting_closed_by:', 'i.code')}
-        JOIN meta t ON t.key = {desk_d.code_meta_key_sql(desk_d.WAITING_CLOSED_AT_META_PREFIX, 'i.code')}
+        FROM meta t CROSS JOIN items i ON {desk_d.code_meta_first_sql(desk_d.WAITING_CLOSED_AT_META_PREFIX, 'i.code', 't')}
+        JOIN meta m ON m.key = {desk_d.code_meta_key_sql('waiting_closed_by:', 'i.code')}
         JOIN items c ON UPPER(c.code) = UPPER(m.value) AND c.owner = i.owner
         WHERE (? IS NULL OR i.owner = ?) AND t.value >= ?
         ORDER BY t.value DESC, i.id DESC LIMIT ?

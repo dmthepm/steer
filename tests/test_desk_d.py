@@ -652,7 +652,7 @@ class SchemaDurabilityTests(unittest.TestCase):
         self.assertIn('CREATE TABLE items_migrated (""" + ITEMS_COLUMNS_SQL + """)', src)
         for col in ("undo_token", "snooze_token", "alert_key", "folded_into"):
             self.assertIn(f"    {col} ", desk_d.ITEMS_COLUMNS_SQL)
-        self.assertEqual(len(desk_d.ITEMS_INDEX_DDL), 8)
+        self.assertEqual(len(desk_d.ITEMS_INDEX_DDL), 10)
         # Every additive column is already in the fresh tables, so a new database needs no ALTER.
         with tempfile.TemporaryDirectory() as td:
             cols, _ = self._fresh_schema(td)

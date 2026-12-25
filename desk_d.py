@@ -659,6 +659,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_items_owner_alert_key ON items(owner, aler
 CREATE INDEX IF NOT EXISTS idx_items_owner_topic_key ON items(owner, topic_key) WHERE topic_key IS NOT NULL AND status = 'open';
 CREATE INDEX IF NOT EXISTS idx_items_owner_topic_id ON items(owner, topic_key, id) WHERE topic_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_items_owner_folded_into ON items(owner, UPPER(folded_into)) WHERE folded_into IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_items_status_resolved ON items(status, resolved_at);
+CREATE INDEX IF NOT EXISTS idx_items_archived_at ON items(COALESCE(resolved_at, created_at), owner, code, parent_code) WHERE status != 'open';
 CREATE INDEX IF NOT EXISTS idx_outbound_status_channel ON outbound(status, channel);
 CREATE INDEX IF NOT EXISTS idx_deliveries_item_id ON deliveries(item_id);
 CREATE INDEX IF NOT EXISTS idx_deliveries_status_next ON deliveries(status, next_attempt_at);
@@ -681,6 +683,7 @@ ADDITIVE_COLUMNS: Tuple[Tuple[str, str, str], ...] = (
     ("items", "links_json", "TEXT NOT NULL DEFAULT '[]'"),
     ("items", "reply_links_json", "TEXT NOT NULL DEFAULT '[]'"),
     ("items", "options_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("items", "resolved_at", "TEXT"),
     ("items", "snoozed_until", "TEXT"),
     ("items", "parent_code", "TEXT"),
     ("items", "decision_id", "TEXT"),
@@ -2408,6 +2411,14 @@ def parse_attachment_sender_outcome(res: Any) -> Dict[str, Any]:
         "gate_file_id": gate_file_id,
         "error": err_msg,
     }
+
+
+def code_meta_first_sql(prefix: str, code_col: str, meta: str) -> str:
+    """Join condition that reads the `<prefix><CODE>` meta rows first and then each one's card (`FROM meta m CROSS JOIN
+    items i ON ...`): a key range and a code lookup, for a prefix far fewer rows carry than there are cards.
+    code_meta_key_sql still settles it, so a code two rows share names neither. Arguments are literals, never input."""
+    return (f"{meta}.key >= '{prefix}' AND {meta}.key < '{prefix[:-1]};' "  # ';' is the character after ':'
+            f"AND UPPER({code_col}) = SUBSTR({meta}.key, {len(prefix) + 1}) AND {meta}.key = {code_meta_key_sql(prefix, code_col)}")
 
 
 # Open items expire_stale_items() expires; binds (now, now).
