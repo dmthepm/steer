@@ -4075,6 +4075,92 @@ export function routineLastLabel(r, nowMs = Date.now()) {
   return state === "off" ? "" : "not run yet";
 }
 
+// ---- Playbooks list: one line per team, one short line per playbook --------------------------------
+
+const _short = (secs) => routineDuration(secs).split(" ")[0];
+
+/**
+ * A list row's second line, in plain words: { when, last }. `when` says what starts it ("Daily · 6:00 AM PT ·
+ * in 11h", "Runs when you ask", "Off"); `last` how it last went ("ran 12h ago", "Timed out", "Running now").
+ * The exact runner status and full times stay in the Inspector.
+ */
+export function playbookRowLine(r, nowMs = Date.now()) {
+  const state = routineState(r);
+  if (state === "off") return { when: "Off", last: "" };
+  if (state === "expired") return { when: r?.expires ? `Ended ${r.expires}` : "Ended", last: "" };
+  const next = routineTs(r.next_run_at);
+  const soon = state !== "running" && next !== null && next > nowMs ? ` · in ${_short((next - nowMs) / 1000)}` : "";
+  const when = isOnDemandRoutine(r) ? "Runs when you ask" : `${routineScheduleHuman(r.schedule, r.timezone, nowMs)}${soon}`;
+  if (state === "running") return { when, last: "Running now" };
+  if (state === "care") return { when, last: { timeout: "Timed out", error: "Failed" }[String(r.status)] || "Needs a look" };
+  const ran = routineTs(r.last_run_at);
+  return { when, last: ran !== null && ran <= nowMs ? `ran ${_short((nowMs - ran) / 1000)} ago` : "not run yet" };
+}
+
+/** A built-in playbook's one line: when it runs; a read-only one has no switch, so it shows its live status too. */
+export function presetRowLine(p, nowMs = Date.now()) {
+  return [presetWhenLine(p, nowMs), p?.read_only ? String(p.status_line || "") : ""].filter(Boolean).join(" · ");
+}
+
+/** A folded built-in card's one line: { line, level }, e.g. "3 on · 8 off · optional extras from Steer". */
+export function presetGroupLine(presets) {
+  const list = Array.isArray(presets) ? presets : [];
+  const on = list.filter((p) => p.enabled === true).length;
+  const care = list.filter((p) => routineState(p) === "care").length;
+  const line = [care ? `${care} need${care === 1 ? "s" : ""} a look` : "", `${on} on`, on < list.length ? `${list.length - on} off` : "",
+    "optional extras from Steer"].filter(Boolean).join(" · ");
+  return { line, level: care ? "warn" : (on ? "ok" : "unknown") };
+}
+
+/**
+ * A team's one line over its playbooks: { line, level }, e.g. "7 playbooks · 1 needs a look · next in 3m".
+ * level: warn (one needs a look) · ok · unknown (every one is off).
+ */
+export function playbookGroupLine(rows, nowMs = Date.now()) {
+  const list = Array.isArray(rows) ? rows : [];
+  const count = (...states) => list.filter((r) => states.includes(routineState(r))).length;
+  const care = count("care");
+  const off = count("off", "expired");
+  const running = count("running");
+  const live = list.filter((r) => ["ok", "care"].includes(routineState(r)));
+  const next = Math.min(...live.filter((r) => !isOnDemandRoutine(r)).map((r) => routineTs(r.next_run_at)).filter((t) => t !== null && t > nowMs));
+  const allOff = list.length > 0 && off === list.length;
+  const line = [
+    `${list.length} playbook${list.length === 1 ? "" : "s"}`,
+    care ? `${care} need${care === 1 ? "s" : ""} a look` : "",
+    running ? `${running} running` : "",
+    allOff ? "all off" : (off ? `${off} off` : ""),
+    Number.isFinite(next) ? `next in ${_short((next - nowMs) / 1000)}` : (live.length && live.every(isOnDemandRoutine) ? "when you ask" : ""),
+  ].filter(Boolean).join(" · ");
+  return { line, level: care ? "warn" : (allOff ? "unknown" : "ok") };
+}
+
+/** The list's plain summary: "17 run on a schedule · 5 run when you ask · 1 is off" ("" when there are none). */
+export function playbookCountsLine(routines) {
+  const rows = playbookGroups(routines).flatMap((g) => g.rows);
+  const on = rows.filter((r) => !["off", "expired"].includes(routineState(r)));
+  const ask = on.filter(isOnDemandRoutine).length;
+  const timed = on.length - ask;
+  const off = rows.length - on.length;
+  return [
+    timed ? `${timed} run${timed === 1 ? "s" : ""} on a schedule` : "",
+    ask ? `${ask} run${ask === 1 ? "s" : ""} when you ask` : "",
+    off ? `${off} ${off === 1 ? "is" : "are"} off` : "",
+  ].filter(Boolean).join(" · ");
+}
+
+/** The rows a team shows: all of them open, and only what needs a look while folded. */
+export function playbookRowsShown(rows, open) {
+  return (Array.isArray(rows) ? rows : []).filter((r) => open || routineState(r) === "care");
+}
+
+/** One filter pressed is a search: teams start open and a tap folds them. Otherwise they start folded. */
+export function playbookFold(openKeys, owner, filter) {
+  const searching = Boolean(filter && filter.scheduled) !== Boolean(filter && filter.onDemand);
+  const key = `${searching ? "pb-fold" : "pb"}:${owner}`;
+  return { key, open: openKeys.has(key) !== searching };
+}
+
 /** The server's allowlisted Steer preset slots ({ id, cron, label }), in its order. */
 export function presetSlots(data) {
   const raw = data && Array.isArray(data.routine_preset_slots) ? data.routine_preset_slots : [];

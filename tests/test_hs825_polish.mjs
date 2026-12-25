@@ -158,7 +158,7 @@ test("P2-11: Playbooks speak plain English", () => {
   assert.equal(core.routineWhenLine({ enabled: false, schedule: "0 3 * * *" }), "Off");
   assert.equal(core.presetWhenLine({ kind: "watch", read_only: true, enabled: false, cadence: "Every minute" }), "Managed outside Steer");
   assert.equal(core.presetWhenLine({ kind: "watch", enabled: true, cadence: "Every minute", profile: "workstation" }), "Every minute · workstation");
-  assert.match(read("static/js/routines.js"), /<span class="routine-group-meta">\$\{on\} on/, "no dangling leading separator");
+  assert.equal(core.presetGroupLine([{ enabled: true }, { enabled: false }]).line, "1 on · 1 off · optional extras from Steer", "no dangling leading separator");
 });
 
 test("P2-16: the option toast says what was chosen", () => {

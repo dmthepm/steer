@@ -918,6 +918,7 @@ test("WM-8. Machine's Playbooks rows + Routine Inspector at every Mission (340..
   mod.setMissionView("playbooks", cx);
   await cx.flush();
   mod.system.data = ROUTINE_SYSTEM;
+  for (const key of ["pb:product", "pb:ops", "pb-built-in:steer"]) mod.system.openTiles.add(key);
   const measureOf = (tree, w) => w - 24 - byId(tree, "sys-routine-insp").props.px * 2;
   for (const w of MISSION_WIDTHS) {
     mod.system.inspector = null;
@@ -971,6 +972,7 @@ test("WM-8. Machine's Playbooks rows + Routine Inspector at every Mission (340..
   })(h.layoutTree);
   const d = await bootMod("drawer", state);
   d.mod.system.data = ROUTINE_SYSTEM;
+  for (const key of ["pb:product", "pb:ops", "pb-built-in:steer"]) d.mod.system.openTiles.add(key);
   for (const w of DRAWER_WIDTHS) {
     d.mod.drawerTab = "machine";
     d.mod.system.segment = "machine";
@@ -1189,14 +1191,15 @@ test("WM-11. One name per thing in Herdr: the >_ badge on cards, Agents, History
   assert.ok(byId(tree, "activity-history-divider"), "hairline after System");
   assert.equal(byId(tree, "activity-owner-all"), null, "no V1 owner chip row");
 
-  // Machine's Playbooks: System group, a 1px hairline, then the businesses.
+  // Machine's Playbooks: one list, System first, a 1px hairline between workspaces.
   mod.setMissionView("machine", cx);
   mod.system.data = { ...ROUTINE_SYSTEM, routine_presets: [] };
   tree = settle(mod, cx, 1280);
   const rows = byId(tree, "sys-routines");
-  const ids = rows.items.map((n) => n.nodeId);
-  assert.deepEqual(ids, ["sys-routine-sec-ops", "sys-routine-ws-divider", "sys-routine-sec-product"]);
-  assert.ok(hasMark(byId(rows, "sys-routine-sec-ops")));
+  const groups = byId(rows, "sys-routine-list").items;
+  assert.deepEqual(groups.map((n) => n.nodeId), ["sys-routine-group-ops", "sys-routine-group-product"]);
+  assert.equal(groups[1].props.border_t, 1);
+  assert.ok(hasMark(byId(rows, "sys-routine-face-ops")));
   await mod.close(cx);
 });
 

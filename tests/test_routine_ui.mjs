@@ -87,7 +87,7 @@ function loadPwa({ detail = null, detailStatus = 200, workspaces = WORKSPACES } 
     },
   };
   vm.createContext(ctx);
-  for (const f of ["static/js/owner_chip.js", "static/js/ui_helpers.js", "static/js/deck.js", "static/js/system.js", "static/js/routines.js", "static/js/playbooks.js"]) {
+  for (const f of ["static/js/owner_chip.js", "static/js/ui_helpers.js", "static/js/deck.js", "static/js/system.js", "static/js/teams.js", "static/js/routines.js", "static/js/playbooks.js"]) {
     vm.runInContext(read(f), ctx, { filename: path.basename(f) });
   }
   vm.runInContext(POST_DUMP_SRC, ctx, { filename: "api.js#postDump" });
@@ -101,22 +101,21 @@ function loadPwa({ detail = null, detailStatus = 200, workspaces = WORKSPACES } 
 
 const flush = () => new Promise((r) => setImmediate(r));
 
-test("rows render grouped by workspace with kind badges, counts and full titles (no metric squares)", () => {
+test("open workspaces list their playbooks as rows with full titles and no kind badges (no metric squares)", () => {
   const { ctx } = loadPwa();
   const data = {
     routines: ROUTINES,
     tiles: ROUTINES.map((r) => ({ id: `routine-${r.id}`, group: "routines", label: r.id, value: "x", level: "ok" })),
   };
+  vm.runInContext('openSystemTiles.add("pb:ops"); openSystemTiles.add("pb:product")', ctx);
   const routinesSec = ctx.renderPlaybooksSection(data);
   assert.doesNotMatch(routinesSec, /tile-grid|tile-value|class="tile /, "routines are rows, not 2-col metric tiles");
   const opsAt = routinesSec.indexOf('data-routine-group="ops"');
   const productAt = routinesSec.indexOf('data-routine-group="product"');
   assert.ok(opsAt > -1 && productAt > opsAt, "groups follow WORKSPACE_LIST order");
-  assert.match(routinesSec, /routine-group-name">Ops<\/span><span class="routine-group-meta">2 playbooks<\/span>/);
-  assert.match(routinesSec, /routine-group-name">Product<\/span><span class="routine-group-meta">2 playbooks<\/span>/);
-  assert.match(routinesSec, /routine-kind is-cli_skill">Script \+ agent</);
-  assert.match(routinesSec, /routine-kind is-skill">Agent</);
-  assert.match(routinesSec, /routine-kind is-watch">Script</);
+  assert.match(routinesSec, /routine-group-name">Ops<\/span>[\s\S]*?routine-group-meta">2 playbooks · next in /);
+  assert.match(routinesSec, /routine-group-name">Product<\/span>[\s\S]*?routine-group-meta">2 playbooks · 1 off/);
+  assert.doesNotMatch(routinesSec, /routine-kind/, "what kind of runner it is belongs in the Inspector");
   assert.match(routinesSec, /routine-title">Weekly Digest For The Whole Product Team<\/span>/, "the full title is rendered");
   assert.equal((routinesSec.match(/<button class="routine-row /g) || []).length, 4);
   assert.match(routinesSec, /data-routine-owner="ops" data-routine-id="release-notes"/);

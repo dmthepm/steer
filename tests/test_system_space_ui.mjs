@@ -117,13 +117,13 @@ test("Agents pins the System card; Later / History rows carry the chip; History 
   assert.doesNotMatch(hist, /recent-chip|data-filter=/, "no V1 kind / workspace chip strip");
 });
 
-test("Playbooks: presets › System group › hairline › businesses", () => {
-  const { ctx } = load(WS, { files: ["static/js/deck.js", "static/js/system.js", "static/js/routines.js", "static/js/playbooks.js"] });
+test("Playbooks: System group › hairline › businesses, in one list", () => {
+  const { ctx } = load(WS, { files: ["static/js/deck.js", "static/js/system.js", "static/js/teams.js", "static/js/routines.js", "static/js/playbooks.js"] });
   const routines = [{ id: "a", owner: "product", trigger: "schedule" }, { id: "b", owner: "ops", trigger: "on-demand" }];
   const html = ctx.routineGroupsHtml(routines, Date.now(), { scheduled: false, onDemand: false });
   assert.ok(html.indexOf('data-routine-group="ops"') < html.indexOf('data-routine-group="product"'));
-  assert.match(html, /<section class="routine-group is-system" data-routine-group="ops">\s*<div class="routine-group-h"><span class="routine-group-name owner-chip is-system">/);
-  assert.match(read("static/css/components.css"), /\.routine-group\.is-system \+ \.routine-group \{[^}]*border-top: 1px solid var\(--border\)/);
+  assert.match(html, /<section class="routine-group is-system" data-routine-group="ops">\s*<button class="routine-group-face[^>]*>\s*<span class="routine-face-top"><span class="tile-dot" aria-hidden="true"><\/span><span class="routine-group-name owner-chip is-system">/);
+  assert.match(read("static/css/components.css"), /\.routine-group \+ \.routine-group \{ border-top: 1px solid var\(--border\); \}/);
 });
 
 test("Live: the System row keeps its chip and sorts by status like every team; host column head is the host name", () => {

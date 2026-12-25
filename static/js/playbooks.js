@@ -1,6 +1,7 @@
-// Fleet › Machine › Playbooks: what runs on the box, and when. Two filter toggles (Scheduled · On demand; none pressed =
-// everything), Steer presets pinned on top, then one group per workspace that holds both its on-demand
-// playbooks (e.g. Catch Up) and its scheduled routines. Every row opens the same Routine Inspector.
+// Fleet › Machine › Playbooks: what runs on the box, and when. A plain count of what runs, two filter toggles
+// (Scheduled · On demand; none pressed = everything), then one hairline list in the shape of Fleet › Agents: a line
+// per workspace that opens to its playbooks. A folded workspace still shows any playbook that needs a look. Steer's
+// optional built-in playbooks follow behind their own fold. Every row opens the same Routine Inspector.
 // Rows read /api/system `routines[]` (shared `steer_core.playbookGroups`); presets come from routines.js.
 let playbookFilter = { scheduled: false, onDemand: false };
 
@@ -23,32 +24,35 @@ function presetsShown(filter = playbookFilter) {
 function routineRowHtml(r, nowMs = Date.now()) {
   const state = routineState(r);
   const level = ROUTINE_STATE_META[state].level;
-  const last = routineLastLabel(r, nowMs);
-  const od = isOnDemandRoutine(r);
-  return `<button class="routine-row is-${level} is-${state}${od ? " is-ondemand" : ""}" type="button" data-routine-owner="${esc(r.owner)}" data-routine-id="${esc(r.id)}"
+  const { when, last } = window.SteerCore.playbookRowLine(r, nowMs);
+  return `<button class="routine-row is-${level} is-${state}${isOnDemandRoutine(r) ? " is-ondemand" : ""}" type="button" data-routine-owner="${esc(r.owner)}" data-routine-id="${esc(r.id)}"
       onclick="openRoutineInspector(this.dataset.routineOwner, this.dataset.routineId)">
-    <span class="routine-row-top">
-      <span class="tile-dot" aria-hidden="true"></span>
-      <span class="routine-title">${esc(_routineName(r))}</span>
-      ${od ? routineTriggerBadgeHtml() : routineKindBadgeHtml(r)}
-    </span>
-    <span class="routine-row-sub">
-      <span class="routine-when">${esc(routineWhenLine(r, nowMs))}</span>
-      ${last ? `<span class="routine-last">${esc(last)}</span>` : ""}
-      <span class="routine-chev" aria-hidden="true">›</span>
-    </span>
+    <span class="tile-dot" aria-hidden="true"></span>
+    <span class="routine-title">${esc(_routineName(r))}</span>
+    <span class="routine-row-sub"><span class="routine-when">${esc(when)}</span>${last ? `<span class="routine-last">${esc(last)}</span>` : ""}</span>
+    ${TEAM_CHEV}
   </button>${state === "care" && typeof fixButtonHtml === "function" ? `<div class="fix-row is-solo is-routine">${fixButtonHtml("routine", r.id)}</div>` : ""}`;
 }
 
+// One disclosure line, shared by the workspaces and the built-in playbooks: dot, name, chevron, then the summary.
+function playbookFaceHtml({ key, open, level, nameHtml, name, line, bodyId }) {
+  return `<button class="routine-group-face is-${level}" type="button" data-tile-key="${esc(key)}" aria-expanded="${open}"${open ? ` aria-controls="${esc(bodyId)}"` : ""} aria-label="${esc(`${name}: ${line}`)}" onclick="toggleSystemTile(this)">
+      <span class="routine-face-top"><span class="tile-dot" aria-hidden="true"></span>${nameHtml}${TEAM_CHEV}</span><span class="routine-group-meta">${esc(line)}</span></button>`;
+}
+
 function routineGroupsHtml(routines, nowMs = Date.now(), filter = playbookFilter) {
-  return playbookGroupsFor(routines, filter).map(g => {
-    const n = g.rows.length;
-    // Presets › System group › hairline › businesses (the hairline is CSS on the group after System).
-    return `<section class="routine-group${g.isSystem ? " is-system" : ""}" data-routine-group="${esc(g.owner)}">
-      <div class="routine-group-h">${ownerChipHtml(g.owner, "routine-group-name", _routineOwnerLabel(g.owner))}<span class="routine-group-meta">${n} playbook${n === 1 ? "" : "s"}</span></div>
-      <div class="routine-list">${g.rows.map(r => routineRowHtml(r, nowMs)).join("")}</div>
+  const core = window.SteerCore;
+  const groups = playbookGroupsFor(routines, filter).map(g => {
+    const { key, open } = core.playbookFold(openSystemTiles, g.owner, filter);
+    const { line, level } = core.playbookGroupLine(g.rows, nowMs);
+    const name = _routineOwnerLabel(g.owner), bodyId = `sys-pb-body-${g.owner}`;
+    const rows = core.playbookRowsShown(g.rows, open);
+    return `<section class="routine-group${open ? " is-open" : ""}${g.isSystem ? " is-system" : ""}" data-routine-group="${esc(g.owner)}">
+      ${playbookFaceHtml({ key, open, level, name, line, bodyId, nameHtml: ownerChipHtml(g.owner, "routine-group-name", name) })}
+      ${rows.length ? `<div class="routine-rows" id="${esc(bodyId)}">${rows.map(r => routineRowHtml(r, nowMs)).join("")}</div>` : ""}
     </section>`;
   }).join("");
+  return groups ? `<div class="routine-list">${groups}</div>` : "";
 }
 
 function playbookFiltersHtml() {
@@ -57,7 +61,7 @@ function playbookFiltersHtml() {
       onclick="togglePlaybookFilter(this.dataset.pbFilter)">${label}</button>`).join("")}</div>`;
 }
 
-// The last section of Machine: its own heading, then the filters, presets and workspace groups.
+// The last section of Machine: its heading and plain count, the filters, the workspaces, then the built-in playbooks.
 function renderPlaybooksSection(data) {
   const presets = presetsShown() && typeof presetSectionHtml === "function" ? presetSectionHtml(data) : "";
   let groups = "";
@@ -71,7 +75,8 @@ function renderPlaybooksSection(data) {
   const filtered = playbookFilter.scheduled !== playbookFilter.onDemand;
   const empty = presets || groups ? ""
     : `<div class="sys-empty">${filtered ? `No ${playbookFilter.onDemand ? "on-demand" : "scheduled"} playbooks yet.` : "No playbooks yet."}</div>${!filtered && typeof setupRowHtml === "function" ? setupRowHtml("playbooks") : ""}`;
-  return `<section class="pb-section" id="sysPlaybooks" aria-labelledby="sysPlaybooksH"><div class="sys-sec-h"><span id="sysPlaybooksH">Playbooks</span></div>${playbookFiltersHtml()}${presets}${groups}${empty}</section>`;
+  const counts = window.SteerCore.playbookCountsLine(data.routines);
+  return `<section class="pb-section" id="sysPlaybooks" aria-labelledby="sysPlaybooksH"><div class="sys-sec-h"><span id="sysPlaybooksH">Playbooks</span></div>${counts ? `<p class="pb-counts">${esc(counts)}</p>` : ""}${playbookFiltersHtml()}${groups}${presets}${empty}</section>`;
 }
 
 function togglePlaybookFilter(key) {

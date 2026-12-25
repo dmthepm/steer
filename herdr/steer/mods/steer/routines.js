@@ -1,13 +1,13 @@
-// Playbooks in System → Playbooks, at parity with the PWA (static/js/routines.js):
+// Playbooks on Machine, at parity with the PWA (static/js/playbooks.js, routines.js):
 //
-//   Steer presets  — /api/system routine_presets[] (owner "steer") as one hairline-row card pinned on
-//                    top: title, quiet schedule line, live status line, and an On / Off switch. A
-//                    switch or slot pick saves optimistically through PUT /api/routine-presets/<id>
-//                    (fresh Idempotency-Key), rolls back on failure and offers the universal 6s Undo.
-//   Workspace      — /api/system routines[] (or routine_groups[]) grouped by workspace (steer_core
-//   playbooks        playbookGroups) as hairline-row cards: on-demand playbooks (Catch Up, with an
-//                    `On demand` badge) first, then scheduled routines. Older servers without either
-//                    keep the Routines tile grid in system.js.
+//   Workspace      — /api/system routines[] (or routine_groups[]) as one hairline list: a line per workspace
+//   playbooks        (steer_core playbookGroupLine) that opens to its playbooks, on-demand first. A folded
+//                    workspace still shows any playbook that needs a look. Older servers without either keep
+//                    the Routines tile grid in system.js.
+//   Built-in       — /api/system routine_presets[] (owner "steer") in their own folded card below: name, when
+//   playbooks        it runs, and an On / Off switch. A switch or slot pick saves optimistically through
+//                    PUT /api/routine-presets/<id> (fresh Idempotency-Key), rolls back on failure and offers
+//                    the universal 6s Undo.
 //   Inspector      — one playbook in place of the Playbooks view: header bar (Back, title, owner pill,
 //                    status dot, On demand badge or preset switch), quick-steer chips, a vertical
 //                    pipeline rail (Trigger or Schedule first), hairline facts and the skill's SKILL.md
@@ -30,8 +30,13 @@ import {
   isOnDemandRoutine as isOnDemand,
   normalizeTileAction,
   parseContextBlocks,
+  playbookFold,
+  playbookGroupLine,
+  playbookRowLine,
+  playbookRowsShown,
   presetSlots,
-  presetWhenLine,
+  presetGroupLine,
+  presetRowLine,
   routineChips,
   routineDuration,
   routineKind,
@@ -42,7 +47,6 @@ import {
   routineTitle,
   routineTriggerLabel,
   routineTs as isoMs,
-  routineWhenLine,
 } from "./steer_core.js";
 import { actionButton, iconEl, ownerBadge, pill, semanticColors, squareDot, tint, typeScale, workspaceLabel } from "./ui.js";
 import { renderAuditButton } from "./prompts.js";
@@ -374,12 +378,17 @@ export function steerRoutine(v, r, text) {
 
 // ---- Rendering ---------------------------------------------------------------------------------
 
-function stateDot(t, sc, r) {
-  const meta = ROUTINE_STATE_META[routineState(r)];
+/** level: warn (amber) · unknown (a hollow ring: off) · ok (violet data ink). */
+function levelDot(t, sc, level) {
   const dot = div().size(7).rounded(999).flex_none();
-  if (meta.dot === "warn") return dot.bg(sc.alertWatch);
-  if (meta.dot === "paused") return dot.border_1().border_color(t.dim || t.muted);
+  if (level === "warn") return dot.bg(sc.alertWatch);
+  if (level === "unknown") return dot.border_1().border_color(t.dim || t.muted);
   return dot.bg(sc.rec);
+}
+
+function stateDot(t, sc, r) {
+  const { dot } = ROUTINE_STATE_META[routineState(r)];
+  return levelDot(t, sc, dot === "paused" ? "unknown" : dot);
 }
 
 function eyebrow(t, label, right = "") {
@@ -425,45 +434,84 @@ function hairlineCard(t, id) {
   return v_flex().id(id).w_full().rounded(10).bg(t.background).border_1().border_color(t.border);
 }
 
-function hairlineRow(t, id, idx) {
+/** A row inside a fold: indented under its face, always below a hairline. */
+function hairlineRow(t, id) {
   return h_flex()
     .id(id)
     .w_full()
-    .px(12)
+    .pl(32)
+    .pr(12)
     .py(8)
     .gap(12)
     .items_center()
     .cursor_pointer()
     .hover((st) => st.bg(t.hover || t.raised))
-    .when(idx > 0, (el) => el.border_t(1).border_color(t.border));
+    .border_t(1)
+    .border_color(t.border);
 }
 
+const PRESET_FOLD_KEY = "pb-built-in:steer";
+
+/** One fold line, shared by the workspaces and the built-in playbooks: dot, name, chevron, then the summary. */
+function foldFace(v, t, sc, { id, key, open, level, label, line }) {
+  const ts = typeScale();
+  const toggle = (cx) => {
+    if (v.system.openTiles.has(key)) v.system.openTiles.delete(key);
+    else v.system.openTiles.add(key);
+    cx.notify();
+  };
+  return h_flex()
+    .id(id)
+    .w_full()
+    .min_h(44)
+    .px(12)
+    .py(6)
+    .gap(12)
+    .items_center()
+    .cursor_pointer()
+    .hover((st) => st.bg(t.hover || t.raised))
+    .on_click((_e, cx) => toggle(cx))
+    .child(levelDot(t, sc, level))
+    .child(
+      v_flex()
+        .flex_1()
+        .min_w(0)
+        .gap(2)
+        .child(h_flex().min_w(0).child(label))
+        .child(div().text_size(ts.sub).text_color(level === "warn" ? sc.alertWatch : t.muted).truncate().child(line)),
+    )
+    .child(iconEl(open ? "chevron-down" : "chevron-right", 12, t.muted));
+}
+
+/** Steer's own optional playbooks, folded to one line under the workspaces; one that needs a look stays out. */
 function renderPresetSection(v, t, sc, presets, nowMs) {
   const ts = typeScale();
-  const on = presets.filter((p) => p.enabled === true).length;
-  const card = hairlineCard(t, "sys-presets").children(
-    presets.map((p, idx) => {
-      const status = String(p.status_line || "").slice(0, 160);
-      return hairlineRow(t, `sys-preset-${p.id}`, idx)
+  const open = v.system.openTiles.has(PRESET_FOLD_KEY);
+  const { line, level } = presetGroupLine(presets);
+  return hairlineCard(t, "sys-presets")
+    .child(foldFace(v, t, sc, {
+      id: "sys-presets-face",
+      key: PRESET_FOLD_KEY,
+      open,
+      level,
+      label: div().text_size(ts.cardTitle).font_semibold().text_color(t.foreground).truncate().child("Built-in playbooks"),
+      line,
+    }))
+    .children(playbookRowsShown(presets, open).map((p) => {
+      const warn = routineState(p) === "care";
+      const when = `${warn ? `${playbookRowLine(p, nowMs).last} · ` : ""}${presetRowLine(p, nowMs)}`;
+      return hairlineRow(t, `sys-preset-${p.id}`)
         .on_click((_e, cx) => openRoutineInspector(v, PRESET_OWNER, p.id, cx))
         .child(
           v_flex()
             .flex_1()
             .min_w(0)
             .gap(2)
-            .child(div().text_size(ts.cardTitle).font_semibold().text_color(p.enabled === true ? t.foreground : t.muted).truncate().child(routineName(p)))
-            .child(div().text_size(ts.sub).text_color(t.muted).truncate().child(presetWhenLine(p, nowMs)))
-            .when(Boolean(status), (el) => el.child(div().text_size(ts.sub).text_color(p.would_skip === false ? t.foreground : (t.dim || t.muted)).truncate().child(status))),
+            .child(div().text_size(ts.body).font_semibold().text_color(p.enabled === true ? t.foreground : t.muted).truncate().child(routineName(p)))
+            .child(div().text_size(ts.sub).text_color(warn ? sc.alertWatch : t.muted).truncate().child(when)),
         )
         .child(renderPresetToggle(v, t, sc, p, `sys-preset-toggle-${p.id}`));
-    }),
-  );
-  return v_flex()
-    .id("sys-presets-sec")
-    .w_full()
-    .gap(8)
-    .child(eyebrow(t, "BUILT-IN PLAYBOOKS", `${presets.length} · ${on} on`))
-    .child(card);
+    }));
 }
 
 /** `On demand` badge: violet ink on a violet tint (borderless, so a row never nests a second box). */
@@ -472,17 +520,27 @@ export function onDemandBadge(t, sc, id = null) {
   return id ? el.id(id) : el;
 }
 
-function renderPlaybookGroup(v, t, sc, g, nowMs) {
+function renderPlaybookGroup(v, t, sc, g, idx, filter, nowMs) {
   const ts = typeScale();
-  const label = ownerBadge(t, g.owner, v.workspaces || [], { size: typeScale().pill, upper: true });
-  const n = g.rows.length;
-  const card = hairlineCard(t, `sys-routine-group-${g.owner}`).children(
-    g.rows.map((r, idx) => {
-      const last = routineLastLabel(r, nowMs);
+  const { key, open } = playbookFold(v.system.openTiles, g.owner, filter);
+  const { line, level } = playbookGroupLine(g.rows, nowMs);
+  return v_flex()
+    .id(`sys-routine-group-${g.owner}`)
+    .w_full()
+    .when(idx > 0, (el) => el.border_t(1).border_color(t.border))
+    .child(foldFace(v, t, sc, {
+      id: `sys-routine-face-${g.owner}`,
+      key,
+      open,
+      level,
+      label: ownerBadge(t, g.owner, v.workspaces || [], { size: ts.cardTitle, color: t.foreground }),
+      line,
+    }))
+    .children(playbookRowsShown(g.rows, open).map((r) => {
       const care = routineState(r) === "care";
+      const { when, last } = playbookRowLine(r, nowMs);
       const audit = care ? renderAuditButton(v, t, "routine", r.id, `sys-routine-${r.owner}-${r.id}`) : null;
-      const onDemand = isOnDemand(r);
-      return hairlineRow(t, `sys-routine-${r.owner}-${r.id}`, idx)
+      return hairlineRow(t, `sys-routine-${r.owner}-${r.id}`)
         .on_click((_e, cx) => openRoutineInspector(v, r.owner, r.id, cx))
         .child(stateDot(t, sc, r))
         .child(
@@ -490,50 +548,30 @@ function renderPlaybookGroup(v, t, sc, g, nowMs) {
             .flex_1()
             .min_w(0)
             .gap(2)
+            .child(div().min_w(0).text_size(ts.body).font_semibold().text_color(routineState(r) === "off" ? t.muted : t.foreground).truncate().child(routineName(r)))
             .child(
               h_flex()
                 .gap(8)
                 .items_center()
                 .min_w(0)
-                .child(div().min_w(0).text_size(ts.cardTitle).font_semibold().text_color(t.foreground).truncate().child(routineName(r)))
-                .child(onDemand
-                  ? onDemandBadge(t, sc, `sys-routine-${r.owner}-${r.id}-badge`)
-                  : div().flex_none().text_size(ts.pill).text_color(t.dim || t.muted).child(ROUTINE_KIND_LABELS[routineKind(r)])),
-            )
-            .child(
-              h_flex()
-                .gap(8)
-                .items_center()
-                .min_w(0)
-                .child(div().flex_1().min_w(0).text_size(ts.sub).text_color(t.muted).truncate().child(routineWhenLine(r, nowMs)))
-                .when(Boolean(last), (row) => row.child(div().flex_none().text_size(ts.pill).text_color(care ? sc.alertWatch : t.muted).child(last))),
+                .child(div().flex_1().min_w(0).text_size(ts.sub).text_color(t.muted).truncate().child(when))
+                .when(Boolean(last), (row) => row.child(div().flex_none().text_size(ts.sub).text_color(care ? sc.alertWatch : t.muted).child(last))),
             )
             // A routine needing care offers one calm fix button (slug-validated id; stops propagation).
             .when(Boolean(audit), (col) => col.child(h_flex().pt(4).min_w(0).child(audit))),
         )
         .child(iconEl("chevron-right", 12, t.muted));
-    }),
-  );
-  return v_flex()
-    .id(`sys-routine-sec-${g.owner}`)
-    .w_full()
-    .gap(8)
-    .child(eyebrow(t, label, `${n} playbook${n === 1 ? "" : "s"}`))
-    .child(card);
+    }));
 }
 
 /**
- * The Playbooks body: Steer presets pinned on top, then one hairline-row card per workspace from
- * steer_core playbookGroups (on-demand first, then scheduled; already filtered). The pinned System
- * group is followed by a 1px hairline before the businesses.
+ * The Playbooks body: one hairline list with a line per workspace (steer_core playbookGroups, already filtered)
+ * that opens to its playbooks, then Steer's built-in playbooks behind their own fold.
  */
-export function renderPlaybookRows(v, t, sc, { presets = [], groups = [], nowMs = Date.now() } = {}) {
+export function renderPlaybookRows(v, t, sc, { presets = [], groups = [], filter = null, nowMs = Date.now() } = {}) {
   const out = [];
+  if (groups.length) out.push(hairlineCard(t, "sys-routine-list").children(groups.map((g, i) => renderPlaybookGroup(v, t, sc, g, i, filter, nowMs))));
   if (presets.length) out.push(renderPresetSection(v, t, sc, presets, nowMs));
-  groups.forEach((g, i) => {
-    if (i > 0 && groups[i - 1].isSystem) out.push(div().id("sys-routine-ws-divider").w_full().h(1).bg(t.border));
-    out.push(renderPlaybookGroup(v, t, sc, g, nowMs));
-  });
   return v_flex().id("sys-routines").w_full().gap(12).children(out);
 }
 

@@ -777,8 +777,6 @@ html:not(.kb-tight) .composer-dock.is-expanded .send-circle { grid-column: 3; gr
 /* Pinned System · 1px hairline · businesses: the same grammar in every strip that lists teams. */
 .ws-divider { flex: 0 0 1px; align-self: center; width: 1px; height: 18px; background: var(--border); }
 .wait-group-name.owner-chip.is-system { padding: 0 6px 0 5px; letter-spacing: 0.06em; }
-.routine-group-name.owner-chip.is-system { align-self: center; letter-spacing: 0.06em; }
-.routine-group.is-system + .routine-group { margin-top: var(--space-5); padding-top: var(--space-5); border-top: 1px solid var(--border); }
 .vitals-host-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dot { opacity: 0.45; }
 /* Quiet Playbook provenance in the card meta row: borderless mono icon + slug, +0px on normal cards. */
@@ -2778,8 +2776,7 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
   margin: var(--space-2) 0 var(--space-3); font-size: 13px; color: var(--muted);
 }
 
-.fix-row.is-routine { margin: 0; padding: 0 14px 12px; }
-.fix-row.is-routine + .routine-row { border-top: 1px solid var(--border); }
+.fix-row.is-routine { margin: 0; padding: 0 14px 8px 39px; justify-content: flex-start; }
 .routine-row.is-warn + .fix-row.is-routine { background: color-mix(in srgb, var(--alert-watch-bar) 6%, transparent); }
 .fix-text { min-width: 0; }
 .fix-btn {
@@ -2795,38 +2792,48 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 .tile .fix-btn { min-height: 34px; }
 @media (prefers-reduced-motion: reduce) { .fix-btn { transition: none; } .fix-btn:active { transform: none; } }
 
-/* System › Playbooks rows grouped by workspace (tap opens the Routine Inspector). Each group is one
-   calm card of hairline rows, the same shape as Steer presets; on-demand playbooks lead their group. */
-.routine-group + .routine-group { margin-top: var(--space-5); }
-.routine-group-h {
-  display: flex; align-items: baseline; gap: 6px; margin: 0 2px var(--space-2);
-  font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted);
-  font-variant-numeric: lining-nums tabular-nums;
-}
-.routine-group-name { color: var(--ink); }
+/* Machine › Playbooks: one hairline list in the shape of Fleet › Agents. A closed workspace is a dot, its name and
+   one summary line; open, its playbooks sit indented below. Tapping a playbook opens the Routine Inspector. */
 .routine-list {
   display: flex; flex-direction: column; overflow: hidden;
   background: var(--card); border: 1px solid var(--border); border-radius: var(--r-sys); box-shadow: var(--shadow);
 }
+.routine-group + .routine-group { border-top: 1px solid var(--border); }
+.routine-group-face {
+  --tile-tone: var(--approve);
+  width: 100%; min-height: 54px; display: flex; flex-direction: column; justify-content: center; gap: 2px;
+  padding: 8px 14px; border: 0; background: transparent; color: var(--ink); font: inherit; text-align: left;
+  cursor: pointer; -webkit-tap-highlight-color: transparent;
+}
+.routine-group-face.is-warn { --tile-tone: var(--alert-watch-bar); }
+.routine-group-face.is-unknown { --tile-tone: color-mix(in srgb, var(--muted) 60%, var(--pill)); }
+.routine-group-face:active { background: var(--accent-wash); }
+.routine-group-face:focus-visible { outline: 2px solid var(--approve); outline-offset: -2px; border-radius: var(--r-sys); }
+.routine-group-face[aria-expanded="true"] .team-chev { transform: rotate(90deg); }
+.routine-face-top { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.routine-group-name { min-width: 0; font-size: 15px; font-weight: 650; line-height: 1.25; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.routine-group-meta { padding-left: 17px; font-size: 12.5px; line-height: 1.35; color: var(--muted); font-variant-numeric: lining-nums tabular-nums; }
+.routine-group-face.is-warn .routine-group-meta { color: var(--pulse-warn-ink); font-weight: 600; }
 .routine-row {
   --tile-tone: var(--approve);
-  display: flex; flex-direction: column; gap: 5px; width: 100%; min-width: 0; min-height: 64px;
-  padding: 13px 14px 12px; text-align: left; cursor: pointer;
+  display: grid; grid-template-columns: 7px minmax(0, 1fr) auto; align-content: center; gap: 1px 8px;
+  width: 100%; min-width: 0; min-height: 48px; padding: 6px 14px 6px 24px; text-align: left; cursor: pointer;
   background: transparent; border: 0; border-radius: 0;
   color: var(--ink); font: inherit; -webkit-tap-highlight-color: transparent;
   transition: background-color 0.14s ease;
 }
-.routine-row + .routine-row { border-top: 1px solid var(--border); }
+.routine-row::before { content: ""; grid-area: 1 / 2 / 2 / 4; height: 1px; margin-top: -6px; background: var(--border); }
 .routine-row:active { background: var(--pill); }
 .routine-row:focus-visible { outline-offset: -2px; border-radius: var(--r-sys); }
 .routine-row.is-warn { --tile-tone: var(--alert-watch-bar); background: color-mix(in srgb, var(--alert-watch-bar) 6%, transparent); }
 .routine-row.is-unknown { --tile-tone: color-mix(in srgb, var(--muted) 60%, var(--pill)); }
+.routine-group-face.is-unknown .tile-dot,
 .routine-row.is-unknown .tile-dot,
 .routine-status.is-unknown .tile-dot { background: transparent; box-shadow: inset 0 0 0 1.5px var(--tile-tone); }
-.routine-row-top { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
-.routine-row-top .tile-dot { margin-top: 6px; }
+.routine-row > .tile-dot { grid-area: 1 / 1; margin-top: 6px; }
+.routine-row > .team-chev { grid-area: 1 / 3 / 3 / 4; align-self: center; }
 .routine-title {
-  flex: 1; min-width: 0; font-size: 15px; font-weight: 650; line-height: 1.3; letter-spacing: -0.005em;
+  grid-area: 1 / 2; min-width: 0; font-size: 14px; font-weight: 600; line-height: 1.3; letter-spacing: -0.005em;
   overflow-wrap: anywhere;
 }
 .routine-row.is-unknown .routine-title { color: var(--body); }
@@ -2841,13 +2848,13 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
   border-color: color-mix(in srgb, var(--approve) 40%, var(--border));
 }
 .routine-row-sub {
-  display: flex; align-items: center; gap: 10px; min-width: 0; padding-left: 15px;
-  font-size: 12.5px; font-weight: 500; color: var(--muted); font-variant-numeric: lining-nums tabular-nums;
+  grid-area: 2 / 2; display: flex; align-items: baseline; gap: 10px; min-width: 0;
+  font-size: 12.5px; font-weight: 500; line-height: 1.35; color: var(--muted); font-variant-numeric: lining-nums tabular-nums;
 }
 .routine-when { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.routine-last { flex-shrink: 0; white-space: nowrap; color: var(--body); }
+.routine-last { flex-shrink: 0; white-space: nowrap; }
 .routine-row.is-warn .routine-last { color: var(--pulse-warn-ink); font-weight: 650; }
-.routine-chev { flex-shrink: 0; font-size: 18px; line-height: 1; color: var(--muted); margin-left: -2px; }
+.routine-row.is-running .routine-last { color: var(--ink); font-weight: 600; }
 
 /* System › Live, part 1: the 2-column vitals band (one hairline card). Left = the primary Capacity pool
    (big tabular %, the band's only accent fill); right = Mem · Disk · Swap · Load as slim neutral meters.
@@ -3054,8 +3061,9 @@ a.team-role-meta { color: var(--ink); text-decoration: underline; text-decoratio
 .infra-body { margin-top: var(--space-3); }
 .infra-body > .tile-group { margin-top: var(--space-4); }
 
-/* System › Playbooks: two filter toggles (none pressed = everything), then presets and workspace groups. */
-.pb-filters { display: flex; gap: 8px; margin: var(--space-1) 0 var(--space-5); }
+/* Machine › Playbooks: the plain count, then two filter toggles (none pressed = everything). */
+.pb-counts { margin: 0 2px var(--space-3); font-size: 13px; line-height: 1.4; color: var(--body); font-variant-numeric: lining-nums tabular-nums; text-wrap: pretty; }
+.pb-filters { display: flex; gap: 8px; margin: var(--space-1) 0 var(--space-3); }
 .pb-filter {
   position: relative; min-height: 36px; padding: 0 15px; border-radius: var(--r-pill);
   border: 1px solid var(--border); background: transparent; color: var(--body);
@@ -3064,10 +3072,6 @@ a.team-role-meta { color: var(--ink); text-decoration: underline; text-decoratio
 .pb-filter::after { content: ""; position: absolute; inset: -4px -2px; }
 .pb-filter[aria-pressed="true"] { background: var(--approve); border-color: var(--approve); color: var(--on-approve); }
 .pb-filter:focus-visible { outline: 2px solid var(--approve); outline-offset: 2px; }
-.routine-group .routine-group-h { align-items: baseline; }
-.routine-group .routine-group-meta {
-  margin-left: auto; font-size: 12px; font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--muted);
-}
 .routine-kind.is-ondemand { color: var(--ink); background: transparent; border-color: var(--meter); }
 
 /* A finished catch-up rollup linked to a skill-backed request shows one quiet related-playbook hairline row (feed + Detail). */
@@ -3384,30 +3388,28 @@ div.vitals-col:active { background: transparent; }
   .stuck-btn:active { transform: none; }
 }
 
-/* Steer presets lead System › Playbooks: one calm card of hairline rows. The row opens the inspector;
+/* Steer's built-in playbooks follow the workspaces: one card, folded to a line. The row opens the inspector;
    the switch (a sibling button with a 44px hit area) toggles without opening it. */
-.preset-sec { margin-bottom: var(--space-5); }
-.preset-sub { margin: -2px 2px var(--space-2); font-size: 13px; line-height: 1.4; color: var(--muted); }
+.preset-sec { margin-top: var(--space-4); }
 .preset-list {
   border-radius: var(--r-sys); background: var(--card); border: 1px solid var(--border); box-shadow: var(--shadow);
   overflow: hidden;
 }
-.preset-row { display: flex; align-items: flex-start; gap: 12px; padding-right: 14px; cursor: pointer; -webkit-tap-highlight-color: transparent; }
-.preset-row + .preset-row { border-top: 1px solid var(--border); }
+.preset-row { display: flex; align-items: center; gap: 12px; padding: 0 14px 0 31px; border-top: 1px solid var(--border); cursor: pointer; -webkit-tap-highlight-color: transparent; }
 .preset-main {
-  flex: 1; min-width: 0; min-height: 64px; display: flex; flex-direction: column; gap: 3px; padding: 13px 0 13px 14px;
+  flex: 1; min-width: 0; min-height: 48px; display: flex; flex-direction: column; justify-content: center; gap: 1px; padding: 6px 0;
   border: 0; background: transparent; color: var(--ink); font: inherit; text-align: left; cursor: pointer;
 }
 .preset-main:focus-visible { outline: 2px solid var(--approve); outline-offset: -2px; border-radius: var(--r-sys); }
-.preset-title { font-size: 15px; font-weight: 650; line-height: 1.3; letter-spacing: -0.005em; text-wrap: balance; overflow-wrap: anywhere; }
+.preset-title { font-size: 14px; font-weight: 600; line-height: 1.3; letter-spacing: -0.005em; overflow-wrap: anywhere; }
 .preset-row.is-off .preset-title { color: var(--body); }
-.preset-when { font-size: 12.5px; font-weight: 500; color: var(--body); font-variant-numeric: lining-nums tabular-nums; }
-.preset-status, .preset-insp-status {
+.preset-when { font-size: 12.5px; font-weight: 500; line-height: 1.35; color: var(--muted); font-variant-numeric: lining-nums tabular-nums; }
+.preset-row.is-warn .preset-when strong { color: var(--pulse-warn-ink); font-weight: 650; }
+.preset-insp-status {
   font-size: 12.5px; line-height: 1.45; color: var(--muted); font-variant-numeric: lining-nums tabular-nums; text-wrap: pretty;
 }
-.preset-status { margin-top: 2px; }
-.preset-status strong, .preset-insp-status strong { color: var(--ink); font-weight: 650; }
-.preset-switch { position: relative; margin-top: 15px; }
+.preset-insp-status strong { color: var(--ink); font-weight: 650; }
+.preset-switch { position: relative; }
 .preset-switch::after { content: ""; position: absolute; inset: -7px -6px; }
 .preset-switch[aria-disabled="true"] { opacity: 0.6; cursor: progress; }
 /* Inspector: the live line leads; the Schedule select is the first row of the facts table. */

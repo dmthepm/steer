@@ -354,10 +354,13 @@ async function boot(role, { payload = systemPayload(), routes = null, detail = n
   return { mod, cx, calls, server };
 }
 
-async function bootPlaybooks(opts = {}) {
+const FOLDS = ["pb:product", "pb:ops", "pb:data_eng", "pb-built-in:steer"];
+
+async function bootPlaybooks({ folded = false, ...opts } = {}) {
   h.reset();
   setStage("triage");
   const booted = await boot("mission", opts);
+  if (!folded) for (const key of FOLDS) booted.mod.system.openTiles.add(key);
   booted.mod.setMissionView("playbooks", booted.cx);
   await booted.cx.flush();
   return booted;
@@ -447,7 +450,7 @@ test("RP-1. api.js: routine detail + preset PUT routes, headers, URL encoding an
 
 // ---- 2. Rows -----------------------------------------------------------------------------------
 
-test("RP-2. Playbooks: Steer presets pinned on top + workspace groups as hairline rows; render() never fetches", async () => {
+test("RP-2. Playbooks: one hairline list of workspaces, then built-in playbooks; render() never fetches", async () => {
   const { mod, cx, calls } = await bootPlaybooks();
   const before = calls.length;
   const tree = mod.render(cx);
@@ -457,18 +460,17 @@ test("RP-2. Playbooks: Steer presets pinned on top + workspace groups as hairlin
   assert.equal(byId(tree, "sys-tile-local-routine-nightly-review"), null, "routine tiles give way to rows");
   assert.equal(byId(tree, "sys-teams"), null, "teams live on Agents");
 
-  const sec = byId(tree, "sys-presets-sec");
-  assert.match(texts(sec.items[0]), /BUILT-IN PLAYBOOKS 2 · 1 on/);
-  const order = findAll(tree, (n) => typeof n.nodeId === "string" && /^sys-(pb-filters|presets-sec|routine-sec-product)$/.test(n.nodeId)).map((n) => n.nodeId);
-  assert.deepEqual(order, ["sys-pb-filters", "sys-presets-sec", "sys-routine-sec-product"], "filters, then presets pinned, then workspaces");
+  assert.equal(texts(byId(tree, "sys-pb-counts")), "3 run on a schedule · 1 is off");
+  const order = findAll(tree, (n) => /^sys-(pb-filters|presets|routine-list)$/.test(n.nodeId || "")).map((n) => n.nodeId);
+  assert.deepEqual(order, ["sys-pb-filters", "sys-routine-list", "sys-presets"], "filters, what the workspaces run, then the built-ins");
   const card = byId(tree, "sys-presets");
   assert.equal(card.props.border_1, true, "one hairline card");
   assert.equal(borderDepth(card), 1, "rows inside never add a second box");
-  const [r0, r1] = card.items;
+  const [face, r0, r1] = card.items;
+  assert.equal(texts(face), "Built-in playbooks 1 on · 1 off · optional extras from Steer");
   assert.equal(r0.nodeId, "sys-preset-balance-deck-curate");
-  assert.equal(r0.props.border_t, undefined, "first row: no divider");
   assert.equal(r1.props.border_t, 1, "hairline divider between rows");
-  assert.match(texts(r0), /Balance Deck Curator .*Weekly · Sun 6:00 PM.*3 votes this week/);
+  assert.match(texts(r0), /Balance Deck Curator Weekly · Sun 6:00 PM( UTC)? On/);
   assert.match(texts(r1), /Stale Queue Sweep .*Off · would run Mon 8:00 AM/);
   const on = byId(tree, "sys-preset-toggle-balance-deck-curate");
   const off = byId(tree, "sys-preset-toggle-stale-queue-sweep");
@@ -482,15 +484,16 @@ test("RP-2. Playbooks: Steer presets pinned on top + workspace groups as hairlin
   // Workspace groups in configured order, hairline rows, state dots and last-run labels.
   const ids = findAll(tree, (n) => typeof n.nodeId === "string" && /^sys-routine-group-/.test(n.nodeId)).map((n) => n.nodeId);
   assert.deepEqual(ids, ["sys-routine-group-product", "sys-routine-group-ops", "sys-routine-group-data_eng"]);
-  assert.match(texts(byId(tree, "sys-routine-sec-product").items[0]), /PRODUCT 2 playbooks/);
+  assert.match(texts(byId(tree, "sys-routine-face-product")), /^Product 2 playbooks · 1 off · next in 1h$/);
   const product = byId(tree, "sys-routine-group-product");
-  assert.equal(product.props.border_1, true);
-  assert.equal(borderDepth(product), 1);
-  assert.deepEqual(product.items.map((n) => n.nodeId), ["sys-routine-product-nightly-review", "sys-routine-product-weekly-digest"]);
-  assert.match(texts(product.items[0]), /Nightly Review Script \+ agent Daily · 12:00 AM( UTC)? · in 1h/);
-  assert.match(texts(product.items[1]), /Weekly Digest Agent Off/);
-  assert.match(texts(byId(tree, "sys-routine-data_eng-ingest-check")), /⚠ timeout/);
-  assert.match(texts(byId(tree, "sys-routine-ops-release-watch")), /Every 30 min .*✓ quiet/);
+  assert.equal(product.props.border_t, undefined, "first workspace: no divider");
+  assert.equal(byId(tree, "sys-routine-group-ops").props.border_t, 1);
+  assert.equal(borderDepth(byId(tree, "sys-routine-list")), 1);
+  assert.deepEqual(product.items.map((n) => n.nodeId), ["sys-routine-face-product", "sys-routine-product-nightly-review", "sys-routine-product-weekly-digest"]);
+  assert.match(texts(product.items[1]), /^Nightly Review Daily · 12:00 AM( UTC)? · in 1h ran 22h ago$/);
+  assert.match(texts(product.items[2]), /^Weekly Digest Off$/);
+  assert.match(texts(byId(tree, "sys-routine-data_eng-ingest-check")), /Timed out/);
+  assert.match(texts(byId(tree, "sys-routine-ops-release-watch")), /Every 30 min · in \d+m ran 20m ago/);
   assertScaleSizes(tree, "playbook rows");
   await mod.close(cx);
 
@@ -523,6 +526,24 @@ test("RP-2. Playbooks: Steer presets pinned on top + workspace groups as hairlin
   const mv = live.mod.render(live.cx);
   for (const id of ["sys-vitals-band", "sys-presets", "sys-pb-filters"]) assert.ok(byId(mv, id), `Machine has #${id}`);
   await live.mod.close(live.cx);
+});
+
+test("RP-2b. Folded: one line per workspace; only what needs a look stays out; a tap opens and folds", async () => {
+  const { mod, cx } = await bootPlaybooks({ folded: true });
+  const rowIds = (t2) => findAll(t2, (n) => /^sys-(routine-(product|ops|data_eng)|preset)-/.test(n.nodeId || "") && n.handlers.click && !/audit|toggle/.test(n.nodeId)).map((n) => n.nodeId);
+  let tree = mod.render(cx);
+  const shown = rowIds(tree).filter((id) => !/fix/.test(id));
+  assert.ok(shown.includes("sys-routine-data_eng-ingest-check"), "the failing playbook shows");
+  for (const id of ["sys-routine-product-nightly-review", "sys-routine-ops-release-watch", "sys-preset-balance-deck-curate"]) assert.equal(byId(tree, id), null, `${id} is folded`);
+  assert.match(texts(byId(tree, "sys-routine-face-data_eng")), /1 playbook · 1 needs a look/);
+  click(tree, "sys-routine-face-product", cx);
+  click(tree, "sys-presets-face", cx);
+  tree = mod.render(cx);
+  assert.ok(byId(tree, "sys-routine-product-nightly-review"));
+  assert.ok(byId(tree, "sys-preset-balance-deck-curate"));
+  click(tree, "sys-routine-face-product", cx);
+  assert.equal(byId(mod.render(cx), "sys-routine-product-nightly-review"), null);
+  await mod.close(cx);
 });
 
 // ---- 3. Preset switch --------------------------------------------------------------------------
@@ -903,6 +924,7 @@ test("RP-10. Drawer: rows and inspector run full width inside the drawer and Esc
   })(h.layoutTree);
   const { mod, cx, calls } = await boot("drawer");
   mod.setMissionView("playbooks", cx);
+  for (const key of FOLDS) mod.system.openTiles.add(key);
   await cx.flush();
   let tree = mod.render(cx);
   assert.ok(byId(tree, "sys-presets"));
@@ -956,19 +978,15 @@ function onDemandPayload() {
   return p;
 }
 
-test("RP-12. Playbooks groups mix on-demand Catch Up (first, On demand badge) with scheduled rows; filter toggles narrow them", async () => {
+test("RP-12. Playbooks groups mix on-demand Catch Up (first) with scheduled rows; filter toggles narrow them", async () => {
   const { mod, cx } = await bootPlaybooks({ payload: onDemandPayload() });
   let tree = mod.render(cx);
   assert.match(texts(byId(tree, "sys-playbooks-h")), /PLAYBOOKS · 8 · 2 ON DEMAND/);
   const product = byId(tree, "sys-routine-group-product");
-  assert.deepEqual(product.items.map((n) => n.nodeId), ["sys-routine-product-catch-up", "sys-routine-product-nightly-review", "sys-routine-product-weekly-digest"], "on demand leads its workspace");
-  assert.match(texts(byId(tree, "sys-routine-sec-product").items[0]), /PRODUCT 3 playbooks/);
-  const row = byId(tree, "sys-routine-product-catch-up");
-  assert.match(texts(row), /Catch Up On demand Catch me up button ran 3h ago/);
-  const badge = byId(tree, "sys-routine-product-catch-up-badge");
-  assert.ok(badge, "On demand badge");
-  assert.equal(badge.props.border_1, undefined, "badge is tint-only: the row never nests a second box");
-  assert.match(texts(byId(tree, "sys-routine-ops-catch-up")), /Catch me up button/, "an unlabeled on-demand trigger reads as the button");
+  assert.deepEqual(product.items.map((n) => n.nodeId), ["sys-routine-face-product", "sys-routine-product-catch-up", "sys-routine-product-nightly-review", "sys-routine-product-weekly-digest"], "on demand leads its workspace");
+  assert.match(texts(product.items[0]), /^Product 3 playbooks · 1 off/);
+  assert.equal(texts(byId(tree, "sys-routine-product-catch-up")), "Catch Up Runs when you ask ran 3h ago");
+  assert.equal(texts(byId(tree, "sys-routine-ops-catch-up")), "Catch Up Runs when you ask not run yet");
   assert.ok(borderDepth(tree) <= 1);
   assertScaleSizes(tree, "on-demand rows");
 
@@ -980,18 +998,18 @@ test("RP-12. Playbooks groups mix on-demand Catch Up (first, On demand badge) wi
   assert.deepEqual(mod.system.playbookFilter, { scheduled: false, onDemand: true });
   assert.ok(pressed(tree, "sys-pb-filter-on-demand"));
   assert.equal(byId(tree, "sys-presets"), null, "presets are scheduled: hidden under On demand alone");
-  assert.deepEqual(byId(tree, "sys-routine-group-product").items.map((n) => n.nodeId), ["sys-routine-product-catch-up"]);
+  assert.deepEqual(byId(tree, "sys-routine-group-product").items.map((n) => n.nodeId), ["sys-routine-face-product", "sys-routine-product-catch-up"], "one filter pressed: matches are open");
   assert.equal(byId(tree, "sys-routine-group-data_eng"), null, "a group the filter empties drops");
   // Both pressed reads as all.
   click(tree, "sys-pb-filter-scheduled", cx);
   tree = mod.render(cx);
   assert.ok(byId(tree, "sys-presets"));
-  assert.equal(byId(tree, "sys-routine-group-product").items.length, 3);
+  assert.equal(byId(tree, "sys-routine-group-product").items.length, 4);
   // Scheduled alone: presets stay pinned, Catch Up hides.
   click(tree, "sys-pb-filter-on-demand", cx);
   tree = mod.render(cx);
   assert.deepEqual(mod.system.playbookFilter, { scheduled: true, onDemand: false });
-  assert.ok(byId(tree, "sys-presets"), "presets pinned above the filtered groups");
+  assert.ok(byId(tree, "sys-presets"), "built-ins are scheduled");
   assert.equal(byId(tree, "sys-routine-product-catch-up"), null);
   assert.ok(byId(tree, "sys-routine-product-nightly-review"));
   await mod.close(cx);

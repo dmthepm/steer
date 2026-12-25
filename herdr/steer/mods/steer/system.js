@@ -42,6 +42,7 @@ import {
   needsYouModel,
   auditAllNeedsPrompt,
   normalizeTileAction,
+  playbookCountsLine,
   playbookGroups,
   playbookPresetsVisible,
   PRIORITY_MAX_CHARS,
@@ -1551,7 +1552,7 @@ function renderPlaybooksEmpty(v, t) {
     .when(Boolean(row), (el) => el.child(row));
 }
 
-/** Machine › Playbooks: "what runs, and when?" — filters, Steer presets pinned, workspace groups. */
+/** Machine › Playbooks: "what runs, and when?" — a plain count, filters, a line per workspace, built-in playbooks. */
 export function renderPlaybooksSection(v, t, { columns = 2, nowMs = Date.now() } = {}) {
   const sc = semanticColors(t);
   const data = v.system.data;
@@ -1569,13 +1570,15 @@ export function renderPlaybooksSection(v, t, { columns = 2, nowMs = Date.now() }
   const filter = s.playbookFilter;
   const presets = playbookPresetsVisible(filter) ? allPresets : [];
   const groups = playbookGroups(routines || [], { teamOrder: (v.workspaces || []).map((w) => w?.id), filter, workspaces: v.workspaces || [] });
+  const counts = playbookCountsLine(routines);
+  if (counts) root.child(div().id("sys-pb-counts").text_size(typeScale().sub).text_color(t.muted).child(counts));
   root.child(renderPlaybookFilters(v, t));
   if (routines !== null || allPresets.length) {
     if (!presets.length && !groups.length) {
       if (total) return root.child(div().id("sys-pb-empty").text_size(typeScale().body).text_color(t.muted).child("Nothing matches this filter."));
       return root.child(renderPlaybooksEmpty(v, t));
     }
-    return root.child(renderPlaybookRows(v, t, sc, { presets, groups, nowMs }));
+    return root.child(renderPlaybookRows(v, t, sc, { presets, groups, filter, nowMs }));
   }
   // Older server (no routines[] / presets): its Routines tiles, read-only with "Steer routine".
   const tiles = machineTileGroups(data, []);

@@ -333,37 +333,89 @@ test("PWA Fleet door: a routine needing care and a server alert both light its d
 
 // ---- Playbooks segment -------------------------------------------------------------------------
 
-test("Playbooks: two aria-pressed toggles, presets pinned on top, workspace groups with Catch Up first", () => {
+const groupOf = (html, owner) => (html.split('<section class="routine-group').find((x) => x.includes(`data-routine-group="${owner}"`)) || "").split("</section>")[0];
+const rowIds = (html) => [...html.matchAll(/class="routine-row [^>]*data-routine-id="([^"]+)"/g)].map((m) => m[1]);
+
+test("Playbooks: folded, each workspace is one line; a tap opens its rows, Catch Up first", () => {
+  const { ctx } = loadPwa();
+  let html = ctx.renderPlaybooksSection(ctx.__data);
+  assert.match(html, /<p class="pb-counts">2 run on a schedule · 2 run when you ask<\/p>/);
+  assert.deepEqual(rowIds(html), [], "all healthy: no rows until a workspace is opened");
+  assert.match(groupOf(html, "product"), /data-tile-key="pb:product" aria-expanded="false" aria-label="Product: 2 playbooks · next in [^"]+" onclick="toggleSystemTile\(this\)"/);
+  assert.ok(html.indexOf('data-routine-group="ops"') < html.indexOf("preset-sec"), "what the workspaces run comes before Steer's optional built-ins");
+
+  ctx.toggleSystemTile({ dataset: { tileKey: "pb:product" }, tagName: "DIV" });
+  html = ctx.renderPlaybooksSection(ctx.__data);
+  const product = groupOf(html, "product");
+  assert.match(product, /aria-expanded="true" aria-controls="sys-pb-body-product"[\s\S]*id="sys-pb-body-product"/);
+  assert.deepEqual(rowIds(product), ["catch-up", "nightly-review"], "on-demand first");
+  assert.match(product, /routine-title">Catch Up<\/span>\s*<span class="routine-row-sub"><span class="routine-when">Runs when you ask<\/span><span class="routine-last">ran 3h ago</);
+  assert.match(product, /routine-when">Daily · 9:00 AM PT · in [^<]+<\/span><span class="routine-last">ran 1h ago</);
+  assert.match(product, /onclick="openRoutineInspector\(this\.dataset\.routineOwner, this\.dataset\.routineId\)"/);
+  assert.deepEqual(rowIds(groupOf(html, "ops")), [], "the other workspace stays folded");
+});
+
+test("Playbooks: a playbook that needs a look shows, with its fix button, while its workspace is folded", () => {
+  const { ctx } = loadPwa();
+  ctx.fixButtonHtml = (kind, id) => `<button data-fix="${kind}:${id}"></button>`;
+  for (const [status, word] of [["timeout", "Timed out"], ["error", "Failed"], ["kill-failed", "Needs a look"]]) {
+    const routines = ROUTINES.map((r) => (r.id === "release-notes" ? { ...r, status } : r));
+    const ops = groupOf(ctx.renderPlaybooksSection({ ...ctx.__data, routines }), "ops");
+    assert.match(ops, /routine-group-face is-warn"[^>]*aria-expanded="false"/);
+    assert.match(ops, /routine-group-meta">2 playbooks · 1 needs a look · next in /);
+    assert.deepEqual(rowIds(ops), ["release-notes"], status);
+    assert.match(ops, new RegExp(`routine-last">${word}<`));
+    assert.match(ops, /data-fix="routine:release-notes"/);
+  }
+  const paused = ROUTINES.map((r) => (r.id === "release-notes" ? { ...r, status: "timeout", enabled: false } : r));
+  assert.deepEqual(rowIds(ctx.renderPlaybooksSection({ ...ctx.__data, routines: paused })), [], "a paused playbook never alerts");
+});
+
+test("Playbooks: two aria-pressed toggles narrow the list and open what they find", () => {
   const { ctx } = loadPwa();
   let html = ctx.renderPlaybooksSection(ctx.__data);
   const pills = [...html.matchAll(/<button class="pb-filter" type="button" data-pb-filter="(\w+)" aria-pressed="(true|false)"/g)].map((m) => `${m[1]}:${m[2]}`);
   assert.deepEqual(pills, ["scheduled:false", "onDemand:false"]);
   assert.match(html, />Scheduled<\/button>[\s\S]*>On demand<\/button>/);
   assert.doesNotMatch(html, />All<|>Presets</, "only two toggles: none pressed = everything");
-  assert.ok(html.indexOf("preset-sec") < html.indexOf('data-routine-group="product"'), "Steer presets pinned above the groups");
-  const product = html.slice(html.indexOf('data-routine-group="product"'), html.indexOf('data-routine-group="ops"'));
-  assert.match(product, /routine-group-meta">2 playbooks</);
-  assert.ok(product.indexOf('data-routine-id="catch-up"') < product.indexOf('data-routine-id="nightly-review"'), "on-demand first");
-  assert.match(product, /class="routine-row is-ok is-ok is-ondemand"[\s\S]*?routine-title">Catch Up<\/span>\s*<span class="routine-kind is-ondemand">On demand<\/span>[\s\S]*?routine-when">Catch me up button</);
-  assert.match(product, /routine-when">Daily · 9:00 AM PT · in /);
-  const ops = html.slice(html.indexOf('data-routine-group="ops"'));
-  assert.match(ops, /data-routine-id="catch-up"[\s\S]*?routine-when">Catch me up button</, "a missing trigger_label reads as the button");
-  assert.match(html, /onclick="openRoutineInspector\(this\.dataset\.routineOwner, this\.dataset\.routineId\)"/);
 
   ctx.togglePlaybookFilter("onDemand");
   html = ctx.renderPlaybooksSection(ctx.__data);
   assert.match(html, /data-pb-filter="onDemand" aria-pressed="true"/);
-  assert.doesNotMatch(html, /preset-sec|nightly-review|release-notes/, "On demand alone: presets + scheduled rows hide");
-  assert.equal((html.match(/data-routine-id="catch-up"/g) || []).length, 2);
+  assert.doesNotMatch(html, /preset-sec/, "built-ins are scheduled: On demand alone hides them");
+  assert.deepEqual(rowIds(html), ["catch-up", "catch-up"], "one filter pressed: matches are open");
+  ctx.toggleSystemTile({ dataset: { tileKey: "pb-fold:ops" }, tagName: "DIV" });
+  assert.deepEqual(rowIds(groupOf(ctx.renderPlaybooksSection(ctx.__data), "ops")), [], "and a tap still folds a workspace");
   ctx.togglePlaybookFilter("onDemand");
+  assert.deepEqual(rowIds(ctx.renderPlaybooksSection(ctx.__data)), [], "filter off: folded again");
   ctx.togglePlaybookFilter("scheduled");
   html = ctx.renderPlaybooksSection(ctx.__data);
   assert.match(html, /preset-sec/);
-  assert.doesNotMatch(html, /data-routine-id="catch-up"/);
+  assert.deepEqual(rowIds(groupOf(html, "product")), ["nightly-review"]);
   ctx.togglePlaybookFilter("bogus");
   assert.match(ctx.renderPlaybooksSection({ routines: [] }), /<div class="sys-empty">No scheduled playbooks yet\.<\/div>/);
   const css = read("static/css/components.css");
   assert.match(css, /\.pb-filter\[aria-pressed="true"\] \{ background: var\(--approve\); border-color: var\(--approve\); color: var\(--on-approve\); \}/);
+  assert.match(css, /\.routine-row \{[^}]*min-height: 48px/);
+  assert.match(css, /\.routine-group-face \{[^}]*min-height: 54px/);
+});
+
+test("core: playbook lines say what starts it, how it went and what is off, in plain words", () => {
+  const [nightly, ask] = ROUTINES;
+  const row = (r) => Object.values(core.playbookRowLine(r, NOW)).join(" | ");
+  assert.equal(row({ ...nightly, next_run_at: iso(NOW + 5.5 * 3600e3) }), "Daily · 9:00 AM PT · in 5h | ran 1h ago", "one unit is enough in a list");
+  assert.equal(row({ ...nightly, last_run_at: null, next_run_at: null }), "Daily · 9:00 AM PT | not run yet");
+  assert.equal(row({ ...nightly, status: "running" }), "Daily · 9:00 AM PT | Running now");
+  assert.equal(row({ ...nightly, enabled: false }), "Off | ");
+  assert.equal(row({ ...nightly, status: "expired", expires: "2026-12-01" }), "Ended 2026-12-01 | ");
+  assert.equal(row(ask), "Runs when you ask | ran 3h ago");
+  const group = (...rows) => core.playbookGroupLine(rows, NOW);
+  const off = { ...nightly, enabled: false };
+  assert.deepEqual(group(ask), { line: "1 playbook · when you ask", level: "ok" });
+  assert.deepEqual(group(off, off), { line: "2 playbooks · all off", level: "unknown" });
+  assert.match(group(ask, nightly, off, { ...nightly, status: "running" }).line, /^4 playbooks · 1 running · 1 off · next in /);
+  assert.equal(core.playbookCountsLine([nightly, ask, off, off]), "1 runs on a schedule · 1 runs when you ask · 2 are off");
+  assert.equal(core.playbookCountsLine(null), "");
 });
 
 // ---- On-demand Inspector -----------------------------------------------------------------------

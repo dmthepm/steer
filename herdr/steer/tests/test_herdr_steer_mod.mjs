@@ -3066,7 +3066,7 @@ test("T13-7. Catch me up has one home: no button for it on Live, the Balance str
   for (const gone of ["teamTileModel", "focusForTeam", "focusSetAgeText", "focusPipelineState", "DEFAULT_STALL_REASON", "pulseChip"]) {
     assert.equal(core[gone], undefined, `core.${gone} is gone`);
   }
-  assert.match(src("routines.js"), /"BUILT-IN PLAYBOOKS"/);
+  assert.match(src("routines.js"), /"Built-in playbooks"/);
   assert.doesNotMatch(src("routines.js"), /STEER PRESETS|"Steer preset"/);
   assert.match(src("undo.js"), /"Playbook updated"/);
 });

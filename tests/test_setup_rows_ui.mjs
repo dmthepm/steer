@@ -191,7 +191,6 @@ test("placement: Needs you, loud tiles, empty Teams / Other boxes / Watchers / P
   ];
   assert.deepEqual(fixButtons(ctx.routineGroupsHtml(routines, Date.now(), { scheduled: false, onDemand: false })), ["routine:nightly-review"]);
   assert.deepEqual(fixButtons(ctx.renderPlaybooksSection({ routines: [], routine_presets: [] })), ["setup:playbooks"]);
-  assert.match(read("static/css/components.css"), /\.fix-row\.is-routine \+ \.routine-row \{ border-top: 1px solid var\(--border\); \}/);
 });
 
 test("one workspace: rows ask that workspace by name (no System chip, no divider)", async () => {
@@ -203,7 +202,7 @@ test("one workspace: rows ask that workspace by name (no System chip, no divider
 
 test("CSS: setup / fix rows use existing tokens, 44px tap target, reduced-motion fallback", () => {
   const css = read("static/css/components.css");
-  const block = css.slice(css.indexOf("/* 1-click setup / fix rows"), css.indexOf("/* System › Playbooks rows grouped by workspace"));
+  const block = css.slice(css.indexOf("/* 1-click setup / fix rows"), css.indexOf("/* Machine › Playbooks: one hairline list"));
   assert.match(block, /\.fix-btn \{[^}]*min-height: 44px/);
   assert.match(block, /@media \(prefers-reduced-motion: reduce\) \{ \.fix-btn \{ transition: none; \}/);
   for (const m of block.matchAll(/var\((--[a-z0-9-]+)\)/g)) {

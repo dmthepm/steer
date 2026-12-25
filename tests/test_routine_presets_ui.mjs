@@ -49,8 +49,8 @@ function el(id) {
 }
 
 // `respond(url, opts)` -> { status, body } lets each test script the server.
-function loadPwa({ respond } = {}) {
-  const els = new Map(["routinePage", "routineInstr", "presetList", "presetInsp", "presetSlot", "toast"].map((id) => [id, el(id)]));
+function loadPwa({ respond, folded = false } = {}) {
+  const els = new Map(["routinePage", "routineInstr", "presetList", "presetFace", "presetInsp", "presetSlot", "toast"].map((id) => [id, el(id)]));
   const fetches = [];
   const toasts = [];
   const undoToasts = [];
@@ -94,7 +94,7 @@ function loadPwa({ respond } = {}) {
     },
   };
   vm.createContext(ctx);
-  for (const f of ["static/js/ui_helpers.js", "static/js/deck.js", "static/js/system.js", "static/js/routines.js", "static/js/playbooks.js"]) {
+  for (const f of ["static/js/owner_chip.js", "static/js/ui_helpers.js", "static/js/deck.js", "static/js/system.js", "static/js/teams.js", "static/js/routines.js", "static/js/playbooks.js"]) {
     vm.runInContext(read(f), ctx, { filename: path.basename(f) });
   }
   ctx.toast = (msg) => toasts.push(msg);
@@ -103,6 +103,7 @@ function loadPwa({ respond } = {}) {
   ctx.__presets = PRESETS();
   ctx.__slots = SLOTS;
   vm.runInContext("lastSystemData = { routines: [], routine_presets: __presets, routine_preset_slots: __slots }", ctx);
+  if (!folded) vm.runInContext("openSystemTiles.add(PRESET_FOLD_KEY)", ctx);
   const sys = () => vm.runInContext("lastSystemData", ctx);
   return { ctx, els, fetches, toasts, undoToasts, sys };
 }
@@ -110,27 +111,44 @@ function loadPwa({ respond } = {}) {
 const flush = () => new Promise((r) => setImmediate(r));
 const preset = (env, id) => env.ctx.presetViews().find((p) => p.id === id);
 
-test("Steer presets section renders title, subtitle, schedule lines, live status and switches", () => {
+test("Built-in playbooks: open, each row is a name, when it runs and a switch", () => {
   const { ctx } = loadPwa();
   const data = vm.runInContext("lastSystemData", ctx);
   const sec = ctx.renderPlaybooksSection({ ...data, tiles: [] });
-  assert.ok(sec.indexOf("preset-sec") > sec.indexOf("pb-filters"), "presets pin right under the filter toggles, even with no runner routines");
-  assert.match(sec, /routine-group-name">Built-in playbooks<\/span><span class="routine-group-meta">2 on · 1 off</);
-  assert.match(sec, /Built into Steer\. Silent unless something changed\./);
-  const rows = sec.match(/<div class="preset-row[^"]*"/g) || [];
+  assert.ok(sec.indexOf("preset-sec") > sec.indexOf("pb-filters"), "they show even with no runner routines");
+  assert.match(sec, /routine-group-name">Built-in playbooks<\/span>[\s\S]*?routine-group-meta">2 on · 1 off · optional extras from Steer</);
+  const rows = sec.match(/<div class="preset-row(?: [^"]*)?"/g) || [];
   assert.deepEqual(rows, ['<div class="preset-row"', '<div class="preset-row"', '<div class="preset-row is-off"']);
   assert.match(sec, /preset-title">Balance Deck Curator<[\s\S]*preset-when">Weekly · Sun 6:00 PM PT</);
   assert.match(sec, /preset-when">Weekly · Sun 5:30 PM PT</);
   assert.match(sec, /preset-when">Off · would run Mon 8:00 AM PT</);
-  assert.match(sec, /<strong>10 votes this week, 2 hidden<\/strong> · next run proposes 1 refresh/);
-  assert.match(sec, /preset-status">Skips when no phone push rang after 6 PM</);
-  assert.match(sec, /preset-status">Nothing older than 7 days today, so it would skip</);
+  assert.doesNotMatch(sec, /10 votes this week|Skips when no phone push/, "the live status line waits in the Inspector");
+  assert.match(ctx.presetInspectorBodyHtml(PRESETS()[0]), /<strong>10 votes this week, 2 hidden<\/strong> · next run proposes 1 refresh/);
   const switches = sec.match(/<button class="set-switch preset-switch" type="button" role="switch" aria-checked="(true|false)" aria-label="[^"]+"/g);
   assert.equal(switches.length, 3);
   assert.match(switches[2], /aria-checked="false" aria-label="Stale Queue Sweep"/);
   assert.match(sec, /onclick="event\.stopPropagation\(\); togglePreset\(this\.dataset\.presetId\)"/, "the switch never opens the inspector");
   assert.match(sec, /onclick="openPresetInspector\(this\.dataset\.presetId\)"/);
   assert.doesNotMatch(sec, /onclick="[^"]*(balance-deck|evenings-back|stale-queue)/, "no dynamic text inside inline handlers");
+});
+
+test("Built-in playbooks fold to one line; one that needs a look stays out; the line follows a switch", async () => {
+  const env = loadPwa({ folded: true });
+  const { ctx } = env;
+  const data = vm.runInContext("lastSystemData", ctx);
+  const face = /data-tile-key="pb-built-in:steer" aria-expanded="false"/;
+  let sec = ctx.presetSectionHtml(data);
+  assert.match(sec, face);
+  assert.doesNotMatch(sec, /preset-row|role="switch"/, "folded: no rows");
+  const failing = PRESETS();
+  failing[1].status = "timeout";
+  sec = ctx.presetSectionHtml({ ...data, routine_presets: failing });
+  assert.match(sec, face);
+  assert.match(sec, /class="routine-group-face is-warn"[\s\S]*1 needs a look · 2 on · 1 off/);
+  assert.deepEqual([...sec.matchAll(/class="preset-title">([^<]+)</g)].map((m) => m[1]), ["Evenings Back"]);
+  assert.match(sec, /<strong>Timed out<\/strong> · Weekly · Sun 5:30 PM PT/);
+  await ctx.togglePreset("stale-queue-sweep");
+  assert.match(env.els.get("presetFace").innerHTML, />3 on · optional extras from Steer</, "the count updates with the switch");
 });
 
 test("escapes server text and ignores rows that are not steer presets", () => {
@@ -233,7 +251,7 @@ test("slot save failure rolls the select back", async () => {
 
 test("CSS: tokens only, 16px select, focus rings, 44px switch hit area", () => {
   const css = read("static/css/components.css");
-  const block = css.slice(css.indexOf("/* Steer presets lead System"), css.indexOf("/* Settings sheet"));
+  const block = css.slice(css.indexOf("/* Steer's built-in playbooks follow"), css.indexOf("/* Settings sheet"));
   assert.ok(block.length > 200);
   assert.doesNotMatch(block, /#[0-9a-fA-F]{3,8}\b|rgba?\(/, "no hardcoded colours");
   assert.match(block, /\.preset-switch::after \{ content: ""; position: absolute; inset: -7px -6px; \}/);

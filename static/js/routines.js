@@ -2,7 +2,7 @@
 // dock that sends only on submit) behind every System › Playbooks row (playbooks.js renders the rows).
 // It reads GET /api/routine/<owner>/<id>. On-demand playbooks (`trigger: "on-demand"`) lead with their
 // trigger instead of a schedule, and Catch Up's Run now asks the workspace for a catch-up directly.
-// D279: Steer presets (`routine_presets[]`, owner `steer`) list above them with a 1-tap switch and a slot select.
+// Steer presets (`routine_presets[]`, owner `steer`) list below them with a 1-tap switch and a slot select.
 const ROUTINE_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const ROUTINE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const ROUTINE_STEER_MAX = 1000;
@@ -388,13 +388,14 @@ function presetStatusHtml(p) {
   return p.would_skip === false && cut > 0 ? `<strong>${esc(line.slice(0, cut))}</strong> · ${esc(line.slice(cut + 3))}` : esc(line);
 }
 
+// The live status line stays in the Inspector; a row is its name, when it runs and the switch.
 function presetRowHtml(p, nowMs = Date.now()) {
   const on = p.enabled === true;
-  return `<div class="preset-row${on ? "" : " is-off"}" data-preset-id="${esc(p.id)}" onclick="openPresetInspector(this.dataset.presetId)">
+  const care = routineState(p) === "care";
+  return `<div class="preset-row${on ? "" : " is-off"}${care ? " is-warn" : ""}" data-preset-id="${esc(p.id)}" onclick="openPresetInspector(this.dataset.presetId)">
     <button class="preset-main" type="button" data-routine-owner="${PRESET_OWNER}" data-routine-id="${esc(p.id)}">
       <span class="preset-title">${esc(p.title)}</span>
-      <span class="preset-when">${esc(presetWhenLine(p, nowMs))}</span>
-      <span class="preset-status">${presetStatusHtml(p)}</span>
+      <span class="preset-when">${care ? `<strong>${esc(_rc().playbookRowLine(p, nowMs).last)}</strong> · ` : ""}${esc(_rc().presetRowLine(p, nowMs))}</span>
     </button>
     <button class="set-switch preset-switch" type="button" role="switch" aria-checked="${on}" aria-label="${esc(p.title)}"
       ${p.read_only ? "disabled" : ""} aria-disabled="${p.read_only || presetPending.has(p.id)}" data-preset-id="${esc(p.id)}"
@@ -402,15 +403,21 @@ function presetRowHtml(p, nowMs = Date.now()) {
   </div>`;
 }
 
+const PRESET_FOLD_KEY = "pb-built-in:steer";
+
+function presetFaceHtml(list, open) {
+  const { line, level } = _rc().presetGroupLine(list);
+  return playbookFaceHtml({ key: PRESET_FOLD_KEY, open, level, name: "Built-in playbooks", line, bodyId: "presetList",
+    nameHtml: `<span class="routine-group-name">Built-in playbooks</span>` });
+}
+
+// Steer's own optional playbooks: folded to one line, apart from the workspaces' own. One that needs a look stays out.
 function presetSectionHtml(data, nowMs = Date.now()) {
   const list = presetViews(data);
   if (!list.length) return "";
-  const on = list.filter(p => p.enabled === true).length;
-  return `<div class="preset-sec">
-    <div class="routine-group-h"><span class="routine-group-name">Built-in playbooks</span><span class="routine-group-meta">${on} on${on < list.length ? ` · ${list.length - on} off` : ""}</span></div>
-    <p class="preset-sub">Built into Steer. Silent unless something changed.</p>
-    <div class="preset-list" id="presetList">${list.map(p => presetRowHtml(p, nowMs)).join("")}</div>
-  </div>`;
+  const open = openSystemTiles.has(PRESET_FOLD_KEY);
+  const rows = _rc().playbookRowsShown(list, open);
+  return `<div class="preset-sec preset-list"><div id="presetFace">${presetFaceHtml(list, open)}</div>${rows.length ? `<div class="preset-rows" id="presetList">${rows.map(p => presetRowHtml(p, nowMs)).join("")}</div>` : ""}</div>`;
 }
 
 function presetInspectorBodyHtml(r, nowMs = Date.now()) {
@@ -431,10 +438,13 @@ function openPresetInspector(id) { openRoutineInspector(PRESET_OWNER, id); }
 // Re-render the list (keeping focus on the switch that had it) and an open preset inspector.
 function _renderPresets() {
   const list = typeof document !== "undefined" ? document.getElementById("presetList") : null;
+  const open = openSystemTiles.has(PRESET_FOLD_KEY);
+  const face = typeof document !== "undefined" ? document.getElementById("presetFace") : null;
+  if (face) face.innerHTML = presetFaceHtml(presetViews(), open);
   if (list) {
     const a = document.activeElement;
     const focusId = a && a.classList && a.classList.contains("preset-switch") ? a.dataset.presetId : "";
-    list.innerHTML = presetViews().map(p => presetRowHtml(p)).join("");
+    list.innerHTML = _rc().playbookRowsShown(presetViews(), open).map(p => presetRowHtml(p)).join("");
     const sw = focusId && list.querySelector(`.preset-switch[data-preset-id="${CSS.escape(focusId)}"]`);
     if (sw) try { sw.focus({ preventScroll: true }); } catch (_) {}
   }
