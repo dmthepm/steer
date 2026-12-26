@@ -819,7 +819,7 @@ def service_tiles(queue: Any) -> List[Dict[str, Any]]:
                   level="warn" if held or failed else "ok"),
         make_tile(id="push", group="service", label="Push",
                   value=f"{push_unc} uncertain" if push_unc else (f"{push_fail} failed" if push_fail else "OK"),
-                  detail=f"{push_fail} failed" if push_fail else "0 uncertain",
+                  detail=f"{push_fail} failed" if (push_fail or push_unc) else "0 uncertain",
                   level="warn" if push_unc or push_fail else "ok"),
         make_tile(id="attachments", group="service", label="Attachments",
                   value=f"{att_unc + att_fail} need care" if att_unc or att_fail else "OK",

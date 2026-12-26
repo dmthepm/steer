@@ -3792,7 +3792,31 @@ def collect_snapshot(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='push_deliveries'"
                 ).fetchone()
                 if has_push:
-                    for st, cnt in conn.execute("SELECT state, COUNT(*) FROM push_deliveries WHERE state IN ('uncertain','failed') GROUP BY state"):
+                    push_cols = {
+                        str(r[1])
+                        for r in conn.execute("PRAGMA table_info(push_deliveries)")
+                    }
+                    if {"endpoint", "created_at", "pushed_at"} <= push_cols:
+                        push_rows = conn.execute(
+                            """
+                            SELECT d.state, COUNT(*)
+                            FROM push_deliveries d
+                            LEFT JOIN (
+                                SELECT endpoint, MAX(COALESCE(pushed_at, created_at)) AS last_ok
+                                FROM push_deliveries
+                                WHERE state = 'pushed'
+                                GROUP BY endpoint
+                            ) ok ON ok.endpoint = d.endpoint
+                            WHERE d.state IN ('uncertain', 'failed')
+                              AND (ok.last_ok IS NULL OR d.created_at >= ok.last_ok)
+                            GROUP BY d.state
+                            """
+                        )
+                    else:
+                        push_rows = conn.execute(
+                            "SELECT state, COUNT(*) FROM push_deliveries WHERE state IN ('uncertain','failed') GROUP BY state"
+                        )
+                    for st, cnt in push_rows:
                         if st == "uncertain":
                             queue["push_uncertain"] = cnt
                         elif st == "failed":

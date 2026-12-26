@@ -679,12 +679,68 @@ class TileAdapterTests(unittest.TestCase):
         tiles = {t["id"]: t for t in system_tiles.service_tiles(
             {"queued": 1, "held": 2, "failed": 0, "push_uncertain": 1, "att_failed": 1})}
         self.assertEqual((tiles["deliveries"]["value"], tiles["deliveries"]["level"]), ("1 · 2 · 0", "warn"))
-        self.assertEqual((tiles["push"]["value"], tiles["push"]["level"]), ("1 uncertain", "warn"))
+        self.assertEqual((tiles["push"]["value"], tiles["push"]["level"], tiles["push"]["detail"]),
+                         ("1 uncertain", "warn", "0 failed"))
         self.assertEqual((tiles["attachments"]["value"], tiles["attachments"]["level"]), ("1 need care", "warn"))
         # Regression (t8): failed-only push (push_failed > 0, push_uncertain == 0) must warn, never green OK
         fail_only = {t["id"]: t for t in system_tiles.service_tiles({"push_uncertain": 0, "push_failed": 2})}
         self.assertEqual((fail_only["push"]["value"], fail_only["push"]["level"], fail_only["push"]["detail"]),
                          ("2 failed", "warn", "2 failed"))
+        both = {t["id"]: t for t in system_tiles.service_tiles({"push_uncertain": 3, "push_failed": 2})}
+        self.assertEqual((both["push"]["value"], both["push"]["level"], both["push"]["detail"]),
+                         ("3 uncertain", "warn", "2 failed"))
+
+    def test_push_errors_clear_per_endpoint_after_later_pushed_delivery(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "push.db"
+            conn = sqlite3.connect(db)
+            conn.execute("CREATE TABLE deliveries (id INTEGER PRIMARY KEY, status TEXT)")
+            conn.execute(
+                "CREATE TABLE push_deliveries (event_key TEXT, endpoint TEXT, state TEXT, created_at REAL, pushed_at REAL)"
+            )
+            # ep1 hit transient outage errors at t=100,105 then recovered with pushed at t=200
+            conn.executemany(
+                "INSERT INTO push_deliveries (event_key, endpoint, state, created_at, pushed_at) VALUES (?, ?, ?, ?, ?)",
+                [
+                    ("A:new", "ep1", "uncertain", 100.0, None),
+                    ("B:new", "ep1", "failed", 105.0, None),
+                    ("C:new", "ep1", "pushed", 200.0, 200.0),
+                ],
+            )
+            conn.commit()
+            conn.close()
+            out = _collect(_snapshot(), db_path=db)
+            self.assertEqual((out["queue"]["push_uncertain"], out["queue"]["push_failed"]), (0, 0))
+            self.assertEqual(out["alerts"], [])
+
+            # in_app_acked does NOT prove Web Push transport recovered; ep2 stays warned
+            conn = sqlite3.connect(db)
+            conn.executemany(
+                "INSERT INTO push_deliveries (event_key, endpoint, state, created_at, pushed_at) VALUES (?, ?, ?, ?, ?)",
+                [
+                    ("D:new", "ep2", "uncertain", 110.0, None),
+                    ("E:new", "ep2", "in_app_acked", 210.0, None),
+                ],
+            )
+            conn.commit()
+            conn.close()
+            out = _collect(_snapshot(), db_path=db)
+            self.assertEqual((out["queue"]["push_uncertain"], out["queue"]["push_failed"]), (1, 0))
+            self.assertIn("1 uncertain push receipt(s)", out["alerts"])
+
+            # A new error on ep1 AFTER its t=200 recovery warns again (and equal timestamp fails closed)
+            conn = sqlite3.connect(db)
+            conn.executemany(
+                "INSERT INTO push_deliveries (event_key, endpoint, state, created_at, pushed_at) VALUES (?, ?, ?, ?, ?)",
+                [
+                    ("F:new", "ep1", "failed", 200.0, None),
+                    ("G:new", "ep1", "uncertain", 250.0, None),
+                ],
+            )
+            conn.commit()
+            conn.close()
+            out = _collect(_snapshot(), db_path=db)
+            self.assertEqual((out["queue"]["push_uncertain"], out["queue"]["push_failed"]), (2, 1))
 
     def test_make_tile_bounds_and_sanitizes(self):
         t = system_tiles.make_tile(id="../../X Y", group="evil", label="L " + "x" * 99, value="v\x00",
