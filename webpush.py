@@ -185,7 +185,7 @@ def send_push(
     raw_payload = json.dumps(payload_obj, separators=(",", ":")).encode("utf-8")
     body = encrypt_payload_aes128gcm(raw_payload, subscription["p256dh"], subscription["auth"])
     jwt = build_vapid_jwt(endpoint, vapid)
-    urg_hdr = "high" if urgency == "urgent" else "normal"
+    urg_hdr = "high" if str(urgency or "").strip().lower() in ("urgent", "high") else "normal"
     req = urllib.request.Request(
         endpoint,
         data=body,
@@ -613,7 +613,7 @@ def flush_due_fallbacks(
             (
                 {"endpoint": ep, "p256dh": p256dh, "auth": auth},
                 {"title": title[:100], "body": body[:200], "code": code, "url": f"/?card={code}" if code else "/"},
-                urgency,
+                _transport_urgency(conn, code, urgency),
             )
             for _evk, code, ep, title, body, urgency, p256dh, auth, _att in claimed
         ]
@@ -661,6 +661,39 @@ def flush_due_fallbacks(
 
 def _is_urgent(value: Any) -> bool:
     return str(value or "").strip().lower() == "urgent"
+
+
+def _transport_urgency(conn: sqlite3.Connection, code: str, urgency: str = "normal") -> str:
+    """Resolve the Web Push HTTP Urgency value without changing stored card urgency or quiet-hours rules.
+
+    Urgent pushes stay 'urgent' (Urgency: high). Decision and Action cards also use 'high' transport
+    urgency so push gateways deliver them right away instead of batching them as 'normal'. Plain FYI
+    notices, non-urgent alerts without options, and unknown cards keep the caller's urgency.
+    """
+    if _is_urgent(urgency):
+        return "urgent"
+    norm_code = str(code or "").strip().upper()
+    if not norm_code:
+        return urgency
+    try:
+        row = conn.execute(
+            "SELECT kind, urgency, options_json, alert_key FROM items WHERE code = ?",
+            (norm_code,),
+        ).fetchone()
+    except sqlite3.Error:
+        return urgency
+    if row is None:
+        return urgency
+    kind = str(row[0] or "").strip().lower()
+    try:
+        options = json.loads(row[2] or "[]")
+    except (TypeError, ValueError):
+        options = []
+    if steer_config.is_plain_fyi(kind, options, row[1], row[3]):
+        return urgency
+    if kind in ("question", "decision", "approval", "action") or bool(options):
+        return "high"
+    return urgency
 
 
 def fyi_quiet_hold(conn: sqlite3.Connection, code: str, urgency: str = "normal", *, now_ts: Optional[float] = None) -> bool:
@@ -861,7 +894,8 @@ def notify_all(
     # 2. Dispatch network pushes strictly for rows we atomically claimed (bounded concurrency across devices)
     if to_send:
         vapid = ensure_vapid_keys(vapid_path)
-        jobs = [(sub, payload, urgency) for sub, _evk, _att in to_send]
+        transport_urg = _transport_urgency(conn, norm_code, urgency)
+        jobs = [(sub, payload, transport_urg) for sub, _evk, _att in to_send]
         outcomes = _dispatch_batch(jobs, vapid, sender_fn)
         for (sub, row_evk, att), (status, detail, exc_err) in zip(to_send, outcomes):
             ep = sub["endpoint"]

@@ -657,6 +657,95 @@ class NonUrgentScopeTests(QuietHoursBase):
         self.assertEqual(self.states(failed_urgent), ["pushed", "pushed"])
 
 
+class TransportUrgencyTests(QuietHoursBase):
+    def test_decisions_and_actions_use_high_transport_urgency_while_fyis_stay_normal(self) -> None:
+        noon = local_ts(2026, 12, 7, 12, 0)
+        q_code = self.card(kind="question", urgency="normal")
+        a_code = self.card(kind="action", urgency="normal")
+        fyi_code = self.card(kind="notice", urgency="normal")
+        urg_code = self.card(kind="notice", urgency="urgent")
+        alert_code = self.d.upsert_alert_item(
+            owner="ops", alert_key="disk:watch", subject="Disk watch", body="Watch", urgency="normal",
+            alert_meta={"alert_key": "disk:watch", "severity": "watch"},
+        )["code"]
+
+        for code, caller_urg in (
+            (q_code, "normal"),
+            (a_code, "normal"),
+            (fyi_code, "normal"),
+            (urg_code, "urgent"),
+            (alert_code, "normal"),
+        ):
+            self.notify(code, noon, urgency=caller_urg)
+
+        by_code = {}
+        for _ep, code, urg in self.sender.calls:
+            by_code.setdefault(code, set()).add(urg)
+        self.assertEqual(by_code[q_code], {"high"})
+        self.assertEqual(by_code[a_code], {"high"})
+        self.assertEqual(by_code[fyi_code], {"normal"})
+        self.assertEqual(by_code[urg_code], {"urgent"})
+        self.assertEqual(by_code[alert_code], {"normal"})
+
+        # Stored push_deliveries.urgency stays 'normal' for Decisions & Actions so quiet hours and audits stay unchanged.
+        for code in (q_code, a_code, fyi_code, alert_code):
+            stored = {
+                r[0]
+                for r in self.d.conn.execute("SELECT urgency FROM push_deliveries WHERE code = ?", (code,))
+            }
+            self.assertEqual(stored, {"normal"}, code)
+
+        # Quiet hours under scope="non_urgent" still holds Decisions and Actions (never treated as urgent).
+        self.d.set_fyi_quiet_hours({"timezone": LA, "scope": "non_urgent"})
+        night = local_ts(2026, 12, 7, 21, 0)
+        self.sender.calls.clear()
+        q_night = self.card(kind="question", urgency="normal")
+        a_night = self.card(kind="action", urgency="normal")
+        self.assertEqual(self.notify(q_night, night)["quiet_held"], 2)
+        self.assertEqual(self.notify(a_night, night)["quiet_held"], 2)
+        self.assertEqual(self.sender.calls, [])
+
+    def test_deferred_decision_fallback_and_send_push_header_use_high(self) -> None:
+        noon = local_ts(2026, 12, 7, 12, 0)
+        ep = "https://push.example/phone"
+        webpush.update_presence(self.d.conn, ep, visible=True, now_ts=noon)
+        q_code = self.card(kind="question", urgency="normal")
+        res = self.notify(q_code, noon, urgency="normal")
+        self.assertEqual((res["sent"], res["deferred"]), (1, 1))
+        self.sender.calls.clear()
+
+        fb = webpush.flush_due_fallbacks(
+            self.d.conn, vapid_path=self.vapid, sender_fn=self.sender, now_ts=noon + 60
+        )
+        self.assertEqual(fb["sent"], 1)
+        self.assertEqual(self.sender.calls, [(ep, q_code, "high")])
+
+        # Verify send_push maps both 'high' and 'urgent' to HTTP header Urgency: high, and 'normal' to normal.
+        from unittest import mock
+
+        class FakeResp:
+            status = 201
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        headers_seen = []
+
+        def fake_urlopen(req, timeout=12):
+            headers_seen.append(req.get_header("Urgency"))
+            return FakeResp()
+
+        sub = {"endpoint": "https://push.example/p", "p256dh": "x", "auth": "y"}
+        vapid = {"public_b64u": "pub"}
+        with mock.patch.object(webpush, "CRYPTO_AVAILABLE", True), \
+                mock.patch.object(webpush, "encrypt_payload_aes128gcm", return_value=b"ct"), \
+                mock.patch.object(webpush, "build_vapid_jwt", return_value="jwt"), \
+                mock.patch.object(webpush.urllib.request, "urlopen", side_effect=fake_urlopen):
+            for urg in ("high", "urgent", "normal"):
+                st, _ = webpush.send_push(sub, {"title": "T"}, vapid, urgency=urg)
+                self.assertEqual(st, 201)
+        self.assertEqual(headers_seen, ["high", "high", "normal"])
+
+
 class EveningScopeStatsTests(QuietHoursBase):
     def add_delivery(self, code: str, at: float, urgency: str = "normal", state: str = "pushed", evk: str = "") -> None:
         for ep in ("https://push.example/phone", "https://push.example/tablet"):
