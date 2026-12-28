@@ -89,6 +89,7 @@ from steer_validate import (
     MAX_CONTEXT_CODE_BLOCK_CHARS,
     MAX_CONTEXT_COPY_BLOCK_CHARS,
     MAX_CONTEXT_TEXT,
+    MAX_OPERATOR_TEXT,
     MAX_OUTBOUND_TEXT,
     ROUTINE_ID_RE,
     TOPIC_KEY_RE,
@@ -132,7 +133,12 @@ DEFAULT_DB = steer_paths.state_dir() / "desk.db"
 
 # MAX_OUTBOUND_TEXT, MAX_CONTEXT_TEXT, and fenced-block limits live in steer_validate.py, shared with CLI + gate.
 MAX_RAW_CONTEXT_CHARS = 250000
-MAX_INBOUND_DUMP_TEXT = 16000
+# The operator's text plus what Steer adds to it: a team prefix, a playbook's name, attached file names and text.
+MAX_INBOUND_DUMP_TEXT = MAX_OPERATOR_TEXT + 2_000
+OPERATOR_TEXT_TOO_LONG = f"message is over {MAX_OPERATOR_TEXT:,} characters; shorten it or send it in parts"
+# Ordered deliveries one message may take, and the passes one drain makes: enough for a full message with its links
+# and file paths, wherever its lines break.
+MAX_PROMPT_PARTS = 16
 MAX_TEXT = MAX_OUTBOUND_TEXT
 # Links pasted into a Steer composer travel as attachments, never as body text.
 MAX_ATTACHED_LINKS = 10
@@ -1127,6 +1133,32 @@ def fit_prompt_with_links(prompt: str, urls: List[str], tail: str = "") -> str:
     return sanitize_gate_prompt(prompt, max_chars=MAX_GATE_PROMPT_CHARS - len(block) - len(tail)) + block + tail
 
 
+def _cut_prompt(text: str, first: int, rest: int, last_suffix: int, para_min: float, word_min: float) -> List[str]:
+    """TEXT in pieces: the first within FIRST characters, the others within REST, the last with LAST_SUFFIX to spare.
+
+    A piece ends at a paragraph or line break when that fills PARA_MIN of it, else at a space when that fills
+    WORD_MIN, else mid-word. Only the white space at a cut is dropped. TEXT must not end in white space."""
+    pieces: List[str] = []
+    pos = 0
+    while True:
+        room = first if not pieces else rest
+        if len(text) - pos <= room - last_suffix:
+            return pieces + [text[pos:]]
+        # Something always stays for the last piece: it is the one with room for the links and file paths.
+        window = text[pos : min(pos + room, len(text) - 1)]
+        cut = window.rfind("\n\n")
+        if cut < len(window) * para_min:
+            cut = window.rfind("\n")
+        if cut < len(window) * para_min:
+            cut = window.rfind(" ")
+            if cut < len(window) * word_min:
+                cut = len(window)
+        pieces.append(text[pos : pos + cut].rstrip())
+        pos += cut
+        while text[pos] in " \t\n":
+            pos += 1
+
+
 def split_gate_prompts(
     prompt: str,
     urls: Optional[List[str]] = None,
@@ -1134,13 +1166,13 @@ def split_gate_prompts(
     *,
     code: str = "",
     max_chars: int = MAX_GATE_PROMPT_CHARS,
-    max_parts: int = 5,
+    max_parts: int = MAX_PROMPT_PARTS,
 ) -> List[str]:
-    """Split a long operator prompt cleanly across ordered gate-safe parts (<= max_chars each).
+    """Split a long operator prompt across ordered gate-safe parts (<= max_chars each), with nothing left out.
 
     - Short prompts (<= max_chars with links/tail) stay a single message, identical to fit_prompt_with_links.
-    - Long prompts split on paragraph/line/word boundaries into up to max_parts ordered deliveries so
-      business agents never lose the tail of long voice replies past the 3,800-char gate prompt cap.
+    - Long prompts split on paragraph/line/word boundaries. When that takes more than max_parts, the parts are
+      filled tighter; a prompt that still does not fit raises ValueError, so it is never cut without a word.
     - Attached links and local file paths append to the final part (validated against suffix budget).
     """
     url_list = list(urls or [])
@@ -1153,57 +1185,25 @@ def split_gate_prompts(
     if len(cleaned) + len(suffix_all) <= max_chars:
         return [cleaned + suffix_all]
 
-    max_parts = max(1, min(10, int(max_parts)))
+    max_parts = max(1, min(MAX_PROMPT_PARTS, int(max_parts)))
     code_prefix = f"{code}, " if code else ""
     cont_prefix = f"Desk for {OWNER_NAME} ({code_prefix}continuation "
-    hdr_cap = len(f"{cont_prefix}{max_parts}/{max_parts}):\n")
     ftr_cap = len(f"\n[continued in part {max_parts}/{max_parts}]")
-
-    raw_parts: List[str] = []
-    pos = 0
-    total_len = len(cleaned)
-    while pos < total_len and len(raw_parts) < max_parts:
-        is_first = not raw_parts
-        hdr_need = 0 if is_first else hdr_cap
-        final_budget = max(80, max_chars - hdr_need - len(suffix_all))
-        remaining = total_len - pos
-        if len(raw_parts) == max_parts - 1:
-            if remaining <= final_budget:
-                raw_parts.append(cleaned[pos:])
-            else:
-                raw_parts.append(sanitize_gate_prompt(cleaned[pos:], max_chars=final_budget))
-            pos = total_len
+    first = max_chars - ftr_cap
+    rest = first - len(f"{cont_prefix}{max_parts}/{max_parts}):\n")
+    last_suffix = max(0, len(suffix_all) - ftr_cap)
+    for para_min, word_min in ((0.6, 0.5), (0.92, 0.92)):
+        pieces = _cut_prompt(cleaned.rstrip(), first, rest, last_suffix, para_min, word_min)
+        if len(pieces) <= max_parts:
             break
-        if remaining <= final_budget:
-            raw_parts.append(cleaned[pos:])
-            pos = total_len
-            break
-        part_budget = max(80, max_chars - hdr_need - ftr_cap)
-        window = cleaned[pos : pos + part_budget]
-        cut = window.rfind("\n\n")
-        if cut < int(part_budget * 0.6):
-            cut = window.rfind("\n")
-        if cut < int(part_budget * 0.6):
-            cut = window.rfind(" ")
-        if cut < int(part_budget * 0.5):
-            cut = len(window)
-        piece = cleaned[pos : pos + cut].rstrip()
-        if not piece:
-            cut = len(window)
-            piece = cleaned[pos : pos + cut]
-        raw_parts.append(piece)
-        pos += cut
-        while pos < total_len and cleaned[pos] in (" ", "\t", "\n"):
-            pos += 1
-
-    total = len(raw_parts)
-    if total == 1:
-        return [raw_parts[0] + suffix_all]
+    else:
+        raise ValueError(OPERATOR_TEXT_TOO_LONG)
+    total = len(pieces)
     out: List[str] = []
-    for idx, body in enumerate(raw_parts, 1):
+    for idx, body in enumerate(pieces, 1):
         head = "" if idx == 1 else f"{cont_prefix}{idx}/{total}):\n"
         foot = suffix_all if idx == total else f"\n[continued in part {idx + 1}/{total}]"
-        out.append(sanitize_gate_prompt(f"{head}{body}{foot}", max_chars=max_chars))
+        out.append(f"{head}{body}{foot}")
     return out
 
 
@@ -4647,6 +4647,8 @@ class DeskDaemon:
             raise ValueError("links are only supported on steer replies")
         if decision not in ("approve", "yes", "no", "hold", "steer", "note", "option", "ack", "done"):
             raise ValueError(f"invalid decision: {decision!r}")
+        if len(note) > MAX_INBOUND_DUMP_TEXT:
+            raise ValueError(OPERATOR_TEXT_TOO_LONG)
         if credential_like_with_urls(note):
             raise ValueError("note contains credential-like material")
         if decision == "option" and not note.strip():
@@ -6489,7 +6491,7 @@ class DeskDaemon:
             return {"rowid": rowid, "duplicate": True, "status": existing["status"], "route_method": existing["route_method"]}
 
         if len(text) > MAX_INBOUND_DUMP_TEXT:
-            raise ValueError(f"inbound text exceeds {MAX_INBOUND_DUMP_TEXT} chars")
+            raise ValueError(OPERATOR_TEXT_TOO_LONG)
         if parent is not None and not text.strip():
             raise ValueError("empty follow-up")
 
@@ -7380,7 +7382,7 @@ class DeskDaemon:
         delay_sec = max(0, min(30, int(delay_seconds or 0)))
         link_urls = validate_attached_links(links)
         if len(text) > MAX_INBOUND_DUMP_TEXT:
-            raise ValueError(f"inbound text exceeds {MAX_INBOUND_DUMP_TEXT} chars")
+            raise ValueError(OPERATOR_TEXT_TOO_LONG)
 
         # Fast-path idempotency check BEFORE invoking stateless LLM classifier or staging uploads
         if idemp_key:
@@ -7938,9 +7940,9 @@ class DeskDaemon:
 
     def drain_deliveries(self, *, on_failure: Optional[Callable[[Dict[str, Any]], None]] = None) -> Dict[str, int]:
         counts = {"delivered": 0, "deferred": 0, "held": 0, "uncertain": 0}
-        # Up to 5 bounded passes so ordered multi-part continuations unlock and send back-to-back
+        # One bounded pass per possible part, so ordered multi-part continuations unlock and send back-to-back
         # once their predecessor delivers, while any busy/uncertain/failed predecessor halts all successors.
-        for _pass in range(5):
+        for _pass in range(MAX_PROMPT_PARTS):
             now = self.now_fn()
             now_str = iso_utc(now)
             delivered_ids: List[int] = []

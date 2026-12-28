@@ -710,8 +710,20 @@ let savedComposerScrollY = 0;
 const COMPOSER_EXPAND_SVG = `<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>`;
 const COMPOSER_COLLAPSE_SVG = `<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>`;
 
+// Typed text goes out whole or stays in its box: no box cuts it, and Send asks for a shorter one past this limit
+// (MAX_OPERATOR_TEXT in steer_validate.py, the same for the server and the CLI).
+const OPERATOR_TEXT_MAX = 32000;
+
+/** True, with a toast, when `text` is too long to send: the caller stops and the draft stays. */
+function operatorTextTooLong(text) {
+  const over = String(text || "").trim().length - OPERATOR_TEXT_MAX;
+  if (over <= 0) return false;
+  toast(`Not sent: ${over.toLocaleString()} characters over the ${OPERATOR_TEXT_MAX.toLocaleString()} limit. Shorten it or send it in parts.`, null, 6000);
+  return true;
+}
+
 // `targets` / `attach` are trusted HTML (target chip, + button); `ctx` {label, removable} is the ↳ pill. Rest escaped here.
-function composerPillHtml({ id, sendId, placeholder, label, sendLabel, targets = "", attach = "", ctx = null, max = 0, files = null }) {
+function composerPillHtml({ id, sendId, placeholder, label, sendLabel, targets = "", attach = "", ctx = null, files = null }) {
   if (files) attach = `<input id="${esc(files.inputId)}" type="file" accept="image/*,.md,.markdown,.txt,.pdf,.docx,.xlsx,.pptx,.csv,.json,application/pdf,text/csv,application/json,text/markdown,text/plain" multiple hidden />
     <button class="attach-circle" type="button" data-composer-attach aria-label="Attach image or file" title="Attach image or file"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>`;
   const x = ctx && ctx.removable ? `<button class="ctx-x" type="button" data-ctx-x aria-label="Close composer">×</button>` : "";
@@ -727,7 +739,7 @@ function composerPillHtml({ id, sendId, placeholder, label, sendLabel, targets =
       </div>
       ${files ? `<div class="composer-attach-bar" id="${esc(files.barId)}"></div>` : ""}
       <div class="composer-row">${attach}
-        <div class="composer-input-wrap"><textarea id="${esc(id)}" rows="1"${max ? ` maxlength="${Number(max)}"` : ""} aria-label="${esc(label)}" placeholder="${esc(placeholder)}"></textarea></div>
+        <div class="composer-input-wrap"><textarea id="${esc(id)}" rows="1" aria-label="${esc(label)}" placeholder="${esc(placeholder)}"></textarea></div>
         <button class="send-circle" id="${esc(sendId)}" type="submit" aria-label="${esc(sendLabel)}">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
         </button>

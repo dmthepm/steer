@@ -902,12 +902,12 @@ test("D463: a reply refused because its card folded into another moves there, pi
   assert.deepEqual(server.decisions.map((d) => [d.code, d.expected_revision, d.note]), [["PS5", 4, "Audit the checks deeply"]]);
 });
 
-test("D463: a refused reply that can't fit beside a newer 4000-char draft waits whole in Restore / Discard, its link with it", async () => {
+test("D463: a refused reply that can't fit beside a newer full-length draft waits whole in Restore / Discard, its link with it", async () => {
   const PS5 = { ...NOTICE, code: "PS5", revision_count: 4 };
   const server = fakeServer([REV2, PS5]);
   const { ctx, doc, deck, log, store, docks, trigger } = load({ items: [REV2, PS5], server });
   // PS5 already holds a full-length newer draft with its own link.
-  const long = "n".repeat(4000);
+  const long = "n".repeat(32000);
   doc.tap(trigger(deck, "PS5", "reply"));
   type(docks()[0].querySelector("textarea"), long);
   vm.runInContext("steerLinks.PS5 = ['https://example.com/newer']", ctx);
@@ -951,7 +951,7 @@ test("D463: two refused replies with the same text, each with its own link, both
   const PS5 = { ...NOTICE, code: "PS5", revision_count: 4 };
   const server = fakeServer([PS1, REV2, PS5]);
   const { ctx, doc, deck, docks, trigger } = load({ items: [PS1, REV2, PS5], server });
-  const long = "n".repeat(4000);
+  const long = "n".repeat(32000);
   doc.tap(trigger(deck, "PS5", "reply"));
   type(docks()[0].querySelector("textarea"), long);
   vm.runInContext("closeReplyDock()", ctx);
@@ -1013,4 +1013,41 @@ test("D463: a draft reopened after a reload keeps the revision it was typed on; 
   await c.ctx.submitReplyDock({ preventDefault() {} });
   assert.deepEqual(s2.posts.map((p) => p.body.expected_revision), [3], "the second ↑ sends against the card on screen");
   assert.equal(s2.decisions.length, 1);
+});
+
+test("a long dictated reply is kept and sent whole; past the limit Send says so and keeps the draft", async () => {
+  const server = fakeServer([REV2]);
+  const { ctx, doc, deck, log, store, docks, trigger } = load({ items: [REV2], server });
+  doc.tap(trigger(deck, "PS2", "reply"));
+  const ta = docks()[0].querySelector("textarea");
+  assert.equal(ta.getAttribute("maxlength"), null, "the box itself never cuts dictated or pasted text");
+  const over = "a".repeat(32001);
+  type(ta, over);
+  await ctx.submitReplyDock({ preventDefault() {} });
+  assert.equal(server.posts.length, 0);
+  assert.match(log.toasts.at(-1).msg, /^Not sent: 1 characters over the 32,000 limit\. Shorten it/);
+  assert.equal(ta.value, over);
+  assert.equal(store.get("steer_reply_draft:PS2"), over, "the saved draft is whole too");
+  assert.equal(docks().length, 1);
+  // Closing and reopening the dock gives every character back.
+  const whole = `${"word ".repeat(6399)}END`;
+  type(ta, whole);
+  vm.runInContext("closeReplyDock()", ctx);
+  doc.tap(trigger(deck, "PS2", "reply"));
+  assert.equal(docks()[0].querySelector("textarea").value, whole);
+  await ctx.submitReplyDock({ preventDefault() {} });
+  assert.deepEqual(server.decisions.map((d) => d.note), [whole]);
+});
+
+test("a long reply is not a keepalive request: browsers refuse those over 64 KB, which would read as offline", async () => {
+  for (const [note, keepalive] of [["Ship it", true], ["\u65e5".repeat(30000), undefined]]) {
+    const server = fakeServer([REV2]);
+    const { ctx } = load({ items: [REV2], server });
+    let opts = null;
+    ctx.fetch = (url, o) => { opts = o; return server.fetch(url, o); };
+    await ctx.decide("PS2", "steer", note, [], [], { intent: "steer", rev: 2 });
+    assert.equal(opts.keepalive, keepalive);
+    assert.ok(!keepalive || Buffer.byteLength(opts.body) < 65536);
+    assert.deepEqual(server.decisions.map((d) => d.note), [note]);
+  }
 });

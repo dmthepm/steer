@@ -42,6 +42,7 @@ test("HS267: Brain Dump preserves draft and warns for 6s when server returns sta
     },
     isDeviceOffline: () => false, linkIsDown: () => false, SEND_LIMIT_MS: 8000, fetchWithin: (url, opts) => sandbox.fetch(url, opts),
     hasExplicitDumpOwner: () => true,
+    operatorTextTooLong: () => false,
     getExplicitOwnerPrefixRe: () => /^[a-z]+:\s*/i,
     triggerHaptic: () => {},
     renderDumpAttachments: () => { clearCount += 1; },

@@ -357,7 +357,7 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
   }
 
   try {
-    // Persist in SQLite at once with a 6s delivery delay, so Undo survives iOS app switches
+    // Stored at once, delivered after 6s, so Undo survives iOS app switches
     const reqHeaders = { "Content-Type": "application/json" };
     if (idempotencyKey) reqHeaders["X-Idempotency-Key"] = idempotencyKey;
     const fetchOpts = {
@@ -365,7 +365,7 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
       headers: reqHeaders,
       body: JSON.stringify(bodyObj),
     };
-    if (!hasAtts) fetchOpts.keepalive = true;
+    if (!hasAtts && fetchOpts.body.length < 16000) fetchOpts.keepalive = true; // over 64 KB browsers refuse it
     const res = await fetchWithin("/api/decide", fetchOpts, hasAtts ? 0 : SEND_LIMIT_MS);
     if (res.status === 401) {
       inFlightCodes.delete(code);
@@ -616,7 +616,6 @@ function _applyFollowUpUndoInPlace(liveForm, itemCode, cancelledDraft, removedCo
 /**
  * Undo / a failed send: the steer returns once, after any newer draft, pinned as sent; its dock rises. When both
  * texts can't fit, it waits whole (its own files, links and pin) in the dock's Restore / Discard strip instead.
- * (The reply dock's draft API, kept here beside the stash it shares with Follow-up.)
  */
 function restoreReplyDraft(code, draft, hold) {
   if (!draft) return;
@@ -626,7 +625,7 @@ function restoreReplyDraft(code, draft, hold) {
   const live = replyDock && replyDock.code === code ? replyDock : null;
   const cur = live ? _rdTa(live).value : _rdDraft(code);
   const both = cur.trim() ? `${cur.trimEnd()}\n\n${note}` : note;
-  if (note && !cur.includes(note) && both.length > REPLY_MAX) {
+  if (note && !cur.includes(note) && both.length > OPERATOR_TEXT_MAX) {
     // One entry per submission (idempotency key), however often it is restored.
     const id = draft.key || note;
     if (!getCancelledFollowUpDrafts(code).some(x => (x.key || x.text) === id)) {
@@ -709,7 +708,7 @@ async function submitDump() {
   const initial = inp.value;
   const rawText = initial.trim();
   const hasAttached = dumpAttachments.length > 0 || dumpLinks.length > 0;
-  if (!rawText && !hasAttached) return;
+  if ((!rawText && !hasAttached) || operatorTextTooLong(rawText)) return;
   if (hasAttached && !hasExplicitDumpOwner(rawText)) {
     const qtags = document.getElementById("dumpQuickTags");
     if (qtags) {
@@ -720,7 +719,7 @@ async function submitDump() {
     toast("Tap a team above before sending attachments", null, 3800);
     return;
   }
-  // Link-only sends leave the body to the server ("Attached link ENG-214 · comment").
+  // Link-only: the server writes the body ("Attached link ENG-214 · comment").
   const fallbackText = !rawText && dumpAttachments.length
     ? `Attached ${[...dumpAttachments.map(a => a.name), ...dumpLinks.map(u => linkChipInfo(u).label)].join(", ")}`
     : rawText;

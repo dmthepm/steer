@@ -1,6 +1,5 @@
 // Contextual composer: shared pill, in-memory files, text drafts; sends via /api/dump (context_ref, Undo).
 const CTX_DRAFT_PREFIX = "steer_ctx_draft:";
-const CTX_MAX = 4000;
 const CTX_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 let ctxComposer = null; // { ref, owner, label, level, starters, dock, page }
 const ctxBusy = new Set();
@@ -54,7 +53,7 @@ const _ctxStore = s => _ctxDraftKey(s.ref, s.bound ? `${s.owner}:` : "");
 function _ctxSaveDraft(st = ctxComposer) {
   const ta = st?.dock?.querySelector("textarea"), key = st && _ctxStore(st);
   if (!ta || !key) return;
-  const text = ta.value.trim() ? ta.value.slice(0, CTX_MAX) : "";
+  const text = ta.value.trim() ? ta.value : "";
   if (st.own) text ? ctxRecovered.set(_ctxKey(st), { text, gen: _ctxGen() }) : ctxRecovered.delete(_ctxKey(st));
   else try { text ? sessionStorage.setItem(key, text) : sessionStorage.removeItem(key); } catch (_) {}
 }
@@ -124,7 +123,7 @@ function _ctxDockHtml(st) {
   return `<form class="composer-dock ctx-dock${st.review ? " is-review" : ""}" role="region" aria-label="${esc(_ctxRegionLabel(st))}" autocomplete="off">
       <div class="ctx-grab" aria-hidden="true"><span></span></div>
       <div class="qsteer-row ctx-chips"${chips ? "" : " hidden"}>${chips}</div>
-      ${composerPillHtml({ id: "ctxInput", sendId: "ctxSend", max: CTX_MAX, label: `Message for ${owner} about ${st.label}`,
+      ${composerPillHtml({ id: "ctxInput", sendId: "ctxSend", label: `Message for ${owner} about ${st.label}`,
         files: { inputId: "ctxFileInput", barId: "ctxAttachBar" },
         placeholder: _ctxPlaceholder(st), sendLabel: `Send to ${owner}`, targets: _ctxTargetHtml(st.owner), ctx: { label: st.label, removable: true } })}
       <span class="ctx-live" role="status" aria-live="polite"></span>
@@ -298,7 +297,7 @@ function runContextStarter(i) {
   if (chip.fill) {
     // A fill chip never sends: it appends to the input and opens the keyboard.
     const cur = ta.value.trimEnd();
-    setComposerText(ta, (cur ? `${cur} ${chip.fill}` : chip.fill).slice(0, CTX_MAX));
+    setComposerText(ta, cur ? `${cur} ${chip.fill}` : chip.fill);
     _ctxSaveDraft(st);
     try { ta.focus({ preventScroll: true }); } catch (_) {}
     try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch (_) {}
@@ -321,7 +320,7 @@ async function submitContextComposer(ev) {
 async function _ctxSend(text, { fromStarter, raw }) {
   const st = ctxComposer;
   if (!st) return;
-  if (boundGone(st)) return;
+  if (boundGone(st) || operatorTextTooLong(text)) return;
   const busyKey = `${st.ref.kind}:${st.ref.id}:${fromStarter ? text.slice(0, 40) : "text"}`;
   if (ctxBusy.has(busyKey)) return;
   ctxBusy.add(busyKey);
@@ -424,10 +423,10 @@ async function _ctxReviewSend(provider) {
   if (st.files) await st.files.pending;
   if (ctxComposer !== st) return;
   const key = `review:${st.ref.id}`;
-  if (ctxBusy.has(key)) return;
-  ctxBusy.add(key);
   const ta = st.dock.querySelector("textarea");
-  const note = ta ? ta.value.trim().slice(0, CTX_MAX) : "";
+  const note = ta ? ta.value.trim() : "";
+  if (ctxBusy.has(key) || operatorTextTooLong(note)) return;
+  ctxBusy.add(key);
   const attachments = st.files?.attachments.splice(0) || [];
   const links = st.files?.links.splice(0) || [];
   const { intent } = st.review, code = st.ref.id;

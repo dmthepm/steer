@@ -1110,7 +1110,7 @@ class DeckApp:
             parked_actions = [self._attach_thread(d, self._serialize_item(it, skill_ref=skill_refs.get(it["id"]))) for it in raw_parked]
             snoozed = [self._attach_thread(d, self._serialize_item(it, skill_ref=skill_refs.get(it["id"]))) for it in raw_snoozed]
             recent_rows = d.conn.execute(
-                "SELECT code, kind, owner, status, subject, SUBSTR(body, 1, 140) AS summary, reply_text, resolved_at, routine_id FROM items "
+                "SELECT code, kind, owner, status, subject, SUBSTR(body, 1, 140) AS summary, SUBSTR(reply_text, 1, 600) AS reply_text, resolved_at, routine_id FROM items "
                 "WHERE status != 'open' ORDER BY id DESC LIMIT 15"
             ).fetchall()
             recent_stats = self._recent_stats(d)
@@ -1545,14 +1545,12 @@ class DeckApp:
         # 1. Decode & validate attachments in memory BEFORE writing anything to disk or mutating SQLite
         decoded_files, inline_notes, full_text_blobs = self._decode_dump_attachments(attachments or [])
         raw_note = str(note or "").strip()
+        if len(raw_note) > desk_d.MAX_OPERATOR_TEXT:
+            raise ValueError(desk_d.OPERATOR_TEXT_TOO_LONG)
         full_note = raw_note
         if (decoded_files or link_urls) and not full_note:
             full_note = self._attachment_summary(decoded_files, link_urls)
-        if inline_notes:
-            full_note = (full_note + "\n\n" + "\n\n".join(inline_notes)).strip()
-        if decoded_files:
-            names = ", ".join(f["name"] for f in decoded_files)
-            full_note = f"{full_note}\n\n[Attached files: {names}]"
+        full_note = deck_attachments.add_file_text(full_note, decoded_files, inline_notes)
         # 2. Screen steer text AND full untruncated attached text blobs BEFORE persisting uploads to disk
         if decoded_files or raw_note or link_urls:
             cred_hit = (
@@ -1883,11 +1881,7 @@ class DeckApp:
         elif has_attached and parent_code is None and (not full_text or full_text.rstrip().endswith(":")):
             prefix = f"{explicit_owner}: " if explicit_owner and not full_text.lower().startswith(f"{explicit_owner}:") else (f"{full_text} " if full_text else "")
             full_text = (prefix + self._attachment_summary(decoded_files, link_urls)).strip()
-        if inline_notes:
-            full_text = (full_text + "\n\n" + "\n\n".join(inline_notes)).strip()
-        if decoded_files:
-            names = ", ".join(f["name"] for f in decoded_files)
-            full_text = f"{full_text}\n\n[Attached files: {names}]"
+        full_text = deck_attachments.add_file_text(full_text, decoded_files, inline_notes)
 
         cred_hit = (
             desk_d.credential_like_with_urls(full_text)

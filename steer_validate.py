@@ -32,6 +32,9 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 # ---- Shared shapes and caps ----
 
 MAX_OUTBOUND_TEXT = 2000
+# What the operator may write in one reply, dump or note. It is delivered whole, in ordered parts, or refused; never
+# cut. The PWA (OPERATOR_TEXT_MAX in static/js/ui_helpers.js), the server and the CLI share the number.
+MAX_OPERATOR_TEXT = 32_000
 MAX_CLOSES_CODES = 10  # Only the first ten --closes targets participate in the transaction.
 MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 # The deck renders at most MAX_CONTEXT_TEXT chars of context; the CLI refuses anything longer instead of

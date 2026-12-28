@@ -75,6 +75,7 @@ from steer_validate import (
     FORBIDDEN_ATTACHMENT_EXTS,
     LOCAL_PATH_RE,
     MAX_CLOSES_CODES,
+    MAX_OPERATOR_TEXT,
     MAX_OUTBOUND_TEXT,
     MAX_SNAPSHOT_BYTES,
     PNG_SIG,
@@ -3321,7 +3322,7 @@ def handle_open_or_show(
 
 # ---- CLI Parser & Entrypoint ----
 
-MAX_DONE_NOTE_CHARS = 4000
+MAX_DONE_NOTE_CHARS = MAX_OPERATOR_TEXT
 
 
 def _read_done_note(args: argparse.Namespace, *, stdin: Any = None) -> str:
@@ -4085,8 +4086,8 @@ def handle_done(
     return out_local
 
 
-# One in-card Steer reply holds at most what the PWA's reply dock takes (static/js/reply_dock.js REPLY_MAX).
-RESPOND_MAX_CHARS = 4000
+# One in-card Steer reply holds what the PWA's reply dock takes.
+RESPOND_MAX_CHARS = MAX_OPERATOR_TEXT
 
 
 def _read_respond_text(args: argparse.Namespace, *, stdin: Any = None) -> str:
@@ -4934,7 +4935,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_respond = sub.add_parser("respond", help="Operator: answer inside an open card (its Steer reply), local or --remote")
     p_respond.add_argument("code", help="Open card code, e.g. PS14 (any kind)")
-    p_respond.add_argument("text", nargs="?", default=None, help="The reply, plain text (at most 4000 chars)")
+    p_respond.add_argument("text", nargs="?", default=None, help=f"The reply, plain text (at most {RESPOND_MAX_CHARS:,} chars)")
     p_respond.add_argument("--file", default=None, help="Read the reply from a UTF-8 file, or '-' for stdin (not with text)")
     p_respond.add_argument("--owner", action=OwnerSelector, default=None,
                            help="Workspace of the card; a code in another workspace is refused")

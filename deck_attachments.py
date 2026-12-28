@@ -29,6 +29,7 @@ MAX_DUMP_POST_BYTES = 30 * 1024 * 1024
 MAX_UPLOAD_TOTAL_BYTES = 20 * 1024 * 1024
 MAX_UPLOAD_FILE_BYTES = 10 * 1024 * 1024
 MAX_UPLOAD_COUNT = 4
+FILE_TEXT_CUT = "\n...[truncated; full file attached]"
 
 
 def _safe_zip_member_name(name: str) -> bool:
@@ -166,9 +167,25 @@ def decode_dump_attachments(attachments: List[Dict[str, Any]]) -> Tuple[List[Dic
             if full_txt:
                 # Keep full untruncated text for credential screening BEFORE any display truncation
                 full_text_blobs.append(full_txt)
-                disp_txt = full_txt if len(full_txt) <= 12000 else (full_txt[:12000] + "\n...[truncated; full file attached]")
+                disp_txt = full_txt if len(full_txt) <= 12000 else (full_txt[:12000] + FILE_TEXT_CUT)
                 inline_notes.append(f"--- Attached: {clean_name} ---\n{disp_txt}")
     return decoded, inline_notes, full_text_blobs
+
+
+def add_file_text(text: str, decoded_files: List[Dict[str, Any]], inline_notes: List[str]) -> str:
+    """The operator's TEXT, then the attached text files' contents and every file's name, in one bounded message.
+    TEXT is never cut. File text that does not fit is shortened and says so: the file itself is sent whole."""
+    names = f"\n\n[Attached files: {', '.join(f['name'] for f in decoded_files)}]" if decoded_files else ""
+    room = desk_d.MAX_INBOUND_DUMP_TEXT - len(text) - len(names)
+    for idx, note in enumerate(inline_notes):
+        share = room // (len(inline_notes) - idx) - 2
+        if len(note) > share:
+            if share < 200:
+                continue
+            note = note[: share - len(FILE_TEXT_CUT)] + FILE_TEXT_CUT
+        text += f"\n\n{note}"
+        room -= len(note) + 2
+    return text.strip() + names
 
 
 def cleanup_staged_files(db_path: Path, saved_files: List[Dict[str, Any]]) -> None:

@@ -174,6 +174,7 @@ test("on a phone screen: + asks Photos or Files, three camera photos attach at o
     assert.deepEqual(menu, { inside: true, above: true, tall: true });
     await shot("attach-menu-390");
     await run(`document.querySelector('[data-attach="photos"]').click()`);
+    await until(`!document.querySelector(".attach-menu")`, "the first menu is gone"); // else "files" is still its button
     await run(`openAttachPicker(document.getElementById("dumpFileInput"), document.getElementById("composerDock"))`);
     await run(`document.querySelector('[data-attach="files"]').click()`);
     const [photos, docs] = await run(`__opened.filter(o => o[0] === "dumpFileInput")`);

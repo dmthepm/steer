@@ -387,3 +387,20 @@ test("Missing or different files need a choice and exact reattachment recovers t
   assert.equal(keys.length, 3);
   assert.notEqual(keys[2], saved.key);
 });
+
+test("Home sends a long dump whole; past the limit nothing is sent and the draft stays", async () => {
+  const { ctx, els, log } = boot();
+  const toasts = [];
+  ctx.toast = msg => toasts.push(msg);
+  const over = "b".repeat(32250);
+  els.dumpInput.value = over;
+  await ctx.submitDump();
+  assert.equal(log.posts.length, 0);
+  assert.equal(els.dumpInput.value, over);
+  assert.match(toasts.at(-1), /^Not sent: 250 characters over the 32,000 limit/);
+  const whole = `${"thought ".repeat(3990)}END`;
+  els.dumpInput.value = whole;
+  await ctx.submitDump();
+  assert.equal(log.posts.length, 1);
+  assert.ok(log.posts[0].text.endsWith(whole));
+});

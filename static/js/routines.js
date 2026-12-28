@@ -5,7 +5,6 @@
 // Steer presets (`routine_presets[]`, owner `steer`) list below them with a 1-tap switch and a slot select.
 const ROUTINE_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const ROUTINE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
-const ROUTINE_STEER_MAX = 1000;
 let routineInspector = null;
 let routineInspectorEpoch = 0;
 
@@ -199,7 +198,7 @@ function routineInspectorHtml(r, st, nowMs = Date.now()) {
     </div>
     ${r.preset ? "" : `<form class="composer-dock routine-dock" onsubmit="submitRoutineSteer(event)" autocomplete="off">
       <div class="qsteer-row routine-chips">${routineChips(r).map(c => routineChipHtml(c, r.owner)).join("")}</div>
-      ${composerPillHtml({ id: "routineSteerInput", sendId: "routineSteerSend", max: ROUTINE_STEER_MAX, label: `Steer ${_routineName(r)}`,
+      ${composerPillHtml({ id: "routineSteerInput", sendId: "routineSteerSend", label: `Steer ${_routineName(r)}`,
         placeholder: `Steer this playbook to ${owner}…`, sendLabel: `Send to ${owner}`, ctx: { label: `Playbook · ${_routineName(r)}` } })}
     </form>`}`;
 }
@@ -280,7 +279,7 @@ function closeRoutineInspector({ restoreFocus = true } = {}) {
 function prefillRoutineSteer(text) {
   const inp = document.getElementById("routineSteerInput");
   if (!inp || !routineInspector) return;
-  setComposerText(inp, String(text || "").slice(0, ROUTINE_STEER_MAX));
+  setComposerText(inp, String(text || ""));
   if (typeof triggerHaptic === "function") triggerHaptic();
   try { inp.focus({ preventScroll: true }); } catch (_) { inp.focus(); }
   const end = inp.value.length;
@@ -294,8 +293,8 @@ async function submitRoutineSteer(ev) {
   const st = routineInspector;
   const inp = document.getElementById("routineSteerInput");
   if (!st || !inp || st.sending) return;
-  const text = inp.value.trim().slice(0, ROUTINE_STEER_MAX);
-  if (!text) return;
+  const text = inp.value.trim();
+  if (!text || operatorTextTooLong(text)) return;
   const r = st.routine;
   const validOwners = Array.isArray(WORKSPACE_LIST) ? WORKSPACE_LIST.map(w => w && w.id).filter(Boolean) : [];
   if (!validOwners.includes(r.owner)) {

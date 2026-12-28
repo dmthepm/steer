@@ -947,3 +947,27 @@ test('D502 r4: text typed while the tap\'s read is pending is not sent and stays
   await plain;
   assert.equal(o.log.dumps[0].text, 'at tap, and more');
 });
+
+test('a long message about a card or a review note goes whole; past the limit nothing is sent and the text stays', async () => {
+  const over = 'c'.repeat(32001), whole = `${'point '.repeat(5000)}END`;
+  const h = attachmentComposer();
+  h.ta.value = over;
+  await h.ctx.submitContextComposer();
+  assert.equal(h.log.dumps.length, 0);
+  assert.equal(h.ta.value, over);
+  assert.match(h.log.toasts.at(-1), /^Not sent: 1 characters over/);
+  h.ta.value = whole;
+  await h.ctx.submitContextComposer();
+  assert.deepEqual(h.log.dumps.map(d => d.text), [whole]);
+
+  const r = attachmentComposer(), decided = [];
+  r.ctx.decide = async (...args) => { decided.push(args[2]); };
+  r.st.review = { intent: 'stress_test', provider: 'codex' };
+  r.ta.value = over;
+  await r.ctx.submitContextComposer();
+  assert.deepEqual(decided, []);
+  assert.equal(r.ta.value, over);
+  r.ta.value = whole;
+  await r.ctx.submitContextComposer();
+  assert.deepEqual(decided, [whole]);
+});

@@ -35,7 +35,7 @@ printf 'Rotated key\nSmoke tests: 14/14 green\n' | steer done A12 --remote --not
 
 - **Steer reply only:** it sends `decision="steer"` to `POST /api/decide` with the card's `expected_revision`, never an option, Yes/No or Done, so a spend, publication or deletion still needs its own tap.
 - **Open cards only:** the CLI reads the card first and refuses a closed, answered or folded one (nothing sent, no card opened); `--owner` binds the code to that workspace.
-- **The text** is at most 4000 characters, with line breaks; control characters, credential-like text and dollar amounts the shell ate are refused. `--dry-run` checks the card and the text and sends nothing.
+- **The text** is at most 32,000 characters, with line breaks; control characters, credential-like text and dollar amounts the shell ate are refused. `--dry-run` checks the card and the text and sends nothing.
 - Refused for workspace agent accounts, as `steer done` is.
 
 ```bash

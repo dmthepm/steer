@@ -15,7 +15,6 @@
 // Triggers carry data-reply-code / data-reply-mode and are wired by one delegated listener: no inline onclick.
 
 const REPLY_DRAFT_PREFIX = "steer_reply_draft:";
-const REPLY_MAX = 4000;
 const REPLY_WORDS = { steer: "Steer", reply: "Reply", followup: "Follow-up" };
 const REPLY_PLUS_SVG = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`;
 let replyDock = null; // { code, mode, item, page, dock }
@@ -50,7 +49,7 @@ function _rdDraft(code) {
 
 function _rdSetDraft(code, text) {
   const prev = _rdDraft(code);
-  const t = String(text || "").slice(0, REPLY_MAX);
+  const t = String(text || "");
   const next = t.trim() ? t : "";
   if (next !== prev) _rdBumpRev(code);
   try {
@@ -131,7 +130,7 @@ function _rdHtml(st) {
   const top = `<div class="fu-stashed-bar" hidden></div>${st.mode === "followup" ? "" : renderQuickSteerRow(st.item, Boolean(st.page))}`;
   const inDetail = Boolean(st.page);
   const pill = composerPillHtml({
-    id: `steer-in-${code}`, sendId: "replySend", max: REPLY_MAX, label: region,
+    id: `steer-in-${code}`, sendId: "replySend", label: region,
     placeholder: _rdPlaceholder(st.mode, owner), sendLabel: `Send ${word.toLowerCase()} to ${owner}`,
     targets: inDetail ? "" : ownerChipHtml(st.item.owner, "ctx-target"),
     attach: `<button class="attach-circle" type="button" data-reply-attach aria-label="Attach image or file" title="Attach image or file">${REPLY_PLUS_SVG}</button>`,
@@ -319,7 +318,7 @@ function prefillSteer(code, inDetail, prefix) {
   if (!replyDock || replyDock.code !== code) openReplyDock(code, replyModeFor(_rdItem(code)), { page, focus: false });
   const ta = replyDock && replyDock.code === code ? _rdTa(replyDock) : null;
   if (!ta) return;
-  const next = window.SteerCore.seedReplyDraft(prefix, ta.value, REPLY_MAX);
+  const next = window.SteerCore.seedReplyDraft(prefix, ta.value);
   if (next !== ta.value) setComposerText(ta, next);
   _rdSetDraft(code, ta.value);
   _rdSync(replyDock);
@@ -332,9 +331,9 @@ async function submitReplyDock(ev) {
   const st = replyDock;
   const ta = _rdTa(st);
   if (!st || !ta) return;
-  const text = ta.value.trim().slice(0, REPLY_MAX);
+  const text = ta.value.trim();
   const { attachments, links } = _rdFiles(st.code);
-  if (!text && !attachments.length && !links.length) return;
+  if ((!text && !attachments.length && !links.length) || operatorTextTooLong(text)) return;
   if (st.mode === "followup") return _rdSendFollowUp(st, text, attachments, links);
   // decide() holds inFlightCodes for this card until /api/decide settles (never across its loadState).
   if (typeof inFlightCodes !== "undefined" && inFlightCodes.has(st.code)) return;

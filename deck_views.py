@@ -813,7 +813,7 @@ def attach_thread(d: desk_d.DeskDaemon, item: Dict[str, Any]) -> Dict[str, Any]:
                         stripped = strip_wire_prefix(raw_reply)
                         if stripped:
                             raw_reply = stripped
-                    entry["reply"] = raw_reply[:80]
+                    entry["reply"] = raw_reply if len(raw_reply) <= 80 else raw_reply[:79].rstrip() + "…"
             item["thread"].append(entry)
     return item
 
@@ -1690,7 +1690,7 @@ def load_waiting_items(
     waiting_rows = conn.execute(
         f"""
         SELECT i.code, i.kind, i.owner, i.target_agent, i.subject,
-               SUBSTR(i.body, 1, 140) AS summary, i.reply_text, i.resolved_at, i.context_ref AS context_ref_json,
+               SUBSTR(i.body, 1, 140) AS summary, SUBSTR(i.reply_text, 1, 600) AS reply_text, i.resolved_at, i.context_ref AS context_ref_json,
                i.decision_intent, i.target_provider,
                (SELECT del.delivered_at FROM deliveries del WHERE del.item_id = i.id AND del.status = 'delivered' ORDER BY del.id ASC LIMIT 1) AS first_delivered_at,
                (SELECT m.value FROM meta m WHERE m.key = {key('nudge_sent:')}) AS last_nudged_at,

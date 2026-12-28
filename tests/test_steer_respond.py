@@ -313,7 +313,7 @@ class RespondTests(unittest.TestCase):
             ("The login is password=hunter2xyz", "reply contains credential-like material; nothing was sent"),
             ("Go\x07 now", "control characters"),
             ("Go\rnow", "control characters"),
-            ("x" * (steer_cli.RESPOND_MAX_CHARS + 1), "exceeds 4000 chars"),
+            ("x" * (steer_cli.RESPOND_MAX_CHARS + 1), "exceeds 32000 chars"),
         ):
             for extra, user in ((local, None), (remote, "remote-laptop")):
                 rc, _, err = self._cli(["respond", code, text, *extra], user=user, herdr_home=home)
@@ -326,8 +326,8 @@ class RespondTests(unittest.TestCase):
         self.assertEqual((rc, err), (0, ""))
 
     def test_respond_cap_matches_the_reply_dock(self) -> None:
-        js = (ROOT / "static" / "js" / "reply_dock.js").read_text(encoding="utf-8")
-        self.assertEqual(int(re.search(r"const REPLY_MAX = (\d+);", js).group(1)), steer_cli.RESPOND_MAX_CHARS)
+        js = (ROOT / "static" / "js" / "ui_helpers.js").read_text(encoding="utf-8")
+        self.assertEqual(int(re.search(r"const OPERATOR_TEXT_MAX = (\d+);", js).group(1)), steer_cli.RESPOND_MAX_CHARS)
 
     # -- discoverability -------------------------------------------------------------------------------------
     def test_steer_reply_remote_points_to_steer_respond(self) -> None:

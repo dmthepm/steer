@@ -371,7 +371,7 @@ test("the inspector's Steer box is the shared home .composer dock: textarea, sen
   const html = env.els.get("routinePage").innerHTML;
   assert.match(html, /<form class="composer-dock routine-dock" onsubmit="submitRoutineSteer\(event\)"/);
   assert.match(html, /<div class="qsteer-row routine-chips">[\s\S]*<div class="composer">/, "chips sit above the pill");
-  assert.match(html, /<textarea id="routineSteerInput" rows="1" maxlength="1000" aria-label="Steer Release Notes" placeholder="Steer this playbook to Ops…"><\/textarea>/);
+  assert.match(html, /<textarea id="routineSteerInput" rows="1" aria-label="Steer Release Notes" placeholder="Steer this playbook to Ops…"><\/textarea>/);
   assert.match(html, /<button class="send-circle" id="routineSteerSend" type="submit" aria-label="Send to Ops">/);
   assert.match(html, /<button class="expand-btn" type="button" data-composer-expand aria-label="Expand composer"/);
   assert.match(html, /<span class="composer-ctx"><span class="ctx-pill" tabindex="-1">↳ <span class="ctx-pill-label">Playbook · Release Notes<\/span><\/span><\/span>/,
@@ -471,4 +471,22 @@ test("routines.js + playbooks.js are allowlisted, loaded after system.js, and th
   assert.match(html, /id="routinePage" role="dialog" aria-modal="true" aria-labelledby="routineInspectorTitle" aria-hidden="true"/);
   assert.match(read("static_assets.py"), /"\/static\/js\/routines\.js": \(Path\("js\/routines\.js"\)/);
   assert.match(read("static/js/state.js"), /closeRoutineInspector\(\{ restoreFocus: false \}\)/);
+});
+
+test("a long steer to a playbook goes whole; past the limit nothing is sent and the text stays", async () => {
+  const env = loadPwa({ detail: { ...ROUTINES[1], skill_status: "ok", skill_markdown: "# x", skill_description: "" } });
+  env.ctx.openRoutineInspector("ops", "release-notes");
+  await flush();
+  const input = env.els.get("routineSteerInput");
+  const sent = () => env.fetches.filter((f) => f.url === "/api/dump").map((f) => JSON.parse(f.opts.body).text);
+  const over = `${"long thought ".repeat(2500)}END`;
+  assert.ok(over.length > 32000);
+  input.value = over;
+  await env.ctx.submitRoutineSteer({ preventDefault() {} });
+  assert.deepEqual(sent(), []);
+  assert.equal(input.value, over);
+  const whole = `${"long thought ".repeat(1500)}END`;
+  input.value = whole;
+  await env.ctx.submitRoutineSteer({ preventDefault() {} });
+  assert.deepEqual(sent(), [`Routine release-notes (release-notes-draft): ${whole}`]);
 });
