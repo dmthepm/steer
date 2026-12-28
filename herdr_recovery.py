@@ -1063,8 +1063,9 @@ def boot_roles(home: Path) -> Dict[str, Dict[str, Any]]:
 
 
 def boot_list(home: Path) -> Optional[set[str]]:
-    """The names hc-boot starts on this account: empty without a manifest, None when there is one that cannot be read
-    or that hc-boot would refuse. boot_roles calls both of those empty, so a check that must not guess uses this."""
+    """The names hc-boot starts on this account: empty without a manifest, None when there is one that cannot be read.
+    boot_roles calls both of those empty, so a check that must not guess uses this. Whether hc-boot accepts the rest of
+    the manifest is for hc-boot to say."""
     try:
         fd = os.open(home, _DIR)
         try:
