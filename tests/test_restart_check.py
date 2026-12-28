@@ -87,7 +87,7 @@ class RestartFixture(AgentFixture):
         if Path(argv[0]).name == "systemctl":
             return SimpleNamespace(returncode=0, stdout="running\n")
         if Path(argv[0]).name == "hc-boot":
-            self.assertEqual(argv[1:], ["status", "--json"])
+            self.assertEqual(argv[1:], ["check"])  # the only hc-boot command that runs nothing
             return self.hc_boot()
         self.calls.append(argv[1:])
         self.on_hc(argv)
@@ -96,9 +96,12 @@ class RestartFixture(AgentFixture):
     def hc_boot(self):
         """hc-boot's own answer for a start list it accepts."""
         roles = json.loads((self.home / ".config/herdr-core/boot.json").read_text())["roles"]
-        return SimpleNamespace(returncode=0, stdout=json.dumps({"roles": [
-            {"name": r["name"], "state": "LIVE_AGENT" if r.get("enabled", True) else "DISABLED",
-             "cwd": r.get("cwd", str(self.home))} for r in roles]}))
+        return self.boot_answer(*({"name": r["name"], "enabled": r.get("enabled", True), "cwd": r.get("cwd", str(self.home)),
+                                   "handoff_ok": True if r.get("steer_checkpoint_boot") else None} for r in roles))
+
+    def boot_answer(self, *roles, code=0, **top):
+        return SimpleNamespace(returncode=code, stdout=json.dumps(
+            {"type": "hc_boot_check", "hc_bin_ok": True, "roles": list(roles), **top}))
 
     def write(self, login, last, conversation=SESSION, kind="claude", first=None):
         """A conversation whose last real message is `last`, plus the undated rows a resume appends. File time: now."""
@@ -560,60 +563,61 @@ class ExpectedAgentTests(RestartFixture):
         self.boot_file([{"name": "ops-one", "argv": ["claude"]}])  # no cwd: hc-boot starts nobody from such a list
         self.registry(self.agent("ops-one"))
         self.assertTrue(self.verdict()[0])
-        row = {"name": "ops-one", "state": "LIVE_AGENT", "cwd": str(self.home)}
-        for code, out in ((1, "hc-boot: role ops-one lacks cwd"), (1, json.dumps({"roles": [row]})), (0, ""), (0, "[]"),
-                          (0, '{"roles": []}'), (0, json.dumps({"roles": [{**row, "state": "DISABLED"}]})),
-                          (0, json.dumps({"roles": [{**row, "name": "ops-two"}]})), (0, '{"roles": [{"name": "ops-one"}]}')):
-            with self.subTest(code=code, out=out):
-                self.hc_boot = lambda: SimpleNamespace(returncode=code, stdout=out)
+        row = {"name": "ops-one", "enabled": True, "cwd": str(self.home), "handoff_ok": None}
+        say, raw = self.boot_answer, lambda code, out: SimpleNamespace(returncode=code, stdout=out)
+        for reply in (raw(1, "hc-boot: role ops-one lacks cwd"), say(row, code=1), raw(2, ""), raw(0, ""), raw(0, "[]"), say(),
+                      say({**row, "enabled": False}), say({**row, "name": "ops-two"}), say(row, {**row, "name": "ops-two"}),
+                      say({"name": "ops-one", "enabled": True}), say({**row, "handoff_ok": "yes"}), say({**row, "cwd": "work"}),
+                      say({**row, "cwd": None}), say(row, type="other"), say(3)):
+            with self.subTest(reply=reply):
+                self.hc_boot = lambda: reply
                 ready, text = self.verdict()
                 self.assertFalse(ready)
-                self.assertIn("Start list: hc-boot does not accept it", text)
+                self.assertIn("Start list: hc-boot did not accept it", text)
                 self.assertNotIn("lacks cwd", text)
         self.hc_boot = mock.Mock(side_effect=subprocess.TimeoutExpired("hc-boot", 1))
         self.assertFalse(self.verdict()[0])
-        self.hc_boot = lambda: SimpleNamespace(returncode=0, stdout=json.dumps({"roles": [{**row, "cwd": "/nonexistent/x"}]}))
-        self.assertIn("ops-one: the folder it starts in is missing", self.verdict()[1])
+        for reply, why in ((say({**row, "cwd": "/nonexistent/x"}), "ops-one: the folder it starts in is missing"),
+                           (say(row, hc_bin_ok=False), "Start list: the hc program it starts agents with is missing")):
+            self.hc_boot = lambda: reply
+            self.assertIn(why, self.verdict()[1])
         self.tool.unlink()
         ready, text = self.verdict()
         self.assertFalse(ready)
         self.assertIn("hc-boot, which starts it, was not found", text)
 
-    def test_notes_hc_boot_would_refuse_are_not_ready(self):
+    def test_notes_are_judged_where_a_start_reads_them_and_by_hc_boot(self):
         self.boot_file([{"name": "ops-pm", "keep": False, "argv": ["claude"], "steer_checkpoint_boot": True}])
         self.registry({**self.agent("ops-pm", conversation=None, record=False), "keep": False})
-        folder = self.home / ".config/steer/roles/ops-pm"
-        folder.mkdir(parents=True)
-        for part in (folder, folder.parent, folder.parent.parent):
-            part.chmod(0o700)
-        files = {name: folder / name for name in ("role.md", "checkpoint.md")}
-        for path in files.values():
-            path.write_text("Role: ops-pm\n")
-            path.chmod(0o600)
-            os.utime(path, (self.now - 60, self.now - 60))
-        self.assertTrue(self.verdict()[0], self.verdict()[1])
-        for part in (self.home / ".config", self.home / ".config/steer", folder.parent, folder):
-            with self.subTest(part=part.name):
-                part.chmod(0o770)
-                ready, text = self.verdict()
-                self.assertFalse(ready)
-                self.assertIn("ops-pm: it restarts from its notes", text) if part.name != ".config" else None
+
+        def notes(root):
+            folder = root / "ops-pm"
+            folder.mkdir(parents=True)
+            for part in (folder, root, root.parent):
                 part.chmod(0o700)
-        for name, path in files.items():
-            with self.subTest(empty=name):
-                path.write_text("")
-                os.utime(path, (self.now - 60, self.now - 60))
-                ready, text = self.verdict()
-                self.assertFalse(ready)
-                self.assertIn("one of its two files is empty", text)
-                path.write_text("Role: ops-pm\n")
-                os.utime(path, (self.now - 60, self.now - 60))
-        moved = self.home / "elsewhere"
-        folder.parent.rename(moved)
-        self.m.environ = {**self.m.environ, "STEER_ROLES_DIR": str(moved)}
+            for name in ("role.md", "checkpoint.md"):
+                (folder / name).write_text("Role: ops-pm\n")
+                (folder / name).chmod(0o600)
+                os.utime(folder / name, (self.now - 60, self.now - 60))
+            return folder
+
+        folder = notes(self.home / ".config/steer/roles")
+        self.assertTrue(self.verdict()[0], self.verdict()[1])
+        row = {"name": "ops-pm", "enabled": True, "cwd": str(self.home), "handoff_ok": False}
+        accepts, self.hc_boot = self.hc_boot, lambda: self.boot_answer(row)
         ready, text = self.verdict()
         self.assertFalse(ready)
-        self.assertIn("not in the folder they are read from at start", text)
+        self.assertIn("ops-pm: it restarts from its notes, and hc-boot would refuse them", text)
+        self.hc_boot = accepts
+        # Good notes in another folder never stand in for the ones a start reads.
+        self.m.environ = {**self.m.environ, "STEER_ROLES_DIR": str(notes(self.home / "other/roles").parent)}
+        self.assertTrue(self.verdict()[0])
+        (folder / "checkpoint.md").chmod(0o666)
+        ready, text = self.verdict()
+        self.assertFalse(ready)
+        self.assertEqual(text.count("ops-pm:"), 1)
+        shutil.rmtree(folder)
+        self.assertFalse(self.verdict()[0])
 
 
 class RestartRescueTests(unittest.TestCase):

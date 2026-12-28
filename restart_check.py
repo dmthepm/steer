@@ -280,8 +280,9 @@ def _hidden_login(m: Machine, pid: int, kind: str, conversation: Optional[str]) 
 
 
 def _boot_problems(names: set, m: Machine) -> List[Row]:
-    """What would stop hc-boot from starting the start list, as hc-boot itself reads it: one invalid entry makes it
-    refuse them all. Its own error text stays out, because it may quote the file."""
+    """What would stop hc-boot from starting the start list, by its own rules: one invalid entry makes it refuse them
+    all. `hc-boot check` only reads files. Its other commands run the hc that the list names, so Ready never uses them.
+    Its error text stays out, because it may quote the file."""
     def gap(why: str) -> List[Row]:
         return [{"what": "Start list", "why": why}]
 
@@ -290,36 +291,22 @@ def _boot_problems(names: set, m: Machine) -> List[Row]:
     if tool is None:
         return gap("there is one (~/.config/herdr-core/boot.json), but hc-boot, which starts it, was not found")
     try:
-        out = m.run([tool, "status", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        out = m.run([tool, "check"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                     timeout=BOOT_LIST_SECONDS, env={**m.environ, "HOME": str(m.home)})
-        rows = {r["name"]: r for r in json.loads(out.stdout)["roles"]}
-        if out.returncode != 0 or not names <= {n for n, r in rows.items() if r["state"] != "DISABLED"}:
-            raise ValueError("not this start list")
-        return [{"what": n, "why": "the folder it starts in is missing"} for n in sorted(names)
-                if not os.path.isdir(os.path.join(m.home, rows[n]["cwd"]))]
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-        return gap("hc-boot does not accept it, so it would start none of these agents. To see why: hc-boot status")
-
-
-def _notes_folder_problem(name: str, m: Machine) -> Optional[str]:
-    """hc-boot reads the notes in the home folder only, and refuses them when a folder on the way there is open to
-    others or a file is empty."""
-    fds: List[int] = []
-    try:
-        fds.append(os.open(m.home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW))
-        hr._custody(fds[0], "~", m.uid)
-        folder = hr._walk(fds[0], f".config/steer/roles/{name}", m.uid, create=False)
-        if folder is None:
-            return "they are not in the folder they are read from at start"
-        fds.append(folder)
-        if any(os.stat(f, dir_fd=folder, follow_symlinks=False).st_size == 0 for f in ("role.md", "checkpoint.md")):
-            return "one of its two files is empty"
-    except Exception:  # noqa: BLE001  (SetupError from the walk, OSError)
-        return "a folder on the way to them is not only yours to write (chmod go-w), or cannot be read"
-    finally:
-        for fd in fds:
-            os.close(fd)
-    return None
+        res = json.loads(out.stdout)
+        rows = {r["name"]: r for r in res["roles"] if r["enabled"] is True}
+        if out.returncode != 0 or res["type"] != "hc_boot_check" or set(rows) != names or not all(
+                os.path.isabs(r["cwd"]) and r["handoff_ok"] in (True, False, None) for r in rows.values()):
+            raise ValueError("not an answer about this start list")
+        if res["hc_bin_ok"] is not True:
+            return gap("the hc program it starts agents with is missing")
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+        return gap("hc-boot did not accept it, so it may start none of these agents. To see why: hc-boot check")
+    return [{"what": n, "why": "the folder it starts in is missing"} for n, r in sorted(rows.items())
+            if not os.path.isdir(r["cwd"])] + \
+           [{"what": n, "why": "it restarts from its notes, and hc-boot would refuse them: they must be two filled files "
+             "that only this account can write, in folders that only it can write"} for n, r in sorted(rows.items())
+            if r["handoff_ok"] is False]
 
 
 def _notes_problem(problems: List[str]) -> Optional[str]:
@@ -355,8 +342,9 @@ def _agent_row(term: Row, role: Optional[Row], hook: Dict[str, Any], m: Machine)
                 "notes": bool(role) and role.get("steer_checkpoint_boot") is True, "notes_at": None, "notes_problem": None,
                 "signed_out": False, "agent": _was_agent(term, role, m), "notes_only": bool(role) and role.get("keep") is False}
     if row["notes"]:
-        saved = role_contract.read_role(role_contract.roles_root(m.home, m.environ), name, m.uid)
-        row.update(notes_at=saved["mtime"], notes_problem=_notes_problem(saved["problems"]) or _notes_folder_problem(name, m))
+        # Always the home folder: that is where a start reads them, also when $STEER_ROLES_DIR points Steer elsewhere.
+        saved = role_contract.read_role(role_contract.roles_root(m.home, {}), name, m.uid)
+        row.update(notes_at=saved["mtime"], notes_problem=_notes_problem(saved["problems"]))
     if role and isinstance(role.get("argv"), list):
         row["boot_opens"] = _open_conversation([str(w) for w in role["argv"]], hr.program_of([str(w) for w in role["argv"]]) or "")
     status = term.get("status") if isinstance(term.get("status"), dict) else {}
@@ -673,7 +661,8 @@ def readiness(rows: Dict[str, Row], m: Machine, *, operator: bool = True) -> Row
         missing.append({"what": "Start list", "why": "Steer cannot read which agents should start with this machine "
                         "(~/.config/herdr-core/boot.json)"})
     elif start_list:
-        missing += _boot_problems(start_list, m)
+        named = {r["what"] for r in missing}
+        missing += [r for r in _boot_problems(start_list, m) if r["what"] not in named]
     if start_list is not None and not mine and not missing:
         missing.append({"what": "Agents", "why": "Steer found none on this account that would come back"})
     at = backup_time(m)
