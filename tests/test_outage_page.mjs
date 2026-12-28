@@ -78,7 +78,7 @@ test("if nothing opened, null or an error, Steer opens instead", async () => {
 test("the address never comes from the alert, and a wrong saved one is refused", async () => {
   const key = "k".repeat(43);
   assert.deepEqual(await worker().tap("steer-watchdog-home-1a2b", `https://evil.example/s/${key}`), ["/"]);
-  for (const url of [`http://a.example/s/${key}`, "https://a.example/other", PAGE + "?x=1", PAGE + "#x", `https://u:p@a.example/s/${key}`, `https://:p@a.example/s/${key}`, "javascript:alert(1)", 5]) {
+  for (const url of [`http://a.example/s/${key}`, "https://a.example/other", PAGE + "?x=1", PAGE + "#x", `https://u:p@a.example/s/${key}`, `https://:p@a.example/s/${key}`, `https://a"onclick="x.example/s/${key}`, `https://a&quot;.example/s/${key}`, "javascript:alert(1)", 5]) {
     const w = worker({ saved: JSON.stringify({ url }) });
     assert.deepEqual(await w.tap("steer-watchdog-home-1a2b"), ["/"], String(url));
     assert.equal((await w.visit(STEP)).headers.get("Location"), "https://steer.example/", String(url));

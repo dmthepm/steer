@@ -420,7 +420,7 @@ async function savedOutagePage() {
     const res = await (await caches.open(NAV_CACHE)).match(OUTAGE_PAGE_KEY);
     const url = new URL(res ? (await res.json()).url : "");
     if (authGeneration !== reqGen) return "";
-    return url.protocol === "https:" && /^\/s\/[A-Za-z0-9_-]{43}$/.test(url.pathname) && !url.search && !url.hash && !url.username && !url.password ? url.href : "";
+    return url.protocol === "https:" && /^[a-z0-9.-]+$/.test(url.hostname) && /^\/s\/[A-Za-z0-9_-]{43}$/.test(url.pathname) && !url.search && !url.hash && !url.username && !url.password ? url.href : "";
   } catch (_) {
     return "";
   }
