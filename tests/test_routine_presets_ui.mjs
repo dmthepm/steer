@@ -274,10 +274,10 @@ test("Host pressure Inspector discloses its duty profile and watchdog remains re
   assert.match(inspector, /ask an agent/);
   assert.doesNotMatch(inspector, /<select/);
   assert.match(core.presetWhenLine(guard), /Every minute · workstation/);
-  const watchdog = { ...guard, id: "off-host-watchdog", title: "Off-host outage watchdog", read_only: true,
-    profile: undefined, status_line: "Last heartbeat 1 min ago" };
+  const watchdog = { ...guard, id: "off-host-watchdog", title: "Outage alerts", read_only: true,
+    profile: undefined, status_line: "Checked in 1 min ago" };
   assert.match(ctx.presetRowHtml(watchdog), /disabled aria-disabled="true"/);
-  assert.match(ctx.presetRowHtml(watchdog), /Last heartbeat 1 min ago/);
+  assert.match(ctx.presetRowHtml(watchdog), /Checked in 1 min ago/);
   assert.match(ctx.presetRowHtml(watchdog), /Managed outside Steer/, "one honest when-line, never Off · managed externally");
   assert.doesNotMatch(ctx.presetRowHtml(watchdog), /managed externally|not configured/);
 });

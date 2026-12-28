@@ -21,7 +21,7 @@ GUARD_SPECS = (
     {"id": "host-pressure", "title": "Host pressure watch", "subtitle": "Asks the agent team using the most to act before things slow down", "schedule": "* * * * *", "cadence": "Every minute"},
     {"id": "release-updates", "title": "Release updates", "subtitle": "Sends one approval card per release", "schedule": "0 9 * * *", "cadence": "Daily"},
     {"id": "agent-currency", "title": "Agent tools and skills", "subtitle": "Cards you only when a root sync is needed", "schedule": "0 9 * * *", "cadence": "Daily"},
-    {"id": "off-host-watchdog", "title": "Off-host outage watchdog", "subtitle": "Outage pushes from your own Worker", "schedule": "* * * * *", "cadence": "Every minute", "read_only": True},
+    {"id": "off-host-watchdog", "title": "Outage alerts", "subtitle": "Tells your phone when your home computer goes offline", "schedule": "* * * * *", "cadence": "Every minute", "read_only": True},
 )
 
 
@@ -38,7 +38,92 @@ def watchdog_view(now=None):
     state = host_pressure.read_state(root / "watchdog-heartbeat.json")
     last = state.get("last_ok_at")
     age = max(0, int((time.time() if now is None else now) - last)) if type(last) in (int, float) and math.isfinite(last) and last > 0 else None
-    return {"configured": configured, "heartbeat_age_seconds": age}
+    alerts = host_pressure.read_state(root / "outage-alerts.json")
+    return {"configured": configured, "heartbeat_age_seconds": age, "last_outage": _ended_outage(alerts),
+            "phone_alerts_ok": None if not alerts.get("opted_in") else not alerts.get("problems")}
+
+
+def _ended_outage(alerts):
+    """The last outage that is over, as {kind, started_at, ended_at}, or None."""
+    raw = alerts.get("last_outage")
+    if not isinstance(raw, dict) or raw.get("kind") not in ("down", "unhealthy"):
+        return None
+    start, end = raw.get("started_at"), raw.get("ended_at")
+    return dict(raw) if type(start) is int and type(end) is int and 0 < start <= end else None
+
+
+def outage_text(outage):
+    """("Your home computer was offline", "6 min") for an ended outage."""
+    what = "Steer was not working" if outage["kind"] == "unhealthy" else "Your home computer was offline"
+    return what, _plain_duration(max(60, outage["ended_at"] - outage["started_at"]))
+
+
+def outage_page():
+    """The address an outage alert opens, or "" while it is not set up. It holds a private key: signed-in config only."""
+    import watchdog_heartbeat
+
+    try:
+        if not host_pressure.read_state(steer_paths.state_dir() / "outage-alerts.json").get("page_ready"):
+            return ""
+        return watchdog_heartbeat.page_url(watchdog_heartbeat.load_config())
+    except (watchdog_heartbeat.ConfigError, OSError, ValueError):
+        return ""
+
+
+# What the sender's findings mean to the operator. Its own words stay in outage-alerts.json and `--status`.
+OUTAGE_FINDINGS = (
+    ("no phone registered", "Steer has no phone to alert"),
+    ("no active push", "The alert service has no phone to alert"),
+    ("cron has not run", "The alert service has stopped checking your computer"),
+    ("VAPID", "Your phone would refuse alerts from the alert service"),
+    ("clock skew", "This computer and the alert service disagree about the time or the key"),
+)
+OUTAGE_ALERTS_KEY = "outage-alerts"
+OUTAGE_CARD_KEY = "home-offline"
+OUTAGE_CARD_SECONDS = 86400
+
+
+def check_outage_alerts(config, *, db_path, now):
+    """Two living cards from what the minute sender last found out: one while outage alerts cannot reach the phone
+    (after two checks in a row), and one quiet note after an outage, which closes itself a day later."""
+    alerts = host_pressure.read_state(steer_paths.state_dir() / "outage-alerts.json")
+    if not alerts.get("opted_in"):
+        return
+    path = Path(db_path)
+    problems = [str(p) for p in alerts.get("problems") or []]
+    outage = _ended_outage(alerts)
+    with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True)) as conn:
+        old = _meta_read(conn, "outage_alerts")
+        new = dict(old)
+        if problems and not old.get("unreachable") and (alerts.get("problem_checks") or 0) >= 2:
+            no_phone = any("no phone registered" in p for p in problems)
+            step = ("Please open Steer on your phone and turn notifications off and on again in Settings."
+                    if no_phone else "Reply here to ask your platform agent to repair it.")
+            living_alert(config, path, OUTAGE_ALERTS_KEY, "Outage alerts cannot reach your phone", False,
+                         f"If your home computer goes offline now, your phone will not tell you. {step}",
+                         context=details(("Found", "; ".join(dict.fromkeys(
+                             next((plain for sign, plain in OUTAGE_FINDINGS if sign in p), "The alert service did not answer")
+                             for p in problems)))))
+            new["unreachable"] = True
+        elif not problems and old.get("unreachable"):
+            living_alert(config, path, OUTAGE_ALERTS_KEY, "Outage alerts reach your phone again", True,
+                         "Your phone will tell you if your home computer goes offline. Nothing for you to do.")
+            new["unreachable"] = False
+        if outage and outage["ended_at"] > (old.get("shown_until") or 0):
+            # The first look at an old outage only sets the mark.
+            if 0 <= now - outage["ended_at"] < OUTAGE_CARD_SECONDS:
+                what, length = outage_text(outage)
+                living_alert(config, path, OUTAGE_CARD_KEY, f"{what} for {length}", False,
+                             "It is back and working. Nothing for you to do.", quiet=True,
+                             context=details(("From", plain_time(outage["started_at"])), ("Until", plain_time(outage["ended_at"]))))
+                new["card_open"] = True
+            new["shown_until"] = outage["ended_at"]
+        elif old.get("card_open") and now - (old.get("shown_until") or 0) >= OUTAGE_CARD_SECONDS:
+            living_alert(config, path, OUTAGE_CARD_KEY, "No outage in the last day", True,
+                         "Your home computer has been online since. Nothing for you to do.")
+            new["card_open"] = False
+        if new != old:
+            _meta_write(conn, "outage_alerts", new)
 
 
 def _plain_duration(seconds):
@@ -56,7 +141,7 @@ def _plain_duration(seconds):
 def rows(stored, config, now, *, demo=False):
     profile = "workstation" if demo else host_pressure.active_profile(config)
     thresholds = host_pressure.PROFILES[profile]
-    watchdog = {"configured": False, "heartbeat_age_seconds": None} if demo else watchdog_view(now)
+    watchdog = {"configured": False, "heartbeat_age_seconds": None, "last_outage": None, "phone_alerts_ok": None} if demo else watchdog_view(now)
     out = []
     for spec in GUARD_SPECS:
         pid = spec["id"]
@@ -73,11 +158,15 @@ def rows(stored, config, now, *, demo=False):
             status = "Read-only · one Action card for root steps · otherwise a note agents read · free"
         else:
             # The schedule line already says "Managed outside Steer"; this line says what Steer can see.
-            age = watchdog["heartbeat_age_seconds"]
-            if age is not None:
-                status = f"Last heartbeat {_plain_duration(age)} ago"
+            age, outage = watchdog["heartbeat_age_seconds"], watchdog["last_outage"]
+            if age is None:
+                status = "Has not checked in yet" if enabled else "Not set up on this computer"
+            elif watchdog["phone_alerts_ok"] is False:
+                status = "Alerts cannot reach your phone"
             else:
-                status = "No heartbeat yet" if enabled else "Not set up on this host"
+                status = f"Checked in {_plain_duration(age)} ago"
+            if outage:
+                status += f" · Last outage {_plain_duration(max(60, outage['ended_at'] - outage['started_at']))}, {plain_time(outage['ended_at'])}"
         row = {**spec, "owner": "steer", "mode": "watch", "kind": "watch", "preset": True,
                "enabled": enabled, "status": "scheduled" if enabled else "disabled", "timezone": "UTC",
                "slot_label": spec["cadence"], "skill": "", "script_name": {"agent-blocked": "steer presets tick --only agent-blocked", "host-pressure": "steer host-pressure --wake", "release-updates": "steer update-check --send", "agent-currency": "steer doctor --phase agents", "off-host-watchdog": "watchdog_heartbeat.py"}[pid],
@@ -88,7 +177,7 @@ def rows(stored, config, now, *, demo=False):
             row.update(profile=profile, thresholds={**thresholds, "thermal_limit": True},
                        guard_details=" · ".join(f"{LABELS[k]} {'<' if k == 'ram_free_pct' else '>'} {v}{'' if k == 'load_per_core' else '%'}" for k, v in thresholds.items()) + " · thermal limit/throttle · read-only; proposes fixes")
         elif pid == "off-host-watchdog":
-            row.update(watchdog, guard_details="Configured outside Steer · outage push only · does not wake System · heartbeat age is local acknowledgement, not a live Worker probe")
+            row.update(watchdog, guard_details="Set up outside Steer · alerts your phone only · never wakes an agent")
         out.append(row)
     return out
 

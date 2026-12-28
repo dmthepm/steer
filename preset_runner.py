@@ -251,6 +251,10 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None):
             pass  # Another scheduled tick owns the quota watch.
         except (OSError, ValueError, sqlite3.Error):
             quota_warning.append("quota watch unavailable")
+        try:
+            steer_guards.check_outage_alerts(config, db_path=path, now=now)
+        except (OSError, ValueError, sqlite3.Error):
+            quota_warning.append("outage alert watch unavailable")
     import role_contract
     roles_root = role_contract.roles_root()
     verdicts = []

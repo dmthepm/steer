@@ -8,6 +8,7 @@
 // Routes:
 //   POST /heartbeat            HMAC-signed beat from the one configured host
 //   GET  /status               safe metadata; admin bearer token or HMAC-signed timestamp
+//   GET  /s/<key>              the page an outage alert opens; the key comes from the heartbeat secret
 //   POST /admin/subscriptions  admin bearer token; replace the push subscription set (max 4)
 //   POST /admin/test-push      admin bearer token; queue a fixed test notification
 
@@ -42,6 +43,9 @@ export const LIMITS = Object.freeze({
   backoffBaseSec: 60,
   backoffMaxSec: 900,
   retentionSec: 7 * 86400,
+  outageRetentionSec: 90 * 86400,
+  pageOutages: 5,
+  quietSec: 150,
   minUnhealthyBeats: 2,
 });
 
@@ -268,8 +272,19 @@ async function validateSubscription(entry) {
 // ---------------------------------------------------------------------------------------------
 // Notification copy and queueing
 
-function minutes(sec) {
-  return Math.max(1, Math.round(sec / 60));
+/** Whole minutes in words: "1 minute", "6 minutes", "1 hour 5 minutes", "2 days 3 hours". */
+export function plainDuration(sec) {
+  const total = Math.max(1, Math.round(sec / 60));
+  const part = (n, word) => (n ? `${n} ${word}${n === 1 ? "" : "s"}` : "");
+  const days = Math.floor(total / 1440);
+  const hours = Math.floor((total % 1440) / 60);
+  const mins = total % 60;
+  return (days ? [part(days, "day"), part(hours, "hour")] : [part(hours, "hour"), part(mins, "minute")]).filter(Boolean).join(" ");
+}
+
+/** The real start of an outage: when the computer was last heard from, or when Steer first failed its check. */
+function outageStart(row, kind) {
+  return kind === "unhealthy" ? row.deck_fail_since ?? row.state_changed_at : row.last_beat_at;
 }
 
 export function tagFor(hostId, incidentId) {
@@ -277,12 +292,12 @@ export function tagFor(hostId, incidentId) {
 }
 
 function copyFor(kind, sec, fromState) {
-  const m = minutes(sec);
-  if (kind === "down") return { title: "Your Steer computer is not answering", body: `Nothing heard from it for ${m} min, so your agents and cards are out of reach. Please check its power and internet.` };
-  if (kind === "unhealthy") return { title: "Steer has stopped answering", body: `The computer is online, but Steer has not worked for ${m} min, so new cards cannot reach you. Please restart Steer on it.` };
-  if (kind === "up" && fromState === "unhealthy") return { title: "Steer is working again", body: `It was out for ${m} min. Nothing for you to do.` };
-  if (kind === "up") return { title: "Your Steer computer is back", body: `It was out of reach for ${m} min. Nothing for you to do.` };
-  return { title: "Watchdog test", body: "Outage alerts can reach this device." };
+  const t = plainDuration(sec);
+  if (kind === "down") return { title: "Your home computer went offline", body: `Nothing heard from it for ${t}. Please check its power and internet. Tap for details.` };
+  if (kind === "unhealthy") return { title: "Steer has stopped answering", body: `Your home computer is online, but Steer has not worked for ${t}. Please restart Steer on it. Tap for details.` };
+  if (kind === "up" && fromState === "unhealthy") return { title: "Steer is working again", body: `It was out for ${t}. Nothing for you to do.` };
+  if (kind === "up") return { title: "Your home computer is back", body: `It was offline for ${t}. Nothing for you to do.` };
+  return { title: "Test alert", body: "Outage alerts can reach this phone. Tap to see the page they open." };
 }
 
 const GUARD = "EXISTS (SELECT 1 FROM hosts h WHERE h.host_id = ?2 AND h.transition_id = ?10)";
@@ -326,6 +341,23 @@ function supersedeStmt(db, { hostId, incidentId, kinds, now, transitionId }) {
        WHERE host_id = ?2 AND incident_id = ?3 AND kind IN (${kindList})
          AND accepted_at IS NULL AND superseded_at IS NULL AND ${GUARD}`,
     )
+    .bind(now, hostId, incidentId, null, null, null, null, null, null, transitionId);
+}
+
+/** Record the outage with the transition that found it. A crash of Steer that turns into silence becomes one outage. */
+function openOutageStmt(db, { hostId, incidentId, kind, startedAt, transitionId }) {
+  return db
+    .prepare(
+      `INSERT INTO outages (incident_id, host_id, kind, started_at, ended_at)
+       SELECT ?3, ?2, ?4, ?1, NULL WHERE ${GUARD}
+       ON CONFLICT (incident_id) DO UPDATE SET kind = excluded.kind, started_at = excluded.started_at`,
+    )
+    .bind(startedAt, hostId, incidentId, kind, null, null, null, null, null, transitionId);
+}
+
+function closeOutageStmt(db, { hostId, incidentId, now, transitionId }) {
+  return db
+    .prepare(`UPDATE outages SET ended_at = ?1 WHERE host_id = ?2 AND incident_id = ?3 AND ended_at IS NULL AND ${GUARD}`)
     .bind(now, hostId, incidentId, null, null, null, null, null, null, transitionId);
 }
 
@@ -418,11 +450,13 @@ async function handleHeartbeat(request, cfg, now) {
     const base = { pushPrefix: transitionId, hostId: cfg.hostId, incidentId, now, transitionId };
     if (plan.target === "unhealthy") {
       stmts.push(queueOutageStmt(db, { ...base, kind: "unhealthy", copy: copyFor("unhealthy", now - plan.failSince) }));
+      stmts.push(openOutageStmt(db, { ...base, kind: "unhealthy", startedAt: plan.failSince }));
     } else if (incidentId) {
       // Recovery (down|unhealthy -> up): queue "back" for whoever may have been told, then retire unsent alerts.
-      const copy = copyFor("up", now - row.state_changed_at, row.state);
+      const copy = copyFor("up", now - outageStart(row, row.state), row.state);
       stmts.push(queueRecoveryStmt(db, { ...base, copy }));
       stmts.push(supersedeStmt(db, { ...base, kinds: ["down", "unhealthy"] }));
+      stmts.push(closeOutageStmt(db, base));
     }
   }
   return commitBeat(db, stmts, 1, { state: plan.target, reboot: plan.reboot || undefined });
@@ -466,6 +500,7 @@ async function detectSilence(cfg, now, vapidKeyId) {
         .bind(incidentId, now, transitionId, now, vapidKeyId, cfg.hostId, row.state, row.transition_id, row.last_beat_at),
       supersedeStmt(db, { ...base, kinds: ["unhealthy"] }),
       queueOutageStmt(db, { ...base, kind: "down", copy: copyFor("down", silent) }),
+      openOutageStmt(db, { ...base, kind: "down", startedAt: row.last_beat_at }),
     ]);
     if (results[0].meta.changes === 1) return { armed: true, transition: `${row.state}->down`, queued: results[2].meta.changes };
   }
@@ -631,6 +666,7 @@ async function prune(cfg, now) {
   await db.batch([
     db.prepare("DELETE FROM nonces WHERE expires_at < ?").bind(now),
     db.prepare("DELETE FROM pending_pushes WHERE created_at < ? AND next_attempt_at IS NULL").bind(now - LIMITS.retentionSec),
+    db.prepare("DELETE FROM outages WHERE ended_at < ?").bind(now - LIMITS.outageRetentionSec),
   ]);
 }
 
@@ -701,8 +737,9 @@ async function handleStatus(request, cfg, env, now) {
   }
   if (!authed) throw new HttpError(401, "unauthorized");
   const db = cfg.db;
-  const [row, subs, pending, vapid] = await Promise.all([
+  const [row, outage, subs, pending, vapid] = await Promise.all([
     db.prepare("SELECT state, last_beat_at, deck_ok, last_cron_at FROM hosts WHERE host_id = ?").bind(cfg.hostId).first(),
+    db.prepare("SELECT kind, started_at, ended_at FROM outages WHERE host_id = ? ORDER BY started_at DESC LIMIT 1").bind(cfg.hostId).first(),
     db.prepare("SELECT COUNT(*) AS n FROM subscriptions WHERE disabled_at IS NULL").first(),
     db.prepare("SELECT COUNT(*) AS n FROM pending_pushes WHERE accepted_at IS NULL AND superseded_at IS NULL AND next_attempt_at IS NOT NULL").first(),
     loadVapid(env).catch(() => null),
@@ -717,7 +754,96 @@ async function handleStatus(request, cfg, env, now) {
     vapid_ok: Boolean(vapid),
     active_subscriptions: subs ? subs.n : 0,
     pending_pushes: pending ? pending.n : 0,
+    last_outage: outage ? { kind: outage.kind, started_at: outage.started_at, ended_at: outage.ended_at } : null,
     server_time: now,
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// The page an alert opens. It must work while home is dark, so it needs nothing from home and no sign-in:
+// the address carries a key only the home host and this Worker can compute. It shows times and advice, never
+// the host id or anything from Steer. Text comes from here alone, so there is nothing to escape.
+
+export async function pagePath(secret) {
+  return `/s/${await signMessage(secret, "GET\n/s\n", "v1")}`;
+}
+
+const timeTag = sec => `<time datetime="${new Date(sec * 1000).toISOString()}">${new Date(sec * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC</time>`;
+
+/** What the page says. Exported so tests can read it without HTML. */
+export function pageView(row, now) {
+  if (!row) return { tone: "ok", title: "Nothing to show yet", lines: ["Your home computer has not checked in for the first time."], steps: [] };
+  const silent = now - row.last_beat_at;
+  const heard = `Last heard from ${plainDuration(silent)} ago, at ${timeTag(row.last_beat_at)}.`;
+  if (row.state === "down") {
+    return {
+      tone: "bad",
+      title: "Your home computer is offline",
+      lines: [heard, "Until it is back, you cannot use Steer, and your agents may have stopped."],
+      steps: ["Check that the power is on at home.", "Check that the home internet works.", "If both are fine, restart the computer."],
+      after: "You get another alert when it is back. This page updates by itself.",
+    };
+  }
+  if (row.state === "unhealthy") {
+    return {
+      tone: "bad",
+      title: "Steer has stopped answering",
+      lines: [`Your home computer is online, but Steer has not worked for ${plainDuration(now - outageStart(row, "unhealthy"))}.`],
+      steps: ["Restart Steer on the computer.", "If that does not help, restart the computer."],
+      after: "You get another alert when it works again. This page updates by itself.",
+    };
+  }
+  if (silent >= LIMITS.quietSec) {
+    return { tone: "wait", title: "Your home computer has gone quiet", lines: [heard, "It may only be a short break. If it lasts, you get an alert."], steps: [] };
+  }
+  return { tone: "ok", title: "Your home computer is online", lines: [heard, "Nothing for you to do."], steps: [] };
+}
+
+function pageHtml(view, outages, now, nonce) {
+  const past = outages.map(o => {
+    const what = o.kind === "unhealthy" ? "Steer stopped" : "Offline";
+    const length = plainDuration((o.ended_at ?? now) - o.started_at);
+    return `<li>${what} for ${length}${o.ended_at === null ? " so far" : ""}, from ${timeTag(o.started_at)}</li>`;
+  });
+  return `<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex"><meta http-equiv="refresh" content="60"><title>${view.title}</title>
+<style nonce="${nonce}">
+:root{color-scheme:light dark}
+body{margin:0;font:17px/1.5 system-ui,sans-serif;background:light-dark(#f6f5f2,#161614);color:light-dark(#1d1c19,#eceae4)}
+main{max-width:32rem;margin:0 auto;padding:3rem 1.25rem}
+h1{font-size:1.6rem;line-height:1.2;margin:0 0 1rem;text-wrap:balance}
+h1::before{content:"";display:block;width:.8rem;height:.8rem;border-radius:50%;margin-bottom:1rem;background:#b3382c}
+.ok h1::before{background:#2f7d4f}.wait h1::before{background:#b07a1e}
+h2{font-size:1rem;margin:2rem 0 .5rem}p{margin:0 0 .75rem}ol,ul{margin:0;padding-left:1.25rem}li{margin:.35rem 0}time{white-space:nowrap}
+</style></head>
+<body class="${view.tone}"><main><h1>${view.title}</h1>
+${view.lines.map(l => `<p>${l}</p>`).join("\n")}
+${view.steps.length ? `<h2>What to do</h2><ol>${view.steps.map(s => `<li>${s}</li>`).join("")}</ol>` : ""}
+${view.after ? `<h2>After that</h2><p>${view.after}</p>` : ""}
+${past.length ? `<h2>Recent outages</h2><ul>${past.join("")}</ul>` : ""}
+</main><script nonce="${nonce}">
+for (const t of document.querySelectorAll("time")) t.textContent = new Date(t.dateTime).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+</script></body></html>`;
+}
+
+async function handlePage(pathname, cfg, now) {
+  // The same 404 as any unknown address: a wrong key learns nothing.
+  if (!(await safeEqual(pathname, await pagePath(cfg.heartbeatSecret)))) throw new HttpError(404, "not_found");
+  const [row, { results }] = await Promise.all([
+    cfg.db.prepare("SELECT state, last_beat_at, deck_fail_since, state_changed_at FROM hosts WHERE host_id = ?").bind(cfg.hostId).first(),
+    cfg.db.prepare("SELECT kind, started_at, ended_at FROM outages WHERE host_id = ? ORDER BY started_at DESC LIMIT ?").bind(cfg.hostId, LIMITS.pageOutages).all(),
+  ]);
+  const nonce = randomId(16);
+  return new Response(pageHtml(pageView(row, now), results, now, nonce), {
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Security-Policy": `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
+      "X-Robots-Tag": "noindex",
+    },
   });
 }
 
@@ -777,6 +903,10 @@ export function createWatchdog({ now = () => Date.now(), fetchImpl = (url, init)
       if (pathname === "/status") {
         if (request.method !== "GET") throw new HttpError(405, "method_not_allowed");
         return await handleStatus(request, cfg, env, t);
+      }
+      if (pathname.startsWith("/s/")) {
+        if (request.method !== "GET") throw new HttpError(405, "method_not_allowed");
+        return await handlePage(pathname, cfg, t);
       }
       if (pathname === "/admin/subscriptions") {
         if (request.method !== "POST") throw new HttpError(405, "method_not_allowed");

@@ -56,8 +56,8 @@ A decision on the operator → `steer ask` with A/B/C options (`rec` on the firs
 
 **Close rule:** Finish owed work with `steer done <CODE> --proof "<what shipped, where to check>"` or a follow-up ask/action with `--closes <CODE>`. A notice never closes it. For progress, use `steer ack <CODE> "<next step> by <time>" --until <time> --send`. A missed deadline triggers one nudge.
 
-- **Plain English only (enforced):** 1–2 short sentences scannable on a phone. No SHAs, filenames, code syntax, test counts or lane/terminal ids.
-  - *Bad:* `Lane 1 done (0b2bbbc, 97/97 tests, bare:true); starting Lane 2.`
+- **Plain English only (enforced):** 1–2 short sentences scannable on a phone. No SHAs, filenames, code syntax, test counts or lane/terminal ids. Not `heartbeat`, `watchdog`, `Worker`, `beat`, `subscription`: say "Your home computer went offline".
+  - *Bad:* `Lane 1 done (0b2bbbc, 97/97 tests).`
   - *Good:* `Cleaned up desktop colors and card borders. Now fixing laptop sizes.`
 - **While work, PRs, CI or lanes run:** keep it in Working and re-ack at milestones.
 - **Closing:** only after promised work ships; SHAs/links are welcome in `--proof`. Refused while waiting on the operator or if `--proof` describes active work. Locking a plan or starting builds is never `steer done`. `steer ack ... --done` closes without evidence.
@@ -65,11 +65,11 @@ A decision on the operator → `steer ask` with A/B/C options (`rec` on the firs
 
 ## 4. Writing
 
-1. **Subject:** a short plain-English headline or question the operator reads first. Name the thing in words, never a bare ticket id.
-2. **Body:** two or three crisp sentences. Lists and sections belong in context; no internal pane ids, no backticks on normal words and numbers.
+1. **Subject:** a short plain-English headline or question the operator reads first. Name the thing, never a bare ticket id.
+2. **Body:** two or three crisp sentences. Lists go in context; no backticks on normal words and numbers.
 3. **Options:** the 2–4 things you will actually execute next, each with a unique key and a plain label. Omit options only for a genuine Yes/No. When you need open direction, ask one sharp question the operator can answer in a sentence. PR, deploy and release decisions add `steer ask --risk` (all 4 axes).
 4. **Context:** `## Headings` for sections, `- Key: Value` bullets for facts, `> quote` blocks for ready-to-approve drafts, and fenced `copy` blocks for text the operator will copy in one tap. Line breaks and `$` amounts go in a context file or `$'...'`, never double quotes. Long detail goes in `--link` or `--attach`.
-5. **Tracker links:** `--link` the project and each issue a card is about, follow-ups too, named in words, so the operator can tap through. A card about a Doc links the doc itself, its content in place as it will be presented; a project link is not the doc (`missing-doc-link`). Persistent Project PMs pass `--target-agent` with their own terminal name so replies route back.
+5. **Tracker links:** `--link` the project and each issue a card is about, follow-ups too, named in words. A card about a Doc links the doc itself, its content in place as it will be presented; a project link is not the doc (`missing-doc-link`). Persistent Project PMs pass `--target-agent` with their own terminal name so replies route back.
 6. **Visuals:** when a visual communicates faster than text, or the operator tapped `Show visual`, follow the `steer-visual` skill: check, render, look at the PNG, then `--attach`.
 
 A pre-flight bounce names its rule. Fix the card and rerun, never work around the check.

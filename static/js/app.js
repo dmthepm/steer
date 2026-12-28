@@ -395,6 +395,7 @@ async function bootDeck() {
       return;
     }
   }
+  if (typeof loadOutagePage === "function") loadOutagePage();
   // The stored deck, the offline strip and the unsent draft paint inside loadState(), once this open's
   // sign-in is confirmed (confirmOpen, api.js).
   await loadState(true);

@@ -8,6 +8,11 @@ Each run:
   3. signs {host_id, boot_id, seq, deck_ok, sent_at, nonce} with HMAC-SHA256
   4. POSTs it to $WATCHDOG_URL/heartbeat over verified HTTPS (5s, no proxies, no redirects)
 
+After an accepted beat it also looks after the alerts themselves (every 10 minutes, after a gap, or when this
+host's phone list changed): it reads the Worker's status, re-registers phones that changed, and leaves what it
+found in the state file for Steer to show. That never delays, repeats or fails a beat, and phones are only ever
+sent to the Worker once the operator has opted in with --sync-subscriptions.
+
 Transient transport failures and conflicts get up to two retries with a new seq and signature.
 The command has a 25-second wall-clock limit, including the readiness check and retry delays.
 
@@ -71,6 +76,10 @@ READINESS_TIMEOUT_SEC = 2.0
 POST_TIMEOUT_SEC = 5.0
 HEARTBEAT_BUDGET_SEC = 25.0
 RETRY_DELAYS_SEC = (1.0, 3.0)
+CARE_INTERVAL_SEC = 600.0
+CARE_BUDGET_SEC = 8.0  # with the beat's 25 s this stays inside the unit's 35 s
+GAP_SEC = 240.0
+RESYNC_SAME_LIST_SEC = 86400.0
 MIN_SECRET_CHARS = 32
 MAX_PRIVATE_FILE_BYTES = 4096
 MAX_RESPONSE_BYTES = 4096
@@ -621,6 +630,11 @@ def _expire_heartbeat() -> None:
 # ---------------------------------------------------------------------------------------------
 # Doctor and admin helpers
 
+def page_url(cfg: Dict[str, Any]) -> str:
+    """The Worker page an outage alert opens. Mirrors pagePath() in edge/watchdog/worker.js."""
+    return f"{cfg['url']}/s/{sign(cfg['secret'], 'GET' + chr(10) + '/s' + chr(10), b'v1')}"
+
+
 def fetch_worker_status(cfg: Dict[str, Any], *, transport: Transport = default_transport, now: Callable[[], float] = time.time) -> Tuple[int, Dict[str, Any]]:
     ts = str(int(now()))
     req = urllib.request.Request(
@@ -675,6 +689,9 @@ def build_status(cfg: Dict[str, Any], *, transport: Transport = default_transpor
             out["problems"].append("VAPID key mismatch: the Worker signs with a different key than this host's vapid.json")
         if not worker.get("vapid_ok"):
             out["problems"].append("Worker VAPID key missing or invalid")
+        out["last_outage"] = _outage(worker.get("last_outage"))
+        # A Worker from before the outage page has neither the page nor this field.
+        out["page_ready"] = "last_outage" in worker
         if not worker.get("active_subscriptions"):
             out["problems"].append("no active push subscriptions on the Worker (run --sync-subscriptions)")
         age = out["worker"].get("last_cron_at_age_sec")
@@ -687,6 +704,16 @@ def build_status(cfg: Dict[str, Any], *, transport: Transport = default_transpor
     if state.get("clock_skew_sec") is not None:
         out["problems"].append(f"last beat refused for clock skew ({state['clock_skew_sec']:+d}s); fix NTP")
     return out
+
+
+def _outage(raw: Any) -> Optional[Dict[str, Any]]:
+    """The Worker's last outage, or None when it is missing or misshapen."""
+    if not isinstance(raw, dict) or raw.get("kind") not in ("down", "unhealthy"):
+        return None
+    start, end = raw.get("started_at"), raw.get("ended_at")
+    if type(start) is not int or not 0 < start < 10**11 or (end is not None and (type(end) is not int or not start <= end < 10**11)):
+        return None
+    return {"kind": raw["kind"], "started_at": start, "ended_at": end}
 
 
 def print_status(report: Dict[str, Any]) -> None:
@@ -711,6 +738,55 @@ def print_status(report: Dict[str, Any]) -> None:
     print("\n".join(lines))
 
 
+def subscriptions_digest(subs: list) -> str:
+    return hashlib.sha256(json.dumps(sorted((s["endpoint"], s["p256dh"], s["auth"]) for s in subs)).encode("utf-8")).hexdigest()[:16]
+
+
+def care(cfg: Dict[str, Any], *, transport: Transport = default_transport, now: Callable[[], float] = time.time,
+         previous_ok: Optional[float] = None) -> bool:
+    """Keep the outage alerts themselves working; True when a check ran. Called after an accepted beat."""
+    path = cfg["state_path"].with_name("outage-alerts.json")
+    old = load_state(path)
+    t = now()
+    subs = read_local_subscriptions(cfg["state_dir"] / "desk.db")
+    digest = subscriptions_digest(subs)
+    checked = old.get("checked_at")
+    recent = type(checked) in (int, float) and 0 <= t - checked < CARE_INTERVAL_SEC
+    gap = type(previous_ok) in (int, float) and t - previous_ok >= GAP_SEC
+    if recent and not gap and digest == old.get("seen_digest"):
+        return False
+    report = build_status(cfg, transport=transport, now=now)
+    worker = report["worker"] or {}
+    active = worker.get("active_subscriptions")
+    synced = old.get("synced_digest")
+    # Opting in is an explicit --sync-subscriptions; a phone already on the Worker proves one happened earlier.
+    opted_in = bool(old.get("opted_in")) or bool(active)
+    changed = digest != synced
+    lost = active == 0 and t - (old.get("synced_at") or 0) >= RESYNC_SAME_LIST_SEC
+    resynced = False
+    if opted_in and subs and report["worker"] and (changed or lost):
+        try:
+            resynced = sync_subscriptions(cfg, transport=transport, quiet=True) == EXIT_OK
+        except (ConfigError, *TRANSPORT_ERRORS, ValueError):
+            pass
+        if resynced:
+            report = build_status(cfg, transport=transport, now=now)
+    problems = list(report["problems"])
+    if opted_in and not subs:
+        problems.append("Steer on this host has no phone registered for notifications")
+    new = {
+        "checked_at": t, "seen_digest": digest, "opted_in": opted_in,
+        "synced_digest": digest if resynced else synced, "synced_at": t if resynced else old.get("synced_at"),
+        "problems": problems,
+        # Consecutive checks, so one bad minute never becomes a card.
+        "problem_checks": (old.get("problem_checks") or 0) + 1 if problems else 0,
+        "last_outage": report.get("last_outage") or old.get("last_outage"),
+        "page_ready": report["page_ready"] if "page_ready" in report else bool(old.get("page_ready")),
+    }
+    write_private_json(path, new)
+    return True
+
+
 def read_local_subscriptions(db_path: Path) -> list:
     conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
     try:
@@ -724,8 +800,9 @@ def read_local_subscriptions(db_path: Path) -> list:
     return [{"endpoint": e, "p256dh": p, "auth": a} for e, p, a in rows]
 
 
-def sync_subscriptions(cfg: Dict[str, Any], *, transport: Transport = default_transport) -> int:
-    """Explicit operator action (cloud-push consent): send this host's push subscriptions to the Worker."""
+def sync_subscriptions(cfg: Dict[str, Any], *, transport: Transport = default_transport, quiet: bool = False) -> int:
+    """Send this host's push subscriptions to the Worker. The operator's first run is the consent; quiet is the
+    later upkeep by care()."""
     admin = read_private_file(cfg["admin_token_file"])
     if len(admin) < MIN_SECRET_CHARS:
         raise ConfigError(f"admin token must be at least {MIN_SECRET_CHARS} characters")
@@ -746,7 +823,10 @@ def sync_subscriptions(cfg: Dict[str, Any], *, transport: Transport = default_tr
     )
     status, resp = transport(req, POST_TIMEOUT_SEC)
     if status == 200:
-        print(f"synced {resp.get('active_subscriptions')} subscription(s); Worker VAPID {resp.get('vapid_fingerprint')}")
+        if not quiet:
+            path = cfg["state_path"].with_name("outage-alerts.json")
+            write_private_json(path, {**load_state(path), "opted_in": True, "synced_digest": subscriptions_digest(subs), "synced_at": time.time()})
+            print(f"synced {resp.get('active_subscriptions')} subscription(s); Worker VAPID {resp.get('vapid_fingerprint')}")
         return EXIT_OK
     log(f"subscription sync failed: HTTP {status} {resp.get('error', '')}".rstrip())
     return EXIT_AUTH if status in (401, 403, 409) else EXIT_NETWORK
@@ -761,6 +841,20 @@ def init_secrets(state_dir: Path) -> int:
     print(f"  wrangler secret put WATCHDOG_HEARTBEAT_SECRET < {state_dir / 'watchdog-heartbeat.secret'}")
     print(f"  wrangler secret put WATCHDOG_ADMIN_TOKEN < {state_dir / 'watchdog-admin.token'}")
     return EXIT_OK
+
+
+def _care_after_beat(cfg: Dict[str, Any], previous_ok: Optional[float]) -> None:
+    # The beat is already accepted: whatever happens here must not change its result or outlive the unit's limit.
+    timer = threading.Timer(CARE_BUDGET_SEC, os._exit, (EXIT_OK,))
+    timer.daemon = True
+    timer.start()
+    try:
+        with state_lock(cfg["lock_path"]):
+            care(cfg, previous_ok=previous_ok)
+    except Exception as exc:  # noqa: BLE001 - upkeep only
+        log(f"alert check skipped ({type(exc).__name__})")
+    finally:
+        timer.cancel()
 
 
 def main(argv: Optional[list] = None) -> int:
@@ -785,16 +879,20 @@ def main(argv: Optional[list] = None) -> int:
             return EXIT_OK if not report["problems"] else EXIT_NETWORK
         if args.sync_subscriptions:
             return sync_subscriptions(cfg)
+        previous_ok = load_state(cfg["state_path"]).get("last_ok_at")
         timer = threading.Timer(HEARTBEAT_BUDGET_SEC, _expire_heartbeat)
         timer.daemon = True
         timer.start()
         try:
-            return send_heartbeat(cfg)
+            code = send_heartbeat(cfg)
         except (OSError, ValueError):
             log("config_error")
             return EXIT_CONFIG
         finally:
             timer.cancel()
+        if code == EXIT_OK:
+            _care_after_beat(cfg, previous_ok)
+        return code
     except ConfigError as exc:
         log(f"config: {exc}")
         return EXIT_CONFIG

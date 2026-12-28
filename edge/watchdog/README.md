@@ -6,13 +6,17 @@ stop, the Worker sends a Web Push notification straight to your phone.
 
 | Notification | When |
 |---|---|
-| **Your Steer computer is not answering** | no heartbeat for `OUTAGE_THRESHOLD_SEC` (default 300s) |
+| **Your home computer went offline** | no heartbeat for `OUTAGE_THRESHOLD_SEC` (default 300s) |
 | **Steer has stopped answering** | heartbeats arrive, but Steer's readiness check (`/api/health`) has failed on 2+ timer runs over `UNHEALTHY_THRESHOLD_SEC` (default 120s) |
-| **Your Steer computer is back** / **Steer is working again** | the next healthy beat after either alert |
+| **Your home computer is back** / **Steer is working again** | the next healthy beat after either alert |
 
 It is watchdog-only. **No card content ever leaves home.** The Worker sees six fields per beat
 (`host_id`, `boot_id`, `seq`, `deck_ok`, `sent_at`, `nonce`) and stores your phone's push subscription.
 It has no mailbox, no queue of your decisions, and no route back into your home network.
+
+**The outage page.** Tapping an alert opens a small page on the Worker, so it works while home is dark: whether the
+computer is back, when it was last heard from, what to do, and the last five outages. The length of an outage counts
+from the last time the computer was heard from. Afterwards Steer shows the same outage and length.
 
 Zero runtime dependencies: `worker.js` + `webpush_cf.js` use only Web Crypto. Free plan friendly.
 
@@ -22,7 +26,7 @@ Zero runtime dependencies: `worker.js` + `webpush_cf.js` use only Web Crypto. Fr
 |---|---|
 | `worker.js` | routes, state machine, durable push queue, cron |
 | `webpush_cf.js` | RFC 8291 / RFC 8188 encryption and RFC 8292 VAPID, pure `crypto.subtle` |
-| `schema.sql` | D1 tables: `hosts`, `nonces`, `subscriptions`, `pending_pushes` |
+| `schema.sql` | D1 tables: `hosts`, `nonces`, `subscriptions`, `pending_pushes`, `outages` |
 | `wrangler.toml` | template: D1 binding, `*/1 * * * *` cron, placeholders only |
 | `test_watchdog.mjs` | `node --test edge/watchdog/test_watchdog.mjs` (Node >= 22.13, no npm install) |
 | `../../watchdog_heartbeat.py` | home-side sender, readiness check, doctor (stdlib only) |
@@ -109,7 +113,27 @@ python3 watchdog_heartbeat.py --status                # fingerprints, last beat,
 ```
 
 The test notification arrives within about a minute (the next cron tick). Then drill the real thing:
-stop the heartbeat timer, wait for **Your Steer computer is not answering**, start it again, wait for **Your Steer computer is back**.
+stop the heartbeat timer, wait for **Your home computer went offline**, start it again, wait for **Your home computer is back**.
+
+## Upgrading an existing Worker
+
+Apply the schema first: it only adds what is missing. A new Worker on an old database cannot record an outage, so
+it would not alert you either.
+
+```bash
+wrangler d1 execute steer-watchdog --remote --file=schema.sql
+wrangler deploy
+```
+
+Then send the test push from step 6 and tap it: it must open the outage page. Steer must have been opened once on
+that phone since the upgrade, because the app itself saves the page's address.
+
+## Keeping the alerts working
+
+After an accepted beat the sender checks the Worker every ten minutes, and at once when this host's phone list
+changed. It registers changed phones again by itself, but only after you opted in with `--sync-subscriptions`, and it
+never replaces the Worker's list with an empty one. If alerts cannot reach your phone for two checks in a row, Steer
+raises one card, and closes it when they can. The result is kept in `~/.local/state/desk/outage-alerts.json`.
 
 ## Security model
 
@@ -121,7 +145,8 @@ is dark, the Worker must hold the same private key your home Steer uses. Anyone 
 secrets can therefore send notifications to your phone that look exactly like Steer's own alerts, and can see
 when your host goes quiet. They cannot read cards, inject decisions, or reach your home network.
 Steer's service worker treats push data as display text only: a tap opens `/` or a same-origin
-`/?card=CODE`, never a URL taken from the push. Deleting the Worker does **not** revoke a stolen key.
+`/?card=CODE`, or for an outage alert the page address Steer itself saved while you were signed in, never a URL
+taken from the push. Deleting the Worker does **not** revoke a stolen key.
 
 **Cloud push is a separate, explicit consent.** Nothing is sent to Cloudflare until you run
 `--sync-subscriptions`. Agreeing to watchdog alerts is not agreeing to any cloud mailbox; there is none.
@@ -144,7 +169,12 @@ offset so the Worker counts the shared readiness sample once even when a previou
 **Admin and status.** `POST /admin/*` needs `Authorization: Bearer <WATCHDOG_ADMIN_TOKEN>` (constant-time
 compare, checked before the body is read). `GET /status` takes that bearer or an HMAC-signed timestamp
 and returns only `host_id, state, last_beat_at, deck_ok, last_cron_at, vapid_fingerprint, vapid_ok,
-active_subscriptions, pending_pushes, server_time`.
+active_subscriptions, pending_pushes, last_outage, server_time`.
+
+**The outage page needs no sign-in**, because home may be dark. Its address ends in a 43-character key derived from the
+heartbeat secret, a wrong key gets the same 404 as any unknown path, and the page shows times and advice only: no host
+name, no key, nothing from your cards. Anyone you give the address to can see when your computer is offline. Changing
+the heartbeat secret changes the address. Cloudflare's own request logs in your account include it.
 
 **No SSRF.** Push endpoints must be `https`, default port, no userinfo, no fragment, and an exact or
 dot-boundary subdomain of `push.apple.com`, `fcm.googleapis.com`, `updates.push.services.mozilla.com`,
@@ -164,7 +194,7 @@ a 4s timeout and read at most 2 KB of the response. Max 4 subscriptions.
   `Topic`, so the phone shows one notification per incident and retries replace rather than stack.
 - State always reflects the truth; notifications are throttled separately. Recovery retires unsent
   offline alerts, and "back online" is sent only to devices that may have seen the offline alert.
-- Push TTL is 300s for alerts and 600s for recovery, so a delayed "Your Steer computer is not answering" cannot surface long after
+- Push TTL is 300s for alerts and 600s for recovery, so a delayed "Your home computer went offline" cannot surface long after
   you are back.
 - Push-service acceptance is not proof the phone displayed it. Cron triggers can take up to 15 minutes to
   propagate after a deploy, and the default eligibility threshold is 300s. Keep an independent

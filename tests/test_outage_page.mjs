@@ -1,0 +1,119 @@
+// Tapping an outage alert opens the outage page saved by the signed-in app, and Steer's own offline view otherwise.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+
+const read = p => fs.readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
+const PAGE = `https://alerts.example.workers.dev/s/${"k".repeat(43)}`;
+
+function memoryCaches() {
+  const store = new Map();
+  const cache = {
+    match: async k => store.get(k)?.clone(),
+    put: async (k, r) => { store.set(k, r); },
+    delete: async k => store.delete(k),
+  };
+  return { store, open: async () => cache, keys: async () => [], match: async k => store.get(k)?.clone() };
+}
+
+function worker({ saved, openFails = false } = {}) {
+  const caches = memoryCaches();
+  if (saved !== undefined) caches.store.set("/__outage_page__", new Response(saved));
+  const handlers = {}, opened = [];
+  const self = {
+    location: new URL("https://steer.example/"), caches,
+    addEventListener: (type, fn) => { handlers[type] = fn; },
+    clients: { matchAll: async () => [], openWindow: async url => { opened.push(url); if (openFails && url !== "/") throw new Error("blocked"); return {}; } },
+    registration: {},
+  };
+  vm.runInNewContext(read("static/sw.js"), { self, caches, URL, Response, Request, console, fetch: async () => { throw new TypeError("offline"); }, setTimeout, clearTimeout, crypto });
+  return {
+    opened,
+    async tap(tag, url = "/") {
+      let done;
+      handlers.notificationclick({ notification: { tag, data: { url }, close() {} }, waitUntil: p => { done = p; } });
+      await done;
+      return opened;
+    },
+  };
+}
+
+test("an outage alert opens the saved page", async () => {
+  assert.deepEqual(await worker({ saved: JSON.stringify({ url: PAGE }) }).tap("steer-watchdog-home-1a2b"), [PAGE]);
+});
+
+test("the address never comes from the alert, and a wrong saved one is refused", async () => {
+  assert.deepEqual(await worker().tap("steer-watchdog-home-1a2b", "https://evil.example/s/" + "k".repeat(43)), ["/"]);
+  for (const url of ["http://a.example/s/" + "k".repeat(43), "https://a.example/other", PAGE + "?x=1", "javascript:alert(1)", 5]) {
+    assert.deepEqual(await worker({ saved: JSON.stringify({ url }) }).tap("steer-watchdog-home-1a2b"), ["/"], String(url));
+  }
+  assert.deepEqual(await worker({ saved: "not json" }).tap("steer-watchdog-home-1a2b"), ["/"]);
+});
+
+test("a phone that will not open the page still opens Steer", async () => {
+  assert.deepEqual(await worker({ saved: JSON.stringify({ url: PAGE }), openFails: true }).tap("steer-watchdog-home-1a2b"), [PAGE, "/"]);
+});
+
+test("a card's alert is untouched", async () => {
+  assert.deepEqual(await worker({ saved: JSON.stringify({ url: PAGE }) }).tap("D12", "/?card=D12"), ["/?card=D12"]);
+});
+
+function link({ onLine = true, offline = true } = {}) {
+  const caches = memoryCaches();
+  const src = read("static/js/link.js");
+  const el = tag => ({ tag, kids: [], appendChild(k) { this.kids.push(k); }, replaceChildren() { this.kids = []; }, setAttribute() {}, style: {} });
+  const strip = el("div");
+  const ctx = {
+    caches, STEER_CONFIG: null, NAV_CACHE: "steer-nav-v1", Response, navigator: { onLine }, setTimeout, clearTimeout, console,
+    document: { getElementById: id => (id === "offlineStrip" ? strip : null), createElement: el, addEventListener() {} },
+    offlineModeActive: offline, isDeviceOffline: () => !onLine, offlineOutboxCache: [], dumpInSession: () => true, isPendingAction: () => false,
+    offlineDraining: false, offlineLastSyncedAt: 0, formatOfflineAge: () => "", steerReadOnlyLabel: () => "", window: { addEventListener() {} }, addEventListener() {},
+  };
+  vm.createContext(ctx);
+  vm.runInContext(src, ctx);
+  const find = n => (n.textContent === "What happened?" ? n : n.kids.map(find).find(Boolean));
+  return { ctx, caches, link: () => { ctx.renderOfflineStrip(); return find(strip); } };
+}
+
+test("the app keeps the page for later and forgets it when it is withdrawn", async () => {
+  const a = link({ offline: false });
+  a.ctx.STEER_CONFIG = { app_name: "Steer" };
+  a.link();
+  assert.equal(a.caches.store.size, 0, "the config from before the sign-in changes nothing");
+  a.ctx.STEER_CONFIG = { outage_page: PAGE };
+  a.link();
+  await new Promise(done => setTimeout(done, 10));
+  assert.equal((await a.caches.store.get("/__outage_page__").clone().json()).url, PAGE);
+  await a.ctx.saveOutagePage("https://evil.example/x");
+  assert.equal(a.caches.store.has("/__outage_page__"), false);
+});
+
+test("signing out forgets the page here too, and signing in again saves it again", async () => {
+  const a = link();
+  a.ctx.STEER_CONFIG = { outage_page: PAGE };
+  assert.ok(a.link());
+  a.caches.store.clear(); // what the worker does on sign-out
+  a.ctx.steerSignedOut = true;
+  assert.equal(a.link(), undefined);
+  assert.equal(a.caches.store.size, 0);
+  a.ctx.steerSignedOut = false;
+  assert.ok(a.link());
+  await new Promise(done => setTimeout(done, 10));
+  assert.equal(a.caches.store.size, 1);
+});
+
+test("while home does not answer, the offline strip links to the page, also after a cold open", async () => {
+  const a = link();
+  assert.equal(a.link(), undefined);
+  a.caches.store.set("/__outage_page__", new Response(JSON.stringify({ url: PAGE })));
+  await a.ctx.loadOutagePage();
+  const node = a.link();
+  assert.deepEqual([node.tag, node.href, node.rel], ["a", PAGE, "noopener noreferrer"]);
+  const noSignal = link({ onLine: false });
+  await noSignal.ctx.saveOutagePage(PAGE);
+  assert.equal(noSignal.link(), undefined, "with no signal the page could not open either");
+  const online = link({ offline: false });
+  await online.ctx.saveOutagePage(PAGE);
+  assert.equal(online.link(), undefined);
+});

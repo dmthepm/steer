@@ -9,11 +9,13 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 import {
-  LIMITS,
-  PUSH_TTL,
   createWatchdog,
+  LIMITS,
+  pagePath,
   parseBeat,
+  plainDuration,
   planBeat,
+  PUSH_TTL,
   safeEqual,
   signMessage,
   tagFor,
@@ -330,7 +332,7 @@ test("VAPID: PEM, JWK and raw-scalar keys agree; mismatched public key fails clo
 test("CPU budget: 4-recipient outage tick (cold VAPID import and warm) stays well under the 10 ms Free-plan limit", async t => {
   const v = await makeVapid();
   const subs = await Promise.all(ENDPOINTS.map(makeSubscriber)); // 4 distinct push services: 4 JWT signatures
-  const payload = { title: "Your Steer computer is not answering", body: "Nothing heard from it for 5 min, so your agents and cards are out of reach. Please check its power and internet.", url: "/", code: tagFor(HOST, "0123456789abcdef") };
+  const payload = { title: "Your home computer went offline", body: "Nothing heard from it for 5 minutes. Please check its power and internet. Tap for details.", url: "/", code: tagFor(HOST, "0123456789abcdef") };
   const load = () => importVapidKeys({ privateKey: v.pem, publicKey: v.publicB64u, subject: "mailto:ops@example.com" });
   const warmVapid = await load();
   async function tick(vapid) {
@@ -557,7 +559,7 @@ test("host silence -> down: pending pushes commit with the transition and the sa
     const claims = JSON.parse(DEC.decode(b64uDecode(hd.Authorization.split(".")[1])));
     assert.equal(claims.aud, new URL(item.url).origin);
     const payload = await h.decrypted(item);
-    assert.deepEqual(payload, { title: "Your Steer computer is not answering", body: "Nothing heard from it for 5 min, so your agents and cards are out of reach. Please check its power and internet.", url: "/", code: rows[0].tag });
+    assert.deepEqual(payload, { title: "Your home computer went offline", body: "Nothing heard from it for 5 minutes. Please check its power and internet. Tap for details.", url: "/", code: rows[0].tag });
   }
   // Still silent: no second alert, state stays down.
   h.advance(600);
@@ -828,7 +830,7 @@ test("unhealthy -> down escalates the same incident and supersedes the unsent un
   assert.equal(down.accepted_at, h.now());
 });
 
-test("recovery after a delivered outage queues 'Your Steer computer is back' (TTL 600, same tag) on the next cron", async () => {
+test("recovery after a delivered outage queues 'Your home computer is back' (TTL 600, same tag) on the next cron", async () => {
   const h = await setup({ subs: 2 });
   await h.beat();
   h.advance(300);
@@ -842,15 +844,15 @@ test("recovery after a delivered outage queues 'Your Steer computer is back' (TT
   for (const p of ups) {
     assert.equal(p.ttl_sec, PUSH_TTL.up);
     assert.equal(p.tag, tagFor(HOST, incident));
-    assert.equal(p.title, "Your Steer computer is back");
-    assert.equal(p.body, "It was out of reach for 7 min. Nothing for you to do.");
+    assert.equal(p.title, "Your home computer is back");
+    assert.equal(p.body, "It was offline for 12 minutes. Nothing for you to do.");
   }
   await h.cron();
   const sentUp = h.push.sent.slice(2);
   assert.equal(sentUp.length, 2);
   assert.equal(sentUp[0].init.headers.TTL, "600");
   assert.equal(sentUp[0].init.headers.Urgency, "normal");
-  assert.equal((await h.decrypted(sentUp[0])).title, "Your Steer computer is back");
+  assert.equal((await h.decrypted(sentUp[0])).title, "Your home computer is back");
 });
 
 test("recovery CAS suppresses an obsolete unsent 'down' and still closes the loop for an attempted one", async () => {
@@ -869,7 +871,7 @@ test("recovery CAS suppresses an obsolete unsent 'down' and still closes the loo
   h.advance(60);
   await h.cron();
   assert.equal(h.push.sent.length, 2);
-  assert.equal((await h.decrypted(h.push.sent[1])).title, "Your Steer computer is back", "the stale 'offline' is never retried after recovery");
+  assert.equal((await h.decrypted(h.push.sent[1])).title, "Your home computer is back", "the stale 'offline' is never retried after recovery");
 });
 
 test("an outage that was never announced is not followed by a confusing 'back online'", async () => {
@@ -1066,7 +1068,7 @@ test("GET /status needs auth and returns safe metadata only (no endpoints, keys 
   const text = await res.text();
   const body = JSON.parse(text);
   assert.deepEqual(Object.keys(body).sort(), [
-    "active_subscriptions", "deck_ok", "host_id", "last_beat_at", "last_cron_at", "pending_pushes", "server_time", "state", "vapid_fingerprint", "vapid_ok",
+    "active_subscriptions", "deck_ok", "host_id", "last_beat_at", "last_cron_at", "last_outage", "pending_pushes", "server_time", "state", "vapid_fingerprint", "vapid_ok",
   ]);
   assert.equal(body.state, "up");
   assert.equal(body.active_subscriptions, 2);
@@ -1092,7 +1094,7 @@ test("admin test push queues a fixed notification for active subscriptions", asy
   await h.cron();
   assert.equal(h.push.sent.length, 2);
   const payload = await h.decrypted(h.push.sent[0]);
-  assert.equal(payload.title, "Watchdog test");
+  assert.equal(payload.title, "Test alert");
   assert.equal(h.push.sent[0].init.headers.TTL, "60");
 });
 
@@ -1114,6 +1116,157 @@ test("fails closed on misconfiguration and unknown routes", async () => {
   assert.equal((await h.wd.fetch(new Request("https://wd.example.workers.dev/admin/subscriptions"), h.env)).status, 405);
   assert.ok(await safeEqual("abc", "abc"));
   assert.ok(!(await safeEqual("abc", "abcd")));
+});
+
+test("the length in the 'back' message counts from the last time the computer was heard, not from the alert", async () => {
+  const h = await setup({ subs: 1 });
+  await h.beat();
+  h.advance(300);
+  await h.cron();
+  h.advance(60);
+  await h.beat();
+  assert.equal(h.pushes("kind = 'up'")[0].body, "It was offline for 6 minutes. Nothing for you to do.");
+  const [o] = h.db.q("SELECT * FROM outages");
+  assert.equal(o.ended_at - o.started_at, 360);
+  assert.equal(o.kind, "down");
+});
+
+test("a Steer failure is measured from its first failed check, and turning into silence stays one outage", async () => {
+  const h = await setup({ subs: 1 });
+  for (let i = 0; i < 3; i++) {
+    if (i) h.advance(60);
+    await h.beat({ deck_ok: false });
+  }
+  assert.equal(h.host().state, "unhealthy");
+  const first = h.db.q("SELECT * FROM outages");
+  assert.equal(first.length, 1);
+  assert.equal(h.now() - first[0].started_at, 120);
+  await h.cron();
+  h.advance(300);
+  await h.cron();
+  const rows = h.db.q("SELECT * FROM outages");
+  assert.equal(rows.length, 1, "one incident, one outage");
+  assert.equal(rows[0].kind, "down");
+  assert.equal(h.now() - rows[0].started_at, 300);
+});
+
+test("Steer working again reports the whole failure", async () => {
+  const h = await setup({ subs: 1 });
+  for (let i = 0; i < 3; i++) {
+    if (i) h.advance(60);
+    await h.beat({ deck_ok: false });
+  }
+  await h.cron();
+  h.advance(60);
+  await h.beat();
+  const [up] = h.pushes("kind = 'up'");
+  assert.equal(up.title, "Steer is working again");
+  assert.equal(up.body, "It was out for 3 minutes. Nothing for you to do.");
+});
+
+test("an outage is recorded even when no phone could be alerted, and /status reports it", async () => {
+  const h = await setup({ subs: 0 });
+  await h.beat();
+  const start = h.now();
+  h.advance(300);
+  await h.cron();
+  assert.equal(h.pushes().length, 0);
+  const status = async () => (await h.wd.fetch(new Request("https://wd.example.workers.dev/status", { headers: { Authorization: `Bearer ${ADMIN}` } }), h.env)).json();
+  assert.deepEqual((await status()).last_outage, { kind: "down", started_at: start, ended_at: null });
+  h.advance(30);
+  await h.beat();
+  assert.deepEqual((await status()).last_outage, { kind: "down", started_at: start, ended_at: start + 330 });
+});
+
+test("a lost race records no outage", async () => {
+  const h = await setup({ subs: 1 });
+  await h.beat();
+  h.advance(300);
+  await Promise.all([h.cron(), h.cron()]);
+  assert.equal(h.db.q("SELECT COUNT(*) AS n FROM outages")[0].n, 1);
+});
+
+test("old outages are pruned, an open one never is", async () => {
+  const h = await setup();
+  await h.beat();
+  const put = (...row) => h.db.q("INSERT INTO outages VALUES (?, ?, 'down', ?, ?)", ...row);
+  put("old", HOST, h.now() - LIMITS.outageRetentionSec - 100, h.now() - LIMITS.outageRetentionSec - 50);
+  put("recent", HOST, h.now() - 500, h.now() - 400);
+  put("open", HOST, h.now() - LIMITS.outageRetentionSec - 100, null);
+  await h.cron();
+  assert.deepEqual(h.db.q("SELECT incident_id FROM outages ORDER BY incident_id").map(r => r.incident_id), ["open", "recent"]);
+});
+
+test("plainDuration reads like a person wrote it", () => {
+  const cases = { 5: "1 minute", 60: "1 minute", 360: "6 minutes", 3600: "1 hour", 3900: "1 hour 5 minutes", 7260: "2 hours 1 minute", 86400: "1 day", 183600: "2 days 3 hours" };
+  for (const [sec, text] of Object.entries(cases)) assert.equal(plainDuration(Number(sec)), text);
+});
+
+test("status page: opens without home or sign-in, says what happened, and shows nothing private", async () => {
+  const h = await setup({ subs: 1 });
+  const path = await pagePath(SECRET);
+  assert.match(path, /^\/s\/[A-Za-z0-9_-]{43}$/);
+  const open = (p = path, method = "GET") => h.wd.fetch(new Request(`https://wd.example.workers.dev${p}`, { method }), h.env);
+  const page = async () => (await open()).text();
+  assert.match(await page(), /Nothing to show yet/);
+  await h.beat();
+  assert.match(await page(), /Your home computer is online/);
+  h.advance(200);
+  assert.match(await page(), /has gone quiet/);
+  h.advance(100);
+  await h.cron();
+  h.advance(120);
+  const r = await open();
+  const html = await r.text();
+  assert.match(html, /<h1>Your home computer is offline<\/h1>/);
+  assert.match(html, /Last heard from 7 minutes ago/);
+  assert.match(html, /Check that the power is on at home/);
+  assert.match(html, /Offline for 7 minutes so far/);
+  assert.equal(r.headers.get("Cache-Control"), "no-store");
+  assert.equal(r.headers.get("Referrer-Policy"), "no-referrer");
+  const nonce = /<script nonce="([0-9a-f]{32})">/.exec(html)[1];
+  assert.ok(r.headers.get("Content-Security-Policy").includes(`script-src 'nonce-${nonce}'`));
+  for (const secret of [SECRET, ADMIN, h.subscribers[0].endpoint, h.host().boot_id, h.host().incident_id, path]) assert.ok(!html.includes(secret));
+  await h.beat();
+  const back = await page();
+  assert.match(back, /Your home computer is online/);
+  assert.match(back, /Offline for 7 minutes, from/);
+  assert.equal((await open(path, "POST")).status, 405);
+  for (const wrong of ["/s/", "/s/" + "A".repeat(43), path + "x", path.slice(0, -1), path + "/"]) {
+    const w = await open(wrong);
+    assert.equal(w.status, 404, wrong);
+    assert.deepEqual(await w.json(), { error: "not_found" });
+  }
+});
+
+test("status page while Steer itself is down names Steer, not the power", async () => {
+  const h = await setup({ subs: 1 });
+  for (let i = 0; i < 3; i++) {
+    if (i) h.advance(60);
+    await h.beat({ deck_ok: false });
+  }
+  const html = await (await h.wd.fetch(new Request(`https://wd.example.workers.dev${await pagePath(SECRET)}`), h.env)).text();
+  assert.match(html, /Steer has stopped answering/);
+  assert.match(html, /has not worked for 2 minutes/);
+  assert.doesNotMatch(html, /power is on/);
+});
+
+test("no internal word reaches a person, in an alert or on the page", async () => {
+  const internal = /heart ?beat|watchdog|\bworker\b|\bbeats?\b|subscription|\bhost\b|\bcron\b|\bdeck\b/i;
+  const h = await setup({ subs: 1 });
+  const seen = [];
+  const look = async () => seen.push((await (await h.wd.fetch(new Request(`https://wd.example.workers.dev${await pagePath(SECRET)}`), h.env)).text()).replace(/<(style|script)[\s\S]*?<\/\1>|<[^>]+>/g, " "));
+  await h.beat(); await look();
+  h.advance(200); await look();
+  h.advance(100); await h.cron(); await look();
+  h.advance(60); await h.beat(); await look();
+  for (let i = 0; i < 3; i++) { h.advance(60); await h.beat({ deck_ok: false }); }
+  await look();
+  h.advance(60); await h.beat();
+  await h.wd.fetch(new Request("https://wd.example.workers.dev/admin/test-push", { method: "POST", headers: { Authorization: `Bearer ${ADMIN}` } }), h.env);
+  const rows = h.pushes();
+  assert.deepEqual([...new Set(rows.map(r => r.kind))].sort(), ["down", "test", "unhealthy", "up"]);
+  for (const text of [...seen, ...rows.map(r => `${r.title} ${r.body}`)]) assert.doesNotMatch(text, internal);
 });
 
 test("deploy template ships placeholders only: D1 binding, 1-minute cron, no account or database ids", () => {

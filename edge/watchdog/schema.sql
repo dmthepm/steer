@@ -63,6 +63,17 @@ CREATE TABLE IF NOT EXISTS pending_pushes (
   failed_at       INTEGER,
   created_at      INTEGER NOT NULL
 );
+-- One row per outage, kept for the status page and for Steer to show afterwards. started_at is the last time
+-- the computer was heard from (or, for 'unhealthy', the first failed check), so the length is the real one.
+CREATE TABLE IF NOT EXISTS outages (
+  incident_id TEXT PRIMARY KEY,
+  host_id     TEXT NOT NULL,
+  kind        TEXT NOT NULL CHECK (kind IN ('down', 'unhealthy')),
+  started_at  INTEGER NOT NULL,
+  ended_at    INTEGER
+);
+CREATE INDEX IF NOT EXISTS outages_started ON outages (host_id, started_at);
+
 CREATE INDEX IF NOT EXISTS pending_pushes_due ON pending_pushes (accepted_at, superseded_at, next_attempt_at);
 CREATE INDEX IF NOT EXISTS pending_pushes_incident ON pending_pushes (host_id, incident_id, sub_id);
 CREATE INDEX IF NOT EXISTS pending_pushes_created ON pending_pushes (created_at);

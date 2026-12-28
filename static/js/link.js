@@ -178,6 +178,32 @@ async function prefetchCardImages(items, reqGen = offlineAuthGeneration) {
   }
 }
 
+let outagePage = null; // the outage page's address, kept for when home cannot be asked; null until known
+const OUTAGE_PAGE_KEY = "/__outage_page__"; // sw.js opens the same one from an alert
+
+async function saveOutagePage(url) {
+  const next = /^https:\/\/[^/?#@]+\/s\/[A-Za-z0-9_-]{43}$/.test(url || "") ? url : "";
+  if (next === outagePage) return;
+  outagePage = next;
+  if (typeof caches === "undefined") return;
+  try {
+    const cache = await caches.open(NAV_CACHE);
+    if (next) await cache.put(OUTAGE_PAGE_KEY, new Response(JSON.stringify({ url: next }), { headers: { "Content-Type": "application/json" } }));
+    else await cache.delete(OUTAGE_PAGE_KEY);
+  } catch (_) {}
+}
+
+async function loadOutagePage() {
+  if (typeof caches === "undefined") return;
+  try {
+    const res = await (await caches.open(NAV_CACHE)).match(OUTAGE_PAGE_KEY);
+    const saved = res ? String((await res.json()).url || "") : "";
+    if (!saved || outagePage !== null) return;
+    outagePage = saved;
+    renderOfflineStrip();
+  } catch (_) {}
+}
+
 let offlineSentNote = 0; // how many just went out, for a few seconds
 let sentNoteTimer = null;
 function noteSent(count) {
@@ -189,6 +215,10 @@ function noteSent(count) {
 function renderOfflineStrip() {
   const el = document.getElementById("offlineStrip");
   if (!el) return;
+
+  // Only a signed-in answer has this key ("" while there is no page); the boot config never does.
+  if (typeof steerSignedOut !== "undefined" && steerSignedOut) outagePage = null; // the worker has dropped the saved one
+  else if (typeof STEER_CONFIG !== "undefined" && STEER_CONFIG && "outage_page" in STEER_CONFIG) saveOutagePage(STEER_CONFIG.outage_page);
 
   const isOff = offlineModeActive || isDeviceOffline();
   const rows = offlineOutboxCache.filter(dumpInSession);
@@ -234,6 +264,17 @@ function renderOfflineStrip() {
       text.textContent = pendingCount > 0 ? `${pendingCount} waiting to send` : `${offlineSentNote} sent ✓`;
     }
     bar.appendChild(text);
+
+    // The phone has signal but home does not answer: the outage page can still say why.
+    if (isOff && outagePage && !(typeof navigator !== "undefined" && navigator.onLine === false)) {
+      const link = document.createElement("a");
+      link.className = "offline-sync-btn";
+      link.href = outagePage;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = "What happened?";
+      bar.appendChild(link);
+    }
 
     if (!isOff && pendingCount > 0 && !offlineDraining) {
       const syncBtn = document.createElement("button");

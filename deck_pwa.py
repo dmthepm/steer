@@ -233,6 +233,7 @@ class DeckApp:
         self.shared_dir = self.static_dir.parent / "shared"
         self.now_fn = now_fn or desk_d.utc_now
         self.demo_mode = bool(demo_mode)
+        self._outage_page = (float("-inf"), "")
         self.config = config if config is not None else (
             steer_config.load_steer_config(use_starter_only=True) if self.demo_mode else steer_config.get_config()
         )
@@ -325,7 +326,15 @@ class DeckApp:
         self.flush_presence()
 
     def get_client_config(self) -> Dict[str, Any]:
-        return steer_config.client_config_payload(self.config, demo_mode=self.demo_mode)
+        payload = steer_config.client_config_payload(self.config, demo_mode=self.demo_mode)
+        # Held a minute: this rides on every deck read. Never in the pre-sign-in boot config.
+        at, page = self._outage_page
+        if time.monotonic() - at >= 60:
+            import steer_guards
+
+            page = "" if self.demo_mode else steer_guards.outage_page()
+            self._outage_page = (time.monotonic(), page)
+        return {**payload, "outage_page": page}
 
     def health_check(self) -> Tuple[int, Dict[str, Any]]:
         """Readiness for the outage watchdog: cheap read-only queries against core Steer tables. No app lock, no hc probes, no counts."""

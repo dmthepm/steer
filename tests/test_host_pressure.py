@@ -181,7 +181,7 @@ class PressureTests(unittest.TestCase):
                 with mock.patch("watchdog_heartbeat.load_config", return_value={"url": "https://secret.invalid"}):
                     (Path(td) / "watchdog-heartbeat.json").write_text(json.dumps({"last_ok_at": 1000, "boot_id": "private"}))
                     guard = steer_guards.watchdog_view(1060)
-                    self.assertEqual(guard, {"configured": True, "heartbeat_age_seconds": 60})
+                    self.assertEqual(guard, {"configured": True, "heartbeat_age_seconds": 60, "last_outage": None, "phone_alerts_ok": None})
                     self.assertNotIn("secret", json.dumps(guard))
             finally:
                 daemon.close()

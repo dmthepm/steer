@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import unittest.mock
 import urllib.error
 from http.server import ThreadingHTTPServer
@@ -643,6 +644,98 @@ class DoctorAndAdminTests(unittest.TestCase):
         self.assertEqual(len(body["subscriptions"]), 4, "capped to the Worker's limit, newest first")
         self.assertEqual(body["subscriptions"][0]["endpoint"], "https://web.push.apple.com/dev5")
         self.assertNotIn("web.push.apple.com", out.getvalue(), "endpoints are never printed")
+
+    def _phones(self, *names: str) -> None:
+        with contextlib.closing(sqlite3.connect(self.sd / "desk.db")) as conn, conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS push_subs (endpoint TEXT PRIMARY KEY, p256dh TEXT, auth TEXT, created_at TEXT)")
+            conn.execute("DELETE FROM push_subs")
+            for n in names:
+                conn.execute("INSERT INTO push_subs VALUES (?, ?, ?, ?)", (f"https://web.push.apple.com/{n}", self.pub, "BTBZMqHH6r4Tts7J_aSIgg", "2026-01-01"))
+
+    def _care(self, at: float, *answers: Any, previous_ok: Any = None) -> Tuple[List[str], Dict[str, Any]]:
+        for answer in answers:
+            if isinstance(answer, tuple) and "last_cron_at" in answer[1]:
+                answer[1]["last_cron_at"] = int(at) - 20
+        tr = FakeTransport(*answers)
+        wh.care(self.cfg, transport=tr, now=lambda: at, previous_ok=previous_ok)
+        path = self.sd / "outage-alerts.json"
+        return [r.full_url.rsplit("example.workers.dev", 1)[1] for r in tr.requests], json.loads(path.read_text()) if path.exists() else {}
+
+    def test_changed_phone_is_registered_again_without_the_operator(self) -> None:
+        ok = (200, {"ok": True, "active_subscriptions": 1})
+        self._phones("old")
+        urls, state = self._care(T0, (200, self._worker_status()), ok, (200, self._worker_status()))
+        self.assertEqual(urls, ["/status", "/admin/subscriptions", "/status"], "a phone on the Worker proves the opt-in")
+        self.assertEqual((state["opted_in"], state["problems"]), (True, []))
+        self.assertEqual(self._care(T0 + 60)[0], [], "nothing changed: no traffic")
+        self.assertEqual(self._care(T0 + 600, (200, self._worker_status()))[0], ["/status"])
+        self._phones("new")
+        gone = self._worker_status(active_subscriptions=0)
+        urls, state = self._care(T0 + 660, (200, gone), ok, (200, self._worker_status()))
+        self.assertEqual(urls, ["/status", "/admin/subscriptions", "/status"], "at once, not at the next ten minutes")
+        self.assertEqual(state["problems"], [])
+
+    def test_no_phone_leaves_the_host_before_the_operator_opted_in(self) -> None:
+        self._phones("mine")
+        urls, state = self._care(T0, (200, self._worker_status(active_subscriptions=0)))
+        self.assertEqual(urls, ["/status"])
+        self.assertFalse(state["opted_in"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            wh.sync_subscriptions(self.cfg, transport=FakeTransport((200, {"ok": True, "active_subscriptions": 1})))
+        self.assertTrue(json.loads((self.sd / "outage-alerts.json").read_text())["opted_in"])
+
+    def test_an_empty_phone_list_is_a_problem_and_never_wipes_the_worker(self) -> None:
+        self._phones()
+        urls, state = self._care(T0, (200, self._worker_status()))
+        self.assertEqual(urls, ["/status"])
+        self.assertIn("no phone registered", state["problems"][0])
+        self.assertEqual(state["problem_checks"], 1)
+        self.assertEqual(self._care(T0 + 600, (200, self._worker_status()))[1]["problem_checks"], 2)
+
+    def test_a_worker_that_lost_the_same_phone_gets_it_back_once_a_day(self) -> None:
+        self._phones("mine")
+        ok, gone = (200, {"ok": True, "active_subscriptions": 1}), (200, self._worker_status(active_subscriptions=0))
+        self._care(T0, (200, self._worker_status()), ok, (200, self._worker_status()))
+        urls, state = self._care(T0 + 600, gone)
+        self.assertEqual(urls, ["/status"])
+        self.assertIn("no active push subscriptions", state["problems"][0])
+        self.assertEqual(self._care(T0 + 86400, gone, ok, (200, self._worker_status()))[1]["problems"], [])
+
+    def test_a_failed_registration_is_kept_as_a_problem_and_tried_again(self) -> None:
+        self._phones("old")
+        self._care(T0, (200, self._worker_status()), (200, {"ok": True}), (200, self._worker_status()))
+        self._phones("new")
+        gone = (200, self._worker_status(active_subscriptions=0))
+        with contextlib.redirect_stderr(io.StringIO()):
+            for at, answer in ((T0 + 60, (409, {"error": "vapid_mismatch"})), (T0 + 660, TimeoutError())):
+                urls, state = self._care(at, gone, answer)
+                self.assertEqual(urls, ["/status", "/admin/subscriptions"])
+        self.assertEqual(state["problem_checks"], 2)
+
+    def test_the_last_outage_is_kept_and_a_gap_asks_at_once(self) -> None:
+        self._phones("mine")
+        outage = {"kind": "down", "started_at": T0 - 400, "ended_at": T0 - 40}
+        self._care(T0 - 500, (200, self._worker_status()), (200, {"ok": True}), (200, self._worker_status(last_outage=None)))
+        urls, state = self._care(T0, (200, self._worker_status(last_outage=outage)), previous_ok=T0 - 400)
+        self.assertEqual((urls, state["last_outage"], state["page_ready"]), (["/status"], outage, True))
+        state = self._care(T0 + 600, (0, {"error": "URLError"}))[1]
+        self.assertEqual((state["last_outage"], state["page_ready"]), (outage, True), "one unreachable check forgets nothing")
+        self.assertFalse(self._care(T0 + 1200, (200, self._worker_status()))[1]["page_ready"], "an older Worker has no page")
+        for bad in ("x", {"kind": "up", "started_at": 1, "ended_at": 2}, {**outage, "ended_at": 5}, {**outage, "started_at": True}):
+            self.assertIsNone(wh._outage(bad))
+
+    def test_upkeep_never_changes_the_result_of_an_accepted_beat(self) -> None:
+        err = io.StringIO()
+        with mock.patch.object(wh, "load_config", return_value=self.cfg), mock.patch.object(wh, "send_heartbeat", return_value=0), \
+                mock.patch.object(wh, "care", side_effect=RuntimeError("private detail")) as care, contextlib.redirect_stderr(err):
+            self.assertEqual(wh.main([]), 0)
+        care.assert_called_once()
+        self.assertNotIn("private detail", err.getvalue())
+        with mock.patch.object(wh, "load_config", return_value=self.cfg), mock.patch.object(wh, "send_heartbeat", return_value=1), \
+                mock.patch.object(wh, "care") as care:
+            self.assertEqual(wh.main([]), 1)
+        care.assert_not_called()
+        self.assertLess(wh.HEARTBEAT_BUDGET_SEC + wh.CARE_BUDGET_SEC, 35, "the unit's start limit")
 
     def test_init_secrets_creates_private_files_without_printing_them(self) -> None:
         sd = self.sd / "fresh"

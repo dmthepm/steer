@@ -4,6 +4,8 @@ const NAV_CACHE = "steer-nav-v1";
 const MEDIA_WAIT_MS = 3000;
 const MAX_MEDIA_CACHE_ENTRIES = 30;
 const NAV_KEY = "/__pending_nav__";
+const OUTAGE_PAGE_KEY = "/__outage_page__";
+const OUTAGE_TAG = "steer-watchdog-";
 const CARD_CODE_RE = /^[A-Z]{1,3}[1-9][0-9]{0,4}$/;
 const KEEP_CACHES = new Set([SHELL_CACHE, MEDIA_CACHE, NAV_CACHE]);
 
@@ -402,8 +404,27 @@ self.addEventListener("push", e => {
   );
 });
 
+/** The page for an outage alert, saved by the signed-in app. Never taken from the alert itself. */
+async function savedOutagePage() {
+  try {
+    const res = await (await caches.open(NAV_CACHE)).match(OUTAGE_PAGE_KEY);
+    const url = new URL(res ? (await res.json()).url : "");
+    return url.protocol === "https:" && /^\/s\/[A-Za-z0-9_-]{43}$/.test(url.pathname) && !url.search && !url.username ? url.href : "";
+  } catch (_) {
+    return "";
+  }
+}
+
 self.addEventListener("notificationclick", e => {
   e.notification.close();
+  if (String(e.notification.tag || "").startsWith(OUTAGE_TAG)) {
+    // Home may be dark, so this page lives elsewhere. If it cannot open, Steer's own offline view does.
+    e.waitUntil(savedOutagePage()
+      .then(url => (url ? self.clients.openWindow(url).then(() => true) : false))
+      .catch(() => false)
+      .then(opened => opened || self.clients.openWindow("/")));
+    return;
+  }
   const rawUrl = (e.notification.data && e.notification.data.url) || "/";
   let code = "";
   let safeUrl = "/";

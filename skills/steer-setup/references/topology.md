@@ -96,7 +96,7 @@ Best for continuous background work, overnight playbooks, and reliable phone not
 
 Add this only when the operator chooses it in Q5 (wants outage pages if the home box loses power or internet).
 
-- **How it works:** the home host sends a signed 1-minute heartbeat (`watchdog_heartbeat.py`) to a tiny Cloudflare Worker (`edge/watchdog/`) running on separate power and network. If heartbeats stop or `/api/health` fails repeatedly, the Worker pushes an outage alert straight to the paired phone, followed by a recovery notice when the host returns.
+- **How it works:** the home host sends a signed 1-minute heartbeat (`watchdog_heartbeat.py`) to a tiny Cloudflare Worker (`edge/watchdog/`) running on separate power and network. If heartbeats stop or `/api/health` fails repeatedly, the Worker pushes an outage alert straight to the paired phone, followed by a recovery notice when the host returns. The alert opens a status page on the Worker, and Steer raises one card if alerts could not reach the phone.
 - **Data & secret boundary:**
   - **Local-only (default):** all keys, tokens, and push subscriptions stay exclusively on your home host.
   - **Opt-in Watchdog:** zero card content or decisions leave home, but enabling Watchdog stores the VAPID private key, heartbeat secret, and admin token as Cloudflare Worker secrets and your phone push subscription data in Worker D1 on your own Cloudflare account so outage pushes can fire while home is offline.

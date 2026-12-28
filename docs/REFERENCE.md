@@ -55,7 +55,7 @@ steer doctor --phase expose
 
 Use Steer in a laptop browser and as a phone Home Screen PWA against the same server; both share the deck and replies. Finish setup with `steer doctor --phase all`, then `steer doctor --test-push` to confirm phone delivery. `steer version` prints the installed release or git short SHA.
 
-**Optional outage watchdog.** A small Cloudflare Worker that you own can push an outage alert to your phone when your home server goes dark, fed by a signed 60-second heartbeat. Card content never leaves home. To send pushes while home is offline, the Worker does hold your VAPID private key, the heartbeat secret, an admin token, and your phone's push subscription data. Details and key rotation are in [`edge/watchdog/README.md`](../edge/watchdog/README.md).
+**Optional outage watchdog.** A small Cloudflare Worker that you own can push an outage alert to your phone when your home server goes dark, fed by a signed 60-second heartbeat. The alert opens a small page on that Worker that works while home is dark: what happened, since when, and what to do. Steer shows the outage and its length afterwards. Card content never leaves home. To send pushes while home is offline, the Worker does hold your VAPID private key, the heartbeat secret, an admin token, and your phone's push subscription data. Details and key rotation are in [`edge/watchdog/README.md`](../edge/watchdog/README.md).
 
 A Steer tap authorizes only the stated work. Spend, messages to other people, deletion, publication, releases, and pricing changes require a separate explicit human approval before execution.
 
