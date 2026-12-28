@@ -46,12 +46,15 @@ function worker({ saved, fails = "" } = {}) {
       handlers.fetch({ request: { method: "GET", mode, url: `https://steer.example${path}`, headers: new Headers() }, respondWith: p => { answer = p; }, waitUntil() {} });
       return answer;
     },
-    async signOut() {
+    purge() {
       let done;
+      handlers.message({ data: { type: "STEER_CLEAR_OFFLINE_CACHES" }, waitUntil: p => { done = p; } });
+      return done;
+    },
+    async signOut() {
       caches.keys = async () => ["steer-nav-v1"];
       caches.delete = async () => caches.store.clear();
-      handlers.message({ data: { type: "STEER_CLEAR_OFFLINE_CACHES" }, waitUntil: p => { done = p; } });
-      await done;
+      await this.purge();
     },
   };
 }
@@ -87,6 +90,45 @@ test("after signing out the step leads to Steer only", async () => {
   const w = worker({ saved });
   await w.signOut();
   assert.equal((await w.visit(STEP)).headers.get("Location"), "https://steer.example/");
+});
+
+test("signing out while the saved page is being read leads to Steer, at every step of the read", async () => {
+  for (const step of ["open", "match", "json"]) {
+    for (const act of ["visit", "tap"]) {
+      const w = worker({ saved });
+      let reached, go;
+      const at = new Promise(done => { reached = done; }), held = new Promise(done => { go = done; });
+      const hold = async (name, value) => { if (name === step) { reached(); await held; } return value; };
+      const cache = await w.caches.open();
+      w.caches.open = () => hold("open", {
+        ...cache,
+        match: async key => { const res = await cache.match(key); return hold("match", res && { json: async () => hold("json", await res.json()) }); },
+      });
+      const answer = act === "visit" ? w.visit(STEP) : w.tap("steer-watchdog-home-1a2b");
+      await at;
+      await w.signOut();
+      go();
+      if (act === "visit") assert.equal((await answer).headers.get("Location"), "https://steer.example/", step);
+      else assert.deepEqual(await answer, ["/"], step);
+    }
+  }
+});
+
+test("a second sign-out that starts while the first is still wiping counts too", async () => {
+  const w = worker({ saved });
+  const wipes = [];
+  w.caches.keys = async () => ["steer-nav-v1"];
+  w.caches.delete = () => new Promise(done => wipes.push(done)); // the entry is still there until the end
+  const end = () => w.purge();
+  const first = end();
+  const answer = w.visit(STEP), second = end();
+  while (!wipes.length) await new Promise(setImmediate);
+  wipes[0]();
+  await first;
+  assert.equal((await answer).headers.get("Location"), "https://steer.example/");
+  while (wipes.length < 2) await new Promise(setImmediate);
+  wipes[1]();
+  await second;
 });
 
 test("a card's alert is untouched", async () => {

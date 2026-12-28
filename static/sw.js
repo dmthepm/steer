@@ -319,7 +319,7 @@ self.addEventListener("fetch", e => {
 
   if (pathname + url.search === OUTAGE_OPEN && req.mode === "navigate") {
     // Signed out, or no page yet: Steer itself.
-    e.respondWith(activePurgePromise.then(savedOutagePage).then(page => (page ? outageStep(page) : Response.redirect(new URL("/", self.location.origin).href, 302))));
+    e.respondWith(savedOutagePage().then(page => (page ? outageStep(page) : Response.redirect(new URL("/", self.location.origin).href, 302))));
     return;
   }
 
@@ -411,11 +411,15 @@ self.addEventListener("push", e => {
   );
 });
 
-/** The page for an outage alert, saved by the signed-in app. Never taken from the alert itself. */
+/** The page for an outage alert, saved by the signed-in app. Never taken from the alert itself, and "" when a purge
+ *  starts at any point before the answer. */
 async function savedOutagePage() {
+  const reqGen = authGeneration; // before the first wait
   try {
+    await activePurgePromise;
     const res = await (await caches.open(NAV_CACHE)).match(OUTAGE_PAGE_KEY);
     const url = new URL(res ? (await res.json()).url : "");
+    if (authGeneration !== reqGen) return "";
     return url.protocol === "https:" && /^\/s\/[A-Za-z0-9_-]{43}$/.test(url.pathname) && !url.search && !url.hash && !url.username && !url.password ? url.href : "";
   } catch (_) {
     return "";
