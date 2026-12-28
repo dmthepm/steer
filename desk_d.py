@@ -2262,22 +2262,22 @@ def run_brain_dump_router(router: Callable[[Dict[str, Any]], List[Dict[str, Any]
 
 
 def whole_message_routes(raw_routes: Any, text: str) -> List[Dict[str, Any]]:
-    """A classifier's answer, kept only when no word of the message gets lost in it.
+    """A classifier's answer, kept only when its slices together hold all of TEXT.
 
-    One destination gets TEXT itself, never the classifier's copy. A split across workspaces stands only when its
-    slices together hold all of TEXT. Any other answer routes nothing: the operator is asked, on a card that keeps
-    the whole message. An inferred decision reply carries no text, so it never stands beside a route."""
+    Words it left out may belong to another workspace, so they are neither dropped nor sent along: any other answer
+    routes nothing, and the operator is asked on a card that keeps the whole message. An inferred decision reply
+    carries no text, so it never stands beside a route. A lone route gets TEXT itself, line breaks and all."""
     entries = raw_routes if isinstance(raw_routes, list) else []
     replies = [e for e in entries[:MAX_BRAIN_DUMP_SPLITS] if isinstance(e, dict) and e.get("action") == "reply"]
     if replies:
         return replies
     routes = [e for e in entries if isinstance(e, dict) and e.get("action") == "route"
               and router_route_owner(e) is not None and str(e.get("text") or "").strip()]
-    if not routes or len(routes) != len(entries):
+    if len(routes) != len(entries) or not 0 < len(routes) <= MAX_BRAIN_DUMP_SPLITS:
         return []
-    if not (1 < len(routes) <= MAX_BRAIN_DUMP_SPLITS and slices_cover(text, [str(e["text"]) for e in routes])):
-        if len({e["owner"] for e in routes}) != 1:
-            return []
+    if not slices_cover(text, [str(e["text"]) for e in routes]):
+        return []
+    if len(routes) == 1:
         routes = [{"action": "route", "owner": routes[0]["owner"], "text": text}]
     return [] if any(credential_like(str(e["text"])) for e in routes) else routes
 

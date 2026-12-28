@@ -192,20 +192,33 @@ class RoundTripTests(unittest.TestCase):
             res = send()
             yield path, res, {r["owner"]: self.app.get_item(r["code"])["body"] for r in res["routes"]}
 
-    def test_one_destination_gets_the_message_itself_not_the_routers_copy(self) -> None:
+    def test_one_destination_gets_the_whole_message_with_its_line_breaks(self) -> None:
         text = words(LIMIT)
-        for name, routes in (
-            ("a prefix", [{"action": "route", "owner": "product", "text": text[:4000]}]),
-            ("a paraphrase", [{"action": "route", "owner": "product", "text": "Summary of a long thought."}]),
-            ("two short slices", [{"action": "route", "owner": "product", "text": text[:900]},
-                                  {"action": "route", "owner": "product", "text": text[900:4000]}]),
-        ):
-            for path, res, bodies in self.through_both_paths(routes, text):
+        for name, copy in (("exact", text), ("line breaks lost", " ".join(text.split()))):
+            for path, res, bodies in self.through_both_paths([{"action": "route", "owner": "product", "text": copy}], text):
                 with self.subTest(router=name, path=path):
                     self.assertEqual((res["status"], res["route_method"]), ("routed", "brain_dump_llm"))
                     self.assertEqual(bodies, {"product": text})
                     self.d.drain_deliveries()
                     self.assert_delivered_whole(text, "product")
+
+    def test_what_the_router_left_out_is_never_sent_to_the_team_it_picked(self) -> None:
+        text = "Ship the new page today. Ops only: rotate the backup drive."
+        route = {"action": "route", "owner": "product"}
+        for name, routes, message in (
+            ("one team of two", [{**route, "text": "Ship the new page today."}], text),
+            ("one team, two slices", [{**route, "text": "Ship the new"}, {**route, "text": "page today."}], text),
+            ("a paraphrase", [{**route, "text": "Publish the page."}], text),
+            ("a prefix of a long one", [{**route, "text": words(LIMIT)[:4000]}], words(LIMIT)),
+        ):
+            for path, res, bodies in self.through_both_paths(routes, message):
+                with self.subTest(router=name, path=path):
+                    self.d.drain_deliveries()
+                    self.assertEqual((res["status"], bodies, self.transport.sent), ("needs_clarify", {}, []))
+                    dumps = self.d.conn.execute("SELECT COUNT(*) FROM items WHERE kind = 'dump'").fetchone()[0]
+                    self.assertEqual(dumps, 0)
+                    self.assertEqual(self.d.conn.execute(
+                        "SELECT text FROM inbound WHERE rowid = ?", (res["rowid"],)).fetchone()[0], message)
 
     def test_a_split_stands_only_when_it_holds_every_word(self) -> None:
         a, b, c = words(15_000, seed=1), words(12_000, seed=2), words(4_000, seed=3)
@@ -224,7 +237,8 @@ class RoundTripTests(unittest.TestCase):
             ("one team is unknown", [{**ops, "text": a}, {"action": "route", "owner": "nobody", "text": f"{b} {c}"}]),
             ("one entry is not a route", [{**ops, "text": a}, "product"]),
             ("too many slices", [{**(ops if n % 2 else product), "text": w} for n, w in enumerate(text.split())]),
-            ("a guessed reply", [{**ops, "text": a}, {"action": "reply", "code": self.card()}]),
+            ("every word, but an unknown team too", [*whole, {"action": "route", "owner": "nobody", "text": c}]),
+            ("every word, but a guessed reply too", [*whole, {"action": "reply", "code": self.card()}]),
         ):
             for path, res, bodies in self.through_both_paths(routes, text):
                 with self.subTest(router=name, path=path):
