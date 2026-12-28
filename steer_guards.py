@@ -382,6 +382,8 @@ def _sync_daily_cap_alert(conn, config, db_path, gate):
 
 RESCUE_HEALTHY = ("idle", "working", "ready", "done")
 RESCUE_DEADLINE = 600
+RESTART_WINDOW = 900  # this long after the machine starts, help is asked for after RESTART_WAIT instead
+RESTART_WAIT = 60
 RESCUE_COOLDOWN = 3600
 RESCUE_HOURLY_LIMIT = 3
 RESCUE_DAILY_LIMIT = 12
@@ -738,6 +740,14 @@ def blocked_threshold(config):
     return value if type(value) in (int, float) and math.isfinite(value) and 60 <= value <= 86400 else 300
 
 
+def _just_restarted(now):
+    """True in the first minutes after this machine started, when a blocked agent means it did not come back."""
+    import restart_check
+
+    boot, started = restart_check.boot_info(restart_check.Machine(clock=lambda: now))
+    return boot is not None and 0 <= now - started <= RESTART_WINDOW
+
+
 def check_agent_blocked(config, *, db_path, now):
     """Unknown or missing panes never imply recovery; gaps restart the sustained timer."""
     import desk_d
@@ -766,6 +776,7 @@ def check_agent_blocked(config, *, db_path, now):
             owner = alert_owner(config)
             # Helpers are terminals of this account: a workspace reached through the gate cannot deliver to one.
             helper_replies = bool(rescuers) and desk_d.owner_routes_local(owner, config=config)
+            wait = min(blocked_threshold(config), RESTART_WAIT) if _just_restarted(now) else blocked_threshold(config)
             transport = None
             availability = None
             for slug in dict.fromkeys([*(states or {}), *tracked]):
@@ -816,7 +827,7 @@ def check_agent_blocked(config, *, db_path, now):
                     if now - sent_at < RESCUE_DEADLINE:
                         continue
                     reason = f"{previous['rescuer']} was asked to help but did not get it going within ten minutes."
-                elif episode["since"] is None or now - episode["since"] < blocked_threshold(config):
+                elif episode["since"] is None or now - episode["since"] < wait:
                     continue
                 else:
                     reason = ""

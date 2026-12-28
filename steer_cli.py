@@ -5172,6 +5172,7 @@ def build_parser() -> argparse.ArgumentParser:
     rc_mode.add_argument("--ready", action="store_true", help="Say Ready or Not ready before a planned restart, and what is missing (exit 1 when not)")
     rc_mode.add_argument("--snapshot", action="store_true", help="Save what each agent runs now (Steer does this every 15 minutes)")
     rc_mode.add_argument("--recover", action="store_true", help="Reopen saved conversations that did not come back, only where that is safe")
+    p_rc.add_argument("--all", action="store_true", help="With --ready: ask every team too, and say Ready only when all of them are")
     p_rc.add_argument("--json", action="store_true")
 
     p_role = sub.add_parser("role", help="Standing roles under the role contract")

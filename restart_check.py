@@ -26,6 +26,7 @@ import sqlite3
 import stat
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -45,6 +46,7 @@ NOTES_FRESH = 3600
 BACKUP_FRESH = 36 * 3600  # one daily backup plus the time the next one takes
 BACKUP_MARKER = "offsite-backup-success"
 CONFIRM_SECONDS = 20
+TEAM_READY_SECONDS = 45  # a little more than the team gate allows itself
 SLACK = 1.0  # two clocks for one message differ by less than this
 MAX_TAIL = 32 * 1024 * 1024
 UUID_RE = re.compile(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
@@ -67,6 +69,7 @@ class Machine:
     proc_root: Path = Path("/proc")
     state_dir: Path = field(default_factory=steer_paths.state_dir)
     fleet: Optional[Callable[[], List[Row]]] = None  # agents on other accounts; None reads Steer's own fleet
+    team_ready: Optional[Callable[[str], Any]] = None  # one team's own Ready answer; None asks through its gate
     run: Callable[..., Any] = subprocess.run
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.time
@@ -275,6 +278,16 @@ def _hidden_login(m: Machine, pid: int, kind: str, conversation: Optional[str]) 
     return holders[0] if len(holders) == 1 else None
 
 
+def _notes_problem(problems: List[str]) -> Optional[str]:
+    """The first problem that stops a start from saved notes, in plain words. An unfilled or misread line inside a good
+    file does not: the agent still starts and reads it."""
+    for text in problems:
+        if not re.match(r"(role|checkpoint)\.md (is missing \S|has )", text):
+            return text.replace("role.md", "its instructions file").replace("checkpoint.md", "its notes file") \
+                .replace("another role", "another agent").replace("the roles directory", "the notes folder")
+    return None
+
+
 def _agent_row(term: Row, role: Optional[Row], hook: Dict[str, Any], m: Machine) -> Row:
     """One terminal of this account: what it runs, on which login, with which conversation open."""
     name = str(term.get("name") or term.get("address") or "")
@@ -284,10 +297,11 @@ def _agent_row(term: Row, role: Optional[Row], hook: Dict[str, Any], m: Machine)
                 "cwd": term.get("last_cwd") or term.get("cwd"), "boot": role is not None,
                 "kept": term.get("keep") is True, "boot_opens": None,
                 "labels": {str(k): str(v) for k, v in labels.items() if k != "herdr.seen"},
-                "notes": bool(role) and role.get("steer_checkpoint_boot") is True, "notes_at": None}
+                "notes": bool(role) and role.get("steer_checkpoint_boot") is True, "notes_at": None, "notes_problem": None,
+                "signed_out": False, "notes_only": bool(role) and role.get("keep") is False}
     if row["notes"]:
         saved = role_contract.read_role(role_contract.roles_root(m.home, m.environ), name, m.uid)
-        row["notes_at"] = saved["mtime"]
+        row.update(notes_at=saved["mtime"], notes_problem=_notes_problem(saved["problems"]))
     if role and isinstance(role.get("argv"), list):
         row["boot_opens"] = _open_conversation([str(w) for w in role["argv"]], hr.program_of([str(w) for w in role["argv"]]) or "")
     status = term.get("status") if isinstance(term.get("status"), dict) else {}
@@ -304,7 +318,7 @@ def _agent_row(term: Row, role: Optional[Row], hook: Dict[str, Any], m: Machine)
     except (OSError, ValueError, KeyError, TypeError):
         return {**row, "state": "unknown"}
     if status.get("state") == "blocked":
-        row["state"] = "asking"
+        row.update(state="asking", signed_out=status.get("kind") == "auth")
     environ: Dict[str, str] = {}
     try:
         record, (_, account) = hr.chosen_record(term, lambda a: hook["accepted_record"](a, str(m.home)), m.home, m.uid,
@@ -423,6 +437,9 @@ def shutting_down(m: Machine) -> bool:
 # ---- compare ----
 
 
+SIGNED_OUT = "is signed out and needs you to sign it in, in its terminal"
+
+
 def _problems(b: Row, a: Optional[Row], booted: float) -> Tuple[List[str], bool]:
     """(what is wrong with this agent in plain words, whether it could be read at all)."""
     if a is None or a["state"] == "stopped":
@@ -435,7 +452,7 @@ def _problems(b: Row, a: Optional[Row], booted: float) -> Tuple[List[str], bool]
         return [], False
     out: List[str] = []
     if a["state"] == "asking":
-        out.append("is waiting for an answer in its terminal")
+        out.append(SIGNED_OUT if a.get("signed_out") else "is waiting for an answer in its terminal")
     if b["account"] == "other":
         return out, True
     if a["kind"] != b["kind"]:
@@ -479,7 +496,22 @@ def compare(before: Dict[str, Row], after: Dict[str, Row], booted: float) -> Lis
     out = []
     for key, b in sorted(before.items()):
         problems, read = _problems(b, after.get(key), booted)
-        out.append({"key": key, "name": b["name"], "team": b.get("team"), "problems": problems, "read": read})
+        out.append({"key": key, "name": b["name"], "team": b.get("team"), "problems": problems, "read": read,
+                    "fresh": bool(b.get("notes")), "other": b["account"] == "other"})
+    return out
+
+
+def _how_back(results: List[Row]) -> List[str]:
+    """How the agents that are back came back. "Back" is not always the same conversation, so it is never implied."""
+    back = [r for r in results if r["read"] and not r["problems"]]
+    fresh = sorted(_who(r) for r in back if r.get("fresh"))
+    other = sum(1 for r in back if r.get("other"))
+    out = []
+    if fresh:
+        out.append(f"New conversation, started from saved notes: {', '.join(fresh)}.")
+    if other:
+        out.append(f"{_count(other)} on other accounts {'is' if other == 1 else 'are'} running. Steer cannot see from here "
+                   "whether that is the same conversation or a new one.")
     return out
 
 
@@ -498,11 +530,12 @@ def result_card(results: List[Row]) -> Row:
     lines = [f"- {_who(r)}: {' and '.join(r['problems'])}" for r in bad]
     lines += [f"- {_who(r)}: Steer could not check it" for r in unread]
     if not bad:
-        total, back = len(results), len(results) - len(unread)
+        total, back, how = len(results), len(results) - len(unread), _how_back(results)
         text = (f"Restarted cleanly, {back} of {_count(total)} back." if not unread
                 else f"Restarted. {back} of {_count(total)} back, {len(unread)} could not be checked.")
         return {"kind": "notice", "subject": text.rstrip("."), "body": text,
-                "context": "## Not checked\n" + "\n".join(lines) if unread else ""}
+                "context": "\n".join([*(["## Not checked", *lines] if unread else []),
+                                      *(["## How they came back", *(f"- {t}" for t in how)] if how else [])])}
     shown = [f"{_who(r)} {' and '.join(r['problems'])}." for r in bad[:3]]
     if len(bad) > 3:
         shown.append(f"{len(bad) - 3} more are listed below.")
@@ -531,15 +564,23 @@ def _ago(seconds: float) -> str:
 
 
 def _unready(r: Row, m: Machine) -> Optional[str]:
+    if r["notes"]:  # judged first: these need no login or conversation to be found again
+        if r["notes_at"] is None:
+            return "it restarts from its notes, and it has none that can be read"
+        if r.get("notes_problem"):
+            return f"it restarts from its notes, and they cannot be used: {r['notes_problem']}"
+        if r["kept"] and r.get("notes_only"):
+            return ("it is set both to reopen in its terminal and to start from its notes, and after a restart the first "
+                    f"can stop the second. Turn the first off with: hc keep {r['name']} --off")
+        age = m.clock() - r["notes_at"]
+        if age > NOTES_FRESH:
+            return f"its notes were last saved {_ago(age)}; ask it to save them first"
     if not r["login"]:
         return "Steer cannot tell which saved login it uses"
     if not Path(r["login"]).is_dir():
         return f"its {login_name(r['login'])} login folder is missing"
     if r["notes"]:
-        if r["notes_at"] is None:
-            return "it restarts from its notes, and it has none"
-        age = m.clock() - r["notes_at"]
-        return f"its notes were last saved {_ago(age)}; ask it to save them first" if age > NOTES_FRESH else None
+        return None
     if not r["conversation"]:
         return "Steer cannot tell which conversation it has open"
     if not r.get("found"):
@@ -552,15 +593,16 @@ def _unready(r: Row, m: Machine) -> Optional[str]:
     return None
 
 
-def readiness(rows: Dict[str, Row], m: Machine) -> Row:
+def readiness(rows: Dict[str, Row], m: Machine, *, operator: bool = True) -> Row:
     """Ready only when every agent on this account can come back as it is and a second copy of the history is proven
-    to be off the machine. Agents on other accounts are listed as not checked, never as ready."""
+    to be off the machine. Agents on other accounts are listed as not checked, never as ready. The proof of the second
+    copy is the operator's file, so a workspace account says who checks it instead of reporting a gap it cannot see."""
     mine = {k: r for k, r in standing(rows).items() if r["account"] == "own"}
     missing = [{"what": r["name"], "why": why} for r in mine.values() for why in [_unready(r, m)] if why]
     missing += [{"what": r["name"], "why": "Steer cannot read what runs in it"} for r in rows.values()
                 if r["account"] == "own" and r["state"] == "unknown" and (r["kept"] or r["boot"])]
     at = backup_time(m)
-    backup = "not checked" if at is None else "ok" if m.clock() - at <= BACKUP_FRESH else "old"
+    backup = "operator" if not operator else "not checked" if at is None else "ok" if m.clock() - at <= BACKUP_FRESH else "old"
     if backup == "not checked":
         missing.append({"what": "Second copy", "why": "not checked. Steer has no proof that a copy of the history is off "
                         f"this machine; have your backup touch {BACKUP_MARKER} in Steer's state folder when it finishes"})
@@ -571,6 +613,45 @@ def readiness(rows: Dict[str, Row], m: Machine) -> Row:
             "working": sorted(r["name"] for r in mine.values() if r.get("busy")),
             "temporary": sorted(r["name"] for r in rows.values() if r["account"] == "own" and r["kind"]
                                 and not (r["kept"] or r["boot"]))}
+
+
+def _ask_team(team: str) -> Any:
+    """One team's own `restart-check --ready`, through its gate: the parsed answer, or None when it did not give one."""
+    import system_status
+
+    gate = shutil.which("gate-prompt") or "/usr/local/bin/gate-prompt"
+    try:
+        out = subprocess.run([gate, team, "--ready"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                             timeout=TEAM_READY_SECONDS, env=system_status._clean_env())
+        return json.loads(out.stdout)["result"] if out.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return None
+
+
+def readiness_all(own: Row, m: Machine) -> Row:
+    """This account's answer with every team's own answer added. Ready only when all of them say Ready: a team that
+    does not answer, or answers in a shape Steer does not know, is Not ready."""
+    import system_status
+
+    teams = [] if system_status._RT_CFG.get("single_user") else list(system_status.GATE_WORKSPACES)
+    with ThreadPoolExecutor(max_workers=max(1, len(teams))) as pool:
+        answers = list(pool.map(m.team_ready or _ask_team, teams))
+    missing, working, agents, rows = list(own["missing"]), list(own["working"]), own["agents"], []
+    for team, answer in zip(teams, answers):
+        label = system_status.TEAM_LABELS.get(team, team)
+        try:
+            gaps = [{"what": f"{label}, {g['what']}", "why": str(g["why"])} for g in answer["missing"]]
+            count, busy, ready = int(answer["agents"]), [f"{w} ({label})" for w in answer["working"]], answer["ready"]
+            if type(ready) is not bool or ready is bool(gaps):
+                raise ValueError("an answer that contradicts itself")
+        except (KeyError, TypeError, ValueError):
+            gaps, count, busy, ready = [{"what": label, "why": "did not give a Ready answer"}], 0, [], False
+        missing += gaps
+        working += busy
+        agents += count
+        rows.append({"team": label, "ready": ready})
+    return {**own, "ready": not missing, "missing": missing, "working": working, "agents": agents, "not_checked": [],
+            "teams": rows}
 
 
 # ---- recover ----
@@ -590,6 +671,8 @@ def _refusal(b: Row, a: Optional[Row], problems: List[str], after: Dict[str, Row
     if a is not None and a["state"] == "other":
         return f"another program is running in its terminal. Look at it with: hc attach {name}"
     if a is not None and a["state"] in ("running", "asking"):
+        if problems == [SIGNED_OUT]:
+            return f"sign it in again in its terminal: hc attach {name}"
         if all("waiting for an answer" in p for p in problems):
             return f"answer the question in its terminal: hc attach {name}"
         return (f"an agent is still running there, and Steer never closes one. Close it with: hc attach {name}, then run "
@@ -676,7 +759,7 @@ def recover_text(results: List[Row]) -> Row:
     rest = [r for r in results if r["status"] != "reopened"]
     if not results:
         subject = "Nothing left to recover"
-        body = "Every agent is back on its own conversation."
+        body = "Every agent is running again."
     elif not rest:
         subject = f"Recovered {_count(len(done))}"
         body = f"{', '.join(r['name'] for r in done)} reopened on the saved conversation."
@@ -819,11 +902,13 @@ def tick(db: Path, config: Optional[Row] = None, m: Optional[Machine] = None) ->
 
 def run(args: Any, db: Optional[Path], *, operator: bool = True, m: Optional[Machine] = None) -> Row:
     m = m or Machine()
+    if getattr(args, "all", False) and not (args.ready and operator):
+        raise RestartCheckError("--all goes with --ready, on the operator account")
     boot, booted = boot_info(m)
     if boot is None:
         raise RestartCheckError("this system does not say when it started, so there is nothing to compare")
     if args.ready and not operator:
-        return {"ok": True, "mode": "ready", "saved": False, **readiness(own_agents(m), m)}
+        return {"ok": True, "mode": "ready", "saved": False, **readiness(own_agents(m), m, operator=False)}
     if not operator:
         raise RestartCheckError("this account can only run steer restart-check --ready; the operator runs the rest")
     with _state(db) as conn:
@@ -833,7 +918,9 @@ def run(args: Any, db: Optional[Path], *, operator: bool = True, m: Optional[Mac
             rows = live_agents(m)
             saved = not pending and _save(conn, state, rows, boot, now)
             if args.ready:
-                return {"ok": True, "mode": "ready", "saved": saved, **readiness(rows, m)}
+                own = readiness(rows, m)
+                return {"ok": True, "mode": "ready", "saved": saved,
+                        **(readiness_all(own, m) if getattr(args, "all", False) else own)}
             if pending:
                 raise RestartCheckError("Steer is still checking the last restart; try again in a few minutes")
             if not saved:
@@ -851,7 +938,9 @@ def run(args: Any, db: Optional[Path], *, operator: bool = True, m: Optional[Mac
         saved_at = (state.get("snapshot") or {}).get("at")
         return {"ok": True, "mode": "status", "pending": pending, "started": booted, "saved_at": saved_at,
                 "agents": len((state.get("snapshot") or {}).get("agents") or {}),
-                "report": {k: report[k] for k in ("at", "code", "results")} if report.get("boot") == boot else None}
+                "report": {k: report[k] for k in ("at", "code", "results")} if report.get("boot") == boot else None,
+                "now": compare(report["before"], _live_or_down(report["before"], m), booted)
+                if report.get("boot") == boot and not pending else None}
 
 
 def exit_code(res: Row) -> int:
@@ -865,10 +954,15 @@ def exit_code(res: Row) -> int:
 def print_human(res: Row) -> None:
     if res["mode"] == "ready":
         scope = " for the agents on this account" if res["not_checked"] else ""
-        print((f"Ready to restart{scope}. {_count(res['agents'])} can reopen where they are, and a second copy of the "
-               "history is off this machine.") if res["ready"] else "Not ready to restart.")
+        copy = "" if res["backup"]["status"] == "operator" else ", and a second copy of the history is off this machine"
+        print(f"Ready to restart{scope}. {_count(res['agents'])} can reopen where they are{copy}."
+              if res["ready"] else "Not ready to restart.")
+        if "teams" in res:
+            print(f"Asked {_count(len(res['teams']), 'team')}: {sum(t['ready'] for t in res['teams'])} ready.")
         for row in res["missing"]:
             print(f"  {row['what']}: {row['why']}")
+        if res["backup"]["status"] == "operator":
+            print("Second copy of the history: the operator's own check covers it, not this one.")
         if res["not_checked"]:
             print(f"Not checked, on other accounts: {', '.join(res['not_checked'])}. "
                   "Each team can run steer restart-check --ready.")
@@ -880,7 +974,7 @@ def print_human(res: Row) -> None:
         print(f"Saved {_count(len(res['agents']))}: {', '.join(sorted(_who(r) for r in res['agents']))}")
     elif res["mode"] == "recover":
         if not res["results"]:
-            print("Nothing to recover. Every agent is back on its own conversation.")
+            print("Nothing to recover. Every agent is running again.")
         for r in res["results"]:
             print(f"{r['name']}: {r['text']}")
     else:
@@ -893,11 +987,15 @@ def print_human(res: Row) -> None:
         if res["pending"]:
             print("The machine restarted. Steer checks the agents two minutes after it starts.")
         elif report:
-            bad = [r for r in report["results"] if r["problems"] or not r["read"]]
-            print(f"Checked the last restart {_ago(now - report['at'])}: {len(report['results']) - len(bad)} of "
+            first = sum(1 for r in report["results"] if r["problems"] or not r["read"])
+            bad = [r for r in res["now"] if r["problems"] or not r["read"]]
+            print(f"First check after the restart, {_ago(now - report['at'])}: {len(report['results']) - first} of "
                   f"{_count(len(report['results']))} back.")
+            print(f"Now: {len(res['now']) - len(bad)} of {len(res['now'])} back.")
             for r in bad:
                 print(f"  {_who(r)}: {' and '.join(r['problems']) or 'could not be checked'}")
+            for line in _how_back(res["now"]):
+                print(line)
 
 
 # ---- doctor ----

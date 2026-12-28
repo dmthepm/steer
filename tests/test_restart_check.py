@@ -133,7 +133,7 @@ class RestartFixture(AgentFixture):
             daemon.close()
 
     def cli(self, *flags, operator=True):
-        args = argparse.Namespace(ready=False, snapshot=False, recover=False, json=False)
+        args = argparse.Namespace(ready=False, snapshot=False, recover=False, all=False, json=False)
         for flag in flags:
             setattr(args, flag, True)
         res = rc.run(args, self.db, operator=operator, m=self.m)
@@ -278,6 +278,9 @@ class ReadyTests(RestartFixture):
         for part in (folder, folder.parent, folder.parent.parent):
             os.chmod(part, 0o700)
         os.chmod(notes, 0o600)
+        self.assertIn("cannot be used: its instructions file is missing", self.ready()[1])
+        (folder / "role.md").write_text("Role: ops-pm\n")
+        os.chmod(folder / "role.md", 0o600)
         os.utime(notes, (self.now - 7200, self.now - 7200))
         self.assertIn("notes were last saved 2 hours ago", self.ready()[1])
         os.utime(notes, (self.now - 600, self.now - 600))
@@ -302,6 +305,131 @@ class ReadyTests(RestartFixture):
                 self.cli(*flags, operator=False)
 
 
+class RestartLessonTests(RestartFixture):
+    """What the 28 December 2026 restart got wrong or left unsaid."""
+
+    def test_a_workspace_account_is_not_blamed_for_the_operators_second_copy(self):
+        self.write(self.claude, T0)
+        self.registry(self.agent("ops-one"))
+        res, text = self.cli("ready", operator=False)
+        self.assertTrue(res["ready"])
+        self.assertEqual(res["backup"]["status"], "operator")
+        self.assertIn("the operator's own check covers it", text)
+        self.assertNotIn("off this machine", text)
+        self.assertFalse(self.cli("ready")[0]["ready"])  # the operator still needs the proof
+
+    def test_the_status_looks_again_instead_of_repeating_the_first_check(self):
+        self.write(self.claude, T0)
+        self.registry(self.agent("ops-one"))
+        self.tick()
+        self.restart()
+        self.assertEqual(self.tick(), "recover card")
+        self.assertIn("Now: 0 of 1 back.", self.cli()[1])
+        self.registry(self.agent("ops-one"))
+        res, text = self.cli()
+        self.assertIn("0 of 1 agent back.", text)
+        self.assertIn("Now: 1 of 1 back.", text)
+        self.assertEqual([r["problems"] for r in res["report"]["results"]], [["did not come back"]])  # history is kept
+        self.assertEqual(self.calls, [])
+
+    def test_a_signed_out_agent_is_named_as_that_and_gets_the_right_step(self):
+        self.write(self.claude, T0)
+        self.registry(self.agent("ops-one"))
+        self.tick()
+        self.restart({**self.agent("ops-one"), "status": {"state": "blocked", "app": "claude", "kind": "auth"}})
+        self.assertEqual(self.tick(), "recover card")
+        self.assertIn("ops-one is signed out", self.cards()[0]["body"])
+        res = self.cli("recover")[0]["results"]
+        self.assertIn("sign it in again in its terminal: hc attach ops-one", res[0]["text"])
+        self.assertEqual(self.calls, [])
+
+    def test_back_never_claims_the_same_conversation_when_it_is_new_or_unseen(self):
+        row = {"name": "a", "team": None, "problems": [], "read": True, "fresh": False, "other": False}
+        fresh, other = {**row, "name": "from-notes", "fresh": True}, {**row, "name": "far", "team": "Team", "other": True}
+        self.assertEqual(rc._how_back([row]), [])
+        text = " ".join(rc._how_back([row, fresh, other, {**fresh, "name": "gone", "problems": ["did not come back"]}]))
+        self.assertIn("New conversation, started from saved notes: from-notes.", text)
+        self.assertIn("1 agent on other accounts is running", text)
+        self.assertNotIn("gone", text)
+        self.assertIn("from-notes", rc.result_card([row, fresh])["context"])
+        self.assertNotIn("own conversation", rc.recover_text([])["body"])
+        self.assertPlain(text + rc.result_card([row, fresh, other])["context"])
+
+    def test_notes_that_cannot_be_trusted_are_not_ready(self):
+        row = {"login": str(self.claude), "notes": True, "notes_at": self.now, "notes_problem": None, "kept": False}
+        self.assertIsNone(rc._unready(row, self.m))
+        both = rc._unready({**row, "name": "ops-pm", "kept": True, "notes_only": True}, self.m)
+        self.assertIn("hc keep ops-pm --off", both)
+        self.assertIsNone(rc._unready({**row, "kept": True, "notes_only": False}, self.m))
+        # An unknown login never hides that the notes themselves are missing.
+        self.assertIn("it has none", rc._unready({**row, "login": None, "notes_at": None}, self.m))
+        self.assertIsNone(rc._notes_problem(["checkpoint.md is missing evidence", "role.md has a work window Steer cannot read"]))
+        self.assertEqual(rc._notes_problem(["role.md is missing"]), "its instructions file is missing")
+        self.assertEqual(rc._notes_problem(["checkpoint.md names another role"]), "its notes file names another agent")
+        why = rc._unready({**row, "notes_problem": "its notes file is writable by group or others"}, self.m)
+        self.assertIn("cannot be used: its notes file is writable by group or others", why)
+
+
+class AllTeamsReadyTests(RestartFixture):
+    GOOD = {"ready": True, "agents": 3, "missing": [], "working": []}
+
+    def setUp(self):
+        super().setUp()
+        self.write(self.claude, T0)
+        self.registry(self.agent("ops-one"))
+        marker = self.steer / rc.BACKUP_MARKER
+        marker.touch()
+        os.utime(marker, (self.now - 60, self.now - 60))
+        self.teams = list(system_status.GATE_WORKSPACES)
+        self.answers = {team: dict(self.GOOD) for team in self.teams}
+        self.m.team_ready = lambda team: self.answers[team]
+
+    def all(self):
+        res, text = self.cli("ready", "all")
+        return res, text, rc.exit_code(res)
+
+    def test_ready_only_when_every_team_says_so(self):
+        res, text, code = self.all()
+        self.assertEqual((res["ready"], code, res["agents"], res["not_checked"]), (True, 0, 1 + 3 * len(self.teams), []))
+        self.assertIn(f"Asked {len(self.teams)} teams: {len(self.teams)} ready.", text)
+        self.answers[self.teams[0]] = {"ready": False, "agents": 2, "missing": [{"what": "lead", "why": "it is busy"}],
+                                       "working": ["lead"]}
+        res, text, code = self.all()
+        self.assertEqual((res["ready"], code), (False, 1))
+        self.assertIn("lead: it is busy", text)
+        self.assertIn("Working right now: lead (", text)
+
+    def test_a_silent_or_strange_answer_is_never_ready(self):
+        for answer in (None, {}, [], "ready", {**self.GOOD, "ready": "yes"}, {**self.GOOD, "ready": False},
+                       {**self.GOOD, "missing": [{"what": "x", "why": "y"}]}, {**self.GOOD, "agents": None},
+                       {**self.GOOD, "missing": [3]}):
+            with self.subTest(answer=answer):
+                self.answers[self.teams[-1]] = answer
+                res, text, code = self.all()
+                self.assertEqual((res["ready"], code), (False, 1))
+                self.assertIn("did not give a Ready answer", text)
+
+    def test_this_accounts_own_gap_still_counts(self):
+        (self.steer / rc.BACKUP_MARKER).unlink()
+        self.assertEqual(self.all()[2], 1)
+
+    def test_all_needs_ready_and_the_operator(self):
+        for flags, operator in ((("all",), True), (("recover", "all"), True), (("ready", "all"), False)):
+            with self.subTest(flags=flags), self.assertRaisesRegex(rc.RestartCheckError, "goes with --ready"):
+                self.cli(*flags, operator=operator)
+
+
+class RestartRescueTests(unittest.TestCase):
+    def test_help_is_asked_for_sooner_only_in_the_first_minutes_after_a_restart(self):
+        import steer_guards
+
+        for age, soon in ((0, True), (899, True), (901, False), (-5, False)):
+            with self.subTest(age=age), mock.patch.object(rc, "boot_info", lambda m: ("boot", T0 - age)):
+                self.assertIs(steer_guards._just_restarted(T0), soon)
+        with mock.patch.object(rc, "boot_info", lambda m: (None, 0.0)):
+            self.assertFalse(steer_guards._just_restarted(T0))
+
+
 class HiddenCodexTests(RestartFixture):
     """Codex 0.177.3 hides its environment, so its login folder is proven another way or stays unknown."""
     UNKNOWN = "cannot tell which saved login it uses"
@@ -320,6 +448,8 @@ class HiddenCodexTests(RestartFixture):
             os.chmod(part, 0o700)
         notes = folder / "checkpoint.md"
         notes.write_text("Task: x\n")
+        (folder / "role.md").write_text("Role: ops-steward\n")
+        os.chmod(folder / "role.md", 0o600)
         os.chmod(notes, 0o600)
         os.utime(notes, (self.now - 600, self.now - 600))
         marker = self.steer / rc.BACKUP_MARKER

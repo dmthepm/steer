@@ -87,7 +87,8 @@ class RescueFixture(GuardFixture):
         self.config = {"local_owner": steer_cli.LOCAL_OWNER, "runtime": {
             "single_user": True, "rescuers": ["recovery-agent"], "quota_dir": str(self.root / "quota")},
             "workspaces": [{"id": steer_cli.LOCAL_OWNER, "label": "Ops", "letter": "O", "orchestrator": "system-agent"}]}
-        for name, value in (("agent_states", self.hc.states), ("recovery_transport", lambda _c: self.hc.transport)):
+        for name, value in (("agent_states", self.hc.states), ("recovery_transport", lambda _c: self.hc.transport),
+                            ("_just_restarted", lambda _now: False)):
             patch = mock.patch.object(steer_guards, name, side_effect=value)
             patch.start()
             self.addCleanup(patch.stop)

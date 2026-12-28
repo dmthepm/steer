@@ -205,7 +205,8 @@ Lists each open session on this account that looks finished, heaviest first, wit
 
 ```bash
 steer restart-check --ready      # before a planned restart: Ready, or Not ready and what is missing (exit 1)
-steer restart-check              # when Steer last saved, and what it found after the last restart
+steer restart-check --ready --all  # operator: ask every team too; Ready only when all of them say so
+steer restart-check              # when Steer last saved, what it first found after the last restart, and how it is now
 steer restart-check --snapshot   # save now instead of waiting for the 15 minute save
 steer restart-check --recover    # after a restart: reopen what is safe, print the step for the rest
 ```
@@ -215,8 +216,10 @@ All four take `--json`. A workspace account can run only `--ready`, for its own 
 - **Save:** the sync tick saves each standing agent's program, login folder, open conversation and the time of its last message every 15 minutes, in `desk.db`. Terminals without `hc keep` are temporary and are not expected back.
 - **After a restart:** two minutes after the machine starts, Steer compares once. All back is one quiet Feed notice. Anything else is one Recover card naming each agent. An agent Steer cannot read is never counted as back.
 - **Codex on Linux** hides its settings. Steer names its login only when it can prove the process is your foreground Codex and it holds a conversation lock in exactly one login folder; otherwise `--ready` says it cannot tell. A Codex that has not had a prompt yet holds no lock.
+- **From saved notes:** an agent that restarts from its role notes comes back in a new conversation, and the status names it. `--ready` refuses notes that are missing, older than an hour, unsafe or too large to start from, and a terminal that is also set to reopen in place (`hc keep NAME --off`).
+- **All teams:** `--ready --all` runs each team's own `--ready` through `gate-prompt <team> --ready`. A team whose gate cannot answer is Not ready, so `steer restart-check --ready --all && sudo systemctl reboot` refuses by itself.
 - **Recover:** reopens a conversation only on its saved login, only when that copy is not older than the save and no newer copy exists elsewhere. It never closes an agent, removes a file or crosses into another account; for those it prints the step. Tapping Recover on the card does the same on the next sync, with no agent involved.
-- **Second copy:** `--ready` stays Not ready until a backup proves a copy of the history is off the machine. Have the job that makes that copy run `touch "$state_dir/offsite-backup-success"` as the operator, only after the copy has finished. Each account reads the marker in its own state folder. A marker older than 36 hours counts as old. A copy on the same machine is no proof.
+- **Second copy:** `--ready` stays Not ready until a backup proves a copy of the history is off the machine. Have the job that makes that copy run `touch "$state_dir/offsite-backup-success"` as the operator, only after the copy has finished. Only the operator account reads it; a workspace account says that the operator checks this. A marker older than 36 hours counts as old. A copy on the same machine is no proof.
 - **Doctor:** `steer doctor --phase herdr` fails `hc.recovery.<name>` when a running agent is on another login than it is set up for, or has an old copy open while a newer one exists.
 
 ## Team focus
