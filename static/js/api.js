@@ -625,7 +625,7 @@ function restoreReplyDraft(code, draft, hold) {
   const live = replyDock && replyDock.code === code ? replyDock : null;
   const cur = live ? _rdTa(live).value : _rdDraft(code);
   const both = cur.trim() ? `${cur.trimEnd()}\n\n${note}` : note;
-  if (note && !cur.includes(note) && both.length > OPERATOR_TEXT_MAX) {
+  if (note && !cur.includes(note) && operatorTextOver(both) > 0) {
     // One entry per submission (idempotency key), however often it is restored.
     const id = draft.key || note;
     if (!getCancelledFollowUpDrafts(code).some(x => (x.key || x.text) === id)) {

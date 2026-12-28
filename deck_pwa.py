@@ -1814,6 +1814,8 @@ class DeckApp:
         decoded_files, inline_notes, full_text_blobs = self._decode_dump_attachments(attachments or [])
         link_urls = desk_d.validate_attached_links(links)
         raw_text = text.strip()
+        if len(raw_text) > desk_d.MAX_OPERATOR_TEXT:
+            raise ValueError(desk_d.OPERATOR_TEXT_TOO_LONG)
         idemp_hash = (
             desk_d.compute_idempotency_request_hash(
                 "/api/dump",

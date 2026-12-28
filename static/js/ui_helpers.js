@@ -714,9 +714,14 @@ const COMPOSER_COLLAPSE_SVG = `<polyline points="4 14 10 14 10 20"/><polyline po
 // (MAX_OPERATOR_TEXT in steer_validate.py, the same for the server and the CLI).
 const OPERATOR_TEXT_MAX = 32000;
 
+/** How many characters `text` is over the limit, counted as the server does: an emoji is one, not two. */
+function operatorTextOver(text) {
+  return [...String(text || "").trim()].length - OPERATOR_TEXT_MAX;
+}
+
 /** True, with a toast, when `text` is too long to send: the caller stops and the draft stays. */
 function operatorTextTooLong(text) {
-  const over = String(text || "").trim().length - OPERATOR_TEXT_MAX;
+  const over = operatorTextOver(text);
   if (over <= 0) return false;
   toast(`Not sent: ${over.toLocaleString()} characters over the ${OPERATOR_TEXT_MAX.toLocaleString()} limit. Shorten it or send it in parts.`, null, 6000);
   return true;

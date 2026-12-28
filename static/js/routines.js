@@ -294,8 +294,8 @@ async function submitRoutineSteer(ev) {
   const inp = document.getElementById("routineSteerInput");
   if (!st || !inp || st.sending) return;
   const text = inp.value.trim();
-  if (!text || operatorTextTooLong(text)) return;
   const r = st.routine;
+  if (!text || operatorTextTooLong(routineSteerBody(r, text))) return;
   const validOwners = Array.isArray(WORKSPACE_LIST) ? WORKSPACE_LIST.map(w => w && w.id).filter(Boolean) : [];
   if (!validOwners.includes(r.owner)) {
     toast("Unknown workspace for this routine", null, 3500);

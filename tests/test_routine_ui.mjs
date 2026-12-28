@@ -485,6 +485,10 @@ test("a long steer to a playbook goes whole; past the limit nothing is sent and 
   await env.ctx.submitRoutineSteer({ preventDefault() {} });
   assert.deepEqual(sent(), []);
   assert.equal(input.value, over);
+  // The playbook's name goes out with the text, so it counts: what the server would refuse is never sent.
+  input.value = "x".repeat(31990);
+  await env.ctx.submitRoutineSteer({ preventDefault() {} });
+  assert.deepEqual(sent(), []);
   const whole = `${"long thought ".repeat(1500)}END`;
   input.value = whole;
   await env.ctx.submitRoutineSteer({ preventDefault() {} });

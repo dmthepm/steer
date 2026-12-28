@@ -2261,6 +2261,49 @@ def run_brain_dump_router(router: Callable[[Dict[str, Any]], List[Dict[str, Any]
         return [{"action": "clarify"}]
 
 
+def whole_message_routes(raw_routes: Any, text: str) -> List[Dict[str, Any]]:
+    """A classifier's answer, kept only when no word of the message gets lost in it.
+
+    One destination gets TEXT itself, never the classifier's copy. A split across workspaces stands only when its
+    slices together hold all of TEXT. Any other answer routes nothing: the operator is asked, on a card that keeps
+    the whole message. An inferred decision reply carries no text, so it never stands beside a route."""
+    entries = raw_routes if isinstance(raw_routes, list) else []
+    replies = [e for e in entries[:MAX_BRAIN_DUMP_SPLITS] if isinstance(e, dict) and e.get("action") == "reply"]
+    if replies:
+        return replies
+    routes = [e for e in entries if isinstance(e, dict) and e.get("action") == "route"
+              and router_route_owner(e) is not None and str(e.get("text") or "").strip()]
+    if not routes or len(routes) != len(entries):
+        return []
+    if not (1 < len(routes) <= MAX_BRAIN_DUMP_SPLITS and slices_cover(text, [str(e["text"]) for e in routes])):
+        if len({e["owner"] for e in routes}) != 1:
+            return []
+        routes = [{"action": "route", "owner": routes[0]["owner"], "text": text}]
+    return [] if any(credential_like(str(e["text"])) for e in routes) else routes
+
+
+def slices_cover(text: str, slices: List[str]) -> bool:
+    """True when SLICES, each found word for word in TEXT, leave out only spacing, a word's closing comma or full
+    stop, bullets, and a joining word between two thoughts ("restart the box and ship the page")."""
+    whole = " ".join(text.split())
+    held = bytearray(len(whole))
+    for piece in (" ".join(s.split()) for s in slices):
+        at = whole.find(piece)
+        while at >= 0 and held.find(0, at, at + len(piece)) < 0:
+            at = whole.find(piece, at + 1)  # said twice: this slice is the next one
+        if at < 0:
+            return False
+        held[at:at + len(piece)] = b"\1" * len(piece)
+    for word in re.finditer(r"\S+", whole):
+        left = "".join(ch for i, ch in enumerate(word.group(), word.start()) if not held[i])
+        if left == word.group():
+            if left.strip(",;.-\u2013\u2014\u2022*").lower() not in ("", "and", "also", "then"):
+                return False
+        elif left.strip(",;.") or not word.group().endswith(left):
+            return False
+    return True
+
+
 def send_attachments_to_business(owner: str, target_agent: str, files: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Send files via gate-prompt and return structured durable receipt status per file."""
     gp_bin = os.devnull if steer_paths.ISOLATE_AGENTS else shutil.which("gate-prompt") or "/usr/local/bin/gate-prompt"
@@ -6490,7 +6533,7 @@ class DeskDaemon:
         if existing is not None:
             return {"rowid": rowid, "duplicate": True, "status": existing["status"], "route_method": existing["route_method"]}
 
-        if len(text) > MAX_INBOUND_DUMP_TEXT:
+        if len(text) > MAX_OPERATOR_TEXT:
             raise ValueError(OPERATOR_TEXT_TOO_LONG)
         if parent is not None and not text.strip():
             raise ValueError("empty follow-up")
@@ -6744,30 +6787,23 @@ class DeskDaemon:
 
         validated: List[Dict[str, Any]] = []
         pending_confirm: List[Dict[str, Any]] = []
-        if isinstance(raw_routes, list):
-            for entry in raw_routes[:MAX_BRAIN_DUMP_SPLITS]:
-                if not isinstance(entry, dict):
-                    continue
-                action = entry.get("action")
-                if action == "reply":
-                    # Inferred decision replies from free-form dumps require explicit operator confirmation (never auto-approve!)
-                    code = str(entry.get("code") or "").upper()
-                    item = self._typed_open_item(code)
-                    if item is not None:
-                        pending_confirm.append({"action": "confirm_reply", "code": item["code"], "owner": item["owner"]})
-                elif action == "route":
-                    owner = router_route_owner(entry)
-                    # Require explicit non-empty routed slice; never fall back to forwarding the full unrouted dump
-                    slice_text = str(entry.get("text") or "").strip()
-                    if owner is not None and slice_text and not credential_like(slice_text):
-                        item_code = self._create_dump_delivery(
-                            owner, slice_text, rowid, now_str, next_attempt_at=next_attempt_at, undo_token=undo_token
-                        )
-                        validated.append({"action": "route", "code": item_code, "owner": owner})
+        for entry in whole_message_routes(raw_routes, text):
+            if entry["action"] == "reply":
+                # Inferred decision replies from free-form dumps require explicit operator confirmation (never auto-approve!)
+                code = str(entry.get("code") or "").upper()
+                item = self._typed_open_item(code)
+                if item is not None:
+                    pending_confirm.append({"action": "confirm_reply", "code": item["code"], "owner": item["owner"]})
+            else:
+                owner = entry["owner"]
+                item_code = self._create_dump_delivery(
+                    owner, str(entry["text"]).strip(), rowid, now_str, next_attempt_at=next_attempt_at, undo_token=undo_token
+                )
+                validated.append({"action": "route", "code": item_code, "owner": owner})
 
         routed_codes = [str(v["code"]) for v in validated if v.get("action") == "route" and v.get("code")]
 
-        if validated and not pending_confirm:
+        if validated:
             self._mark_inbound_routed(rowid, "brain_dump_llm", validated, now_str)
             out_llm: Dict[str, Any] = {
                 "rowid": rowid,
@@ -6793,7 +6829,7 @@ class DeskDaemon:
                 """,
                 (json.dumps(clarify_payload), now_str, rowid),
             )
-            clarify_code = None if validated else self._create_clarify_card_in_tx(rowid, text, now_str)
+            clarify_code = self._create_clarify_card_in_tx(rowid, text, now_str)
         out_clarify: Dict[str, Any] = {
             "rowid": rowid,
             "duplicate": False,
@@ -6804,11 +6840,6 @@ class DeskDaemon:
         }
         if clarify_code:
             out_clarify["clarify_code"] = clarify_code
-        if routed_codes:
-            out_clarify["undo_codes"] = routed_codes
-            out_clarify["undo_seconds"] = delay_sec
-            if undo_token:
-                out_clarify["undo_token"] = undo_token
         return out_clarify
 
     def _card_row(self, code_or_id: Any, owner: Optional[str] = None) -> Optional[sqlite3.Row]:
@@ -7525,27 +7556,21 @@ class DeskDaemon:
             else:
                 validated: List[Dict[str, Any]] = []
                 pending_confirm: List[Dict[str, Any]] = []
-                if isinstance(precomputed_routes, list):
-                    for entry in precomputed_routes[:MAX_BRAIN_DUMP_SPLITS]:
-                        if not isinstance(entry, dict):
-                            continue
-                        action = entry.get("action")
-                        if action == "reply":
-                            c_code = str(entry.get("code") or "").upper()
-                            item_row = self._typed_open_item(c_code)
-                            if item_row is not None:
-                                pending_confirm.append({"action": "confirm_reply", "code": item_row["code"], "owner": item_row["owner"]})
-                        elif action == "route":
-                            r_owner = router_route_owner(entry)
-                            slice_text = str(entry.get("text") or "").strip()
-                            if r_owner is not None and slice_text and not credential_like(slice_text):
-                                iid, code, eff_target = self._create_dump_delivery_in_tx(
-                                    r_owner, slice_text, rowid, now_str, next_attempt_at=next_at, undo_token=dump_undo_token,
-                                )
-                                created_dumps.append({"id": iid, "code": code, "owner": r_owner, "target_agent": eff_target})
-                                validated.append({"action": "route", "code": code, "owner": r_owner})
+                for entry in whole_message_routes(precomputed_routes, text):
+                    if entry["action"] == "reply":
+                        c_code = str(entry.get("code") or "").upper()
+                        item_row = self._typed_open_item(c_code)
+                        if item_row is not None:
+                            pending_confirm.append({"action": "confirm_reply", "code": item_row["code"], "owner": item_row["owner"]})
+                    else:
+                        r_owner = entry["owner"]
+                        iid, code, eff_target = self._create_dump_delivery_in_tx(
+                            r_owner, str(entry["text"]).strip(), rowid, now_str, next_attempt_at=next_at, undo_token=dump_undo_token,
+                        )
+                        created_dumps.append({"id": iid, "code": code, "owner": r_owner, "target_agent": eff_target})
+                        validated.append({"action": "route", "code": code, "owner": r_owner})
                 routed_codes = [str(v["code"]) for v in validated if v.get("action") == "route" and v.get("code")]
-                if validated and not pending_confirm:
+                if validated:
                     self.conn.execute(
                         "UPDATE inbound SET status = 'routed', route_method = 'brain_dump_llm', route_json = ?, routed_at = ? WHERE rowid = ?",
                         (json.dumps(validated), now_str, rowid),
@@ -7574,13 +7599,9 @@ class DeskDaemon:
                         "routes": validated,
                         "confirm_required": pending_confirm,
                     }
-                    clarify_code = None if validated else self._create_clarify_card_in_tx(rowid, text, now_str)
+                    clarify_code = self._create_clarify_card_in_tx(rowid, text, now_str)
                     if clarify_code:
                         public_res["clarify_code"] = clarify_code
-                    if routed_codes:
-                        public_res["undo_codes"] = routed_codes
-                        public_res["undo_token"] = dump_undo_token
-                        public_res["undo_seconds"] = delay_sec
 
             if staged_here:
                 img_paths = [f["path"] for f in staged_here if f["is_image"]]

@@ -1140,14 +1140,16 @@ class ClarifyCardTests(OwedFixture):
         self.assertEqual(self.inbound(), [("held", "clarify_dismissed")])
         self.assertEqual(res["rowid"], self.rows_of(card["code"])[0])
 
-    def test_partly_routed_message_gets_no_routing_card(self) -> None:
+    def test_a_message_the_router_only_partly_places_is_asked_about_whole(self) -> None:
         other = self.ask("Open decision")
         self.routes = [{"action": "route", "owner": "product", "text": "ship the banner"},
                        {"action": "reply", "code": other}]
-        res = self.d.submit_pwa_dump(text="ship the banner and yes to the open one")
-        self.assertEqual(res["status"], "needs_clarify")
-        self.assertNotIn("clarify_code", res)
-        self.assertEqual([i["code"] for i in self.d.open_items()], [other])
+        text = "ship the banner and yes to the open one"
+        res = self.d.submit_pwa_dump(text=text)
+        self.assertEqual((res["status"], res["routes"]), ("needs_clarify", []))
+        self.assertEqual([c["code"] for c in res["confirm_required"]], [other], "a guessed reply is never applied")
+        self.assertEqual(sorted(i["code"] for i in self.d.open_items()), sorted([other, res["clarify_code"]]))
+        self.assertIn(text, next(i["body"] for i in self.d.open_items() if i["code"] == res["clarify_code"]))
         self.assertEqual(self.d.backfill_clarify_cards(), [])
 
 

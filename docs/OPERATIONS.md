@@ -34,7 +34,10 @@ An explicit router command receives a JSON object on stdin with `text` and an
 `owners` map of workspace descriptions. Within 30 seconds it must write a JSON
 array, or an object containing a `routes` array. Each route uses
 `{"action":"route","owner":"ops","text":"..."}`; a `clarify` action requests
-clarification instead. Failed custom commands retain that clarification behavior
+clarification instead. No answer can lose text: a single destination gets the
+original message, and a split stands only when its `text` slices, copied word for
+word, hold the whole message. Otherwise Steer asks which workspace it is for, on a
+card that keeps all of it. Failed custom commands retain that clarification behavior
 and log their exit code; command output and message text stay out of logs.
 
 ## Native usage and Playbooks

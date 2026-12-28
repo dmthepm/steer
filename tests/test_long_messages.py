@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import base64
+import itertools
 import random
 import re
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -119,9 +121,15 @@ class RoundTripTests(unittest.TestCase):
         timer = patch("deck_pwa.threading.Timer")
         timer.start()
         self.addCleanup(timer.stop)
-        d = desk_d.DeskDaemon(self.db)
+        d = desk_d.DeskDaemon(self.db, transport=self.transport)
         self.addCleanup(d.close)
         self.d = d
+        self.rowids = itertools.count(100)
+
+    def pick(self, code: str, owner: str) -> str:
+        """The tap on a "Which workspace?" card that sends the message to OWNER."""
+        option = next(o for o in self.app.get_item(code)["options"] if o["label"].lower().startswith(owner))
+        return f"{option['key']}: {option['label']}"
 
     def card(self, **extra):
         return self.d.create_item(owner="product", target_agent="product-orchestrator", kind="question",
@@ -171,11 +179,95 @@ class RoundTripTests(unittest.TestCase):
         text = words(LIMIT)
         res = self.app.submit_dump(text)
         self.assertEqual((res["status"], seen), ("needs_clarify", [text]))
-        options = self.app.get_item(res["clarify_code"])["options"]
-        pick = next(o for o in options if o["label"].lower().startswith("product"))
-        self.app.decide(res["clarify_code"], "option", f"{pick['key']}: {pick['label']}")
+        self.app.decide(res["clarify_code"], "option", self.pick(res["clarify_code"], "product"))
         self.d.drain_deliveries()
         self.assert_delivered_whole(text, "product")
+
+    def through_both_paths(self, routes, text):
+        """TEXT with a router that answers ROUTES: (path, result, {owner: dump body}) for a web dump and a text."""
+        self.app.brain_dump_router = self.d.brain_dump_router = lambda _payload: routes
+        for path, send in (("web", lambda: self.app.submit_dump(text)),
+                           ("text", lambda: self.d.ingest_inbound(rowid=next(self.rowids), text=text))):
+            self.transport.sent.clear()
+            res = send()
+            yield path, res, {r["owner"]: self.app.get_item(r["code"])["body"] for r in res["routes"]}
+
+    def test_one_destination_gets_the_message_itself_not_the_routers_copy(self) -> None:
+        text = words(LIMIT)
+        for name, routes in (
+            ("a prefix", [{"action": "route", "owner": "product", "text": text[:4000]}]),
+            ("a paraphrase", [{"action": "route", "owner": "product", "text": "Summary of a long thought."}]),
+            ("two short slices", [{"action": "route", "owner": "product", "text": text[:900]},
+                                  {"action": "route", "owner": "product", "text": text[900:4000]}]),
+        ):
+            for path, res, bodies in self.through_both_paths(routes, text):
+                with self.subTest(router=name, path=path):
+                    self.assertEqual((res["status"], res["route_method"]), ("routed", "brain_dump_llm"))
+                    self.assertEqual(bodies, {"product": text})
+                    self.d.drain_deliveries()
+                    self.assert_delivered_whole(text, "product")
+
+    def test_a_split_stands_only_when_it_holds_every_word(self) -> None:
+        a, b, c = words(15_000, seed=1), words(12_000, seed=2), words(4_000, seed=3)
+        text = f"{a}\n\n{b}\n{c}"
+        ops, product = ({"action": "route", "owner": o} for o in ("ops", "product"))
+        whole = [{**ops, "text": a}, {**product, "text": f"{b} {c}"}]
+        for path, res, bodies in self.through_both_paths(whole, text):
+            with self.subTest(router="whole", path=path):
+                self.assertEqual(res["status"], "routed")
+                self.assertEqual(bodies, {"ops": a, "product": f"{b} {c}"})
+                self.d.drain_deliveries()
+        for name, routes in (
+            ("the end is missing", [{**ops, "text": a}, {**product, "text": b}]),
+            ("prefixes only", [{**ops, "text": a[:2000]}, {**product, "text": b[:2000]}]),
+            ("a word was changed", [{**ops, "text": a}, {**product, "text": f"{b} {c[:-5]}other"}]),
+            ("one team is unknown", [{**ops, "text": a}, {"action": "route", "owner": "nobody", "text": f"{b} {c}"}]),
+            ("one entry is not a route", [{**ops, "text": a}, "product"]),
+            ("too many slices", [{**(ops if n % 2 else product), "text": w} for n, w in enumerate(text.split())]),
+            ("a guessed reply", [{**ops, "text": a}, {"action": "reply", "code": self.card()}]),
+        ):
+            for path, res, bodies in self.through_both_paths(routes, text):
+                with self.subTest(router=name, path=path):
+                    self.assertEqual((res["status"], bodies, self.transport.sent), ("needs_clarify", {}, []))
+                    self.app.decide(res["clarify_code"], "option", self.pick(res["clarify_code"], "product"))
+                    self.d.drain_deliveries()
+                    self.assert_delivered_whole(text, "product")
+
+    def test_what_a_split_may_leave_out(self) -> None:
+        for text, slices, ok in (
+            ("restart the box and ship the page", ["restart the box", "ship the page"], True),
+            ("- restart the box.\n- ship the page", ["ship the page", "restart the box"], True),
+            ("call Sam, call Sam", ["call Sam", "call Sam"], True),
+            ("call Sam, call Sam", ["call Sam", "call"], False),
+            ("restart the box, not the page", ["restart the box", "the page"], False),
+            ("is it up? ship it", ["is it up", "ship it"], False),
+            ("set it to -5 now", ["set it to", "5 now"], False),
+            ("raise it 3.5 today", ["raise it 3", "5 today"], False),
+            ("sandbox it", ["s", "box it"], False),
+            ("ship the page", ["ship the page", "and tell Sam"], False),
+        ):
+            with self.subTest(text=text, slices=slices):
+                self.assertIs(desk_d.slices_cover(text, slices), ok)
+        started = time.monotonic()
+        for text, slices in (("a " * 16_000, ["a"] * 8), ("a " * 16_000, [("a " * 8_000).strip()] * 8), ("ab" * 16_000, ["ab" * 7_999 + "c"] * 8)):
+            desk_d.slices_cover(text, slices)
+        self.assertLess(time.monotonic() - started, 3, "a repetitive message cannot stall the send")
+
+    def test_the_limit_is_the_operators_own_text_on_every_way_in(self) -> None:
+        code = self.card()
+        self.app.decide(code, "steer", "go")
+        note = [{"name": "notes.md", "data_b64": base64.b64encode(b"short note").decode()}]
+        for ch in ("x", "\U0001f44d"):
+            for kwargs in ({}, {"owner": "product"}, {"owner": "product", "attachments": note},
+                           {"owner": "product", "parent_code": code}):
+                with self.subTest(ch=ch, kwargs=sorted(kwargs)):
+                    before = self.d.conn.execute("SELECT COUNT(*) FROM inbound").fetchone()[0]
+                    with self.assertRaisesRegex(ValueError, "over 32,000 characters"):
+                        self.app.submit_dump(ch * (LIMIT + 1), **kwargs)
+                    self.assertEqual(self.d.conn.execute("SELECT COUNT(*) FROM inbound").fetchone()[0], before)
+                    self.assertEqual(self.app.submit_dump(ch * LIMIT, **kwargs)["status"], "routed")
+        with self.assertRaisesRegex(ValueError, "over 32,000 characters"):
+            self.d.ingest_inbound(rowid=8, text="x" * (LIMIT + 1))
 
     def test_over_the_limit_is_refused_with_nothing_stored(self) -> None:
         code = self.card()

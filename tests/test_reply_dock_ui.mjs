@@ -1051,3 +1051,18 @@ test("a long reply is not a keepalive request: browsers refuse those over 64 KB,
     assert.deepEqual(server.decisions.map((d) => d.note), [note]);
   }
 });
+
+test("the limit counts characters as the server does: an emoji is one", async () => {
+  const server = fakeServer([REV2]);
+  const { ctx, doc, deck, log, docks, trigger } = load({ items: [REV2], server });
+  doc.tap(trigger(deck, "PS2", "reply"));
+  const ta = docks()[0].querySelector("textarea");
+  type(ta, "\u{1F44D}".repeat(32001));
+  await ctx.submitReplyDock({ preventDefault() {} });
+  assert.equal(server.posts.length, 0);
+  assert.match(log.toasts.at(-1).msg, /^Not sent: 1 characters over/);
+  const whole = "\u{1F44D}".repeat(32000);
+  type(ta, whole);
+  await ctx.submitReplyDock({ preventDefault() {} });
+  assert.deepEqual(server.decisions.map((d) => d.note), [whole]);
+});
