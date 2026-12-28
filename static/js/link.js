@@ -186,19 +186,29 @@ async function saveOutagePage(url) {
   if (next === outagePage) return;
   outagePage = next;
   if (typeof caches === "undefined") return;
+  // The sign-out fence. The check comes after the last wait before the write: a write already sent goes to the cache
+  // the purge deletes, and a later one never starts.
+  const live = outageFence();
   try {
     const cache = await caches.open(NAV_CACHE);
+    if (!live()) return;
     if (next) await cache.put(OUTAGE_PAGE_KEY, new Response(JSON.stringify({ url: next }), { headers: { "Content-Type": "application/json" } }));
     else await cache.delete(OUTAGE_PAGE_KEY);
   } catch (_) {}
 }
 
+function outageFence() {
+  const gen = offlineAuthGeneration, epoch = steerAuthEpoch();
+  return () => !steerSignedOut && gen === offlineAuthGeneration && epoch === steerAuthEpoch();
+}
+
 async function loadOutagePage() {
   if (typeof caches === "undefined") return;
+  const live = outageFence();
   try {
     const res = await (await caches.open(NAV_CACHE)).match(OUTAGE_PAGE_KEY);
     const saved = res ? String((await res.json()).url || "") : "";
-    if (!saved || outagePage !== null) return;
+    if (!saved || outagePage !== null || !live()) return;
     outagePage = saved;
     renderOfflineStrip();
   } catch (_) {}

@@ -748,7 +748,7 @@ def care(cfg: Dict[str, Any], *, transport: Transport = default_transport, now: 
     path = cfg["state_path"].with_name("outage-alerts.json")
     old = load_state(path)
     t = now()
-    subs = read_local_subscriptions(cfg["state_dir"] / "desk.db")
+    subs = read_local_subscriptions(cfg["state_dir"] / "desk.db", strict=True)
     digest = subscriptions_digest(subs)
     checked = old.get("checked_at")
     recent = type(checked) in (int, float) and 0 <= t - checked < CARE_INTERVAL_SEC
@@ -766,9 +766,9 @@ def care(cfg: Dict[str, Any], *, transport: Transport = default_transport, now: 
     resynced = False
     if opted_in and subs and report["worker"] and (changed or lost):
         try:
-            resynced = sync_subscriptions(cfg, transport=transport, quiet=True) == EXIT_OK
+            resynced = _post_subscriptions(cfg, subs, transport=transport)[0] == 200
         except (ConfigError, *TRANSPORT_ERRORS, ValueError):
-            pass
+            log("subscription sync failed")
         if resynced:
             report = build_status(cfg, transport=transport, now=now)
     problems = list(report["problems"])
@@ -787,29 +787,30 @@ def care(cfg: Dict[str, Any], *, transport: Transport = default_transport, now: 
     return True
 
 
-def read_local_subscriptions(db_path: Path) -> list:
+def read_local_subscriptions(db_path: Path, *, strict: bool = False) -> list:
+    """This host's phones, newest first. strict: a failed read raises instead of looking like an empty list."""
     conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
     try:
         rows = conn.execute(
             "SELECT endpoint, p256dh, auth FROM push_subs ORDER BY created_at DESC LIMIT ?", (MAX_SYNC_SUBSCRIPTIONS,)
         ).fetchall()
     except sqlite3.Error:
+        if strict:
+            raise
         rows = []
     finally:
         conn.close()
     return [{"endpoint": e, "p256dh": p, "auth": a} for e, p, a in rows]
 
 
-def sync_subscriptions(cfg: Dict[str, Any], *, transport: Transport = default_transport, quiet: bool = False) -> int:
-    """Send this host's push subscriptions to the Worker. The operator's first run is the consent; quiet is the
-    later upkeep by care()."""
+def _post_subscriptions(cfg: Dict[str, Any], subs: list, *, transport: Transport) -> Tuple[int, Dict[str, Any]]:
+    """Replace the Worker's phones with exactly this list."""
     admin = read_private_file(cfg["admin_token_file"])
     if len(admin) < MIN_SECRET_CHARS:
         raise ConfigError(f"admin token must be at least {MIN_SECRET_CHARS} characters")
     key_id = local_vapid_fingerprint(cfg["state_dir"])
     if not key_id:
         raise ConfigError("vapid.json not found; enable push in Steer first")
-    subs = read_local_subscriptions(cfg["state_dir"] / "desk.db")
     body = json.dumps({"vapid_key_id": key_id, "subscriptions": subs}, separators=(",", ":")).encode("utf-8")
     req = urllib.request.Request(
         cfg["url"] + "/admin/subscriptions",
@@ -821,12 +822,17 @@ def sync_subscriptions(cfg: Dict[str, Any], *, transport: Transport = default_tr
             "Authorization": f"Bearer {admin}",
         },
     )
-    status, resp = transport(req, POST_TIMEOUT_SEC)
+    return transport(req, POST_TIMEOUT_SEC)
+
+
+def sync_subscriptions(cfg: Dict[str, Any], *, transport: Transport = default_transport) -> int:
+    """Explicit operator action (cloud-push consent): send this host's push subscriptions to the Worker."""
+    subs = read_local_subscriptions(cfg["state_dir"] / "desk.db")
+    status, resp = _post_subscriptions(cfg, subs, transport=transport)
     if status == 200:
-        if not quiet:
-            path = cfg["state_path"].with_name("outage-alerts.json")
-            write_private_json(path, {**load_state(path), "opted_in": True, "synced_digest": subscriptions_digest(subs), "synced_at": time.time()})
-            print(f"synced {resp.get('active_subscriptions')} subscription(s); Worker VAPID {resp.get('vapid_fingerprint')}")
+        path = cfg["state_path"].with_name("outage-alerts.json")
+        write_private_json(path, {**load_state(path), "opted_in": True, "synced_digest": subscriptions_digest(subs), "synced_at": time.time()})
+        print(f"synced {resp.get('active_subscriptions')} subscription(s); Worker VAPID {resp.get('vapid_fingerprint')}")
         return EXIT_OK
     log(f"subscription sync failed: HTTP {status} {resp.get('error', '')}".rstrip())
     return EXIT_AUTH if status in (401, 403, 409) else EXIT_NETWORK

@@ -6,6 +6,7 @@ const MAX_MEDIA_CACHE_ENTRIES = 30;
 const NAV_KEY = "/__pending_nav__";
 const OUTAGE_PAGE_KEY = "/__outage_page__";
 const OUTAGE_TAG = "steer-watchdog-";
+const OUTAGE_OPEN = "/?outage=1"; // an outage alert opens this; answered below, without the network
 const CARD_CODE_RE = /^[A-Z]{1,3}[1-9][0-9]{0,4}$/;
 const KEEP_CACHES = new Set([SHELL_CACHE, MEDIA_CACHE, NAV_CACHE]);
 
@@ -316,6 +317,12 @@ self.addEventListener("fetch", e => {
     return;
   }
 
+  if (pathname + url.search === OUTAGE_OPEN && req.mode === "navigate") {
+    // Signed out, or no page yet: Steer itself.
+    e.respondWith(activePurgePromise.then(savedOutagePage).then(page => (page ? outageStep(page) : Response.redirect(new URL("/", self.location.origin).href, 302))));
+    return;
+  }
+
   const fastKey = fastShellKey(url);
   if (fastKey) {
     respondFromShell(e, req, fastKey, reqGen);
@@ -409,20 +416,34 @@ async function savedOutagePage() {
   try {
     const res = await (await caches.open(NAV_CACHE)).match(OUTAGE_PAGE_KEY);
     const url = new URL(res ? (await res.json()).url : "");
-    return url.protocol === "https:" && /^\/s\/[A-Za-z0-9_-]{43}$/.test(url.pathname) && !url.search && !url.username ? url.href : "";
+    return url.protocol === "https:" && /^\/s\/[A-Za-z0-9_-]{43}$/.test(url.pathname) && !url.search && !url.hash && !url.username && !url.password ? url.href : "";
   } catch (_) {
     return "";
   }
 }
 
+/** Steer's own step to the outage page: it moves on by itself, and offers both ways if the phone does not. */
+function outageStep(url) {
+  return new Response(`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="1;url=${url}"><title>What happened?</title>
+<style>:root{color-scheme:light dark}body{font:17px/1.5 system-ui,sans-serif;max-width:32rem;margin:0 auto;padding:3rem 1.25rem}a{display:block;padding:.75rem 0}</style></head>
+<body><h1>Opening the outage page</h1><a href="${url}">See what happened</a><a href="/">Open Steer</a></body></html>`, {
+    headers: {
+      "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    },
+  });
+}
+
 self.addEventListener("notificationclick", e => {
   e.notification.close();
   if (String(e.notification.tag || "").startsWith(OUTAGE_TAG)) {
-    // Home may be dark, so this page lives elsewhere. If it cannot open, Steer's own offline view does.
+    // Never openWindow() the outage page itself: another site's page answers null whether or not it opened. This
+    // address is Steer's own, so null or an error means nothing opened, and Steer's offline view opens instead.
     e.waitUntil(savedOutagePage()
-      .then(url => (url ? self.clients.openWindow(url).then(() => true) : false))
-      .catch(() => false)
-      .then(opened => opened || self.clients.openWindow("/")));
+      .then(url => (url ? self.clients.openWindow(OUTAGE_OPEN) : null))
+      .catch(() => null)
+      .then(client => client || self.clients.openWindow("/")));
     return;
   }
   const rawUrl = (e.notification.data && e.notification.data.url) || "/";

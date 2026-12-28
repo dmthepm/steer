@@ -145,8 +145,8 @@ is dark, the Worker must hold the same private key your home Steer uses. Anyone 
 secrets can therefore send notifications to your phone that look exactly like Steer's own alerts, and can see
 when your host goes quiet. They cannot read cards, inject decisions, or reach your home network.
 Steer's service worker treats push data as display text only: a tap opens `/` or a same-origin
-`/?card=CODE`, or for an outage alert the page address Steer itself saved while you were signed in, never a URL
-taken from the push. Deleting the Worker does **not** revoke a stolen key.
+`/?card=CODE`, or for an outage alert its own `/?outage=1`, which the service worker answers by moving on to
+the page address Steer itself saved while you were signed in, never a URL taken from the push. Deleting the Worker does **not** revoke a stolen key.
 
 **Cloud push is a separate, explicit consent.** Nothing is sent to Cloudflare until you run
 `--sync-subscriptions`. Agreeing to watchdog alerts is not agreeing to any cloud mailbox; there is none.

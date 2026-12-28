@@ -692,6 +692,34 @@ class DoctorAndAdminTests(unittest.TestCase):
         self.assertEqual(state["problem_checks"], 1)
         self.assertEqual(self._care(T0 + 600, (200, self._worker_status()))[1]["problem_checks"], 2)
 
+    def test_upkeep_sends_the_very_list_it_checked(self) -> None:
+        self._phones("mine")
+        phones, sent = wh.read_local_subscriptions(self.sd / "desk.db"), []
+
+        def transport(req, timeout):
+            if req.data is None:
+                return 200, self._worker_status(last_cron_at=T0)
+            sent.append(json.loads(req.data)["subscriptions"])
+            return 200, {"ok": True, "active_subscriptions": 1}
+
+        # The last phone goes, or the database fails, between the check and the send.
+        for later in ([], sqlite3.OperationalError("locked")):
+            (self.sd / "outage-alerts.json").unlink(missing_ok=True)
+            sent.clear()
+            with mock.patch.object(wh, "read_local_subscriptions", side_effect=[phones, later]) as reads:
+                wh.care(self.cfg, transport=transport, now=lambda: T0)
+            self.assertEqual((sent, reads.call_count), ([phones], 1))
+            self.assertEqual(json.loads((self.sd / "outage-alerts.json").read_text())["synced_digest"], wh.subscriptions_digest(phones))
+
+    def test_a_failed_read_of_the_phones_sends_and_records_nothing(self) -> None:
+        (self.sd / "desk.db").write_bytes(b"not a database" * 100)
+        tr = FakeTransport()
+        with self.assertRaises(sqlite3.Error):
+            wh.care(self.cfg, transport=tr, now=lambda: T0)
+        self.assertEqual(tr.requests, [])
+        self.assertFalse((self.sd / "outage-alerts.json").exists())
+        self.assertEqual(wh.read_local_subscriptions(self.sd / "desk.db"), [], "the operator's own command keeps its behaviour")
+
     def test_a_worker_that_lost_the_same_phone_gets_it_back_once_a_day(self) -> None:
         self._phones("mine")
         ok, gone = (200, {"ok": True, "active_subscriptions": 1}), (200, self._worker_status(active_subscriptions=0))
