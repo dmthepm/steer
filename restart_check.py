@@ -288,6 +288,17 @@ def _notes_problem(problems: List[str]) -> Optional[str]:
     return None
 
 
+def _was_agent(term: Row, role: Optional[Row], m: Machine) -> bool:
+    """Whether this terminal is meant to run an agent, also when only a shell is left in it: its start command, its
+    place on the start list or a saved agent session says so, and so does a name someone gave a shell that is kept."""
+    try:
+        if role is not None or hr.expected_identity(term, None, m.home)[0] or (term.get("resume") or {}).get("words"):
+            return True
+        return bool(term.get("name")) and hr._exe_name(m.proc_root, term["pid"]) in hr.SHELLS
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return True
+
+
 def _agent_row(term: Row, role: Optional[Row], hook: Dict[str, Any], m: Machine) -> Row:
     """One terminal of this account: what it runs, on which login, with which conversation open."""
     name = str(term.get("name") or term.get("address") or "")
@@ -298,7 +309,7 @@ def _agent_row(term: Row, role: Optional[Row], hook: Dict[str, Any], m: Machine)
                 "kept": term.get("keep") is True, "boot_opens": None,
                 "labels": {str(k): str(v) for k, v in labels.items() if k != "herdr.seen"},
                 "notes": bool(role) and role.get("steer_checkpoint_boot") is True, "notes_at": None, "notes_problem": None,
-                "signed_out": False, "notes_only": bool(role) and role.get("keep") is False}
+                "signed_out": False, "agent": _was_agent(term, role, m), "notes_only": bool(role) and role.get("keep") is False}
     if row["notes"]:
         saved = role_contract.read_role(role_contract.roles_root(m.home, m.environ), name, m.uid)
         row.update(notes_at=saved["mtime"], notes_problem=_notes_problem(saved["problems"]))
@@ -564,6 +575,14 @@ def _ago(seconds: float) -> str:
 
 
 def _unready(r: Row, m: Machine) -> Optional[str]:
+    if r["state"] == "unknown":
+        return "Steer cannot read what runs in it"
+    if r["state"] not in ("running", "asking"):
+        return ("its agent is not running, only its terminal is open. Start it again, or if it is no longer needed, "
+                f"turn off reopening with: hc keep {r['name']} --off" if r["kept"] and not r["boot"] else
+                "its agent is not running, only its terminal is open; start it again")
+    if r.get("signed_out"):
+        return SIGNED_OUT
     if r["notes"]:  # judged first: these need no login or conversation to be found again
         if r["notes_at"] is None:
             return "it restarts from its notes, and it has none that can be read"
@@ -594,13 +613,23 @@ def _unready(r: Row, m: Machine) -> Optional[str]:
 
 
 def readiness(rows: Dict[str, Row], m: Machine, *, operator: bool = True) -> Row:
-    """Ready only when every agent on this account can come back as it is and a second copy of the history is proven
-    to be off the machine. Agents on other accounts are listed as not checked, never as ready. The proof of the second
+    """Ready only when every agent this account should have is here and can come back as it is, and a second copy of
+    the history is proven to be off the machine. Should have: everyone on the start list, plus every kept agent. An
+    account with none is not ready either, because then nothing shows that Steer saw its agents. Agents on other accounts are listed as not checked, never as ready. The proof of the second
     copy is the operator's file, so a workspace account says who checks it instead of reporting a gap it cannot see."""
-    mine = {k: r for k, r in standing(rows).items() if r["account"] == "own"}
-    missing = [{"what": r["name"], "why": why} for r in mine.values() for why in [_unready(r, m)] if why]
-    missing += [{"what": r["name"], "why": "Steer cannot read what runs in it"} for r in rows.values()
-                if r["account"] == "own" and r["state"] == "unknown" and (r["kept"] or r["boot"])]
+    start_list = hr.boot_list(m.home)
+    own = {k: r for k, r in rows.items() if r["account"] == "own"}
+    due = {k: r for k, r in own.items() if k in (start_list or ()) or r["boot"]
+           or r["kept"] and (r["agent"] or r["state"] in ("running", "asking", "unknown"))}
+    mine = standing(due)
+    missing = [{"what": r["name"], "why": why} for r in due.values() for why in [_unready(r, m)] if why]
+    missing += [{"what": name, "why": "it should start with this machine, but it is not running now"}
+                for name in sorted((start_list or set()) - set(own))]
+    if start_list is None:
+        missing.append({"what": "Start list", "why": "Steer cannot read which agents should start with this machine "
+                        "(~/.config/herdr-core/boot.json)"})
+    elif not mine and not missing:
+        missing.append({"what": "Agents", "why": "Steer found none on this account that would come back"})
     at = backup_time(m)
     backup = "operator" if not operator else "not checked" if at is None else "ok" if m.clock() - at <= BACKUP_FRESH else "old"
     if backup == "not checked":
@@ -616,16 +645,31 @@ def readiness(rows: Dict[str, Row], m: Machine, *, operator: bool = True) -> Row
 
 
 def _ask_team(team: str) -> Any:
-    """One team's own `restart-check --ready`, through its gate: the parsed answer, or None when it did not give one."""
+    """One team's own `restart-check --ready`, through its gate: the result it gave, or None when it gave none."""
     import system_status
 
     gate = shutil.which("gate-prompt") or "/usr/local/bin/gate-prompt"
     try:
         out = subprocess.run([gate, team, "--ready"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                              timeout=TEAM_READY_SECONDS, env=system_status._clean_env())
-        return json.loads(out.stdout)["result"] if out.returncode == 0 else None
+        reply = json.loads(out.stdout) if out.returncode == 0 else None
+        return reply["result"] if isinstance(reply, dict) and not reply.get("error") else None
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         return None
+
+
+def _check_answer(answer: Any) -> None:
+    """ValueError unless this is exactly the answer a team's gate gives, and it agrees with itself."""
+    if not isinstance(answer, dict) or answer.get("type") != "restart_ready":
+        raise ValueError("not a Ready answer")
+    ready, agents, missing, working = (answer.get(k) for k in ("ready", "agents", "missing", "working"))
+    if type(ready) is not bool or type(agents) is not int or agents < 0 or type(missing) is not list or type(working) is not list:
+        raise ValueError("a field of the wrong kind")
+    if not all(isinstance(w, str) for w in working) or not all(
+            isinstance(g, dict) and isinstance(g.get("what"), str) and isinstance(g.get("why"), str) for g in missing):
+        raise ValueError("a row of the wrong kind")
+    if ready is bool(missing) or ready and not agents:
+        raise ValueError("an answer that contradicts itself")
 
 
 def readiness_all(own: Row, m: Machine) -> Row:
@@ -640,10 +684,9 @@ def readiness_all(own: Row, m: Machine) -> Row:
     for team, answer in zip(teams, answers):
         label = system_status.TEAM_LABELS.get(team, team)
         try:
-            gaps = [{"what": f"{label}, {g['what']}", "why": str(g["why"])} for g in answer["missing"]]
-            count, busy, ready = int(answer["agents"]), [f"{w} ({label})" for w in answer["working"]], answer["ready"]
-            if type(ready) is not bool or ready is bool(gaps):
-                raise ValueError("an answer that contradicts itself")
+            _check_answer(answer)
+            gaps = [{"what": f"{label}, {g['what']}", "why": g["why"]} for g in answer["missing"]]
+            count, busy, ready = answer["agents"], [f"{w} ({label})" for w in answer["working"]], answer["ready"]
         except (KeyError, TypeError, ValueError):
             gaps, count, busy, ready = [{"what": label, "why": "did not give a Ready answer"}], 0, [], False
         missing += gaps

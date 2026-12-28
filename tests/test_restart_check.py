@@ -356,7 +356,7 @@ class RestartLessonTests(RestartFixture):
         self.assertPlain(text + rc.result_card([row, fresh, other])["context"])
 
     def test_notes_that_cannot_be_trusted_are_not_ready(self):
-        row = {"login": str(self.claude), "notes": True, "notes_at": self.now, "notes_problem": None, "kept": False}
+        row = {"state": "running", "login": str(self.claude), "notes": True, "notes_at": self.now, "notes_problem": None, "kept": False}
         self.assertIsNone(rc._unready(row, self.m))
         both = rc._unready({**row, "name": "ops-pm", "kept": True, "notes_only": True}, self.m)
         self.assertIn("hc keep ops-pm --off", both)
@@ -371,7 +371,7 @@ class RestartLessonTests(RestartFixture):
 
 
 class AllTeamsReadyTests(RestartFixture):
-    GOOD = {"ready": True, "agents": 3, "missing": [], "working": []}
+    GOOD = {"type": "restart_ready", "ready": True, "agents": 3, "missing": [], "working": []}
 
     def setUp(self):
         super().setUp()
@@ -392,7 +392,7 @@ class AllTeamsReadyTests(RestartFixture):
         res, text, code = self.all()
         self.assertEqual((res["ready"], code, res["agents"], res["not_checked"]), (True, 0, 1 + 3 * len(self.teams), []))
         self.assertIn(f"Asked {len(self.teams)} teams: {len(self.teams)} ready.", text)
-        self.answers[self.teams[0]] = {"ready": False, "agents": 2, "missing": [{"what": "lead", "why": "it is busy"}],
+        self.answers[self.teams[0]] = {**self.GOOD, "ready": False, "agents": 2, "missing": [{"what": "lead", "why": "it is busy"}],
                                        "working": ["lead"]}
         res, text, code = self.all()
         self.assertEqual((res["ready"], code), (False, 1))
@@ -402,7 +402,12 @@ class AllTeamsReadyTests(RestartFixture):
     def test_a_silent_or_strange_answer_is_never_ready(self):
         for answer in (None, {}, [], "ready", {**self.GOOD, "ready": "yes"}, {**self.GOOD, "ready": False},
                        {**self.GOOD, "missing": [{"what": "x", "why": "y"}]}, {**self.GOOD, "agents": None},
-                       {**self.GOOD, "missing": [3]}):
+                       {**self.GOOD, "missing": [3]}, {k: v for k, v in self.GOOD.items() if k != "type"},
+                       {**self.GOOD, "type": "agent_list"}, {**self.GOOD, "agents": 0}, {**self.GOOD, "agents": -1},
+                       {**self.GOOD, "agents": True}, {**self.GOOD, "agents": 3.0}, {**self.GOOD, "agents": "3"},
+                       {**self.GOOD, "missing": {}}, {**self.GOOD, "missing": ""}, {**self.GOOD, "working": {}},
+                       {**self.GOOD, "working": None}, {**self.GOOD, "working": [1]},
+                       {**self.GOOD, "ready": False, "missing": [{"what": 1, "why": "y"}]}):
             with self.subTest(answer=answer):
                 self.answers[self.teams[-1]] = answer
                 res, text, code = self.all()
@@ -417,6 +422,124 @@ class AllTeamsReadyTests(RestartFixture):
         for flags, operator in ((("all",), True), (("recover", "all"), True), (("ready", "all"), False)):
             with self.subTest(flags=flags), self.assertRaisesRegex(rc.RestartCheckError, "goes with --ready"):
                 self.cli(*flags, operator=operator)
+
+
+    def test_the_whole_command_stops_a_restart_unless_every_real_answer_is_ready(self):
+        """From the command itself, through a stand-in gate program, to the exit status a shell's && reads."""
+        self.m.team_ready = None
+        good = json.dumps({"id": 1, "result": self.GOOD})
+        tool = self.home / "fixture-gate"
+        answers = self.home / "answers"
+        answers.mkdir()
+        tool.write_text(f'#!/bin/sh\n[ "$2" = --ready ] && [ $# = 2 ] || exit 9\ncat "{answers}/$1"\n'
+                        f'exit "$(cat "{answers}/$1.rc" 2>/dev/null || echo 0)"\n')
+        tool.chmod(0o700)
+
+        def code():
+            out = io.StringIO()
+            with mock.patch.object(rc, "Machine", lambda: self.m), \
+                    mock.patch.object(rc.shutil, "which", lambda name: str(tool)), \
+                    mock.patch.object(steer_cli, "_import_local_desk_d", lambda: SimpleNamespace(DEFAULT_DB=self.db)), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                return steer_cli.main(["restart-check", "--ready", "--all"]), out.getvalue()
+
+        for team in self.teams:
+            (answers / team).write_text(good)
+        self.assertEqual(code()[0], 0, code()[1])
+        last = answers / self.teams[-1]
+        gap = {**self.GOOD, "ready": False, "missing": [{"what": "lead", "why": "is signed out"}]}
+        for reply in ({"id": 1, "result": gap}, {"id": 1, "error": {"code": "denied"}}, {"error": "x", "result": self.GOOD},
+                      {"result": {**self.GOOD, "agents": 0}}, [self.GOOD], {}, None):
+            with self.subTest(reply=reply):
+                last.write_text(json.dumps(reply))
+                self.assertEqual(code()[0], 1)
+        last.write_text(good)
+        (answers / f"{self.teams[-1]}.rc").write_text("1")  # a good answer from a program that failed
+        self.assertEqual(code()[0], 1)
+
+
+class ExpectedAgentTests(RestartFixture):
+    """Ready starts from who should be here, not from who happens to be running."""
+
+    def setUp(self):
+        super().setUp()
+        self.write(self.claude, T0)
+
+    def boot_file(self, text, mode=0o600):
+        folder = self.home / ".config/herdr-core"
+        folder.mkdir(parents=True, exist_ok=True)
+        for part in (folder.parent, folder):
+            part.chmod(0o700)
+        (folder / "boot.json").write_text(text if isinstance(text, str) else json.dumps({"roles": text}))
+        (folder / "boot.json").chmod(mode)
+
+    def verdict(self):
+        """The same answer for a workspace account and for the operator with a proven second copy."""
+        marker = self.steer / rc.BACKUP_MARKER
+        marker.touch()
+        os.utime(marker, (self.now - 60, self.now - 60))
+        res, text = self.cli("ready", operator=False)
+        mine = self.cli("ready")[0]
+        self.assertEqual((mine["ready"], mine["missing"]), (res["ready"], res["missing"]))
+        self.assertEqual(rc.exit_code(res), 0 if res["ready"] else 1)
+        return res["ready"], text
+
+    def test_no_agents_at_all_is_not_ready(self):
+        self.registry()
+        ready, text = self.verdict()
+        self.assertFalse(ready)
+        self.assertIn("found none on this account", text)
+
+    def test_a_signed_out_agent_is_not_ready(self):
+        blocked = {"state": "blocked", "app": "claude"}
+        self.registry({**self.agent("ops-one"), "status": {**blocked, "kind": "auth"}})
+        ready, text = self.verdict()
+        self.assertFalse(ready)
+        self.assertIn("ops-one: is signed out", text)
+        self.registry({**self.agent("ops-one"), "status": {**blocked, "kind": "question"}})
+        self.assertTrue(self.verdict()[0])  # waiting for an answer is not a gap
+
+    def test_a_kept_agent_that_fell_back_to_a_shell_is_not_ready(self):
+        self.registry(self.agent("ops-one"), self.shell("ops-two"))
+        ready, text = self.verdict()
+        self.assertFalse(ready)
+        self.assertIn("ops-two: its agent is not running", text)
+        self.assertIn("hc keep ops-two --off", text)
+
+    def test_a_kept_tab_that_never_held_an_agent_does_not_block(self):
+        self.registry(self.agent("ops-one"), {**self.shell(""), "name": None})
+        self.assertTrue(self.verdict()[0])
+
+    def test_everyone_on_the_start_list_must_be_here(self):
+        role = {"name": "ops-one", "enabled": True, "keep": True, "argv": ["claude"]}
+        self.boot_file([role, {**role, "name": "ops-two"}, {**role, "name": "ops-off", "enabled": False}])
+        self.registry(self.agent("ops-one"))
+        ready, text = self.verdict()
+        self.assertFalse(ready)
+        self.assertIn("ops-two: it should start with this machine, but it is not running now", text)
+        self.assertNotIn("ops-off", text)
+        self.registry(self.agent("ops-one"), {**self.shell("ops-two"), "keep": False})
+        ready, text = self.verdict()
+        self.assertFalse(ready)
+        self.assertIn("ops-two: its agent is not running", text)
+        self.registry(self.agent("ops-one"), {**self.agent("ops-two"), "state": "finished"})
+        self.assertFalse(self.verdict()[0])
+        self.registry(self.agent("ops-one"), self.agent("ops-two"))
+        self.assertTrue(self.verdict()[0])
+
+    def test_a_start_list_that_cannot_be_read_is_not_an_empty_one(self):
+        role = {"name": "ops-one", "argv": ["claude"]}
+        self.registry(self.agent("ops-one"))
+        self.assertTrue(self.verdict()[0])  # an account without a start list has only its kept agents
+        for text, mode in (("{", 0o600), ("[]", 0o600), ('{"roles": {}}', 0o600), ([3], 0o600), ([{"argv": []}], 0o600),
+                           ([role, role], 0o600), ([{**role, "enabled": "no"}], 0o600), ([role], 0o666)):
+            with self.subTest(text=text, mode=oct(mode)):
+                self.boot_file(text, mode)
+                ready, shown = self.verdict()
+                self.assertFalse(ready)
+                self.assertIn("Start list: Steer cannot read", shown)
+        self.boot_file([role])
+        self.assertTrue(self.verdict()[0])
 
 
 class RestartRescueTests(unittest.TestCase):

@@ -1062,6 +1062,33 @@ def boot_roles(home: Path) -> Dict[str, Dict[str, Any]]:
         os.close(fd)
 
 
+def boot_list(home: Path) -> Optional[set[str]]:
+    """The names hc-boot starts on this account: empty without a manifest, None when there is one that cannot be read
+    or that hc-boot would refuse. boot_roles calls both of those empty, so a check that must not guess uses this."""
+    try:
+        fd = os.open(home, _DIR)
+        try:
+            dfd = _walk(fd, ".config/herdr-core", os.getuid(), create=False)
+        finally:
+            os.close(fd)
+        if dfd is None:
+            return set()
+        try:
+            raw = _read(dfd, "boot.json", "~/.config/herdr-core/boot.json", os.getuid())
+        finally:
+            os.close(dfd)
+        if raw is None:
+            return set()
+        roles = json.loads(raw.decode("utf-8"))["roles"]
+        names = [r["name"] for r in roles]
+        if not isinstance(roles, list) or len(set(names)) != len(names) or not all(
+                isinstance(r["name"], str) and r["name"] and type(r.get("enabled", True)) is bool for r in roles):
+            return None
+        return {r["name"] for r in roles if r.get("enabled", True)}
+    except Exception:  # noqa: BLE001  (SetupError, OSError, JSON and shape errors)
+        return None
+
+
 def boot_role_names(home: Path) -> set[str]:
     return set(boot_roles(home))
 
