@@ -1,6 +1,6 @@
 // One reply dock for every card (reply_dock.js): Steer… / Reply on an open card (Home deck or Card Detail) and
 // Follow-up on a closed card raise ONE .composer-dock with Quick-Steer chips above the shared pill, drafts kept per
-// card code, the 6s Undo, and the same keyboard lift as Home. The legacy inline steer / follow-up boxes are gone.
+// card code, the 12s Undo, and the same keyboard lift as Home. The legacy inline steer / follow-up boxes are gone.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -146,7 +146,7 @@ function load({ postDump, items = [OPEN, NOTICE], server = null } = {}) {
     ownerName: (o) => labels[o] || o,
     allItems: items.slice(), parkedActionItems: [], snoozedItems: [], waitingItems: [], activeDetailItem: null, activeDetailCode: null,
     viewEpoch: 1, activeOwner: "all", sortDir: "newest", lastSystemData: {},
-    CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/, DUMP_SUBJECT_SENTINEL: "operator-dump", UNDO_WINDOW_MS: 6000, UNDO_WINDOW_SECONDS: 6,
+    CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/, DUMP_SUBJECT_SENTINEL: "operator-dump", UNDO_WINDOW_MS: 12000, UNDO_WINDOW_SECONDS: 12,
     LOCAL_OWNER: "ops", selectedDumpOwner: "", DRAFT_KEY: "steer_draft",
   };
   vm.createContext(ctx);
@@ -312,7 +312,7 @@ test("Esc, × and a second tap close the Home dock and bring the dump dock back;
   assert.equal(docks().length, 0, "a second tap on the owning trigger closes");
 });
 
-test("drafts persist per card code: × keeps text, reopen restores it, Send clears it and steers with the 6s Undo", async () => {
+test("drafts persist per card code: × keeps text, reopen restores it, Send clears it and steers with the 12s Undo", async () => {
   const { ctx, doc, deck, log, store, st, docks, trigger } = load();
   doc.tap(trigger(deck, "PS1", "steer"));
   type(docks()[0].querySelector("textarea"), "Go with Redis but cap memory");
@@ -451,7 +451,7 @@ test("single dock with >_ System: the cross-card composer replaces the reply doc
   assert.equal(vm.runInContext("ctxComposer", ctx), null);
 });
 
-test("closed card Follow-up: same dock in Detail, posts parent_code, clears, 6s Undo, guard released when the POST settles", async () => {
+test("closed card Follow-up: same dock in Detail, posts parent_code, clears, 12s Undo, guard released when the POST settles", async () => {
   let settle;
   const pending = new Promise((r) => { settle = r; });
   const sent = [];
@@ -478,11 +478,11 @@ test("closed card Follow-up: same dock in Detail, posts parent_code, clears, 6s 
   await run;
   assert.equal(vm.runInContext("replyBusy.has('PS3')", ctx), false, "released as soon as the POST settles");
   assert.equal(log.loads, 1, "the refresh is fired, not awaited (the never-settling loadState did not block)");
-  assert.deepEqual(JSON.parse(JSON.stringify(sent[0].payload)), { owner: "product", parent_code: "PS3", text: "Also bump the TTL", delay_seconds: 6 });
+  assert.deepEqual(JSON.parse(JSON.stringify(sent[0].payload)), { owner: "product", parent_code: "PS3", text: "Also bump the TTL", delay_seconds: 12 });
   assert.equal(store.has("steer_reply_draft:PS3"), false, "Send clears the draft");
   assert.equal(docks().length, 0);
   assert.equal(log.undos.length, 1);
-  assert.equal(log.undos[0].ms, 6000);
+  assert.equal(log.undos[0].ms, 12000);
   assert.equal(log.reopened.length, 1);
   assert.deepEqual(log.reopened, ["PS3"], "a routed follow-up reopens the card on its Thread");
 });

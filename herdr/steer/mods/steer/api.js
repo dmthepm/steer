@@ -16,6 +16,9 @@ export class SteerApiError extends Error {
   }
 }
 
+/** Seconds the desk holds an undoable write; undo.js shows the Undo bar for exactly as long. */
+export const UNDO_WINDOW_SECONDS = 12;
+
 const DECK_REV_RE = /^[0-9a-f]{16}$/;
 const OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 // Same references the server accepts (system_status.valid_routine_ref, steer_presets.PRESET_SPECS ids).
@@ -252,14 +255,14 @@ export function createClient({ url, token = null }) {
       return requestJson({ baseUrl, token, method: "POST", path: "/api/appearance/icon/clear", body: {} });
     },
 
-    // Thought Dump (and Detail follow-ups with parentCode). delay_seconds opens the 6s undo window.
+    // Thought Dump (and Detail follow-ups with parentCode). delay_seconds opens the 12s undo window.
     // Attachments use the PWA wire shape: attachments: [{ name, mime, data_b64 }].
     // contextRef ({ kind, id } from the tapped Live tile / alert / slot / card) rides along as
     // context_ref; anything that does not validate against steer_core's registry is dropped.
-    dump({ text, owner = "", links = [], parentCode = "", delaySeconds = 6, attachments = [], contextRef = null }) {
+    dump({ text, owner = "", links = [], parentCode = "", delaySeconds = UNDO_WINDOW_SECONDS, attachments = [], contextRef = null }) {
       const payload = {
         text: String(text || ""),
-        delay_seconds: clampInt(delaySeconds, 0, 30, 6),
+        delay_seconds: clampInt(delaySeconds, 0, 30, UNDO_WINDOW_SECONDS),
       };
       if (owner) payload.owner = String(owner);  // the workspace exactly as the card or the selector holds it
       const cleanLinks = (Array.isArray(links) ? links : []).map((u) => String(u || "").trim()).filter(Boolean);
@@ -281,7 +284,7 @@ export function createClient({ url, token = null }) {
       return requestJson({ baseUrl, token, method: "POST", path: one ? `/api/deliveries/${cleanId}/${act}` : `/api/deliveries/${act}`, body: {} });
     },
 
-    /** Inverse of a Dismiss inside its 6s window (the server checks the token and the window). */
+    /** Inverse of a Dismiss inside its 12s window (the server checks the token and the window). */
     undismissDeliveries({ ids, undoToken = "" }) {
       const list = (Array.isArray(ids) ? ids : [ids]).map((x) => String(x || "")).filter((x) => DELIVERY_ID_RE.test(x));
       if (!list.length) return Promise.reject(new SteerApiError("Nothing to undo.", { status: 400 }));
@@ -350,14 +353,14 @@ export function createClient({ url, token = null }) {
     // Attachments and links ride on steer replies only (server rule), in the PWA wire shape.
     // intent / targetProvider: the tap's decision intent and a review's target family (server-validated allowlists).
     decide({
-      code, decision, note = "", delaySeconds = 6, expectedRevision = null, idempotencyKey = null, attachments = [], links = [],
+      code, decision, note = "", delaySeconds = UNDO_WINDOW_SECONDS, expectedRevision = null, idempotencyKey = null, attachments = [], links = [],
       intent = "", targetProvider = "",
     }) {
       const payload = {
         code: String(code || "").trim(),
         decision: String(decision || "").trim(),
         note: String(note || ""),
-        delay_seconds: Number.isFinite(Number(delaySeconds)) ? Math.max(0, Math.round(Number(delaySeconds))) : 6,
+        delay_seconds: Number.isFinite(Number(delaySeconds)) ? Math.max(0, Math.round(Number(delaySeconds))) : UNDO_WINDOW_SECONDS,
       };
       if (Number.isInteger(expectedRevision) && expectedRevision >= 1) {
         payload.expected_revision = expectedRevision;

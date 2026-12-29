@@ -2,7 +2,7 @@
 //
 //   Agents  — one card per workspace (core agentsCards): its team row (system.js renderTeamRow: status, quiet
 //             duration, inline operator priority, agents) and, inside the same card, its requests in flight
-//             (All | Working | Acked filter, clean status, reply callout, Nudge with 6s deferred Undo, Hide).
+//             (All | Working | Acked filter, clean status, reply callout, Nudge with 12s deferred Undo, Hide).
 //             Paused waits gather in one Waiting card; an alert shows as one line that opens Machine.
 //   You     — Later: parked My Actions (cobalt rail, To deck) + Snoozed cards (Wake).
 //             History: Workspace ledger: GET /api/recent?group=thread&window=today|week|all (q= searches all

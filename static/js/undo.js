@@ -1,5 +1,5 @@
-/* ---- HS128: one 6-second Undo bar for every Steer action ---- */
-const UNDO_WINDOW_SECONDS = 6;
+/* ---- HS128: one 12-second Undo bar for every Steer action ---- */
+const UNDO_WINDOW_SECONDS = 12;
 const UNDO_WINDOW_MS = UNDO_WINDOW_SECONDS * 1000;
 
 let _activeUndoSeq = 0;
@@ -14,7 +14,7 @@ function cancelActiveUndoToast() {
   _flushNote();
 }
 
-/** The one-line top Undo bar with a 6s countdown, built via createElement + textContent (XSS-safe).
+/** The one-line top Undo bar with a 12s countdown, built via createElement + textContent (XSS-safe).
  * A newer undoable action replaces it; any earlier server-side timer still finishes normally. */
 function showUndoToast(summary, onUndo, durationMs = UNDO_WINDOW_MS, actionLabel = "Undo", extra = {}) {
   const el = document.getElementById("toast");
@@ -107,7 +107,7 @@ function showUndoToast(summary, onUndo, durationMs = UNDO_WINDOW_MS, actionLabel
 
 /* ---- D213 / D496: deferred-commit Undo, the one helper for every "nothing sent yet" action ----
  * For actions the server cannot take back (a nudge or Catch me up reaches an agent at once), nothing is
- * sent during the 6s window: Undo cancels locally, otherwise onCommit runs exactly once. Switching apps
+ * sent during the 12s window: Undo cancels locally, otherwise onCommit runs exactly once. Switching apps
  * preserves the wall-clock deadline. The sign-in it was made under is checked again right before dispatch
  * and handed to onCommit as live(): after a change there is no send, no Undo and no result, only onDrop.
  */

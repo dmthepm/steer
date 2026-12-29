@@ -77,7 +77,7 @@ function loadPwa({ detail = null, detailStatus = 200, workspaces = WORKSPACES } 
     isFetchNetworkError: () => false,
     loadState: async () => {},
     _syncBodyOverflow() {},
-    UNDO_WINDOW_SECONDS: 6, UNDO_WINDOW_MS: 6000,
+    UNDO_WINDOW_SECONDS: 12, UNDO_WINDOW_MS: 12000,
     fetch: async (url, opts = {}) => {
       fetches.push({ url, opts });
       if (String(url).startsWith("/api/routine/")) {
@@ -296,7 +296,7 @@ test("quick chips prefill only; explicit submit posts to /api/dump with owner + 
   const body = JSON.parse(posts[0].opts.body);
   assert.equal(body.owner, "ops");
   assert.equal(body.text, "Routine release-notes (release-notes-draft): Run it once now and tell me what it found.");
-  assert.equal(body.delay_seconds, 6);
+  assert.equal(body.delay_seconds, 12);
   assert.deepEqual(body.attachments, []);
   assert.equal(env.undoToasts[0].msg, "Sent to Ops ✓");
   assert.equal(input.value, "", "input clears after send");

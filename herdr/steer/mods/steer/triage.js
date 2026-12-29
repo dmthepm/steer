@@ -1,10 +1,12 @@
-// Keyboard-first triage for the focused Steer view. steer_core.triageCommandForKey maps keys
-// to commands (ignored while a text field is open); this module routes each command to the
-// view's existing handlers so shortcuts and buttons always do exactly the same thing.
+// Keyboard triage for the focused Steer view. steer_core.triageCommandForKey maps bare keys to
+// commands that move, open, look or undo (ignored while a text field is open), never to one that
+// changes a card. This module routes each command to the view's existing handlers so shortcuts and
+// buttons always do exactly the same thing.
 //
 // Two entry points share one router: on_key_down (handleTriageKey) and the optional keys.json
 // `mod:steer` section, whose `steer.<name>` actions arrive through nextCommand()
-// (handleTriageNamed). A key that reaches both within one moment runs once.
+// (handleTriageNamed), where the operator may bind any command to a modifier chord. A key that
+// reaches both within one moment runs once.
 
 import { enterCodingMode, syncAgentPeek, toggleTerminalPeek } from "./mission.js";
 import { isAlertItem, sortOptions, triageCommandForKey } from "./steer_core.js";
@@ -50,13 +52,6 @@ const NAMED = Object.freeze(Object.assign(Object.create(null), {
 export function isLightboxKey(rawKey, { inTextInput = false, modifiers = null } = {}) {
   const key = String(rawKey ?? "").toLowerCase();
   if (inTextInput || (key !== "space" && key !== " ")) return false;
-  return !(modifiers && (modifiers.control || modifiers.platform || modifiers.alt || modifiers.ctrl || modifiers.meta || modifiers.shift));
-}
-
-/** `x` hands off the active card to the pinned terminal (no modifiers, no text field open). */
-export function isHandoffKey(rawKey, { inTextInput = false, modifiers = null } = {}) {
-  const key = String(rawKey ?? "").toLowerCase();
-  if (inTextInput || key !== "x") return false;
   return !(modifiers && (modifiers.control || modifiers.platform || modifiers.alt || modifiers.ctrl || modifiers.meta || modifiers.shift));
 }
 
@@ -200,9 +195,7 @@ export function handleTriageKey(v, e, cx) {
   const inTextInput = v.isTextEntryOpen();
   const cmd = isLightboxKey(key, { inTextInput, modifiers })
     ? { cmd: "lightbox" }
-    : isHandoffKey(key, { inTextInput, modifiers })
-      ? { cmd: "handoff" }
-      : triageCommandForKey(key, { inTextInput, modifiers });
+    : triageCommandForKey(key, { inTextInput, modifiers });
   if (!cmd) return false;
   const now = Date.now();
   if (recentlyRan(v, cmd, now, "key")) return true;

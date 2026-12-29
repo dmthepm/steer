@@ -134,7 +134,7 @@ function submitBalanceDownvote() {
   // Hidden here at once; the server keeps it hidden on every device and after reloads.
   balanceSuppressed.add(cardId);
   if (isFamilyCardShown()) renderEmptyFamilyCard(true, true);
-  // D496: waits in the shared 6s Undo window (undo.js); Undo puts the card back unsent.
+  // D496: waits in the shared 12s Undo window (undo.js); Undo puts the card back unsent.
   const back = () => { balanceSuppressed.delete(cardId); if (isFamilyCardShown()) renderEmptyFamilyCard(true, true); };
   scheduleUndoable("Card hidden", { onUndo: back, onCommit: async live => {
     const result = await postBalanceVote({ card_id: cardId, vote: "down", reason, note });

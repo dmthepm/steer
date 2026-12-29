@@ -1546,7 +1546,7 @@ test("V04-12. 1-Click 'Do in <pinned>' card handoff + x shortcut: strict allowli
   assert.match(h.notifyCalls.at(-1).body, /Sent HS289 → Orchestrator/);
   assert.match(texts(byId(mod.render(cx), "detail-handoff-HS289")), /Sent ✓/);
 
-  // 4. Decision Detail shows `Send to Orchestrator` AND `x` triage shortcut triggers handoff.
+  // 4. Decision Detail shows `Send to Orchestrator`; a bare `x` sends nothing, the named keys.json command does.
   h.execCalls = [];
   h.execHandler = async () => ({ code: 0, stdout: "", stderr: "" });
   mod.openDetail("D10", cx);
@@ -1556,7 +1556,10 @@ test("V04-12. 1-Click 'Do in <pinned>' card handoff + x shortcut: strict allowli
   assert.ok(decBtn, "Decision Detail shows Send to <pinned> button");
   assert.match(texts(decBtn), /Send to Orchestrator/);
 
-  assert.equal(triage.handleTriageKey(mod, { key: "x" }, cx), true, "x key triggers card handoff");
+  assert.equal(triage.handleTriageKey(mod, { key: "x" }, cx), false, "a bare x never hands a card off");
+  await cx.flush();
+  assert.equal(h.execCalls.length, 0);
+  assert.equal(triage.handleTriageNamed(mod, "handoff", cx), true, "steer.handoff still works for a bound chord");
   await cx.flush();
   assert.equal(h.execCalls.length, 1);
   assert.equal(h.execCalls[0].args.at(-1), "Review Steer card D10 (run steer show D10 --remote and help me with it).");
@@ -2112,7 +2115,7 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
   assert.ok(teamsBtn);
   assert.match(texts(teamsBtn), /Ask System to set up/);
 
-  // One pipe: POST /api/dump with owner = the System id and the fixed registry prompt, 6s Undo.
+  // One pipe: POST /api/dump with owner = the System id and the fixed registry prompt, 12s Undo.
   const pinnedBefore = mod.pinnedTerminal ? { ...mod.pinnedTerminal } : null;
   h.runCalls = [];
   tileBtns[0].handlers.click({}, cx);
@@ -2120,7 +2123,7 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
   assert.equal(mod.handlePromptAction({ kind: "tile", id: "disk-0" }, cx), false, "a double tap sends once");
   await cx.flush();
   assert.equal(h.execCalls.length, 0, "no hc send: the pinned terminal stays for card handoff only");
-  assert.deepEqual(dumps().map((c) => c.body), [{ text: core.auditFixPrompt("tile", "disk-0"), delay_seconds: 6, owner: "ops" }]);
+  assert.deepEqual(dumps().map((c) => c.body), [{ text: core.auditFixPrompt("tile", "disk-0"), delay_seconds: 12, owner: "ops" }]);
   assert.equal(mod.promptBusyKeys.size, 0, "the guard is released once the POST settles");
   assert.equal(mod.undoEntry?.kind, "dump");
   assert.equal(mod.undoEntry?.label, "Asked System");
@@ -2291,7 +2294,7 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
 const cards = await import(path.join(MOD_DIR, "cards.js"));
 const undoMod = await import(path.join(MOD_DIR, "undo.js"));
 
-test("V04-17. Fleet tap anything: alert / vitals / setup slot open Quick Dump with a context; stuck deliveries Retry · Dismiss (6s Undo) · Ask", async () => {
+test("V04-17. Fleet tap anything: alert / vitals / setup slot open Quick Dump with a context; stuck deliveries Retry · Dismiss (12s Undo) · Ask", async () => {
   h.reset();
   setStage("triage");
   const WS = [{ id: "ops", label: "System", kind: "system" }, { id: "product", label: "Product", kind: "workspace" }];
@@ -2352,7 +2355,7 @@ test("V04-17. Fleet tap anything: alert / vitals / setup slot open Quick Dump wi
   assert.equal(mod.system.deliveryBusy.size, 0);
   assert.equal(mod.handleDeliveryAction("retry", "41; rm", cx), false, "ids are digits only");
 
-  // Dismiss: 6s Undo that undismisses with the server's token.
+  // Dismiss: 12s Undo that undismisses with the server's token.
   mod.handleDeliveryAction("dismiss", "43", cx);
   await cx.flush();
   assert.equal(posts().at(-1).path, "/api/deliveries/43/dismiss");
@@ -2395,7 +2398,7 @@ test("V04-17. Fleet tap anything: alert / vitals / setup slot open Quick Dump wi
   await mod.close(cx);
 });
 
-test("V04-18. Quick Dump with a context: ↳ line, registry starters (send with context_ref + 6s Undo / fill), × keeps text; Detail >_", async () => {
+test("V04-18. Quick Dump with a context: ↳ line, registry starters (send with context_ref + 12s Undo / fill), × keeps text; Detail >_", async () => {
   h.reset();
   const WS = [{ id: "ops", label: "System", kind: "system" }, { id: "product", label: "Product", kind: "workspace" }];
   const props = { context_kind: "tile", context_id: "swap", context_label: "Swap 100% · Host", context_level: "crit", owner: "ops" };
@@ -2411,11 +2414,11 @@ test("V04-18. Quick Dump with a context: ↳ line, registry starters (send with 
   assert.equal(texts(byId(tree, "dump-ctx-label")), "Swap 100% · Host");
   assert.deepEqual(core.contextStarters("tile", "swap", "crit").map((c) => c.label), [0, 1, 2].map((i) => texts(byId(tree, `dump-ctx-starter-${i}`))));
 
-  // A plain starter sends its registry prompt with context_ref and the 6s Undo; it never touches the draft.
+  // A plain starter sends its registry prompt with context_ref and the 12s Undo; it never touches the draft.
   dc.text.state.set_value("half-typed");
   click(tree, "dump-ctx-starter-0", cx);
   await cx.flush();
-  assert.deepEqual(dumps().at(-1).body, { text: core.auditFixPrompt("tile", "swap"), delay_seconds: 6, owner: "ops", context_ref: { kind: "tile", id: "swap" } });
+  assert.deepEqual(dumps().at(-1).body, { text: core.auditFixPrompt("tile", "swap"), delay_seconds: 12, owner: "ops", context_ref: { kind: "tile", id: "swap" } });
   assert.equal(dc.starterBusy.size, 0, "starter guard released");
   assert.equal(mod.undoEntry?.kind, "dump");
   assert.equal(mod.undoEntry?.label, "Asked System");
@@ -2573,7 +2576,7 @@ test("V04-19. Review escalation parity: shaped chips, Stress-test with intent + 
   const reviews = d.calls.filter((c) => c.method === "POST" && c.path === "/api/decide");
   assert.equal(reviews.length, 1, "one send in flight");
   assert.deepEqual(reviews[0].body, {
-    code: "PS2", decision: "steer", note: "check the rollback path", delay_seconds: 6, intent: "stress_test", target_provider: "all",
+    code: "PS2", decision: "steer", note: "check the rollback path", delay_seconds: 12, intent: "stress_test", target_provider: "all",
   });
   assert.equal(d.mod.undoEntry.label, "Stress-test from all 3…");
   assert.equal(dc.value(), "");
@@ -2722,7 +2725,7 @@ test('Needs you: desktop accordion, named audit vs bulk, overflow and incident d
   click(composerTree, 'dump-ctx-starter-0', composer.cx);
   await composer.cx.flush();
   assert.deepEqual(composer.calls.filter(c => c.path === '/api/dump').at(-1).body, {
-    text: core.auditFixPrompt('needs', 'disk-root'), delay_seconds: 6, owner: 'ops',
+    text: core.auditFixPrompt('needs', 'disk-root'), delay_seconds: 12, owner: 'ops',
     context_ref: { kind: 'needs', id: 'disk-root' },
   });
   assert.equal(composer.mod.undoEntry?.kind, 'dump');
@@ -2841,5 +2844,91 @@ test("V04-22. Compact drill-in deduplicates card code and places >_ terminal but
   assert.equal(byId(wideTree, "mission-compact-back-bar"), null, "no compact back bar in wide split view");
   assert.ok(byId(byId(wideTree, "detail-body"), "steer-detail-sys"), "wide split view keeps >_ button in detail-body");
   assert.match(texts(byId(wideTree, "detail-body")), /PS792/, "wide split view keeps card code in detail-body");
+  await mod.close(cx);
+});
+
+test("V04-STRAY. A stray bare key never changes a card; keys.json commands still do, and navigation still works", async () => {
+  const card = (code, kind, extra = {}) => ({ code, kind, owner: "ops", subject: `Card ${code}`, body: "Body", created_at: isoAgo(1000), ...extra });
+  const cards = [
+    card("D1", "question", { options: ["A", "B", "C"].map((key) => ({ key, label: `Pick ${key}` })) }),
+    card("D2", "question"), card("A3", "action"), card("N4", "notice"),
+    card("L5", "notice", { alert_key: "sentry:WEB-1", alert_meta: { severity: "urgent" } }),
+  ];
+  const named = { D1: ["option_a", "option_2"], D2: ["yes", "no"], A3: ["done", "park", "snooze", "fix", "handoff"], N4: ["ack"], L5: ["ack"] };
+  const boot = async (item) => {
+    h.reset();
+    setStage("triage");
+    h.agentsList = [{ address: "t2", tab_name: "Orchestrator", status: "idle", space: "s0" }];
+    h.focusedState = { terminal: "t2", space: "s0" };
+    h.execHandler = async () => ({ code: 0, stdout: "", stderr: "" });
+    const { mod, cx, calls } = await bootMod("mission", { config: { workspaces: [{ id: "ops", label: "Ops" }] }, items: [item] });
+    const changed = () => calls.filter((c) => c.method !== "GET").length + h.execCalls.length
+      + [mod.busyCode, mod.snoozeOpenCode, mod.fixOpenCode, mod.undoEntry].filter(Boolean).length;
+    return { mod, cx, calls, changed };
+  };
+  for (const item of cards) {
+    for (const open of [false, true]) {
+      const { mod, cx, changed } = await boot(item);
+      if (open) mod.openDetail(item.code, cx);
+      await cx.flush();
+      for (const key of [..."abcABC123456789yndgpsfxYNDGPSFX0"]) {
+        for (const modifiers of [undefined, { shift: true }]) {
+          mod.lastTriage = null;
+          assert.equal(triage.handleTriageKey(mod, { key, modifiers }, cx), false, `${item.code}: ${key} is not a shortcut`);
+          assert.equal(changed(), 0, `${item.code}: ${key} changed something`);
+        }
+      }
+      await cx.flush();
+      assert.equal(changed(), 0, `${item.code}: nothing was sent afterwards either`);
+      await mod.close(cx);
+    }
+    for (const name of named[item.code]) {
+      const { mod, cx, changed } = await boot(item);
+      assert.equal(triage.handleTriageNamed(mod, name, cx), true, `steer.${name} on ${item.code}`);
+      await cx.flush();
+      assert.ok(changed() > 0, `steer.${name} still acts on ${item.code}`);
+      await mod.close(cx);
+    }
+  }
+  // Moving, opening and opening the reply box send nothing; u needs a live Undo bar.
+  const { mod, cx, calls } = await boot(cards[0]);
+  const press = (key, modifiers) => { mod.lastTriage = null; return triage.handleTriageKey(mod, { key, modifiers }, cx); };
+  assert.equal(press("u"), false, "no Undo bar: u does nothing");
+  for (const key of ["j", "k", "ArrowDown", "ArrowUp", "Tab", "t"]) assert.equal(press(key), true, key);
+  mod.detailCode = null;
+  assert.equal(press("Enter"), true, "Enter opens the card");
+  await cx.flush();
+  assert.equal(mod.detailCode, "D1");
+  assert.equal(press("r"), true);
+  assert.equal(mod.replyOpenCode, "D1");
+  assert.equal(press("Escape"), true, "Escape leaves the reply box");
+  await cx.flush();
+  assert.deepEqual(calls.filter((c) => c.method !== "GET"), []);
+  mod.showUndo(undoMod.makeUndoEntry("park", { code: "A3", parked: true, label: "Saved" }), cx);
+  assert.equal(press("u"), true, "u undoes while the bar shows");
+  await cx.flush();
+  assert.deepEqual(calls.filter((c) => c.method !== "GET").map((c) => [c.path, c.body]), [["/api/item/A3/park", { parked: false }]]);
+  await mod.close(cx);
+});
+
+test("V04-UNDO12. One 12s Undo window: panel, phone, CSS, design tokens and the seconds the desk is asked to hold", async () => {
+  const api = await import(path.join(MOD_DIR, "api.js"));
+  const root = path.join(STEER_ROOT, "..", "..");
+  const read = (p) => fs.readFileSync(path.join(root, p), "utf8");
+  assert.deepEqual([undoMod.UNDO_WINDOW_SECONDS, undoMod.UNDO_WINDOW_MS, api.UNDO_WINDOW_SECONDS], [12, 12000, 12]);
+  assert.match(read("shared/design-tokens.json"), /"undoWindowMs": 12000\b/);
+  assert.match(read("static/js/undo.js"), /^const UNDO_WINDOW_SECONDS = 12;$/m);
+  assert.match(read("static/css/components.css"), /var\(--undo-ms, 12000ms\)/);
+  assert.match(read("desk_d.py"), /^DELIVERY_UNDO_SECONDS = 12$/m);
+  for (const f of [...fs.readdirSync(MOD_DIR).filter((n) => n.endsWith(".js")).map((n) => path.join(MOD_DIR, n)),
+    ...fs.readdirSync(path.join(root, "static/js")).map((n) => path.join(root, "static/js", n))]) {
+    assert.doesNotMatch(fs.readFileSync(f, "utf8"), /delaySeconds: \d|delay_seconds: [1-9]/, `${path.basename(f)}: use UNDO_WINDOW_SECONDS`);
+  }
+  h.reset();
+  const { mod, cx, calls } = await bootMod("mission", { config: { workspaces: [{ id: "ops", label: "Ops" }] }, items: [
+    { code: "A3", kind: "action", owner: "ops", subject: "Do it", body: "Body", created_at: isoAgo(1000) }] });
+  mod.handleDecide({ code: "A3", kind: "action", owner: "ops" }, "done", "", cx);
+  await cx.flush();
+  assert.equal(calls.find((c) => c.path === "/api/decide").body.delay_seconds, 12);
   await mod.close(cx);
 });

@@ -166,7 +166,7 @@ function renderWaitingList() {
   }
 }
 
-/* D213: Nudge goes through the 6s deferred Undo; the POST is sent only when the window closes. */
+/* D213: Nudge goes through the 12s deferred Undo; the POST is sent only when the window closes. */
 function _paintNudgeButtons(code, nudged) {
   const btns = document.querySelectorAll ? document.querySelectorAll(`[data-nudge-code="${String(code).replace(/["\\]/g, "")}"]`) : [];
   for (const b of btns) {

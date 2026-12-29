@@ -1,13 +1,13 @@
 // Live › Needs you: "N messages couldn't be delivered" expands in place.
 //
 // Each stuck message reads team · age, its subject, and a plain reason, with 1-tap Retry and Dismiss
-// (6s Undo). The foot holds Retry all · Dismiss all. A message that has failed twice or more also gets
+// (12s Undo). The foot holds Retry all · Dismiss all. A message that has failed twice or more also gets
 // `Ask System…`, which raises the contextual composer with { kind: "outbox", id }. Retry / Dismiss act in
 // place (one obvious verb), so they never open the composer behind them.
 //
 // The list comes from /api/system held_deliveries[] (bounded, no prompt text). Per-delivery in-flight keys
 // map to the token of the one action holding them and are released the moment the POST settles.
-// D496: a Retry waits in the shared 6s Undo window (undo.js). Its ids, frozen at the tap, are hidden by id
+// D496: a Retry waits in the shared 12s Undo window (undo.js). Its ids, frozen at the tap, are hidden by id
 // (stuckPending) through every poll; Undo or a failure un-hides them against whatever the latest read shows.
 
 const stuckBusy = new Map();

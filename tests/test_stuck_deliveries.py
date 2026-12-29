@@ -188,7 +188,7 @@ class StuckDeliveryOpsTests(unittest.TestCase):
     def test_retry_all_with_ids_resends_only_those_still_stuck(self) -> None:
         """Security D496 #4: Retry all retries the rows the operator saw at the tap, never one that got stuck later."""
         seen_a, seen_b = _seed(self.d, "held"), _seed(self.d, "failed")
-        later = _seed(self.d, "held")  # got stuck during the 6s Undo window
+        later = _seed(self.d, "held")  # got stuck during the 12s Undo window
         done = _seed(self.d, "delivered")
         res = self.d.retry_all_deliveries([seen_a, seen_b, done, 999999])
         self.assertEqual(res, {"ok": True, "count": 2})
@@ -207,7 +207,7 @@ class StuckDeliveryOpsTests(unittest.TestCase):
         did = _seed(self.d, "failed", attempts=2)
         res = self.d.dismiss_delivery(did)
         self.assertEqual(_status(self.d, did), "dismissed")
-        self.assertEqual(res["undo_seconds"], 6)
+        self.assertEqual(res["undo_seconds"], 12)
         with self.assertRaises(desk_d.UndoConflictError):
             self.d.undismiss_deliveries([did], "wrong-token")
         self.assertEqual(self.d.undismiss_deliveries([did], res["undo_token"])["restored"], 1)
@@ -240,7 +240,7 @@ class StuckDeliveryOpsTests(unittest.TestCase):
         expired = _seed(self.d, "failed", prompt=desk_d.EXPIRED_PROMPT_TEXT)
         self.assertEqual(self.d.retry_all_deliveries()["count"], 2)
         self.assertEqual((_status(self.d, a), _status(self.d, b), _status(self.d, expired)), ("queued", "queued", "failed"))
-        self.assertEqual(self.d.dismiss_all_deliveries(), {"ok": True, "count": 1, "ids": [expired], "undo_seconds": 6,
+        self.assertEqual(self.d.dismiss_all_deliveries(), {"ok": True, "count": 1, "ids": [expired], "undo_seconds": 12,
                                                            "undo_token": self.d.conn.execute(
                                                                "SELECT json_extract(value, '$.token') FROM meta WHERE key = ?",
                                                                (f"delivery_dismissed:{expired}",)).fetchone()[0]})

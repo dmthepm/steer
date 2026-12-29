@@ -11,7 +11,7 @@ const TEAM_CHEV = `<svg class="team-chev" width="15" height="15" viewBox="0 0 24
 // The one priority being edited or saved: { owner, editing, text, saving, failed }. `failed` is the request body
 // that did not land (Retry sends it again); the typed words stay in `text` until a save succeeds or Cancel.
 let teamPriorityEdit = null;
-// Owners whose priority Clear waits in the 6s Undo window: the line is hidden here until it commits or is undone.
+// Owners whose priority Clear waits in the 12s Undo window: the line is hidden here until it commits or is undone.
 const _priorityClearPending = new Set();
 const _shownPriority = team => (_priorityClearPending.has(team.owner) ? null : team.priority);
 

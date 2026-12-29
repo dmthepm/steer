@@ -677,7 +677,7 @@ test("4. api.js sends exact verified Steer routes, headers, and bodies", async (
       code: "D12",
       decision: "option",
       note: "A: Ship it",
-      delay_seconds: 6,
+      delay_seconds: 12,
       expected_revision: 3,
     });
 
@@ -923,7 +923,7 @@ test("5. Renders all 4 primitives with strict 2-tier disclosure, numbered Detail
     assert.equal(apiPosts[0].url, "http://127.0.0.1:8765/api/decide");
     assert.equal(apiPosts[0].body.code, "D10");
     assert.equal(apiPosts[0].body.decision, "option");
-    assert.equal(apiPosts[0].body.delay_seconds, 6);
+    assert.equal(apiPosts[0].body.delay_seconds, 12);
     assert.equal(apiPosts[0].body.expected_revision, 2);
 
     const undoTree = mod.render(cx);
@@ -1678,9 +1678,16 @@ test("12. steer_core Slice 1 pure helpers: links, triage keys, balance shuffle, 
   assert.equal(ex.text, "Check , and\nthanks");
 
   assert.deepEqual(core.triageCommandForKey("j"), { cmd: "next" });
-  assert.deepEqual(core.triageCommandForKey("2"), { cmd: "option", index: 1 });
-  assert.deepEqual(core.triageCommandForKey("b"), { cmd: "option", key: "B" });
-  assert.equal(core.triageCommandForKey("d", { inTextInput: true }), null);
+  const safe = { j: "next", k: "prev", ArrowDown: "next", ArrowUp: "prev", Enter: "open", r: "reply", u: "undo", t: "peek", Tab: "shelf", Escape: "back" };
+  for (const [key, cmd] of Object.entries(safe)) assert.deepEqual(core.triageCommandForKey(key), { cmd }, `${key} still works`);
+  assert.deepEqual(core.triageCommandForKey("enter", { modifiers: { shift: true } }), { cmd: "coding" });
+  // Every other printable key does nothing, with or without Shift: a stray key never changes a card.
+  for (let c = 33; c < 127; c += 1) {
+    const key = String.fromCharCode(c);
+    if (key.toLowerCase() in safe) continue;
+    for (const modifiers of [null, { shift: true }]) assert.equal(core.triageCommandForKey(key, { modifiers }), null, `bare ${key} must do nothing`);
+  }
+  assert.equal(core.triageCommandForKey("j", { inTextInput: true }), null);
   assert.deepEqual(core.triageCommandForKey("escape", { inTextInput: true }), { cmd: "back" });
   assert.equal(core.triageCommandForKey("j", { modifiers: { control: true } }), null);
 
@@ -1733,7 +1740,7 @@ test("13. api.js Slice 1 client: /api/state rev header, dump/undo, recent, syste
     await c.getAppearance();
     await c.setAppearanceIcon({ preset: "classic" });
     await c.clearAppearanceIcon();
-    await c.dump({ text: "idea", owner: "ops", links: ["https://example.com"], delaySeconds: 6 });
+    await c.dump({ text: "idea", owner: "ops", links: ["https://example.com"], delaySeconds: 12 });
     await c.dump({ text: "follow", parentCode: "d10" });
     await c.undoDump({ codes: ["DU7"], undoToken: "ut-1" });
     await c.voteBalance({ cardId: "starter-01", vote: "up", reason: "ignored", note: "ignored" });
@@ -1755,8 +1762,8 @@ test("13. api.js Slice 1 client: /api/state rev header, dump/undo, recent, syste
     assert.equal(u(4), "/api/appearance");
     assert.deepEqual([u(5), calls[5].body], ["/api/appearance/icon", { preset: "classic" }]);
     assert.equal(u(6), "/api/appearance/icon/clear");
-    assert.deepEqual([u(7), calls[7].body], ["/api/dump", { text: "idea", delay_seconds: 6, owner: "ops", links: ["https://example.com"] }]);
-    assert.deepEqual(calls[8].body, { text: "follow", delay_seconds: 6, parent_code: "D10" });
+    assert.deepEqual([u(7), calls[7].body], ["/api/dump", { text: "idea", delay_seconds: 12, owner: "ops", links: ["https://example.com"] }]);
+    assert.deepEqual(calls[8].body, { text: "follow", delay_seconds: 12, parent_code: "D10" });
     assert.deepEqual([u(9), calls[9].body], ["/api/dump/undo", { codes: ["DU7"], undo_token: "ut-1" }]);
     assert.deepEqual([u(10), calls[10].body], ["/api/balance-deck/vote", { card_id: "starter-01", vote: "up" }]);
     assert.equal(calls[11].body.reason, "Wrong tone");
@@ -1803,7 +1810,7 @@ test("14. Poller reads GET /api/state, caches the Balance Deck by X-Steer-Deck-R
   }
 });
 
-test("15. Universal 6s Undo covers decisions, snooze, follow-up dump, park/unpark, waiting dismiss and nudge", async () => {
+test("15. Universal 12s Undo covers decisions, snooze, follow-up dump, park/unpark, waiting dismiss and nudge", async () => {
   const origStorage = globalThis.localStorage;
   globalThis.localStorage = createMockLocalStorage();
   const origFetch = globalThis.fetch;
@@ -1836,7 +1843,7 @@ test("15. Universal 6s Undo covers decisions, snooze, follow-up dump, park/unpar
     mod.submitFollowUp({ code: "W50", owner: "product" }, cx);
     await cx.flush();
     const dumpPost = posts().find((p) => p.path === "/api/dump");
-    assert.deepEqual(dumpPost.body, { text: "Also check flaky test", delay_seconds: 6, owner: "product", parent_code: "W50" });
+    assert.deepEqual(dumpPost.body, { text: "Also check flaky test", delay_seconds: 12, owner: "product", parent_code: "W50" });
     assert.deepEqual((await undoAndLast()).body, { codes: ["DU7"], undo_token: "ut-1" });
 
     // 4. Park -> inverse park
@@ -1946,7 +1953,7 @@ test("16. Quick Dump dialog: space-default workspace pill, URL chips, draft pers
     tree.handlers.key_down({ key: "enter", modifiers: { control: true } }, cx);
     await cx.flush();
     const dump = posts().find((p) => p.path === "/api/dump");
-    assert.deepEqual(dump.body, { text: "Look at before release", delay_seconds: 6, owner: "ops", links: ["https://example.com/pr/1"] });
+    assert.deepEqual(dump.body, { text: "Look at before release", delay_seconds: 12, owner: "ops", links: ["https://example.com/pr/1"] });
     assert.equal(mod.dumpComposer.value(), "");
     assert.equal(globalThis.localStorage.getItem("steer:dump-draft"), null);
     assert.match(collectText(mod.render(cx)).join(" "), /Thought sent · Ops/);
@@ -2085,20 +2092,28 @@ test("18. Quick-Steer chips, stale Refresh, Fix & resend, Follow-up composer, an
     mod.followUpInput.set_value("Ping me when green");
     click(mod.render(cx), "followup-send-W50", cx);
     await cx.flush();
-    assert.deepEqual(posts().at(-1).body, { text: "Ping me when green", delay_seconds: 6, owner: "product", parent_code: "W50" });
+    assert.deepEqual(posts().at(-1).body, { text: "Ping me when green", delay_seconds: 12, owner: "product", parent_code: "W50" });
   } finally {
     globalThis.fetch = origFetch;
     globalThis.localStorage = origStorage;
   }
 });
 
-test("19. Keyboard-first triage: j/k, option keys, y/n, d, g, r, s, p, f, u, Tab, Esc; ignored while typing", async () => {
+test("19. Keyboard triage: j/k, Enter, r, u, Tab, Esc on bare keys; changes only through named keys.json commands; ignored while typing", async () => {
   const origStorage = globalThis.localStorage;
   globalThis.localStorage = createMockLocalStorage();
   const origFetch = globalThis.fetch;
   try {
     const { mod, cx, posts } = await bootSlice1(slice1State());
     const press = (key, extra = {}) => mod.render(cx).handlers.key_down({ key, ...extra }, cx);
+    // An operator's own modifier chord arrives as `steer.<name>`; the same letter bare does nothing.
+    const { handleTriageNamed } = await import(path.join(MOD_DIR, "triage.js"));
+    const chord = (bare, name) => {
+      const n = posts().length;
+      press(bare);
+      assert.deepEqual([posts().length, mod.busyCode, mod.snoozeOpenCode, mod.fixOpenCode], [n, null, null, null], `bare ${bare} does nothing`);
+      assert.equal(handleTriageNamed(mod, name, cx), true, name);
+    };
     assert.equal(mod.selectedIdx, 0);
     press("j");
     assert.equal(mod.selectedIdx, 1);
@@ -2108,7 +2123,7 @@ test("19. Keyboard-first triage: j/k, option keys, y/n, d, g, r, s, p, f, u, Tab
     press("k");
     assert.equal(mod.selectedIdx, 0);
 
-    press("2");
+    chord("2", "option_2");
     await cx.flush();
     assert.deepEqual([posts().at(-1).body.decision, posts().at(-1).body.note], ["option", "B: Ship to 100%"]);
     press("u");
@@ -2116,27 +2131,26 @@ test("19. Keyboard-first triage: j/k, option keys, y/n, d, g, r, s, p, f, u, Tab
     assert.equal(posts().at(-1).path, "/api/undo");
 
     press("j");
-    press("d");
+    chord("d", "done");
     await cx.flush();
     assert.deepEqual([posts().at(-1).body.code, posts().at(-1).body.decision], ["A20", "done"]);
-    press("p");
+    chord("p", "park");
     await cx.flush();
     assert.deepEqual([posts().at(-1).path, posts().at(-1).body], ["/api/item/A20/park", { parked: true }]);
 
     press("j");
-    press("g");
+    chord("g", "ack");
     await cx.flush();
     assert.deepEqual([posts().at(-1).body.code, posts().at(-1).body.decision], ["N30", "ack"]);
-    press("d");
-    await cx.flush();
-    assert.equal(posts().at(-1).body.code, "N30", "d is ignored on a non-action card");
+    assert.equal(handleTriageNamed(mod, "done", cx), false, "done is ignored on a non-action card");
+    assert.equal(posts().at(-1).body.code, "N30");
 
     press("j");
-    press("y");
+    chord("y", "yes");
     await cx.flush();
     assert.deepEqual([posts().at(-1).body.code, posts().at(-1).body.decision], ["Q40", "yes"]);
 
-    press("s");
+    chord("s", "snooze");
     assert.equal(mod.snoozeOpenCode, "Q40");
     press("escape");
     assert.equal(mod.snoozeOpenCode, null);
@@ -2155,7 +2169,7 @@ test("19. Keyboard-first triage: j/k, option keys, y/n, d, g, r, s, p, f, u, Tab
     press("enter");
     await cx.flush();
     assert.equal(mod.detailCode, "Q40");
-    press("f");
+    chord("f", "fix");
     assert.equal(mod.fixOpenCode, "Q40");
     press("escape");
     press("escape");

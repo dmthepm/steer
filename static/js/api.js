@@ -1,4 +1,4 @@
-/* ---- Durable Instant Commit + Server-Side 6s Undo + Haptic + Burst ---- */
+/* ---- Durable Instant Commit + Server-Side 12s Undo + Haptic + Burst ---- */
 const inFlightCodes = new Set();
 
 const WAITING_AUTO_CLOSE_AWAY_MS = 300000;
@@ -357,7 +357,7 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
   }
 
   try {
-    // Stored at once, delivered after 6s, so Undo survives iOS app switches
+    // Stored at once, delivered after 12s, so Undo survives iOS app switches
     const reqHeaders = { "Content-Type": "application/json" };
     if (idempotencyKey) reqHeaders["X-Idempotency-Key"] = idempotencyKey;
     const fetchOpts = {
@@ -674,7 +674,7 @@ function bindFixResend(item) {
     triggerHaptic();
     if (open) note.focus();
   };
-  // D496: the flag waits in the shared 6s Undo window (undo.js).
+  // D496: the flag waits in the shared 12s Undo window (undo.js).
   form.addEventListener("submit", event => {
     event.preventDefault();
     if (send.disabled) return;
@@ -1420,7 +1420,7 @@ function canHideWaiting(code) {
   return waitingItems.some(item => item.code === code && item.delivery_status !== "queued");
 }
 
-// D496: the hide waits in the shared 6s Undo window (undo.js).
+// D496: the hide waits in the shared 12s Undo window (undo.js).
 function dismissWaiting(btn, code) {
   if (!canHideWaiting(code)) {
     btn.hidden = true;

@@ -5,7 +5,7 @@
 //
 // One pipe, same as Herdr: the prompt text comes only from SteerCore's allowlisted registry
 // (SETUP_PROMPTS by slug, or auditFixPrompt with one slug-validated id, never payload text) and goes
-// to the System team through POST /api/dump (owner = the System id) with the 6s Undo bar. Buttons
+// to the System team through POST /api/dump (owner = the System id) with the 12s Undo bar. Buttons
 // carry kind / id in data-* attributes only. The per-key guard is released the moment the POST
 // settles, before the non-blocking state refresh.
 
@@ -105,7 +105,7 @@ async function _fixCopy(key, text) {
   return ok;
 }
 
-/** Tap handler: POST the registry prompt to the System team (6s Undo), or copy it offline. */
+/** Tap handler: POST the registry prompt to the System team (12s Undo), or copy it offline. */
 async function runFixPrompt(ev, kind, id) {
   if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
   const text = fixPromptFor(kind, id);
@@ -119,7 +119,7 @@ async function runFixPrompt(ev, kind, id) {
   let data = null;
   let failure = null;
   try {
-    data = await postDump({ text, owner: target.owner, delay_seconds: 6 }, []);
+    data = await postDump({ text, owner: target.owner, delay_seconds: UNDO_WINDOW_SECONDS }, []);
   } catch (e) {
     failure = e || new Error("send failed");
   }

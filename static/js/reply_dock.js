@@ -5,7 +5,7 @@
 //   - Home: it stands in for the Brain Dump dock (CSS hides #composerDock while it is up); × / Send / Esc bring it back.
 //   - Card Detail: it sits in the sheet's flex column like the contextual composer; the nav's `>_` swaps one for
 //     the other, so a screen never holds two docks.
-//   - Quick-Steer chips sit above the pill on an open card: a send chip fires quickSteer (6s Undo) and closes the
+//   - Quick-Steer chips sit above the pill on an open card: a send chip fires quickSteer (12s Undo) and closes the
 //     dock; "A + note…" fills "A — " and focuses the input.
 //   - Drafts are kept per card code (text and the revision it was typed on in sessionStorage, files and links in
 //     memory); × keeps them, Send clears them. A held follow-up keeps its draft in the dock.

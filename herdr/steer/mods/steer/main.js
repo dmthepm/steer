@@ -376,7 +376,7 @@ export default class SteerMod extends View {
     }
   }
 
-  /** Hand the keyboard back from a text field to the deck so single-key triage works again. */
+  /** Hand the keyboard back from a text field to the deck so the navigation keys work again. */
   restoreTriageFocus(input) {
     input?.blur?.();
     this.focusHandle?.focus?.();
@@ -786,7 +786,7 @@ export default class SteerMod extends View {
     return renderBalanceDeck(this, t);
   }
 
-  /** While any text field is open, single-key triage shortcuts stay off. */
+  /** While any text field is open, the navigation keys stay off. */
   isTextEntryOpen() {
     return Boolean(
       this.replyOpenCode ||
@@ -1167,11 +1167,11 @@ export default class SteerMod extends View {
   /**
    * One pipe for 1-click setup / fix rows: the fixed registry prompt (steer_core SETUP_PROMPTS or
    * auditFixPrompt, never payload text) goes to the System team through the existing
-   * POST /api/dump (owner = the System id, 6s Undo), so the request shows up in Working under
+   * POST /api/dump (owner = the System id, 12s Undo), so the request shows up in Working under
    * `>_ System`. The per-key guard is released the moment the POST settles, before the
    * non-blocking state refresh. Offline, signed out or with no System team: Copy prompt.
    * The terminal peek moves to the System orchestrator; the pinned terminal is untouched (it
-   * stays for card handoff, `x`).
+   * stays for card handoff).
    */
   handlePromptAction({ kind, id }, cx) {
     const message = kind === "setup" ? setupPrompt(id) : kind === "needs" && id === "all" ? auditAllNeedsPrompt(needsYouModel(this.system.data).allIds) : auditFixPrompt(kind, id);
@@ -1190,7 +1190,7 @@ export default class SteerMod extends View {
       let res = null;
       let failure = null;
       try {
-        res = await api.dump({ text: message, owner: target.owner, delaySeconds: 6 });
+        res = await api.dump({ text: message, owner: target.owner });
       } catch (err) {
         failure = err || new Error("request failed");
       } finally {
@@ -1244,7 +1244,7 @@ export default class SteerMod extends View {
     return owner ? { owner, label: workspaceLabel(owner, ws) } : null;
   }
 
-  /** Show the universal 6s Undo bar for any undoable entry (see undo.js). */
+  /** Show the universal 12s Undo bar for any undoable entry (see undo.js). */
   showUndo(entry, cx) {
     if (!entry) return;
     const prev = this.undoEntry;
@@ -1278,7 +1278,6 @@ export default class SteerMod extends View {
           code: item.code,
           decision,
           note,
-          delaySeconds: 6,
           expectedRevision: Number.isInteger(item.revision_count) ? item.revision_count : null,
           attachments,
           intent,
@@ -1454,7 +1453,7 @@ export default class SteerMod extends View {
     });
   }
 
-  /** D213: show "Nudged" now; the nudge is sent only after the 6s Undo window (Undo sends nothing). */
+  /** D213: show "Nudged" now; the nudge is sent only after the 12s Undo window (Undo sends nothing). */
   handleNudgeWaiting(code, cx) {
     if (!code || this.nudgePending.has(code)) return;
     const row = (this.waiting || []).find((w) => w.code === code);
@@ -1484,7 +1483,7 @@ export default class SteerMod extends View {
     });
   }
 
-  /** Hide from Working locally now; the server dismiss is sent only after the 6s Undo window. */
+  /** Hide from Working locally now; the server dismiss is sent only after the 12s Undo window. */
   handleDismissWaiting(code, cx) {
     if (!code) return;
     this.hiddenWaiting.add(code);
@@ -1695,7 +1694,7 @@ export default class SteerMod extends View {
 
   /**
    * Follow-up on a closed card: POST /api/dump with parent_code (and attachments), undoable
-   * for 6s. Text and attachments clear only after the server accepts it; credential holds keep
+   * for 12s. Text and attachments clear only after the server accepts it; credential holds keep
    * both in place, and Undo restores (or stashes) text + attachments cleanly.
    */
   submitFollowUp(item, cx) {
@@ -1717,7 +1716,6 @@ export default class SteerMod extends View {
           owner: item.owner || "",
           parentCode: item.code,
           attachments: files,
-          delaySeconds: 6,
         });
         if (this.closed) return;
         this.busyCode = null;
@@ -1838,7 +1836,7 @@ export default class SteerMod extends View {
     cx.notify();
   }
 
-  /** A starter chip in the Quick Dump dialog: "…" fills the input; a plain chip sends with 6s Undo. */
+  /** A starter chip in the Quick Dump dialog: "…" fills the input; a plain chip sends with 12s Undo. */
   runDumpStarter(i, cx) {
     const dc = this.dumpComposer;
     const api = this.client();
@@ -1856,7 +1854,7 @@ export default class SteerMod extends View {
   /**
    * Retry / Dismiss one stuck message (or all of them). One POST per key: the per-id guard is held in
    * a Set and released the moment the POST settles, before the non-blocking /api/system refresh.
-   * Dismiss offers the 6s Undo (undismiss with the server's token).
+   * Dismiss offers the 12s Undo (undismiss with the server's token).
    */
   handleDeliveryAction(action, id, cx) {
     const one = action === "retry" || action === "dismiss";
@@ -2352,7 +2350,7 @@ export default class SteerMod extends View {
   }
 
   /**
-   * Universal 6s Undo (one slot shared by every undoable action): the PWA's inverted .toast, an ink
+   * Universal 12s Undo (one slot shared by every undoable action): the PWA's inverted .toast, an ink
    * pill (r16) floating 12px in from the edges with canvas-ink text; Undo / Refine… are bold
    * canvas-ink text buttons on the pill.
    */

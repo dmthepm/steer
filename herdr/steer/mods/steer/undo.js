@@ -1,4 +1,4 @@
-// Universal 6-second Undo: one entry shape for every undoable action and one inverse dispatcher.
+// Universal 12-second Undo: one entry shape for every undoable action and one inverse dispatcher.
 //
 //   decision  Decisions / Replies / Done / Ack  -> POST /api/undo
 //   snooze    Snooze                            -> POST /api/unsnooze
@@ -9,10 +9,11 @@
 //   preset    Steer preset switch / slot        -> PUT /api/routine-presets/<id> with the previous values
 //   delivery  Stuck delivery Dismiss / all      -> POST /api/deliveries/<id>/undismiss (or undismiss-all)
 
-import { DELIVERY_ID_RE, newIdempotencyKey, presetPatchBody, PRESET_ID_RE } from "./api.js";
+import { DELIVERY_ID_RE, newIdempotencyKey, presetPatchBody, PRESET_ID_RE, UNDO_WINDOW_SECONDS } from "./api.js";
 import { REVIEW_INTENTS, TARGET_PROVIDERS, intentMeta } from "./steer_core.js";
 
-export const UNDO_WINDOW_MS = 6000;
+export { UNDO_WINDOW_SECONDS };
+export const UNDO_WINDOW_MS = UNDO_WINDOW_SECONDS * 1000;
 export const UNDO_KINDS = ["decision", "snooze", "dump", "park", "waiting", "nudge", "preset", "delivery"];
 
 const DECISION_VERBS = {

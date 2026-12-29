@@ -134,7 +134,7 @@ function openTab(origin, { onLine = true, stored = null, now = 40, outbox = [], 
       const t = setTimeout(fn, ms); if (t.unref) t.unref(); return t;
     },
     clearTimeout: t => { if (timed) timers = timers.filter(x => x !== t); else clearTimeout(t); },
-    AbortController, UNDO_WINDOW_SECONDS: 6,
+    AbortController, UNDO_WINDOW_SECONDS: 12,
     performance: { now: () => clock },
     navigator: { onLine },
     document: {
@@ -1127,7 +1127,7 @@ async function decidingTab(origin, codes, opts = {}) {
   const tab = opts.idb ? openTab(origin, opts) : await liveTab(origin, SD, codes);
   vm.runInContext(`
     var activeDetailItem = null, lastTapPos = null, steerAttachments = {}, steerLinks = {};
-    const UNDO_WINDOW_SECONDS = 6;
+    const UNDO_WINDOW_SECONDS = 12;
     function steerReadOnly() { return false; } function triggerHaptic() {} function spawnBurst() {}
     function clearShownNotification() {} function closeDetail() {} function formatDecisionUndoSummary() { return ""; }
     function showDecisionUndo() {}
@@ -1643,7 +1643,7 @@ test("a reply left hanging is queued at 8 seconds under its own key, with no Und
   tab.asks().at(-1).answer({ session: S_A, items: [card("A1"), card("B1")] });
   await settle();
   const undos = [];
-  Object.assign(tab.ctx, { UNDO_WINDOW_SECONDS: 6, UNDO_WINDOW_MS: 6000, triggerHaptic() {}, clearShownNotification() {}, closeDetail() {},
+  Object.assign(tab.ctx, { UNDO_WINDOW_SECONDS: 12, UNDO_WINDOW_MS: 12000, triggerHaptic() {}, clearShownNotification() {}, closeDetail() {},
     formatDecisionUndoSummary: () => "Approved", showUndoToast: (msg, undo) => undos.push({ msg, undo }), lastTapPos: null });
   tab.val("var activeDetailItem = null;");
   const sending = tab.ctx.decide("A1", "approve");
@@ -1674,7 +1674,7 @@ test("a reply left hanging is queued at 8 seconds under its own key, with no Und
   await settle();
   const fresh = JSON.parse(tab.sent()[2].opts.body);
   assert.equal(fresh.code, "B1");
-  assert.ok(fresh.delay_seconds >= 5 && fresh.delay_seconds <= 6, "the desk holds a just-queued reply for the rest of its Undo");
+  assert.ok(fresh.delay_seconds >= 11 && fresh.delay_seconds <= 12, "the desk holds a just-queued reply for the rest of its Undo");
   tab.sent()[2].answer({ data: realAck("B1") });
   await settle();
   undos.at(-1).undo();
@@ -1903,7 +1903,7 @@ test("Undo session guard: undoServerDecision succeeds cleanly and restores draft
     const toasts = [];
     let undoCb = null;
     Object.assign(tab.ctx, {
-      UNDO_WINDOW_MS: 6000,
+      UNDO_WINDOW_MS: 12000,
       restoreReplyDraft: (code, draft) => restored.push({ code, draft }),
       toast: msg => toasts.push(msg),
       showUndoToast: (msg, cb) => { toasts.push(msg); undoCb = cb; },

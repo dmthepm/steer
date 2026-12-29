@@ -1628,7 +1628,7 @@ function renderStashedFollowUps(v, t, code) {
 }
 
 /**
- * Follow-up composer on closed / answered cards: POST /api/dump with parent_code (6s Undo).
+ * Follow-up composer on closed / answered cards: POST /api/dump with parent_code (12s Undo).
  */
 function renderFollowUpComposer(v, t, item) {
   const open = v.followUpCode === item.code;

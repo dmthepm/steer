@@ -845,7 +845,7 @@ export function reviewProviderChips(defaultProvider = "claude") {
   ];
 }
 
-/** The 6s Undo copy for a decide tap: "2nd opinion from Claude…", "Freshness check sent to Ops", or "". */
+/** The 12s Undo copy for a decide tap: "2nd opinion from Claude…", "Freshness check sent to Ops", or "". */
 export function intentUndoSummary(intent, { provider = "", team = "" } = {}) {
   const who = String(team || "").replace(/\s+/g, " ").trim().slice(0, 40) || "the team";
   if (REVIEW_INTENTS.includes(intent)) {
@@ -1223,7 +1223,7 @@ const CONTEXT_FILL_WHY = Object.freeze({ label: "Why now?…", fill: "Why is thi
 
 /**
  * Starter chips for a ref, at most 3: [{ label, send }] (a plain label sends its registry prompt, with the
- * 6s Undo) or [{ label, fill }] (a label ending in "…" fills the input). Send prompts come only from
+ * 12s Undo) or [{ label, fill }] (a label ending in "…" fills the input). Send prompts come only from
  * auditFixPrompt / setupPrompt; card context has no starters at all. [] for anything invalid.
  */
 export function contextStarters(kind, id, level = "ok") {
@@ -1424,10 +1424,11 @@ export function needsYouModel(data) {
   return { rows, count: rows.length, allIds: rows.filter(r => r.auditable).map(r => r.id).slice(0, 8) };
 }
 
+// Bare keys only move, open, look and undo. A stray key must never answer, close, park, snooze or hand off a card:
+// those take a click, or a modifier chord the operator binds to `steer.<name>` in keys.json.
 const TRIAGE_KEYS = lookupTable({
   j: "next", k: "prev", arrowdown: "next", arrowup: "prev",
-  y: "yes", n: "no", d: "done", g: "ack", r: "reply", s: "snooze",
-  p: "park", f: "fix", u: "undo", t: "peek", tab: "shelf", escape: "back", enter: "open",
+  r: "reply", u: "undo", t: "peek", tab: "shelf", escape: "back", enter: "open",
 });
 
 /**
@@ -1441,8 +1442,6 @@ export function triageCommandForKey(rawKey, { inTextInput = false, modifiers = n
   if (modifiers && (modifiers.control || modifiers.platform || modifiers.alt || modifiers.ctrl || modifiers.meta)) return null;
   // Shift+Enter jumps into Coding Mode on the selected card's live agent pane.
   if (key === "enter" && modifiers && modifiers.shift) return { cmd: "coding" };
-  if (/^[1-9]$/.test(key)) return { cmd: "option", index: Number(key) - 1 };
-  if (key === "a" || key === "b" || key === "c") return { cmd: "option", key: key.toUpperCase() };
   const cmd = ownValue(TRIAGE_KEYS, key);
   return cmd ? { cmd } : null;
 }

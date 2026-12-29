@@ -447,7 +447,7 @@ class ActivitySafetyTests(unittest.TestCase):
         self.assertIn("syncPendingUndoables", vis.group(0))
         self.assertIn("syncPendingUndoables", ph.group(0))
         self.assertIn("cancelActiveUndoToast()", undo_js)
-        # Behavioral check in Node: returning before 6s sends 0 commits & allows Undo; past 6s commits once & hides Undo bar.
+        # Behavioral check in Node: returning before 12s sends 0 commits & allows Undo; past 12s commits once & hides Undo bar.
         probe = r"""
 const fs = require('fs'), vm = require('vm');
 let now = 1000000, commits = 0, undos = 0, undoBtn = null, activeTimers = new Map(), nextTid = 1;

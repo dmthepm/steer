@@ -59,7 +59,7 @@ function loadPhotoMixEnv(fetchImpl) {
 
   const ctx = {
     console, URL, JSON, Math, Date, Set, Map, Number, String, Array, Object, Promise, setTimeout,
-    encodeURIComponent,
+    encodeURIComponent, UNDO_WINDOW_MS: 12000,
     FileReader: FakeFileReader,
     STEER_CONFIG: { demo_mode: true, app_name: "Steer" },
     localStorage: { getItem: () => null, setItem() {} },
@@ -88,7 +88,7 @@ function loadPhotoMixEnv(fetchImpl) {
       return { ok: true, status: 200, json: async () => ({ ok: true }) };
     }),
     toast: (m) => toasts.push(m),
-    // The 6s Undo window before the DELETE is tests/test_deferred_undo_actions.mjs; here it closes at once.
+    // The 12s Undo window before the DELETE is tests/test_deferred_undo_actions.mjs; here it closes at once.
     scheduleUndoable: (summary, o) => { toasts.push(summary); return o.onCommit(() => true); },
     undoNote: (m) => toasts.push(m),
     triggerHaptic() {},

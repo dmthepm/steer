@@ -1,5 +1,5 @@
 // One pipe for 1-click setup / fix rows in the PWA: registry prompts only (SteerCore SETUP_PROMPTS /
-// auditFixPrompt, strict slug ids), POST /api/dump to the System team with the 6s Undo bar, a per-key
+// auditFixPrompt, strict slug ids), POST /api/dump to the System team with the 12s Undo bar, a per-key
 // in-flight guard released as soon as the POST settles, and Copy prompt while offline.
 // Healthy surfaces carry zero extra chrome.
 import { test } from "node:test";
@@ -40,7 +40,7 @@ function load(workspaces = WS, extra = {}) {
     WORKSPACE_LIST: workspaces, WORKSPACE_ENRICHMENT: {}, OWNER_LABELS: labels, pulseTeams: {},
     ownerName: (o) => labels[o] || o,
     parkedActionItems: [], waitingItems: [], snoozedItems: [], allItems: [], activeOwner: "all", sortDir: "newest",
-    CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/, DUMP_SUBJECT_SENTINEL: "operator-dump", UNDO_WINDOW_MS: 6000,
+    CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/, DUMP_SUBJECT_SENTINEL: "operator-dump", UNDO_WINDOW_MS: 12000, UNDO_WINDOW_SECONDS: 12,
     triggerHaptic() {},
     toast: (msg) => log.toasts.push(msg),
     postDump: async (payload) => { log.dumps.push(payload); return { status: "routed", undo_codes: ["OS1"], undo_token: "tok" }; },
@@ -100,7 +100,7 @@ test("registry only: strict slug ids, allowlisted kinds, data-* attributes, no p
   assert.match(read("static/index.html"), /playbooks\.js"><\/script>\n\s+<script src="\/static\/js\/setup_rows\.js">/);
 });
 
-test("one pipe: POST /api/dump owner=<System id>, 6s Undo, guard released before the pending state refresh", async () => {
+test("one pipe: POST /api/dump owner=<System id>, 12s Undo, guard released before the pending state refresh", async () => {
   let guardAtRefresh = null;
   let ctxRef = null;
   const { ctx, log } = load(WS, {
@@ -114,12 +114,12 @@ test("one pipe: POST /api/dump owner=<System id>, 6s Undo, guard released before
   assert.match(ctx.fixButtonHtml("tile", "disk-0"), / disabled[\s\S]*Sending…/, "in flight");
   assert.equal(await ctx.runFixPrompt(null, "tile", "disk-0"), false, "a double tap sends once");
   assert.equal(await first, true);
-  assert.deepEqual(JSON.parse(JSON.stringify(log.dumps)), [{ text: core.auditFixPrompt("tile", "disk-0"), owner: "ops", delay_seconds: 6 }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(log.dumps)), [{ text: core.auditFixPrompt("tile", "disk-0"), owner: "ops", delay_seconds: 12 }]);
   assert.equal(guardAtRefresh, "sent", "the busy guard was already released when the refresh started");
   assert.doesNotMatch(ctx.fixButtonHtml("tile", "disk-0"), / disabled/);
   assert.equal(log.undos.length, 1);
   assert.equal(log.undos[0].summary, "Asked System ✓");
-  assert.equal(log.undos[0].ms, 6000);
+  assert.equal(log.undos[0].ms, 12000);
   await log.undos[0].onUndo();
   assert.deepEqual(JSON.parse(JSON.stringify(log.undoCalls)), [{ codes: ["OS1"], token: "tok" }]);
   // A second key is independent (per-key guard).
@@ -226,7 +226,7 @@ test('Needs you header audit and item audit send different fixed prompts, with i
   release();
   await pending;
   assert.deepEqual(log.dumps.map(p => p.text), [core.auditFixPrompt('needs', 'memory'), core.auditAllNeedsPrompt(['memory', 'disk-root'])]);
-  assert.ok(log.dumps.every(p => p.delay_seconds === 6));
+  assert.ok(log.dumps.every(p => p.delay_seconds === 12));
   assert.equal(log.undos.length, 2);
   vm.runInContext('lastSystemData = { alerts: ["Memory 91%"] };', ctx);
   assert.equal(ctx.fixButtonHtml('needs', 'all'), '');

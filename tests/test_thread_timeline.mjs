@@ -149,7 +149,7 @@ function loadPwa(items) {
     OWNER_LABELS: { product: "Product" }, OWNER_NAME: "Operator", ownerName: (o) => ({ product: "Product" }[o] || o), pulseTeams: {},
     allItems: items, parkedActionItems: [], snoozedItems: [], waitingItems: [], activeDetailItem: null, activeDetailCode: null,
     viewEpoch: 1, userChangedView: false, activeOwner: "all", lastSystemData: {},
-    CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/, DUMP_SUBJECT_SENTINEL: "operator-dump", UNDO_WINDOW_MS: 6000, UNDO_WINDOW_SECONDS: 6,
+    CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/, DUMP_SUBJECT_SENTINEL: "operator-dump", UNDO_WINDOW_MS: 12000, UNDO_WINDOW_SECONDS: 12,
     LOCAL_OWNER: "ops",
   };
   vm.createContext(ctx);
@@ -307,7 +307,7 @@ test("PWA: an alert card's 'Ask agent to close' sends the card's own workspace w
   }
   // The real sender: the workspace goes in the body, and a card with no workspace sends nothing.
   const posted = [];
-  // What is sent is checked here; the 6s Undo window before it is tests/test_deferred_undo_actions.mjs.
+  // What is sent is checked here; the 12s Undo window before it is tests/test_deferred_undo_actions.mjs.
   Object.assign(ctx, { toast() {}, scheduleUndoable: (_s, o) => o.onCommit(() => true), undoNote() {},
     fetch: async (url, opts) => { posted.push([url, JSON.parse(opts.body)]); return { ok: true, status: 200, text: async () => "{}" }; } });
   vm.runInContext(read("static/js/system.js").match(/\nfunction requestSentryCloseout[\s\S]*?\nasync function _sendSentryCloseout[\s\S]*?\n}\n/)[0] + "\nglobalThis.requestSentryCloseout = requestSentryCloseout;", ctx);

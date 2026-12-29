@@ -1,4 +1,4 @@
-/* ---- D496: Catch me up waits in the shared 6s Undo window before anything is sent ----
+/* ---- D496: Catch me up waits in the shared 12s Undo window before anything is sent ----
  * It has one home: Playbooks > On demand > Catch Up > Run now (routines.js). One tap asks a workspace
  * orchestrator for a status-rollup card (per-workspace cooldown). The tap only
  * schedules the request through scheduleUndoable (undo.js): Undo puts the button back with nothing sent,

@@ -188,7 +188,7 @@ test("An alert opens its own workspace's card: System 'Open card', the quiet str
     Object.assign(ctx, {
       viewEpoch: 0, userChangedView: false, _hideSystemPage() {}, _hideDetailPage() {}, _syncBodyOverflow() {},
       toast: (m) => log.toasts.push(m),
-      // What is sent is checked here; the 6s Undo window before it is tests/test_deferred_undo_actions.mjs.
+      // What is sent is checked here; the 12s Undo window before it is tests/test_deferred_undo_actions.mjs.
       scheduleUndoable: (_summary, o) => o.onCommit(() => true), undoNote: (m) => log.toasts.push(m), ownerName: (o) => o,
       relAge: () => "", safeHttpUrl: () => false,
       openDetail: (code, item) => log.opened.push([code, item.owner, item.subject]),

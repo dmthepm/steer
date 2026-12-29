@@ -2389,7 +2389,7 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
 .toast-progress-bar {
   display: block; width: 100%; height: 100%; background: var(--approve);
   transform-origin: left center;
-  animation: toastCountdown var(--undo-ms, 6000ms) linear forwards;
+  animation: toastCountdown var(--undo-ms, 12000ms) linear forwards;
 }
 @keyframes toastCountdown {
   from { transform: scaleX(1); }

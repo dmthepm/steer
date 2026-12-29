@@ -1165,7 +1165,7 @@ test("Replay keeps a contextual note queued under its key and deadline through a
     await settled();
     const added = await idbAddOutbox({ status:"queued", endpoint:"/api/dump", created_at:first - 1000, first_dispatch_at:first,
       dispatch_session:confirmedSession(), idempotency_key:key, label:"Note",
-      payload:{ text:"Review the chart", owner, context_ref:ref, delay_seconds:6 } });
+      payload:{ text:"Review the chart", owner, context_ref:ref, delay_seconds:12 } });
     const seen = [];
     for (const make of [() => ({status:"routed"}), r => ({status:"routed",undone:true,rowid:r.rowid,routes:[]}),
         r => ({...r, undone:true}), () => ({status:"undone"}), r => ({...r, undone:null}),
@@ -1212,7 +1212,7 @@ test("Auto replay keeps held and legacy clarification answers with a cancellatio
     const settled = async () => { for (let i = 0; i < 100 && offlineDraining; i++) await new Promise(r => setTimeout(r, 30)); };
     await settled();
     const added = await idbAddOutbox({ status:"queued", endpoint:"/api/dump", created_at:first - 1000, first_dispatch_at:first,
-      dispatch_session:confirmedSession(), idempotency_key:key, label:"Thought", payload:{ text:"Which team should take the swap?", delay_seconds:6 } });
+      dispatch_session:confirmedSession(), idempotency_key:key, label:"Thought", payload:{ text:"Which team should take the swap?", delay_seconds:12 } });
     const legacy = r => ({status:"needs_clarify",route_method:"clarify",rowid:r.rowid,routes:[],confirm_required:[]});
     const seen = [];
     for (const make of [r => ({...legacy(r), undone:true}), r => ({...legacy(r), undone:null}), r => ({...r, undone:true}),

@@ -331,7 +331,7 @@ async function hideMixPhoto(rawId) {
   const ok = await _postMixPhotoVote(id, "down");
   _mpStamp(auth, id, "down", false); // the outcome is unknown until a read started after this
   if (!_mpSame(auth)) return false;
-  if (ok) _mpToast("Hidden. Won't show again.", () => undoHideMixPhoto(id, auth), 6000);
+  if (ok) _mpToast("Hidden. Won't show again.", () => undoHideMixPhoto(id, auth), UNDO_WINDOW_MS);
   else _mpToast("Couldn't confirm. Hidden until Steer answers.");
   _reconcileMixPhotos(auth);
   return ok;

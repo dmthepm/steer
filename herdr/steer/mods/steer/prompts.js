@@ -5,7 +5,7 @@
 //
 // The prompt text always comes from steer_core's allowlisted registry (SETUP_PROMPTS by slug, or
 // auditFixPrompt with one slug-validated id). main.js handlePromptAction sends it to the System team
-// through POST /api/dump (6s Undo), or copies it while offline. Render is pure: clicks run in handlers.
+// through POST /api/dump (12s Undo), or copies it while offline. Render is pure: clicks run in handlers.
 // The slot's label opens Quick Dump with a setup context for a question first.
 
 import { div } from "gpui-kit";

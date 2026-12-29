@@ -334,7 +334,7 @@ function focusSystemActiveAlerts(match = pendingNeedsMatch) {
 // `owner`: the workspace of the alert that was tapped (a System alert row names one). The server then closes
 // out only that workspace's card. A card's own button (deck, Detail) passes the card's owner the same way.
 // A third argument that is not a workspace (a missing data-owner) sends nothing, never the code alone.
-// D496: the ask reaches an agent at once, so it waits in the shared 6s Undo window first (undo.js).
+// D496: the ask reaches an agent at once, so it waits in the shared 12s Undo window first (undo.js).
 function requestSentryCloseout(code, btnEl = null, owner) {
   if (steerReadOnly()) return;
   const clean = window.SteerCore.storedCardCode(code);

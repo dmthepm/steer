@@ -33,7 +33,7 @@
       "herdrDetailMeasure": 760,
       "herdrCompactMissionWidth": 560,
       "missionRowHeight": 72,
-      "undoWindowMs": 6000
+      "undoWindowMs": 12000
     }
   },
   "primitives": {

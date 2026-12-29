@@ -35,7 +35,7 @@ class HerdrSteerModTests(unittest.TestCase):
             "## 4. Shared Icon Kit",
             "## 5. Three-Theme Semantic Tokens",
             "## 6. Keyboard Triage Contract",
-            "## 7. Universal 6-Second Undo",
+            "## 7. Universal 12-Second Undo",
         ):
             self.assertIn(heading, design)
 

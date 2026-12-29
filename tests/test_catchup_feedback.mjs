@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 
-// D496: Catch me up waits in the shared 6s Undo window (undo.js scheduleUndoable) before anything is sent.
+// D496: Catch me up waits in the shared 12s Undo window (undo.js scheduleUndoable) before anything is sent.
 const ROOT = path.resolve(import.meta.dirname, "..");
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
 const core = await import(path.join(ROOT, "shared/steer_core.js"));
@@ -90,12 +90,12 @@ function loadCatchupHarness({ online = true, fetchImpl } = {}) {
       ctx.requestWorkspaceCatchup({ stopPropagation() {}, preventDefault() {}, currentTarget: btn }, owner);
       return btn;
     },
-    // The Undo window closes: run its 6s timer, then let the POST settle.
+    // The Undo window closes: run its 12s timer, then let the POST settle.
     async closeWindow() {
-      for (const [id, t] of [...timers]) if (t.ms === 6000) { timers.delete(id); t.fn(); }
+      for (const [id, t] of [...timers]) if (t.ms === 12000) { timers.delete(id); t.fn(); }
       await flush();
     },
-    fireWindowTimer() { for (const [id, t] of [...timers]) if (t.ms === 6000) { timers.delete(id); t.fn(); } },
+    fireWindowTimer() { for (const [id, t] of [...timers]) if (t.ms === 12000) { timers.delete(id); t.fn(); } },
     commitNow() { for (const e of vm.runInContext("[..._pendingUndoables.values()]", ctx)) e.commit(); },
     busy: () => vm.runInContext("_catchupInFlight.size + _pendingUndoables.size", ctx),
   };
@@ -129,7 +129,7 @@ test("toast layer z-index sits strictly above System, Playbooks, modals, sheets,
 });
 
 
-test("Catch me up: a tap sends nothing, shows the 6s Undo bar, and posts once when the window closes", async () => {
+test("Catch me up: a tap sends nothing, shows the 12s Undo bar, and posts once when the window closes", async () => {
   const h = loadCatchupHarness({ fetchImpl: answer(200, { ok: true, cooldown_until: soon(), waiting_codes: ["P1", "P2"] }) });
   const btn = h.tap("product");
   assert.equal(h.posts.length, 0, "nothing is sent inside the Undo window");
@@ -235,7 +235,7 @@ test("Security D496 #2: an older request's failure leaves a newer Undo bar actio
 test("Security D496 #1: a sign-in change between the timer and the dispatch sends nothing", async () => {
   const h = loadCatchupHarness();
   h.tap("product");
-  h.fireWindowTimer();  // the 6s timer runs; dispatch is queued, not yet run
+  h.fireWindowTimer();  // the 12s timer runs; dispatch is queued, not yet run
   vm.runInContext("offlineAuthGeneration += 1", h.ctx);
   await flush();
   assert.equal(h.posts.length, 0, "re-checked right before dispatch");

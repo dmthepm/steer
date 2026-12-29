@@ -1,5 +1,5 @@
 // PWA: one Quick-Steer strip from SteerCore with 12px mono intent shapes, the calm Thread meta line, quiet
-// provider marks in Working, and the 6s Undo bar whose Refine… undoes first and then raises the card's
+// provider marks in Working, and the 12s Undo bar whose Refine… undoes first and then raises the card's
 // composer with Claude | Codex | Gemini | All 3.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -54,7 +54,7 @@ function load(extra = {}) {
     },
     OWNER_LABELS: { product: "Product" }, OWNER_NAME: "Operator", ownerName: (o) => ({ product: "Product" }[o] || o),
     allItems: [GEMINI_DRAFT, STAGE1], parkedActionItems: [], snoozedItems: [], activeDetailItem: null,
-    CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/, DUMP_SUBJECT_SENTINEL: "operator-dump", UNDO_WINDOW_MS: 6000, UNDO_WINDOW_SECONDS: 6,
+    CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/, DUMP_SUBJECT_SENTINEL: "operator-dump", UNDO_WINDOW_MS: 12000, UNDO_WINDOW_SECONDS: 12,
     captureTap() {}, triggerHaptic() {},
     toast: (m) => log.toasts.push(m),
     ...extra,

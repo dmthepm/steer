@@ -1,6 +1,6 @@
 // Tap anything in the PWA: ONE contextual composer (context_composer.js), the inline stuck-deliveries list
 // (stuck_deliveries.js) and the quiet cross-card `>_` in Card Detail. Triggers carry kind / id in data-*
-// only, sends go through POST /api/dump with a validated context_ref and the 6s Undo, and every in-flight
+// only, sends go through POST /api/dump with a validated context_ref and the 12s Undo, and every in-flight
 // key is released the moment its POST settles.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -46,11 +46,11 @@ function load(workspaces = WS, extra = {}) {
     WORKSPACE_LIST: workspaces, WORKSPACE_ENRICHMENT: {}, OWNER_LABELS: labels, pulseTeams: {},
     ownerName: (o) => labels[o] || o,
     parkedActionItems: [], waitingItems: [], snoozedItems: [], allItems: [], activeOwner: "all", sortDir: "newest",
-    CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/, DUMP_SUBJECT_SENTINEL: "operator-dump", UNDO_WINDOW_MS: 6000, UNDO_WINDOW_SECONDS: 6,
+    CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/, DUMP_SUBJECT_SENTINEL: "operator-dump", UNDO_WINDOW_MS: 12000, UNDO_WINDOW_SECONDS: 12,
     triggerHaptic() {},
     postDump: async (payload) => { log.dumps.push(payload); return { status: "routed", undo_codes: ["OS1"], undo_token: "tok" }; },
     showUndoToast: (summary, onUndo, ms) => { log.undos.push({ summary, onUndo, ms }); return 1; },
-    // A Retry's 6s window before it is sent is tests/test_deferred_undo_actions.mjs; here the window closes at once.
+    // A Retry's 12s window before it is sent is tests/test_deferred_undo_actions.mjs; here the window closes at once.
     scheduleUndoable: (_summary, o) => o.onCommit(() => true),
     undoNote: (m) => log.toasts.push(m),
     undoServerDump: async () => {},
@@ -134,7 +134,7 @@ test("stuck list: folded by default, then rows with Retry / Dismiss and Ask… o
   assert.match(html, /<span class="stuck-age">2h ago<\/span>/);
 });
 
-test("stuck Retry / Dismiss: one POST per id, guard released, Dismiss offers a 6s Undo", async () => {
+test("stuck Retry / Dismiss: one POST per id, guard released, Dismiss offers a 12s Undo", async () => {
   const { ctx, log } = load();
   const first = ctx.runStuckAction("retry", "41");
   assert.equal(await ctx.runStuckAction("retry", "41"), false, "a second tap while in flight is dropped");
@@ -145,14 +145,14 @@ test("stuck Retry / Dismiss: one POST per id, guard released, Dismiss offers a 6
   await ctx.runStuckAction("dismiss", "43");
   assert.equal(log.posts.at(-1).url, "/api/deliveries/43/dismiss");
   assert.equal(log.undos.length, 1);
-  assert.equal(log.undos[0].ms, 6000);
+  assert.equal(log.undos[0].ms, 12000);
   await log.undos[0].onUndo();
   assert.deepEqual(log.posts.at(-1), { url: "/api/deliveries/41/undismiss", body: { undo_token: "dt" } });
   assert.equal(await ctx.runStuckAction("retry", "9999"), true, "404 means someone already handled it");
   assert.equal(await ctx.runStuckAction("explode", ""), false);
 });
 
-test("composer send carries a validated context_ref to the dock's owner with the 6s Undo", async () => {
+test("composer send carries a validated context_ref to the dock's owner with the 12s Undo", async () => {
   const { ctx, log } = load();
   const dock = { querySelector: () => null };
   vm.runInContext(`ctxComposer = { ref: { kind: "tile", id: "swap" }, owner: "ops", label: "Swap 100%", level: "crit", starters: [], dock: ${"__DOCK__"} };`.replace("__DOCK__", "globalThis.__dock"), Object.assign(ctx, { __dock: dock }));
@@ -160,9 +160,9 @@ test("composer send carries a validated context_ref to the dock's owner with the
   assert.equal(vm.runInContext("ctxBusy.size", ctx), 1);
   await sending;
   assert.equal(vm.runInContext("ctxBusy.size", ctx), 0, "guard released when the POST settles");
-  assert.deepEqual(JSON.parse(JSON.stringify(log.dumps)), [{ text: "Audit swap", owner: "ops", delay_seconds: 6, context_ref: { kind: "tile", id: "swap" } }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(log.dumps)), [{ text: "Audit swap", owner: "ops", delay_seconds: 12, context_ref: { kind: "tile", id: "swap" } }]);
   assert.equal(log.undos[0].summary, "Sent to System ✓");
-  assert.equal(log.undos[0].ms, 6000);
+  assert.equal(log.undos[0].ms, 12000);
 });
 
 test("Live triggers: vitals rows, alert pills and setup slots carry kind / id in data-* only", () => {
@@ -287,7 +287,7 @@ test('file-only context send posts sanitized attachments and context_ref; succes
   await h.paste(image);
   await h.paste(pdf);
   await h.ctx.submitContextComposer();
-  assert.deepEqual(requests[0], { url: '/api/dump', body: { text: '', owner: 'ops', delay_seconds: 6,
+  assert.deepEqual(requests[0], { url: '/api/dump', body: { text: '', owner: 'ops', delay_seconds: 12,
     context_ref: { kind: 'card', id: 'PS1' }, attachments: [image, pdf].map(f => ({ name: f.name, mime: f.type, data_b64: Buffer.from(f.bytes).toString('base64') })) } });
   assert.equal(h.files.attachments.length, 0);
   assert.equal(h.send.classList.contains('ready'), false);
@@ -729,7 +729,7 @@ test('D502: a Sentry row its team owns offers "Message <Team>"; it opens that te
   assert.deepEqual([...h.files.links], [PERMALINK], 'the link chip is added once');
   await h.ctx.submitContextComposer();
   assert.deepEqual(JSON.parse(JSON.stringify(h.log.dumps.at(-1))), { text: 'Sentry WEB-7: TypeError\nCan you look at this today?', owner: 'product',
-    delay_seconds: 6, context_ref: ref, links: [PERMALINK] });
+    delay_seconds: 12, context_ref: ref, links: [PERMALINK] });
   // A link that is not a safe https link never becomes a chip.
   const bad = attachmentComposer({}, { ref, owner: 'product' });
   bad.ctx.closeContextComposer();
@@ -752,7 +752,7 @@ test('D502: "Message <Team>" never takes over another draft; each keeps its own 
   assert.deepEqual(chips(h), ['https://acme.sentry.io/issues/9/']);
   h.ta.value += 'Please look';
   await h.ctx.submitContextComposer();
-  assert.deepEqual(JSON.parse(JSON.stringify(h.log.dumps)), [{ text: 'Sentry WEB-9: Boom\nPlease look', owner: 'product', delay_seconds: 6,
+  assert.deepEqual(JSON.parse(JSON.stringify(h.log.dumps)), [{ text: 'Sentry WEB-9: Boom\nPlease look', owner: 'product', delay_seconds: 12,
     context_ref: INC, links: ['https://acme.sentry.io/issues/9/'] }]);
   // The Ops draft is intact, on its own context, with no Product link.
   assert.equal(h.ctx.openContextComposer({ kind: 'tile', id: 'swap' }, { page: h.page, owner: 'ops' }), true);
@@ -931,7 +931,7 @@ test('D502 r4: text typed while the tap\'s read is pending is not sent and stays
   await releases[0]();
   await sending;
   assert.equal(h.log.dumps.length, 1);
-  assert.deepEqual(JSON.parse(JSON.stringify(h.log.dumps[0])), { text: 'at tap', owner: 'product', delay_seconds: 6, context_ref: INC,
+  assert.deepEqual(JSON.parse(JSON.stringify(h.log.dumps[0])), { text: 'at tap', owner: 'product', delay_seconds: 12, context_ref: INC,
     links: ['https://acme.sentry.io/issues/9/'] });
   assert.deepEqual(JSON.parse(JSON.stringify(sentFiles)), [['screen.png']], 'the file pending at the tap is sent');
   assert.equal(h.ta.value, 'at tap, and more', 'the later edit is kept, not cleared');

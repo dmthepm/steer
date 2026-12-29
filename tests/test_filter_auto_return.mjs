@@ -186,7 +186,7 @@ test("reconciliation during an active pending Undo resets filter without clobber
     steerAttachments: {},
     steerLinks: {},
     _activeUndoSeq: 0,
-    UNDO_WINDOW_MS: 6000,
+    UNDO_WINDOW_MS: 12000,
     document: {
       getElementById: (id) => {
         if (id === "filters") return filtersEl;

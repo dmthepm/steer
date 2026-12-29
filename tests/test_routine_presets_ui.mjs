@@ -1,4 +1,4 @@
-// System › Playbooks › Steer presets — rows with a 1-tap switch (optimistic PUT + 6s Undo + rollback)
+// System › Playbooks › Steer presets — rows with a 1-tap switch (optimistic PUT + 12s Undo + rollback)
 // and the Routine Inspector's Schedule <select> (allowlisted slots only).
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -86,7 +86,7 @@ function loadPwa({ respond, folded = false } = {}) {
     triggerHaptic() {},
     makeIdempotencyKey: () => `idem-preset-${fetches.length + 1}`,
     _syncBodyOverflow() {},
-    UNDO_WINDOW_SECONDS: 6, UNDO_WINDOW_MS: 6000,
+    UNDO_WINDOW_SECONDS: 12, UNDO_WINDOW_MS: 12000,
     fetch: async (url, opts = {}) => {
       fetches.push({ url, opts });
       const r = await (respond || defaultRespond)(url, opts, defaultRespond);
@@ -159,7 +159,7 @@ test("escapes server text and ignores rows that are not steer presets", () => {
   assert.equal(ctx.presetViews({ routine_presets: [{ ...evil, owner: "ops" }, { ...evil, id: "../x" }, null] }).length, 0);
 });
 
-test("1-tap switch saves optimistically, shows a 6s Undo, and Undo flips it back", async () => {
+test("1-tap switch saves optimistically, shows a 12s Undo, and Undo flips it back", async () => {
   const env = loadPwa();
   const pending = env.ctx.togglePreset("stale-queue-sweep");
   assert.equal(preset(env, "stale-queue-sweep").enabled, true, "optimistic before the server answers");
@@ -175,7 +175,7 @@ test("1-tap switch saves optimistically, shows a 6s Undo, and Undo flips it back
   assert.equal(env.sys().routine_presets.find((p) => p.id === "stale-queue-sweep").enabled, true, "server state adopted");
   assert.equal(env.undoToasts.length, 1);
   assert.equal(env.undoToasts[0].msg, "Stale Queue Sweep on · Mon 8:00 AM PT");
-  assert.equal(env.undoToasts[0].ms, 6000);
+  assert.equal(env.undoToasts[0].ms, 12000);
   assert.match(env.els.get("presetList").innerHTML, /aria-disabled="false"/);
 
   await env.undoToasts[0].fn();

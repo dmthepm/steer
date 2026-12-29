@@ -416,7 +416,7 @@ function _ctxReview(ref, raw) {
   return { intent: raw.intent, provider: ["claude", "codex", "gemini"].includes(raw.provider) ? raw.provider : "claude" };
 }
 
-/** A model chip (send circle: the default) posts the review as a card steer, 6s Undo. */
+/** A model chip (send circle: the default) posts the review as a card steer, 12s Undo. */
 async function _ctxReviewSend(provider) {
   const st = ctxComposer;
   if (!st || !st.review) return;

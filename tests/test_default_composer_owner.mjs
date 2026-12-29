@@ -19,7 +19,7 @@ function boot({ offline = false, deferredCore = false, realPost = false } = {}) 
   const els = Object.fromEntries(["dumpInput", "dumpBtn", "composer", "dumpQuickTags"].map(id => [id, node(id)]));
   const pills = ws.map(w => Object.assign(node(w.id), { dataset: { owner: w.id } }));
   const log = { posts: [], undo: null };
-  const ctx = { console, Set, Map, URL, Date, Promise, UNDO_WINDOW_SECONDS: 6, UNDO_WINDOW_MS: 6000, __STEER_BOOT_CONFIG__: { workspaces: ws },
+  const ctx = { console, Set, Map, URL, Date, Promise, UNDO_WINDOW_SECONDS: 12, UNDO_WINDOW_MS: 12000, __STEER_BOOT_CONFIG__: { workspaces: ws },
     document: { getElementById: id => els[id] || null, querySelectorAll: s => s === ".qtag" ? pills : [] },
     localStorage: { getItem() { return null; }, setItem() {} },
     triggerHaptic() {}, toast() {}, makeIdempotencyKey: () => "example-key-001", setTimeout() {},

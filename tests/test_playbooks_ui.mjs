@@ -69,7 +69,7 @@ function loadPwa({ store = {} } = {}) {
     toast: (msg) => calls.toasts.push(msg),
     setPersistedView: (v) => calls.persisted.push(v),
     _syncBodyOverflow() {},
-    UNDO_WINDOW_SECONDS: 6, UNDO_WINDOW_MS: 6000,
+    UNDO_WINDOW_SECONDS: 12, UNDO_WINDOW_MS: 12000,
     fetch: async () => ({ ok: true, status: 200, json: async () => ({ skill_status: "ok", skill_markdown: "# Catch-up", skill_description: "" }) }),
   };
   vm.createContext(ctx);

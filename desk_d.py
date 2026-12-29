@@ -156,8 +156,8 @@ STUCK_DELIVERY_STATUSES = ("held", "failed")
 CHAIN_DISMISSIBLE_STATUSES = ("queued", "held", "failed", "uncertain")
 DELIVERY_DISMISS_META_PREFIX = "delivery_dismissed:"
 DELIVERY_DISMISS_BATCH_META_PREFIX = "delivery_dismiss_batch:"
-DELIVERY_UNDO_SECONDS = 6
-# Server-side grace for the client's 6s Undo (slow networks, a queued offline replay).
+DELIVERY_UNDO_SECONDS = 12
+# Server-side grace for the client's 12s Undo (slow networks, a queued offline replay).
 DELIVERY_UNDO_GRACE_SECONDS = 60
 MAX_STUCK_DELIVERY_BATCH = 500
 EXPIRED_PROMPT_TEXT = "[expired past retention]"

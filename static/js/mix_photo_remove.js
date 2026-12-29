@@ -1,7 +1,7 @@
 // Removing a Mix photo (Settings › Empty-deck mix). Kept apart from mix_photos.js, which holds the photo
 // library and HS630's rotation rule; this file only waits, sends and reconciles one removal by id.
 
-// D496: removing a photo deletes the file, so it waits in the shared 6s Undo window (undo.js). The photo leaves
+// D496: removing a photo deletes the file, so it waits in the shared 12s Undo window (undo.js). The photo leaves
 // the strip at once; Undo puts it back with nothing deleted, otherwise the DELETE goes when the window closes.
 function deleteMixPhoto(rawId) {
   const id = String(rawId || "").trim().toLowerCase();

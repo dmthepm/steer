@@ -548,7 +548,7 @@ test("RP-2b. Folded: one line per workspace; only what needs a look stays out; a
 
 // ---- 3. Preset switch --------------------------------------------------------------------------
 
-test("RP-3. Preset switch: optimistic flip, PUT with Idempotency-Key, 6s Undo through the universal bar", async () => {
+test("RP-3. Preset switch: optimistic flip, PUT with Idempotency-Key, 12s Undo through the universal bar", async () => {
   const { mod, cx, calls, server } = await bootPlaybooks();
   let tree = mod.render(cx);
   click(tree, "sys-preset-toggle-balance-deck-curate", cx);
@@ -572,7 +572,7 @@ test("RP-3. Preset switch: optimistic flip, PUT with Idempotency-Key, 6s Undo th
     { kind: mod.undoEntry.kind, patch: mod.undoEntry.patch, label: mod.undoEntry.label },
     { kind: "preset", patch: { enabled: true }, label: "Balance Deck Curator off" },
   );
-  assert.ok(cx.after.some((a) => a.ms === undo.UNDO_WINDOW_MS), "6s window");
+  assert.ok(cx.after.some((a) => a.ms === undo.UNDO_WINDOW_MS), "12s window");
   tree = mod.render(cx);
   assert.match(texts(byId(tree, "steer-undo-bar")), /Balance Deck Curator off/);
   assert.equal(texts(byId(tree, "sys-preset-toggle-balance-deck-curate")), "Off");
@@ -817,7 +817,7 @@ test("RP-7. Inspector states: missing skill, no skill, fetch error + Retry, watc
   await watch.mod.close(watch.cx);
 });
 
-test("RP-8. Preset inspector: live switch in the header, slot picker saves with 6s Undo", async () => {
+test("RP-8. Preset inspector: live switch in the header, slot picker saves with 12s Undo", async () => {
   const { mod, cx, calls } = await bootPlaybooks();
   click(mod.render(cx), "sys-preset-balance-deck-curate", cx);
   await cx.flush();

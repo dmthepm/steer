@@ -2,13 +2,13 @@
 // Workspace quick-tag pills (default: the active Herdr space when it names a workspace),
 // multi-line text with localStorage draft persistence, pasted URLs pulled into removable
 // link chips (steer_core.extractDumpLinks), file attachments (Attach button or drop; see
-// attachments.js), Cmd/Ctrl+Enter submit, and a 6s Undo. Attachments clear only when the
+// attachments.js), Cmd/Ctrl+Enter submit, and a 12s Undo. Attachments clear only when the
 // server accepts the dump; an Undo puts text, links and attachments back.
 //
 // Tap anything: opened with a context ({ kind, id } from a Live tile, Needs you line, empty slot,
 // stuck message or the Card Detail `>_`), the composer shows one "↳ <context>" line (× drops it,
 // the typed text stays), up to three steer_core contextStarters chips, and keeps its draft per
-// context. Plain chips send their registry prompt with context_ref and the 6s Undo; "…" chips only
+// context. Plain chips send their registry prompt with context_ref and the 12s Undo; "…" chips only
 // fill the input. Every send carries context_ref and needs an explicit workspace.
 //
 // Refine… (a review's Undo bar, after its undo): the same dialog on a card with review_intent, showing
@@ -38,7 +38,7 @@ import {
   explicitPrefixOwner,
   resolveComposerSubmitOwner,
 } from "./steer_core.js";
-import { makeUndoEntry } from "./undo.js";
+import { UNDO_WINDOW_SECONDS, makeUndoEntry } from "./undo.js";
 import { actionButton, iconEl, pill, providerMarkEl, styledInputField, tint, typeScale, workspaceLabel } from "./ui.js";
 
 export const DUMP_DRAFT_KEY = "steer:dump-draft";
@@ -201,7 +201,7 @@ export class DumpComposer {
     this.busy = true;
     this.error = "";
     try {
-      const res = await api.decide({ code, decision: "steer", note, delaySeconds: 6, intent: rv.intent, targetProvider: provider });
+      const res = await api.decide({ code, decision: "steer", note, intent: rv.intent, targetProvider: provider });
       if (res && res.status === "held") {
         this.error = HELD_DRAFT_MSG;
         return null;
@@ -262,7 +262,7 @@ export class DumpComposer {
     this.starterBusy.add(key);
     this.error = "";
     try {
-      const res = await api.dump({ text: chip.send, owner: this.owner, contextRef: this.context.ref, delaySeconds: 6 });
+      const res = await api.dump({ text: chip.send, owner: this.owner, contextRef: this.context.ref });
       if (res && res.status === "held") {
         this.error = HELD_DRAFT_MSG;
         return null;
@@ -415,7 +415,7 @@ export class DumpComposer {
     this.lastSavedDraft = this.value();
   }
 
-  /** POST /api/dump with a 6s undo window. Resolves the undo entry (or null). */
+  /** POST /api/dump with a 12s undo window. Resolves the undo entry (or null). */
   async submit(api, workspaces) {
     if (this.context?.review) return this.sendReview(this.context.review.provider, api, workspaces);
     this.sync();
@@ -446,7 +446,6 @@ export class DumpComposer {
         owner: submitOwner,
         links: payload.links,
         attachments: payload.attachments,
-        delaySeconds: 6,
         contextRef: this.context ? this.context.ref : null,
       });
       // HS267: credential-filter hold must preserve the typed draft, links, and attachments.
@@ -648,7 +647,7 @@ export function renderDumpView(v, t) {
     .justify_between()
     .items_center()
     .gap(6)
-    .child(div().text_size(ts.pill).text_color(t.dim || t.muted).child(dc.sentLabel || "Ctrl/⌘+Enter to send · 6s undo"))
+    .child(div().text_size(ts.pill).text_color(t.dim || t.muted).child(dc.sentLabel || `Ctrl/⌘+Enter to send · ${UNDO_WINDOW_SECONDS}s undo`))
     .child(
       actionButton(t, {
         id: "dump-send",

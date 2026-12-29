@@ -7,7 +7,7 @@
 //   Built-in       — /api/system routine_presets[] (owner "steer") in their own folded card below: name, when
 //   playbooks        it runs, and an On / Off switch. A switch or slot pick saves optimistically through
 //                    PUT /api/routine-presets/<id> (fresh Idempotency-Key), rolls back on failure and offers
-//                    the universal 6s Undo.
+//                    the universal 12s Undo.
 //   Inspector      — one playbook in place of the Playbooks view: header bar (Back, title, owner pill,
 //                    status dot, On demand badge or preset switch), quick-steer chips, a vertical
 //                    pipeline rail (Trigger or Schedule first), hairline facts and the skill's SKILL.md
@@ -282,7 +282,7 @@ function presetError(v, err, title, cx) {
 
 /**
  * One optimistic preset PUT: the patch shows at once, the server's list replaces it on success, and a
- * failure drops it again (rollback) with the reason in the error bar. `undoable` offers the 6s Undo
+ * failure drops it again (rollback) with the reason in the error bar. `undoable` offers the 12s Undo
  * with the previous values. Returns false when nothing was sent.
  */
 export function savePreset(v, id, patch, cx, { undoable = true, label = "" } = {}) {

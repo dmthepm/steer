@@ -287,7 +287,7 @@ function prefillRoutineSteer(text) {
 }
 
 // Explicit submit only: Brain Dump route (POST /api/dump) with the routine's workspace as owner,
-// the same idempotency key + offline outbox as the composer, and a 6s Undo.
+// the same idempotency key + offline outbox as the composer, and a 12s Undo.
 async function submitRoutineSteer(ev) {
   if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
   const st = routineInspector;

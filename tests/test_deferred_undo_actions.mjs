@@ -1,5 +1,5 @@
 // D496: every PWA action that reaches someone at once (an agent, a team, the server's files) and that Steer can
-// simply not send yet waits in ONE shared 6s Undo window, undo.js scheduleUndoable (Catch me up has its own file,
+// simply not send yet waits in ONE shared 12s Undo window, undo.js scheduleUndoable (Catch me up has its own file,
 // tests/test_catchup_feedback.mjs). For each: a tap sends nothing, Undo sends nothing and puts the page back,
 // the window closing sends exactly once, and a sign-in change inside the window drops it unsent and silently.
 import test from "node:test";
@@ -86,7 +86,7 @@ function harness(files, globals = {}, answer = steerAck) {
     get undoMsg() { return undoMsg; },
     get undoShowing() { return toastEl.classList.contains("has-undo"); },
     async closeWindow() {
-      for (const [id, t] of [...timers]) if (t.ms === 6000) { timers.delete(id); t.fn(); }
+      for (const [id, t] of [...timers]) if (t.ms === 12000) { timers.delete(id); t.fn(); }
       await flush();
     },
     async undo() { undoBtn.onclick(); await flush(); },
@@ -175,7 +175,7 @@ test("Security D496 #1: closeout, Hide from Waiting and Balance answers heard af
   assert.deepEqual([b.toasts.length, b.ctx.balanceSuppressed.has("bal-7")], [0, true], "balance: no note, nothing put back");
 });
 
-test("Ask agent to close in Sentry: waits 6s, Undo sends nothing and gives the button back", async () => {
+test("Ask agent to close in Sentry: waits 12s, Undo sends nothing and gives the button back", async () => {
   const button = () => ({ disabled: false, textContent: "Ask agent to close in Sentry", classList: classList() });
   const h = harness(["system.js"], {}, () => ({ ok: true, status: 200, body: { code: "A1", short_id: "OPS-1", target_agent: "ops-pm" } }));
   const btn = button();
@@ -216,7 +216,7 @@ function fixResendPage(h) {
   return { els, submit: () => listeners.submit({ preventDefault() {} }) };
 }
 
-test("Flag to team + Tools: waits 6s, Undo sends nothing and leaves the note editable", async () => {
+test("Flag to team + Tools: waits 12s, Undo sends nothing and leaves the note editable", async () => {
   const h = harness(["api.js"], { closeDetail() { h.closed += 1; }, loadState: async () => {} },
     () => ({ ok: true, status: 200, body: { code: "PS1", tools_notified: true } }));
   h.closed = 0;
@@ -250,7 +250,7 @@ test("Flag to team + Tools: waits 6s, Undo sends nothing and leaves the note edi
   assert.equal(h2.sent.length, 0, "never sent under another sign-in");
 });
 
-test("Hide from Waiting: waits 6s, Undo keeps the item with nothing sent", async () => {
+test("Hide from Waiting: waits 12s, Undo keeps the item with nothing sent", async () => {
   const globals = { waitingItems: [{ code: "PS1", delivery_status: "delivered" }], viewEpoch: 0, closeDetail() { globals.closed += 1; }, closed: 0, loadState: async () => {} };
   const h = harness(["api.js"], globals);
   const btn = { disabled: false, hidden: false };
@@ -281,7 +281,7 @@ const stuckHarness = (answer) => {
   return h;
 };
 
-test("Retry a stuck message: waits 6s, Undo puts the rows back with nothing re-sent", async () => {
+test("Retry a stuck message: waits 12s, Undo puts the rows back with nothing re-sent", async () => {
   const h = stuckHarness(steerAck);
   const first = h.ctx.runStuckAction("retry-all");
   assert.equal(h.sent.length, 0);
@@ -785,7 +785,7 @@ test("Nudge retry: a dropped connection is tried once more after a short wait, a
   const h = nudgeHarness([LOAD_FAILED(), ack()]);
   h.ctx.nudgeWaiting(null, "PS1", "Product");
   assert.deepEqual(h.nudged(), [true, "Nudged"]);
-  await h.fire(6000);  // the Undo window closes
+  await h.fire(12000);  // the Undo window closes
   assert.equal(h.tries.length, 1);
   assert.equal(h.tries[0].keepalive, true);
   assert.ok(h.tries[0].signal, "each try can be stopped");
