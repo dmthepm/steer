@@ -156,12 +156,15 @@ function esc(s) {
   return (s || "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
-/* ---- Brand Icons (Linear, Project Cube, GitHub, AI Link, Sentry, Cloudflare, Clock) ---- */
+/* ---- Brand Icons (Linear, Project Cube, GitHub, AI Link, Sentry, Cloudflare, Instagram, Facebook, Clock) ---- */
 const LINEAR_ICON = `<svg width="12" height="12" viewBox="0 0 100 100" fill="currentColor" aria-hidden="true"><path d="M1.2 61.5c-.2-.9.9-1.5 1.5-.9l36.7 36.7c.6.6 0 1.7-.9 1.5C20.2 94.7 5.3 79.8 1.2 61.5zm-.9-13.2c0-.5.6-.8 1-.4L52.1 98.7c.4.4.1 1-.4 1-1.9.1-3.8.2-5.7.1C21.3 98.4 1.6 78.7.2 54c-.1-1.9 0-3.8.1-5.7zm4.8-15.6c.2-.5.9-.6 1.2-.2l61.2 61.2c.4.4.3 1-.2 1.2-2.7 1.3-5.6 2.3-8.5 3.1-.5.1-1 0-1.3-.3L2.3 42.5c-.3-.3-.4-.8-.3-1.3.8-2.9 1.8-5.8 3.1-8.5zm9.9-14.2c.4-.4 1-.4 1.4 0l65.1 65.1c.4.4.4 1 0 1.4-2.1 2.2-4.5 4.2-7 6-.4.3-1 .2-1.3-.1L9.1 26.8c-.3-.3-.4-.9-.1-1.3 1.8-2.5 3.8-4.9 6-7zm15.2-11c19.5-11 44.6-7.7 60.5 8.2s19.2 41 8.2 60.5c-.3.5-1 .6-1.4.2L23.6 2.5c-.4-.4-.3-1.1.2-1.4 2.1-1.2 4.2-2.2 6.4-3.1z"/></svg>`;
 const PROJECT_ICON = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>`;
 const GH_ICON = `<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>`;
 const SENTRY_ICON = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3L2 20h5a5 5 0 0 1 5-5"/><path d="M12 3l10 17h-5"/><path d="M12 11a9 9 0 0 1 9 9"/></svg>`;
 const CF_ICON = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H7a5 5 0 0 1-.5-9.98A6 6 0 0 1 18 10a4 4 0 0 1-.5 9z"/></svg>`;
+// Same bodies as shared/icons/link-*.svg.
+const IG_ICON = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.4" y="1.4" width="13.2" height="13.2" rx="4"/><circle cx="8" cy="8" r="2.8"/><path d="M11.7 4.3h.01"/></svg>`;
+const FB_ICON = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path fill="currentColor" stroke="none" d="M16 8.05c0-4.42-3.58-8-8-8s-8 3.58-8 8c0 3.99 2.93 7.3 6.75 7.9v-5.59H4.72v-2.31h2.03V6.29c0-2 1.19-3.11 3.02-3.11 .87 0 1.79 .16 1.79 .16v1.97H10.55c-.99 0-1.3 .62-1.3 1.25v1.5h2.22l-.35 2.31h-1.86v5.59C13.07 15.35 16 12.04 16 8.05z"/></svg>`;
 const EXT_ICON = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17L17 7"/><path d="M7 7h10v10"/></svg>`;
 const CLOCK_ICON = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>`;
 const COPY_ICON = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
@@ -210,6 +213,9 @@ async function copyCodeBlock(ev, btn) {
 
 function linkBrand(url, kind) {
   const u = String(url || "").toLowerCase();
+  // First: a share link names another site in its query, which the loose checks below match.
+  const social = kind === "project" ? "" : window.SteerCore.socialLinkSite(url);
+  if (social) return { icon: LINK_BRAND_ICON[social](), cls: LINK_BRAND_CLASS[social], host: social };
   if (kind === "project" || /linear\.app\/[^/]+\/project\//.test(u)) return { icon: PROJECT_ICON, cls: "is-linear", host: "Linear" };
   if (u.includes("linear.app")) return { icon: LINEAR_ICON, cls: "is-linear", host: "Linear" };
   if (u.includes("github.com")) return { icon: GH_ICON, cls: "is-gh", host: "GitHub" };
@@ -254,11 +260,11 @@ function linkChipInfo(url) {
   }
   const bare = host.replace(/^www\./, "");
   const tail = segs.length ? segs[segs.length - 1].slice(0, 32) : "";
-  return { label: tail ? `${bare}/${segs.length > 1 ? "…/" : ""}${tail}` : bare, brand: "link" };
+  return { label: tail ? `${bare}/${segs.length > 1 ? "…/" : ""}${tail}` : bare, brand: window.SteerCore.socialLinkSite(url) || "link" };
 }
 
-const LINK_BRAND_ICON = { linear: () => LINEAR_ICON, github: () => GH_ICON, sentry: () => SENTRY_ICON };
-const LINK_BRAND_CLASS = { linear: "is-linear", github: "is-gh", sentry: "is-sentry" };
+const LINK_BRAND_ICON = { linear: () => LINEAR_ICON, github: () => GH_ICON, sentry: () => SENTRY_ICON, instagram: () => IG_ICON, facebook: () => FB_ICON };
+const LINK_BRAND_CLASS = { linear: "is-linear", github: "is-gh", sentry: "is-sentry", instagram: "is-ig", facebook: "is-fb" };
 const PLAIN_LINK_ICON = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`;
 
 // Built with createElement/textContent only: the URL and label never pass through innerHTML.

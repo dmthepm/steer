@@ -20,6 +20,7 @@ REQUIRED_ICONS = sorted([
     "chevron-right", "chevron-down", "terminal", "playbook", "image", "zoom-in",
     "thumbs-up", "thumbs-down", "trash", "bell", "x",
     "provider-claude", "provider-codex", "provider-agy", "provider-jev", "provider-gemini",
+    "link-instagram", "link-facebook",
 ])
 # The five intent shapes are their own family: a 24-unit grid with a 2.1 stroke, the same bodies as
 # steer_core.js INTENT_ICONS (so the PWA's inline SVG and Herdr's icon files draw one shape).
@@ -51,6 +52,15 @@ class SharedIconsAndTokensTests(unittest.TestCase):
         for key, body in bodies.items():
             raw = (SHARED_ICONS / f"intent-{key.replace('_', '-')}.svg").read_text(encoding="utf-8")
             self.assertIn(f'stroke-linejoin="round">{body}</svg>', raw, f"intent-{key} drifted from INTENT_ICONS")
+
+    def test_link_marks_match_the_pwa_inline_shapes(self) -> None:
+        helpers = (ROOT / "static" / "js" / "ui_helpers.js").read_text(encoding="utf-8")
+        for const, name in (("IG_ICON", "link-instagram"), ("FB_ICON", "link-facebook")):
+            inline = re.search(rf"^const {const} = `<svg [^>]*>(.*)</svg>`;$", helpers, re.M)
+            self.assertIsNotNone(inline, const)
+            raw = (SHARED_ICONS / f"{name}.svg").read_text(encoding="utf-8")
+            self.assertIn(f'stroke-linejoin="round">{inline.group(1)}</svg>', raw, f"{name} drifted from {const}")
+            self.assertNotRegex(raw.replace("http://www.w3.org/2000/svg", ""), r"https?:|href|url\(", name)
 
     def test_byte_parity_between_shared_and_herdr_mod(self) -> None:
         shared_names = sorted(p.name for p in SHARED_ICONS.glob("*.svg"))

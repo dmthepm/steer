@@ -3681,6 +3681,23 @@ export function safeHttpUrl(raw) {
   }
 }
 
+const SOCIAL_LINK_HOSTS = Object.freeze([
+  ["instagram", Object.freeze(["instagram.com", "instagr.am"])],
+  ["facebook", Object.freeze(["facebook.com", "fb.com", "fb.watch"])],
+]);
+
+/**
+ * "instagram" or "facebook" when a link's own host is one of theirs or a subdomain of it, else "". Only the host
+ * counts: `evilinstagram.com`, `instagram.com.example.org` and `example.org/?u=facebook.com` are plain links.
+ */
+export function socialLinkSite(url) {
+  const m = /^https?:\/\/([^/?#:]+)/i.exec(safeHttpUrl(url));
+  if (!m) return "";
+  const host = m[1].toLowerCase();
+  const site = SOCIAL_LINK_HOSTS.find(([, hosts]) => hosts.some((h) => host === h || host.endsWith(`.${h}`)));
+  return site ? site[0] : "";
+}
+
 // ---- Pasted links (composer link chips) ------------------------------------------------------------
 // Client-side screening only for a calm toast; the server's preflight stays the boundary.
 

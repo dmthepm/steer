@@ -426,6 +426,8 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .att-link.is-linear .att-link-icon { color: #8B93F8; }
 .att-link.is-gh .att-link-icon { color: var(--ink); }
 .att-link.is-sentry .att-link-icon { color: #9E8CFC; }
+.att-link.is-ig .att-link-icon { color: #D6588F; }
+.att-link.is-fb .att-link-icon { color: #4A86EE; }
 .att-link-lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .att-link .att-rm { background: var(--pill); color: var(--muted); }
 .reply-links { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
@@ -835,6 +837,8 @@ button.pb-tag.is-live:focus-visible { box-shadow: 0 0 0 2px var(--accent-line); 
 .inline-ref.is-gh svg { color: var(--ink); }
 .inline-ref.is-sentry svg { color: #9E8CFC; }
 .inline-ref.is-cf svg { color: #F6821F; }
+.inline-ref.is-ig svg { color: #D6588F; }
+.inline-ref.is-fb svg { color: #4A86EE; }
 .inline-ref:active { opacity: 0.7; }
 
 .hints-row {

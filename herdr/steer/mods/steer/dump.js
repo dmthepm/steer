@@ -39,7 +39,7 @@ import {
   resolveComposerSubmitOwner,
 } from "./steer_core.js";
 import { UNDO_WINDOW_SECONDS, makeUndoEntry } from "./undo.js";
-import { actionButton, iconEl, pill, providerMarkEl, styledInputField, tint, typeScale, workspaceLabel } from "./ui.js";
+import { actionButton, iconEl, linkMarkEl, pill, providerMarkEl, styledInputField, tint, typeScale, workspaceLabel } from "./ui.js";
 
 export const DUMP_DRAFT_KEY = "steer:dump-draft";
 export const HELD_DRAFT_MSG = "Held: looks like a pasted secret — draft kept (edit & resend, or send secrets directly).";
@@ -619,6 +619,7 @@ export function renderDumpView(v, t) {
             .bg(t.raised)
             .border_1()
             .border_color(t.border)
+            .children([linkMarkEl(url, t.accent)].filter(Boolean))
             .child(div().text_size(ts.sub).text_color(t.accent).truncate().child(url.replace(/^https?:\/\//i, "").slice(0, 40)))
             .child(
               base.h_flex()

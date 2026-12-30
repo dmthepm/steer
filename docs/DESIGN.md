@@ -119,8 +119,9 @@ Steer's personal layout (`herdr/steer/layouts/steer.json`) keeps Herdr's shipped
 
 ## 4. Shared Icon Kit (`shared/icons/*.svg`)
 
-- 24 monochrome UI icons + 5 provider marks (`provider-claude`, `provider-codex`, `provider-gemini`, `provider-agy`, `provider-jev`).
-- Uniform geometry: `viewBox="0 0 16 16"`, `width="16"`, `height="16"`, `fill="none"`, `stroke="currentColor"`, `stroke-width="1.75"`, `stroke-linecap="round"`, `stroke-linejoin="round"`.
+- 24 monochrome UI icons + 5 provider marks (`provider-claude`, `provider-codex`, `provider-gemini`, `provider-agy`, `provider-jev`) + 2 link marks (`link-instagram`, `link-facebook`).
+- Uniform geometry: `viewBox="0 0 16 16"`, `width="16"`, `height="16"`, `fill="none"`, `stroke="currentColor"`, `stroke-width="1.75"`, `stroke-linecap="round"`, `stroke-linejoin="round"`. One exception: the `link-facebook` path is filled (`fill="currentColor"`), because the mark is a solid shape.
+- **Link marks** show on links whose host is Instagram (`instagram.com`, `instagr.am`) or Facebook (`facebook.com`, `fb.com`, `fb.watch`), or a subdomain of one (`steer_core.socialLinkSite`). The PWA draws the same bodies inline; a test keeps them in step.
 - Plus the five **intent shapes** (§25) as their own family: `intent-freshness`, `intent-visual`, `intent-second-opinion`, `intent-stress-test`, `intent-steer` on a 24-unit grid (`viewBox="0 0 24 24"`, `stroke-width="2.1"`, round caps and joins, no fills). Their bodies are exactly `steer_core.INTENT_ICONS`, which the PWA draws inline; a test keeps the files and the core in step.
 - Zero scripts, zero `<foreignObject>`, zero external `href`/`url()` references.
 - Served to PWA at `/shared/icons/<name>.svg` (`^[a-z0-9-]+\.svg$` allowlist, `Content-Security-Policy: default-src 'none'`, `X-Content-Type-Options: nosniff`) and mirrored byte-for-byte into `herdr/steer/mods/steer/icons/` (verified by automated parity test).

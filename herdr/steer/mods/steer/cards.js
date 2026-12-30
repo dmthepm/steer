@@ -41,6 +41,7 @@ import {
   iconEl,
   intentIconEl,
   jumpToAgentTarget,
+  linkMarkEl,
   mixHex,
   openExternalUrl,
   pill,
@@ -200,6 +201,7 @@ function renderLinksRow(t, idPrefix, code, links) {
             if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
             openExternalUrl(lk.url);
           })
+          .children([linkMarkEl(lk.url, t.foreground)].filter(Boolean))
           .child(div().text_size(typeScale().sub).text_color(t.foreground).truncate().child(prettyLinkLabel(lk).slice(0, 36)))
           .child(iconEl("external-link", 10, t.muted)),
       ),

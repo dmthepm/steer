@@ -6,7 +6,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { agents, exec, run, settings, spaces, terminals } from "herdr";
 import { detectPlatform, feedPayloadViaStdin } from "./auth.js";
 import { liveTerminalAddresses, ownerKeyForSpace } from "./steer_bus.js";
-import { extractCopyBlocks as coreExtractCopyBlocks, formatAge, isSystemOwner, safeHttpUrl } from "./steer_core.js";
+import { extractCopyBlocks as coreExtractCopyBlocks, formatAge, isSystemOwner, safeHttpUrl, socialLinkSite } from "./steer_core.js";
 import { typeScale } from "./type_scale.js";
 
 // The one strict http(s) check (steer_core), re-exported for the renderers that open links.
@@ -49,6 +49,14 @@ const INTENT_ICON_FILES = Object.freeze({
 const PROVIDER_ICON_FILES = Object.freeze({
   claude: "provider-claude", codex: "provider-codex", gemini: "provider-gemini", jev: "provider-jev",
 });
+
+const LINK_ICON_FILES = Object.freeze({ instagram: "link-instagram", facebook: "link-facebook" });
+
+/** The 12px mono Instagram or Facebook mark for a link's host, or null for any other link. */
+export function linkMarkEl(url, color, size = 12) {
+  const site = socialLinkSite(url);
+  return site ? iconEl(LINK_ICON_FILES[site], size, color) : null;
+}
 
 /** The 12px mono intent shape (steer_core INTENT_ICONS, as icon files), or null for word-only intents. */
 export function intentIconEl(intent, color, size = 12) {

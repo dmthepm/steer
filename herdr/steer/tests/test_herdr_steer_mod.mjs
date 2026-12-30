@@ -3085,6 +3085,36 @@ test("T13-7. Catch me up has one home: no button for it on Live, the Balance str
   assert.match(src("undo.js"), /"Playbook updated"/);
 });
 
+test("Instagram and Facebook links carry their mark in card Detail and Quick Dump, and look-alike hosts do not", async () => {
+  const marks = (node) => findNodes(node, (n) => n.tag === "svg").map((n) => path.basename(String(n.props?.path || ""), ".svg"));
+  const urls = [
+    ["https://www.instagram.com/p/abc/", "link-instagram"],
+    ["https://fb.watch/abc/", "link-facebook"],
+    ["https://evilinstagram.com/p/abc/", ""],
+    ["https://facebook.com.example.org/acme", ""],
+    ["https://example.org/?u=https://facebook.com/acme", ""],
+  ];
+  for (const name of ["link-instagram", "link-facebook"]) assert.ok(fs.existsSync(path.join(MOD_DIR, "icons", `${name}.svg`)));
+
+  const st = slice1State();
+  st.items[2].links = urls.map(([url], i) => ({ label: `Post ${i}`, url, kind: "link" }));
+  const { mod } = await bootSlice1(st);
+  const detail = cards.renderDetailView(mod, harness.themeTokens, st.items[2], { workspaces: st.config.workspaces });
+  urls.forEach(([url, mark], i) => {
+    const row = findNodeById(detail, `detail-lk-N30-${i}`);
+    assert.deepEqual(marks(row), [mark, "external-link"].filter(Boolean), url);
+    assert.ok(collectText(row).includes(`Post ${i}`), "the label stays");
+  });
+
+  const { DumpComposer, renderDumpView } = await import(path.join(MOD_DIR, "dump.js"));
+  const dc = new DumpComposer();
+  dc.links = urls.map(([url]) => url);
+  const tree = renderDumpView({ dumpComposer: dc, workspaces: st.config.workspaces }, harness.themeTokens);
+  urls.forEach(([url, mark], i) => {
+    assert.deepEqual(marks(findNodeById(tree, `dump-link-${i}`)), [mark, "x"].filter(Boolean), url);
+  });
+});
+
 test("Quick Dump defaults to the active workspace or System, preserves Auto across polls, and resets after send", async () => {
   const { DumpComposer, renderDumpView } = await import(path.join(MOD_DIR, "dump.js"));
   const ws = [
