@@ -804,6 +804,112 @@ class GateRouteTests(unittest.TestCase):
                 self.prompt_reply = reply
                 self.assertEqual(self.transport.deliver(REMOTE, "worker", "hello").status, status)
 
+    # What a gate refuses, spelled out here and not taken from hc_transport, so the two cannot drift together.
+    REFUSED = {chr(c) for a, b in ((0x00, 0x08), (0x0B, 0x1F), (0x7F, 0x9F), (0x200B, 0x200F), (0x2028, 0x202E),
+                                   (0x2066, 0x2069)) for c in range(a, b + 1)}
+
+    def strict_gate(self, cfg, method, params, timeout=30.0):
+        """A gate that refuses a prompt holding any refused character, as the real one does."""
+        reply = self.gate(cfg, method, params, timeout)
+        if method == "agent.prompt" and self.REFUSED & set(params["text"]):
+            return {"error": {"code": "gate_denied", "message": "no control chars except TAB/LF"}}
+        return reply
+
+    def test_line_separators_become_newlines_and_refused_characters_are_dropped(self):
+        for label, raw, sent in (
+            ("line separator", "one\u2028two", "one\ntwo"),
+            ("paragraph separator", "one\u2029two", "one\ntwo"),
+            ("CRLF is one break", "one\r\ntwo", "one\ntwo"),
+            ("lone CR", "one\rtwo", "one\ntwo"),
+            ("zero-width space", "one\u200btwo", "onetwo"),
+            ("bidi override and isolate", "\u202eone\u202c \u2066two\u2069", "one two"),
+            ("C0, DEL and C1", "o\x00n\x1be\x7f \x85t\x9bwo", "one two"),
+            ("compound emoji keeps its parts", "\U0001f469\u200d\U0001f4bb", "\U0001f469\U0001f4bb"),
+            ("ordinary text", "tab\tline\n\ncaf\u00e9 \u201cquote\u201d \u2026 \u65e5\u672c", None),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(self.transport.deliver(REMOTE, "worker", raw).status, "delivered")
+                self.assertEqual(self.prompt_params[-1]["text"], raw if sent is None else sent)
+        everything = "".join(map(chr, range(0x3000)))
+        sent = hc_transport.gate_safe_text(everything)
+        self.assertFalse(self.REFUSED & set(sent))
+        self.assertEqual(set(everything) - set(sent), self.REFUSED, "nothing else is dropped")
+        self.assertEqual(len(hc_transport.gate_safe_text(everything)), len(set(everything) - self.REFUSED) + 3,
+                         "a CR and the two separators each leave one newline, so text never grows")
+
+    def test_rows_queued_with_refused_characters_drain_and_keep_their_stored_text(self):
+        owner = next(k for k in desk_d.OWNERS if k != LOCAL)
+        self.agent_name = target = desk_d.OWNERS[owner][1]
+        self.prompt_reply = {"result": {"type": "agent_prompted", "agent": {"name": target, "pane_id": "p7"}}}
+        now = [desk_d.utc_now()]
+        raw = "first line\u2028second\u2029third \u200b\u202e\x85end"
+        for label, rows, attempts in (("one row, already refused before", [raw], 3), ("batched rows", [raw, "plain", raw], 0)):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(hc_transport, "_call_platform_socket", self.strict_gate):
+                daemon = desk_d.DeskDaemon(Path(tmp) / "desk.db", transport=self.transport, now_fn=lambda: now[0])
+                try:
+                    with daemon.conn:
+                        daemon.conn.executemany(
+                            "INSERT INTO deliveries(owner,target_agent,prompt_text,status,created_at,attempts) "
+                            "VALUES (?,?,?,'queued',?,?)",
+                            [(owner, target, text, desk_d.iso_utc(now[0]), attempts) for text in rows])
+                    daemon.drain_deliveries()
+                    stored = daemon.conn.execute("SELECT status, prompt_text FROM deliveries ORDER BY id").fetchall()
+                finally:
+                    daemon.close()
+                self.assertEqual([tuple(row) for row in stored], [("delivered", text) for text in rows])
+                self.assertEqual(self.prompt_params[-1]["text"].count("first line\nsecond\nthird end"), rows.count(raw))
+
+    # Joiners that carry meaning (a compound emoji, a Persian word), and separators and CRLF from a pasted note.
+    PASTED = "a note \U0001f469\u200d\U0001f4bb \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645\u2028second\u2029third\r\nfourth"
+    PASTED_AT_GATE = "a note \U0001f469\U0001f4bb \u0645\u06cc\u062e\u0648\u0627\u0647\u0645\nsecond\nthird\nfourth"
+
+    def send_operator_message(self, owner, text):
+        """Queue an operator message the way the app does, drain it, and return (stored rows, item body, prompts sent)."""
+        self.agent_name = target = desk_d.OWNERS[owner][1]
+        self.prompt_reply = {"result": {"type": "agent_prompted", "agent": {"name": target, "pane_id": "p7"}}}
+        self.prompt_params.clear()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(hc_transport, "_call_platform_socket", self.strict_gate), \
+                mock.patch.object(self.transport, "_deliver_local_hc", return_value=("delivered", "t1")) as local:
+            daemon = desk_d.DeskDaemon(Path(tmp) / "desk.db", transport=self.transport)
+            try:
+                code = daemon.submit_pwa_dump(text=f"{owner}: {text}")["routes"][0]["code"]
+                queued = [row[0] for row in daemon.conn.execute("SELECT prompt_text FROM deliveries ORDER BY id")]
+                daemon.drain_deliveries()
+                rows = [tuple(row) for row in daemon.conn.execute("SELECT status, prompt_text FROM deliveries ORDER BY id")]
+                body = daemon.conn.execute("SELECT body FROM items WHERE code = ?", (code,)).fetchone()[0]
+            finally:
+                daemon.close()
+        self.assertEqual(rows, [("delivered", prompt) for prompt in queued], "delivery never rewrites the queued text")
+        return queued, body, [c.args[1] for c in local.call_args_list], [p["text"] for p in self.prompt_params]
+
+    def test_the_local_route_and_the_queue_keep_joiners_and_separators(self):
+        queued, body, to_local, to_gate = self.send_operator_message(LOCAL, self.PASTED)
+        self.assertEqual((body, to_local, to_gate), (self.PASTED, queued, []))
+        self.assertIn(self.PASTED, queued[0])
+
+    def test_the_gate_route_changes_only_the_text_it_sends(self):
+        owner = next(k for k in desk_d.OWNERS if k != LOCAL)
+        queued, body, to_local, to_gate = self.send_operator_message(owner, self.PASTED)
+        self.assertEqual((body, to_local, len(to_gate)), (self.PASTED, [], 1))
+        self.assertIn(self.PASTED, queued[0])
+        self.assertIn(self.PASTED_AT_GATE, to_gate[0])
+
+    def test_a_long_pasted_message_arrives_whole_within_the_limit_on_both_routes(self):
+        words = [f"w{n}\u200d\U0001f4bb" for n in range(1500)]
+        text = "".join(w + ("\u2028" if n % 9 == 0 else "\r\n" if n % 9 == 4 else " ") for n, w in enumerate(words)).strip()
+        for owner in (LOCAL, next(k for k in desk_d.OWNERS if k != LOCAL)):
+            with self.subTest(route="local" if owner == LOCAL else "gate"):
+                queued, body, to_local, to_gate = self.send_operator_message(owner, text)
+                sent = to_local or to_gate
+                self.assertGreater(len(sent), 2)
+                self.assertEqual(len(sent), len(queued))
+                self.assertLessEqual(max(map(len, sent)), desk_d.MAX_GATE_PROMPT_CHARS)
+                expected = words if owner == LOCAL else [w.replace("\u200d", "") for w in words]
+                arrived = [w for part in sent for w in part.split() if w.endswith("\U0001f4bb")]
+                self.assertEqual(arrived, expected, "every word, once and in order")
+
     def test_queue_holds_ambiguous_gate_prompt_replies_across_two_drains(self):
         remote_owner = next(k for k in desk_d.OWNERS if k != LOCAL)
         remote_target = desk_d.OWNERS[remote_owner][1]

@@ -108,6 +108,20 @@ GATE_POLICY_PATH = Path(
 )
 
 
+# What a gate refuses in a prompt: control characters other than tab and newline, and the zero-width, separator and
+# bidi characters that pasted notes and compound emoji carry. Written as escapes because they are invisible.
+LINE_BREAK_RE = re.compile("\r\n|[\r\u2028\u2029]")
+GATE_REFUSED_CHARS_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069]")
+
+
+def gate_safe_text(text: str) -> str:
+    """text as a gate accepts it: every line break a newline, then the characters it refuses removed.
+
+    Only for the send to a gate. Queued text and the local route keep these characters, which can carry meaning
+    (joiners in emoji and some scripts). The result is never longer than text, so a prompt cut to fit still fits."""
+    return GATE_REFUSED_CHARS_RE.sub("", LINE_BREAK_RE.sub("\n", text))
+
+
 def sanitize_gate_prompt(text: str, max_chars: int = MAX_GATE_PROMPT_CHARS) -> str:
     cleaned = CONTROL_CHAR_RE.sub("", text or "")
     if len(cleaned) <= max_chars:
@@ -1002,7 +1016,7 @@ class HCTransport:
         cfg, is_hc_gate, allow_working, checked_addr = gate["cfg"], gate["is_hc_gate"], gate["allow_working"], gate["address"]
         prompt_params: Dict[str, Any] = {
             "target": target_agent,
-            "text": prompt_text,
+            "text": gate_safe_text(prompt_text),
         }
         if is_hc_gate:
             allowed_states = ["idle", "done", "working"] if allow_working else ["idle", "done"]
